@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated": "2026-10-04",
+  "updated": "2026-10-14",
   "statuses": [
     "open",
     "recovered",
@@ -239,6 +239,22 @@
         "tests/frontend/test_reading_view.py"
       ],
       "notes": "Body 16 pt at actual size; View > Bigger, Smaller and Actual size step as Claude Code's zoom does and persist one scale; the conversation column widens with it. Not yet seen in the installed app."
+    },
+    {
+      "id": "M-17",
+      "requirement": "A send that is not going through says why where its message is, with the daemon's words and fix, and the person can send it now, try again or withdraw it",
+      "source": "Max, 2026-09-27 (sends that are not going through); ported to release/217 2026-10-14",
+      "clauses": [
+        "C-29.17",
+        "C-28.3",
+        "C-29.7"
+      ],
+      "status": "implemented",
+      "evidence": [
+        "tests/frontend/test_core_send_failures.py: O1–O9; the outbox through the core probe against a Python reference model, including classification, retry counts across Send now, Try again and reload, no cap, older journals, every notice and action, reason stripping, needsPerson, and withdrawal through the daemon harness, including retaining a completed message's status receipt",
+        "tests/frontend/test_core_send_failure_placement.py: P1, P2, P4, P7, P8; generated conversations against timeline-only placement rules, waiting behind an earlier shown notice, restoring journaled text and attachments without changing existing turns or inventing draft rows, stuckSend, sendProblem, retrying creates, receipt clearing, and a stopped create's saved draft and fix"
+      ],
+      "notes": "Decision record docs/decisions/2026-09-27-app-send-failures.md. Every unsent message is a person bubble in the timeline; release/217 has no queue tray. Failed creates already have recoverable drafts, so their detail and fix show there. The release-line daemon does not send copy-blocked (fix/attachment-followups 5402c681 did not merge): a directory at a stored image's name gets the generic exit 1 and therefore shows as retrying from its second failure. Not exercised in an installed build."
     },
     {
       "id": "P-1",

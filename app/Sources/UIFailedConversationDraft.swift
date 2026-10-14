@@ -10,7 +10,14 @@ struct FailedConversationDraftView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Label("Conversation could not start", systemImage: "exclamationmark.triangle").font(.title2)
-            NoticeRow(symbol: "exclamationmark.triangle") { Text(draft.failure.message).textSelection(.enabled) }
+            NoticeRow(symbol: "exclamationmark.triangle") {
+                VStack(alignment: .leading, spacing: Theme.space.step) {
+                    Text(draft.failure.detail).textSelection(.enabled)
+                    if let fix = draft.failure.fix {
+                        Text("To fix: \(fix)").textSelection(.enabled)
+                    }
+                }
+            }
             Text(abbreviatedPath(draft.create.workspace)).foregroundStyle(Theme.text.secondary.color)
             if !draft.text.isEmpty { Text(draft.text).textSelection(.enabled) }
             HStack {

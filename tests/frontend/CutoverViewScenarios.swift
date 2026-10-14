@@ -24,6 +24,12 @@ final class CutoverClient: DaemonCalling, @unchecked Sendable {
             let result = input["checks"]?[path] ?? input["fallback_check"]!
             return try result.decode(R.self)
         }
+        if op.name == "message.submit", let failure = input["send_error"] {
+            throw DaemonClientError.daemon(try failure.decode(DaemonError.self))
+        }
+        if op.name == "message.status", let status = input["message_status"] {
+            return try status.decode(R.self)
+        }
         throw DaemonClientError.unavailable("Unexpected op in cutover probe: \(op.name)")
     }
 }
@@ -38,7 +44,21 @@ final class CutoverClient: DaemonCalling, @unchecked Sendable {
         ["id": draft.id, "text": draft.text, "reason": draft.failure.message,
          "message_ids": draft.messages.map(\.key)] as [String: Any]
     }, "selected": model.selectedFailedDraftID as Any? ?? NSNull(),
-       "footer": model.problem as Any? ?? NSNull()]
+       "footer": model.problem as Any? ?? NSNull(),
+       "sends": model.state.sends.values.sorted { $0.order < $1.order }.map { entry in
+           ["key": entry.key, "state": entry.state.rawValue, "failures": entry.failure?.count ?? 0] as [String: Any]
+       },
+       "notices": model.state.sends.keys.sorted().compactMap { key -> [String: Any]? in
+           guard let entry = model.state.sends[key],
+                 let notice = model.state.sendNotice(conversationID: entry.conversation, messageID: key) else { return nil }
+           return ["key": key, "kind": notice.kind.rawValue, "status": notice.status]
+       },
+       "turns": model.state.timelines.values.flatMap { timeline in
+           timeline.displayOrder.compactMap { id -> [String: Any]? in
+               guard let turn = timeline.turn(id) else { return nil }
+               return ["key": id, "state": turn.state as Any? ?? NSNull()]
+           }
+       }]
 }
 
 @MainActor func runCutover(_ path: String) async throws -> [String: Any] {
@@ -59,6 +79,7 @@ final class CutoverClient: DaemonCalling, @unchecked Sendable {
         }
     }
     if let capabilities = input["availability"] { state.availability = .ready(try capabilities.decode(Capabilities.self)) }
+    if let focused = input["focus"]?.string { state.focus(focused) }
     let client = CutoverClient(input)
     let model = UIModel(paths: .rooted(at: root), client: client, defaults: defaults, state: state)
     var snapshots: [[String: Any]] = [try cutoverSnapshot(model)]
@@ -77,6 +98,8 @@ final class CutoverClient: DaemonCalling, @unchecked Sendable {
         case "select-failure": model.selectFailedDraft(step["id"]?.string)
         case "change-failure": model.changeFailedDraftFolder(model.failedDrafts.first { $0.id == step["id"]?.string }!)
         case "discard": model.discardFailedDraft(step["id"]!.string!)
+        case "pump": model.pump()
+        case "send-action": model.act(SendNotice.Action(rawValue: step["choice"]!.string!)!, on: step["id"]!.string!)
         default: break
         }
         if let text = step["text"]?.string { model.newDraft.text = text }
@@ -86,6 +109,12 @@ final class CutoverClient: DaemonCalling, @unchecked Sendable {
         for _ in 0..<500 {
             let done: Bool
             switch step["action"]?.string {
+            case "pump", "send-action":
+                if step["choice"]?.string == "withdraw" {
+                    done = model.state.sends[step["id"]!.string!] == nil
+                } else {
+                    done = model.state.sends[step["id"]!.string!]?.failure?.count == step["failures"]?.int
+                }
             case "discard": done = !model.failedDrafts.contains { $0.id == step["id"]?.string }
             case "start": done = !model.newDraft.isSubmitting && model.newDraft.text.isEmpty && model.newDraft.workspaceCheck != nil
             case "send-existing": done = defaults.string(forKey: "lastModel.claude") == step["settings"]?["model"]?.string

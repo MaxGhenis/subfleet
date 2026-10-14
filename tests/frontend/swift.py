@@ -15,6 +15,7 @@ import os
 import platform
 import shutil
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = ROOT / "app" / "Sources"
@@ -26,7 +27,8 @@ def app_sources() -> list[Path]:
     return sources
 
 
-def compile_probe(binary: Path, probe: Path | list[Path], flag: str, *, timeout: int = 540) -> Path:
+def compile_probe(binary: Path, probe: Path | list[Path], flag: str, *, timeout: int = 1200,
+                  module_cache: Path | None = None) -> Path:
     """Build `binary` from the app's sources and the probe file(s); the machine
     may be loaded, so the timeout is generous."""
     probes = probe if isinstance(probe, list) else [probe]
@@ -40,6 +42,9 @@ def compile_probe(binary: Path, probe: Path | list[Path], flag: str, *, timeout:
                *map(str, app_sources()), *map(str, probes), "-o", str(binary)]
     if os.environ.get("SUBFLEET_SWIFT_NESTED_SANDBOX") == "off":
         command[2:2] = ["-Xfrontend", "-disable-sandbox"]
+    if module_cache is not None:
+        module_cache.mkdir(parents=True, exist_ok=True)
+        command[2:2] = ["-module-cache-path", str(module_cache)]
     # Separate foreground slices reuse only an exact source/flag match.
     inputs = [*app_sources(), *probes]
     digest = hashlib.sha256("\0".join(command[:-2]).encode())
@@ -52,5 +57,12 @@ def compile_probe(binary: Path, probe: Path | list[Path], flag: str, *, timeout:
     compiled = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
     assert compiled.returncode == 0, compiled.stderr[-20000:]
     cached.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(binary, cached)
+    # Another worker sees only a complete executable, including its permissions.
+    with tempfile.NamedTemporaryFile(dir=cached.parent, delete=False) as temporary:
+        staging = Path(temporary.name)
+    try:
+        shutil.copy2(binary, staging)
+        os.replace(staging, cached)
+    finally:
+        staging.unlink(missing_ok=True)
     return binary

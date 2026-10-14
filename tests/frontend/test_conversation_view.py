@@ -5,6 +5,8 @@ badge is a button that shows them (2026-09-27)."""
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 
 import pytest
@@ -16,9 +18,13 @@ pytestmark = needs_swift
 
 
 @pytest.fixture(scope="module")
-def views(conversation_view_probe) -> dict:
+def views(conversation_view_probe, tmp_path_factory) -> dict:
     probe = conversation_view_probe
-    result = subprocess.run([str(probe)], capture_output=True, text=True, timeout=60, check=True)
+    ocr = shutil.which("tesseract")
+    assert ocr, "The send notice regression requires foreground OCR"
+    folder = tmp_path_factory.mktemp("conversation-view-renders")
+    result = subprocess.run([str(probe), str(folder)], capture_output=True, text=True, timeout=60, check=True,
+                            env={**os.environ, "CONVERSATION_TESSERACT": ocr})
     return json.loads(result.stdout)
 
 
@@ -70,3 +76,25 @@ def test_cutover_the_background_task_view_is_a_compact_system_notice(views):
     assert views["task_notice"]["detail"] == "Completed · Exit code 0"
     assert views["task_notice"]["buttons"] == 0
     assert 0 < views["task_notice"]["height"] < 80
+
+
+@pytest.mark.parametrize("kind,actions,labels", [
+    ("retrying", ["send-now", "withdraw"], ["Send now", "Withdraw"]),
+    ("needs-person", ["try-again", "withdraw"], ["Try again", "Withdraw"]),
+    ("refused", ["try-again", "withdraw"], ["Try again", "Withdraw"]),
+])
+def test_c29_17_send_notice_buttons_dispatch_their_labelled_actions(views, kind, actions, labels):
+    """The real link buttons are present, labelled and dispatch their actions."""
+    notice = next(item for item in views["send_notices"] if item["kind"] == kind)
+    assert notice["clicks"] == actions
+    rendered = " ".join(notice["rendered_text"].split())
+    # OCR can join caption words that have a visible gap in the bitmap.
+    for label in labels:
+        assert label.replace(" ", "") in rendered.replace(" ", ""), rendered
+    assert views["visible_windows"] == 0
+
+
+def test_c29_17_a_failed_create_shows_its_fix_in_the_recoverable_draft(views):
+    """The daemon's fix adds a line to the existing failed-draft view."""
+    draft = views["failed_draft"]
+    assert draft["with_fix_height"] > draft["without_fix_height"]

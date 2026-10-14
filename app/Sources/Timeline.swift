@@ -788,6 +788,15 @@ struct Timeline: Equatable {
         turns[messageID] = turn
     }
 
+    /// A partial restore keeps unsent bubbles in outbox order (C-29.17),
+    /// without moving a turn for which a receipt has arrived.
+    mutating func orderLocalMessages(_ messageIDs: [String]) {
+        let local = messageIDs.filter { turns[$0]?.messageState == nil && turns[$0] != nil }
+        let places = local.compactMap { arrival[$0] }.sorted()
+        for (id, place) in zip(local, places) { arrival[id] = place }
+        sortOrder()
+    }
+
     /// The person asked to steer this message (C-24.9): its status line says so
     /// until the daemon answers.
     mutating func requestSteer(messageID: String) {

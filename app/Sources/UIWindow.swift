@@ -23,6 +23,11 @@ struct MainWindow: View {
                 if let banner = model.state.availability.banner {
                     StatusBanner(title: banner.title, detail: banner.detail, symbol: "bolt.slash")
                 }
+                ForEach(model.state.createNotices, id: \.key) { notice in
+                    CreateNoticeBanner(notice: notice, workspace: model.state.sends[notice.key]?.create?.workspace) {
+                        model.act($0, on: notice.key)
+                    }
+                }
                 if model.newDraft.isPresented {
                     NewConversationDraftView(model: model)
                 } else if let draft = model.selectedFailedDraft {
@@ -264,6 +269,12 @@ struct SidebarRow: View {
                 Image(systemName: "exclamationmark.octagon").foregroundStyle(Theme.state.attention)
                     .help("Needs your decision: " + words).accessibilityLabel("Needs your decision: " + words)
             }
+            if let problem = entry.sendProblem {
+                Image(systemName: "exclamationmark.bubble")
+                    .foregroundStyle(problem == .retrying ? Theme.state.attention : Theme.state.error)
+                    .help(problem == .retrying ? "A message here has not been sent yet; the app keeps trying"
+                                               : "A message here was not sent and needs you")
+            }
             if entry.active {
                 ProgressView().controlSize(.mini).help("A turn is running").accessibilityLabel("Running")
             }
@@ -373,6 +384,16 @@ struct ConversationView: View {
                 LiveTurnStrip(turn: turn, pendingApprovals: pendingRows.count, review: reviewOldest,
                               stop: stop == .none ? nil : { model.stop(stop) })
                     .padding(.horizontal, 14).padding(.top, 6)
+            }
+            if let stuck = model.state.stuckSend(in: conversation.conversation_id) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.bubble")
+                    Text("A message here has not been sent. What you send now waits behind it until it is sent or withdrawn.")
+                        .readingFont(.caption).lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .foregroundStyle(stuck.kind == .retrying ? Theme.state.attention : Theme.state.error)
+                .padding(.horizontal, 14).padding(.top, 6)
             }
             if conversation.live_elsewhere == true {
                 HStack(alignment: .top, spacing: 6) {
@@ -527,11 +548,17 @@ struct TimelineRow: View {
             }
         case .person(let text, let attachments, _):
             let turn = item.messageID.flatMap { model.state.timelines[conversation.conversation_id]?.turn($0) }
+            let notice = item.messageID.flatMap {
+                model.state.sendNotice(conversationID: conversation.conversation_id, messageID: $0)
+            }
             VStack(alignment: .trailing, spacing: 4) {
                 PersonBubble(text: text ?? "(message text not available)", footer: attachments.isEmpty ? nil
                              : "\(attachments.count) image\(attachments.count == 1 ? "" : "s")")
                 if let turn {
-                    TurnStatusLine(model: model, conversation: conversation, turn: turn)
+                    TurnStatusLine(model: model, conversation: conversation, turn: turn, notice: notice)
+                }
+                if let notice, notice.kind != .waiting {
+                    SendNoticeView(notice: notice) { model.act($0, on: notice.key) }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -596,20 +623,79 @@ struct PersonBubble: View {
     }
 }
 
+/// The last send answer and the person's choices, under its bubble (C-29.17).
+struct SendNoticeView: View {
+    let notice: SendNotice
+    let act: (SendNotice.Action) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.space.step) {
+            if let detail = notice.detail {
+                Text(detail).readingFont(.secondary).textSelection(.enabled)
+            }
+            if let fix = notice.fix {
+                Text("To fix: \(fix)").readingFont(.caption).textSelection(.enabled)
+            }
+            if let then = notice.then {
+                Text(then).readingFont(.caption).foregroundStyle(Theme.text.secondary.color)
+            }
+            HStack(spacing: 12) {
+                ForEach(notice.actions, id: \.self) { action in
+                    Button(action.label) { act(action) }.buttonStyle(.link).readingFont(.caption)
+                        .accessibilityLabel(action.label)
+                }
+            }
+        }
+        .padding(Theme.space.inset)
+        .frame(maxWidth: 640, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.radius.control)
+            .fill((notice.kind == .retrying ? Theme.state.attention : Theme.state.error).opacity(0.1)))
+        .help(notice.reason.map { "The daemon's reason: \($0)" } ?? "")
+    }
+}
+
+/// A retrying create has no conversation to show its notice in yet.
+struct CreateNoticeBanner: View {
+    let notice: SendNotice
+    let workspace: String?
+    let act: (SendNotice.Action) -> Void
+
+    var body: some View {
+        NoticeRow(symbol: "exclamationmark.bubble") {
+            VStack(alignment: .leading, spacing: Theme.space.step) {
+                Text((workspace.map { "The new conversation in \(abbreviatedPath($0))" } ?? "A new conversation")
+                     + " has not started yet; the app keeps trying")
+                    .readingFont(.secondary).foregroundStyle(Theme.state.attention)
+                SendNoticeView(notice: notice, act: act)
+            }
+        }
+    }
+}
+
 struct TurnStatusLine: View {
     @ObservedObject var model: UIModel
     let conversation: Conversation
     let turn: TurnTimeline
+    var notice: SendNotice? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.space.step) {
             HStack(spacing: 8) {
-                if turn.showsMessageAcknowledgment {
+                let stopped = notice.map { $0.kind == .needsPerson || $0.kind == .refused } ?? false
+                if turn.showsMessageAcknowledgment || notice != nil {
                     if turn.isReadSteer { ReadMark() }
-                    else if turn.isUnreadSteer || turn.state == "sending" { ProgressView().controlSize(.mini) }
-                    Text(model.state.timelines[conversation.conversation_id]?.statusText(
-                        of: turn.messageID, assistant: conversation.provider == "codex" ? "Codex" : "Claude") ?? turn.statusText)
-                        .readingFont(.caption).foregroundStyle(Theme.text.secondary.color)
+                    else if !stopped && (turn.isUnreadSteer || turn.state == "sending") { ProgressView().controlSize(.mini) }
+                    Text(model.state.statusText(conversationID: conversation.conversation_id,
+                        messageID: turn.messageID, assistant: conversation.provider == "codex" ? "Codex" : "Claude") ?? turn.statusText)
+                        .readingFont(.caption)
+                        .foregroundStyle(stopped ? Theme.state.error
+                                         : notice?.kind == .retrying ? Theme.state.attention : Theme.text.secondary.color)
+                }
+                if let entry = model.state.sends[turn.messageID], entry.kind == .messageSubmit,
+                   turn.messageState == nil, notice == nil || notice?.kind == .waiting {
+                    Button("Withdraw") { model.stop(.withdraw(messageID: turn.messageID)) }
+                        .buttonStyle(.link).readingFont(.caption)
+                        .help("Withdraw this message; it has not been sent").accessibilityLabel("Withdraw")
                 }
                 if let stats = model.turnChanges[turn.messageID], stats.files > 0 {
                     Button {

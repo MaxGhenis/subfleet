@@ -119,6 +119,7 @@ final class UIModel: ObservableObject {
                 newDraft.journaled()
             }
             failedDrafts = engine?.outbox.failedDrafts ?? []
+            state.apply(sends: engine?.openSends() ?? [])
             if !failedDrafts.isEmpty { problem = refusedDraftNotice }
         } catch DaemonClientError.endpointRefused(let reason) {
             state.availability = .refused(reason)
@@ -680,6 +681,7 @@ final class UIModel: ObservableObject {
                 defaults.set(draft.providerChoice ?? draft.provider, forKey: "providerChoice")
                 defaults.set(draft.settings.model, forKey: "lastModel.\(draft.provider)")
                 defaults.set(draft.settings.permission, forKey: "lastPermission")
+                await refreshSends()
                 pump()
             } catch {
                 draftDestinations.removeValue(forKey: messageID)
@@ -709,6 +711,7 @@ final class UIModel: ObservableObject {
                                     messageID: messageID, steer: steer, into: into)
                 }
                 if let provider { defaults.set(settings.model, forKey: "lastModel.\(provider)") }
+                await refreshSends()
                 pump()
             } catch {
                 report(error)
@@ -759,6 +762,7 @@ final class UIModel: ObservableObject {
         Task {
             do {
                 let outcome = try await onOutbox { try engine.recall(messageID: unread, state: messageState, text: text) }
+                await refreshSends()
                 switch outcome {
                 case .recalled(let words, let staged, let receipt):
                     state.noteSteer(conversationID: conversationID, messageID: unread, refusal: nil)
@@ -789,14 +793,16 @@ final class UIModel: ObservableObject {
     func pump() {
         guard let engine, state.availability.isReady else { return }
         Task {
-            let (report, texts, refusedDrafts) = await onOutbox { () -> (OutboxSender.Report, [String: String], [FailedConversationDraft]) in
+            let (report, texts, refusedDrafts, sends) = await onOutbox { () -> (OutboxSender.Report, [String: String], [FailedConversationDraft], [OutboxEntry]) in
                 let report = engine.pump()
                 var texts: [String: String] = [:]
                 for receipt in report.receipts {
                     if let text = engine.outbox.text(of: receipt.message_id) { texts[receipt.message_id] = text }
                 }
-                return (report, texts, engine.outbox.failedDrafts)
+                return (report, texts, engine.outbox.failedDrafts, engine.openSends())
             }
+            // A send that keeps failing changes no receipts (C-29.17).
+            applySends(sends)
             failedDrafts = refusedDrafts
             if refusedDrafts.isEmpty && problem == refusedDraftNotice { problem = nil }
             guard !report.receipts.isEmpty || !report.conversations.isEmpty || !report.failed.isEmpty
@@ -818,8 +824,50 @@ final class UIModel: ObservableObject {
                 }
             }
             if !report.failed.isEmpty {
-                problem = refusedDrafts.isEmpty ? "\(report.failed.count) message(s) could not be sent; see the conversation"
-                    : refusedDraftNotice
+                problem = stoppedWords(report.failed)
+            }
+        }
+    }
+
+    private func stoppedWords(_ keys: [String]) -> String {
+        let creates = keys.filter { state.sends[$0]?.kind == .conversationCreate }.count
+        let messages = keys.count - creates
+        var parts: [String] = []
+        if messages > 0 {
+            parts.append(messages == 1 ? "A message was not sent; its conversation says why."
+                                       : "\(messages) messages were not sent; their conversations say why.")
+        }
+        if creates > 0 { parts.append(refusedDraftNotice) }
+        return parts.joined(separator: " ")
+    }
+
+    func refreshSends() async {
+        guard let engine else { return }
+        applySends(await onOutbox { engine.openSends() })
+    }
+
+    private func applySends(_ sends: [OutboxEntry]) {
+        if state.differs(sends: sends) { state.apply(sends: sends) }
+    }
+
+    /// A notice uses the existing withdrawal path (D-22).
+    func act(_ action: SendNotice.Action, on key: String) {
+        switch action {
+        case .withdraw:
+            stop(.withdraw(messageID: key))
+        case .sendNow, .tryAgain:
+            guard let engine else { return }
+            Task {
+                do {
+                    let sends = try await onOutbox { () throws -> [OutboxEntry] in
+                        try engine.sendNow(key)
+                        return engine.openSends()
+                    }
+                    applySends(sends)
+                    pump()
+                } catch {
+                    report(error)
+                }
             }
         }
     }
@@ -907,6 +955,7 @@ final class UIModel: ObservableObject {
                     try engine.outbox.discardFailedDraft(id)
                     return engine.outbox.failedDrafts
                 }
+                await refreshSends()
                 if selectedFailedDraftID == id { selectedFailedDraftID = nil }
                 try? FileManager.default.removeItem(at: retryDraftURL(id))
                 if failedDraftKey == id { endFailedDraftEditing(); newDraft.leave() }
@@ -919,7 +968,21 @@ final class UIModel: ObservableObject {
         guard let engine else { return }
         Task {
             do {
-                if let receipt = try await onOutbox({ try engine.stop(action) }) { state.apply(receipt: receipt) }
+                let (receipt, withdrawn, inFlight, sends) = try await onOutbox {
+                    let receipt = try engine.stop(action)
+                    let entry: OutboxEntry?
+                    if case .withdraw(let key) = action { entry = engine.outbox.entry(key) }
+                    else { entry = nil }
+                    return (receipt, entry?.state == .withdrawn ? entry : nil,
+                            entry?.state == .sending, engine.openSends())
+                }
+                applySends(sends)
+                if let receipt { state.apply(receipt: receipt) }
+                else if let withdrawn {
+                    state.withdrawLocal(conversationID: withdrawn.conversation, messageID: withdrawn.key)
+                } else if inFlight {
+                    problem = "That message is being sent right now; withdraw it again in a moment."
+                }
             } catch {
                 report(error)
             }

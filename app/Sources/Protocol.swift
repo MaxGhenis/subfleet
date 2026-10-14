@@ -71,7 +71,8 @@ struct DaemonError: Error, Codable, Equatable {
 
     /// Exit-1 reasons whose fix only the person can carry out: sending again
     /// unchanged cannot succeed until they have (docs/decisions/2026-09-27-app-send-failures.md).
-    /// `copy-blocked`: a directory sits at a stored image's name (attachments.py `add`).
+    /// `copy-blocked` is reserved for a blocked stored-image copy; the release
+    /// daemon currently answers that case with a generic exit 1.
     static let personActionReasons: Set<String> = ["copy-blocked"]
 
     /// An operational failure the person must act on first; the outbox stops

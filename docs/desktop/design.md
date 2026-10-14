@@ -529,6 +529,12 @@ client's previous message in that conversation, or null); the daemon refuses
 `out-of-order` (exit 2) until the predecessor is committed. A journaled send
 that has no receipt can be withdrawn locally only after a `message.status`
 lookup shows the daemon never received it (review F10).
+A send with no whole answer, or answered exit 1 or 69, is sent again with a
+backoff and no cap on tries. It stops on a refusal or an exit-1 reason whose
+fix is the person's (`copy-blocked`). Each failure keeps the daemon's fix
+and the count of failures in a row, and the conversation shows a send
+that is not going through (C-28.3, C-29.17, §12;
+`docs/decisions/2026-09-27-app-send-failures.md`).
 
 **D-23. Catalog runs out of process.** Discovery of existing native sessions
 runs as `python -m subfleet.conversations.catalog`, started by the daemon every
@@ -1126,6 +1132,25 @@ Built new in SwiftUI (Max, 2026-09-24). Structure:
   `.readingFont(_:)`, which reads the scale from the environment
   (`TextScale.swift`, `UIReading.swift`). Code blocks have Copy and show more
   lines 400 at a time.
+
+- A send that is not going through (C-29.17) shows under its person bubble
+  in the timeline. From its second failed answer in a row (`retrying`),
+  or at once when stopped (`needs-person`, `refused`), the status line
+  replaces "Sending" and a notice gives the daemon's words, its fix,
+  Send now or Try again, and Withdraw. It is orange while retrying and
+  red once stopped, with no spinner once stopped. Later messages say
+  they wait, with Withdraw and no detail view, only while an earlier
+  message shows its own notice. The composer says that a new message
+  waits behind the stuck one, and the sidebar carries an
+  `exclamationmark.bubble` with help text. Release/217 has no queue tray:
+  every unsent message stays at the timeline's end in `displayOrder`.
+  Applying open sends and focusing restores missing turns with their
+  journaled text, attachments and settings, leaving existing turns alone
+  and draft-keyed messages in their draft. A timeline receipt clears
+  the notice everywhere. A retrying create has a main-window banner;
+  a stopped create keeps its recoverable `FailedConversationDraft`,
+  whose view shows the daemon's detail and fix. Steers keep their own
+  refusal notes (C-24.9).
 
 ### `status.json` (C-18.2, C-29.6; review IR-18, IR-34)
 

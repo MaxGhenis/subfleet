@@ -49,6 +49,20 @@ func fileMode(_ path: String) -> String {
     return String(info.st_mode & 0o777, radix: 8)
 }
 
+func project(_ failure: OutboxFailure) -> [String: Any] {
+    ["code": failure.code as Any? ?? NSNull(), "reason": failure.reason as Any? ?? NSNull(), "message": failure.message,
+     "retryable": failure.retryable, "fix": failure.fix as Any? ?? NSNull(),
+     "consecutive": failure.consecutive as Any? ?? NSNull(), "count": failure.count, "detail": failure.detail,
+     "needs_person": failure.needsPerson]
+}
+
+func project(_ notice: SendNotice) -> [String: Any] {
+    ["key": notice.key, "kind": notice.kind.rawValue, "status": notice.status,
+     "detail": notice.detail as Any? ?? NSNull(), "reason": notice.reason as Any? ?? NSNull(),
+     "fix": notice.fix as Any? ?? NSNull(), "then": notice.then as Any? ?? NSNull(), "failures": notice.failures,
+     "actions": notice.actions.map(\.rawValue), "labels": notice.actions.map(\.label)]
+}
+
 func project(_ entry: OutboxEntry) -> [String: Any] {
     [
         "key": entry.key, "kind": entry.kind.rawValue, "order": entry.order, "conversation": entry.conversation,
@@ -56,11 +70,11 @@ func project(_ entry: OutboxEntry) -> [String: Any] {
         "last_after": entry.lastAfterMessageID as Any? ?? NSNull(),
         "waiting_for_predecessor": entry.waitingForPredecessor,
         "next_attempt_at": entry.nextAttemptAt as Any? ?? NSNull(),
-        "failure": entry.failure.map { ["code": $0.code as Any? ?? NSNull(), "reason": $0.reason as Any? ?? NSNull(),
-                                        "message": $0.message, "retryable": $0.retryable] } as Any? ?? NSNull(),
+        "failure": entry.failure.map(project) as Any? ?? NSNull(),
         "receipt": entry.receipt.map(jsonObject) as Any? ?? NSNull(),
         "conversation_id": entry.conversationID as Any? ?? NSNull(),
         "text": entry.message?.text as Any? ?? NSNull(),
+        "notice": Outbox.notice(entry).map(project) as Any? ?? NSNull(),
     ]
 }
 
@@ -137,9 +151,10 @@ func runOutbox(socket: String, journal: String, stepsData: Data) throws -> [Stri
             case "submit":
                 // With `"steer": true`, the composer's Return while a turn takes steers (C-24.9).
                 let settings = try step["settings"]?.decode(ConversationSettings.self) ?? ConversationSettings(model: "opus[1m]")
+                let staged = try step["staged"]?.decode([StagedAttachment].self) ?? []
                 let entry = try outbox.enqueueSubmit(conversation: resolve(step["conversation"]?.string),
                                                      messageID: step["message_id"]?.string ?? Outbox.newMessageID(),
-                                                     text: step["text"]?.string ?? "", settings: settings,
+                                                     text: step["text"]?.string ?? "", staged: staged, settings: settings,
                                                      steer: step["steer"]?.bool ?? false, into: step["into"]?.string)
                 results.append(["do": action, "key": entry.key, "conversation": entry.conversation])
             case "steer":
@@ -187,6 +202,11 @@ func runOutbox(socket: String, journal: String, stepsData: Data) throws -> [Stri
             case "retry":
                 try outbox.retry(resolve(step["key"]?.string))
                 results.append(["do": action])
+            case "send-now":
+                try outbox.sendNow(resolve(step["key"]?.string))
+                results.append(["do": action])
+            case "notices":
+                results.append(["do": action, "notices": Outbox.notices(outbox.entries).mapValues(project)])
             case "failed-drafts":
                 results.append(["do": action, "drafts": outbox.failedDrafts.map(jsonObject)])
             case "retry-draft":
@@ -238,6 +258,80 @@ func runOutbox(socket: String, journal: String, stepsData: Data) throws -> [Stri
         "chains": outbox.journal.chains.mapValues { $0.lastPersonMessageID as Any? ?? NSNull() },
         "journal_mode": fileMode(journal), "directory_mode": fileMode(url.deletingLastPathComponent().path),
     ]
+}
+
+// MARK: - Answers without a socket
+
+/// One scripted answer to a send, as the sender hands it to `Outbox.finish`.
+func scriptedOutcome(_ answer: JSONValue, key: String, conversation: String, seq: Int) throws -> OutboxOutcome {
+    if answer["ok"]?.bool == true {
+        return .submitted(Receipt(message_id: key, conversation_id: conversation, seq: seq, origin: "person",
+                                  state: "queued", created: true))
+    }
+    if let daemon = answer["daemon"] {
+        return .failed(.daemon(DaemonError(code: daemon["code"]?.int ?? 1, message: daemon["message"]?.string ?? "",
+                                           fix: daemon["fix"]?.string)))
+    }
+    switch answer.string {
+    case "timeout": return .failed(.timedOut(op: "message.submit", seconds: 15))
+    case "unavailable": return .failed(.unavailable("The Subfleet daemon is not running at /tmp/sf/daemon.sock."))
+    case "transport": return .failed(.transport("the daemon closed the connection without an answer"))
+    case "malformed": return .failed(.malformed("message.submit: not a protocol response"))
+    case "too-large": return .failed(.requestTooLarge(bytes: 2_000_000))
+    case "endpoint-refused": return .failed(.endpointRefused("The development build needs SUBFLEET_HOME set."))
+    default: throw DaemonClientError.malformed("unknown scripted answer")
+    }
+}
+
+/// `answers <journal> <script.json>`: two messages of one conversation; each step
+/// answers the first one's send (`begin`, then `finish`, as the sender does) or is
+/// the person's or the clock's. After each step: the first entry, what may be sent,
+/// seconds until its retry, and every notice (C-28.3, C-29.17). The differential
+/// harness of the property tests (test_core_send_failures.py), with no socket.
+func runAnswers(journal: String, data: Data) throws -> [String: Any] {
+    let clock = ProbeClock()
+    let url = URL(fileURLWithPath: journal)
+    var outbox = try Outbox(url: url, now: { clock.now })
+    let conversation = "cv-probe"
+    let first = "00000000-0000-4000-8000-000000000001", second = "00000000-0000-4000-8000-000000000002"
+    try outbox.knowChain(conversation, lastPersonMessageID: nil)
+    for key in [first, second] {
+        try outbox.enqueueSubmit(conversation: conversation, messageID: key, text: "message " + key.suffix(1),
+                                 settings: ConversationSettings(model: "opus[1m]"))
+    }
+    var seq = 0
+    var log: [Any] = []
+    for step in try JSONValue.parse(data)["steps"]?.array ?? [] {
+        var row: [String: Any] = [:]
+        do {
+            if let answer = step["answer"] {
+                _ = try outbox.begin(first)
+                seq += 1
+                try outbox.finish(first, try scriptedOutcome(answer, key: first, conversation: conversation, seq: seq))
+                row["did"] = "answered"
+            } else {
+                switch step["do"]?.string ?? "" {
+                case "send-now": try outbox.sendNow(first)
+                case "begin": _ = try outbox.begin(first)
+                case "withdraw": _ = try outbox.planWithdraw(first)
+                case "know-chain": try outbox.knowChain(conversation, lastPersonMessageID: nil)
+                case "advance": clock.now = clock.now.addingTimeInterval(step["seconds"]?.double ?? 0)
+                case "reload": outbox = try Outbox(url: url, now: { clock.now })
+                default: throw OutboxError.invalidState("unknown step")
+                }
+                row["did"] = step["do"]?.string ?? ""
+            }
+        } catch {
+            row["error"] = describe(error)
+        }
+        guard let entry = outbox.entry(first) else { throw OutboxError.unknownEntry(first) }
+        row["entry"] = project(entry)
+        row["sendable"] = outbox.sendable().map(\.key)
+        row["due_in"] = entry.nextAttemptAt.map { $0 - clock.now.timeIntervalSince1970 } as Any? ?? NSNull()
+        row["notices"] = Outbox.notices(outbox.entries).mapValues(project)
+        log.append(row)
+    }
+    return ["steps": log, "first": first, "second": second]
 }
 
 // MARK: - Store state
@@ -515,6 +609,8 @@ func extraCommand(_ arguments: [String]) throws -> Any? {
         return try runFollow(readFile(arguments[2]), pages: Int(arguments[3]) ?? 16, follow: arguments[4] == "1")
     case "outbox":
         return try runOutbox(socket: arguments[2], journal: arguments[3], stepsData: readFile(arguments[4]))
+    case "answers":
+        return try runAnswers(journal: arguments[2], data: readFile(arguments[3]))
     case "store":
         return try runStore(readFile(arguments[2]))
     case "stage":

@@ -24,9 +24,33 @@ import SwiftUI
     return (size, all(hosting).compactMap { $0 as? NSButton }, window)
 }
 
+@MainActor func renderedWords(_ view: NSView, to url: URL) async throws -> String {
+    view.layoutSubtreeIfNeeded()
+    if let warm = view.bitmapImageRepForCachingDisplay(in: view.bounds) { view.cacheDisplay(in: view.bounds, to: warm) }
+    try await Task.sleep(nanoseconds: 700_000_000)
+    view.layoutSubtreeIfNeeded()
+    let size = view.bounds.size
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+        bytesPerRow: 0, bitsPerPixel: 0)!
+    rep.size = size
+    view.cacheDisplay(in: view.bounds, to: rep)
+    try rep.representation(using: .png, properties: [:])!.write(to: url)
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CONVERSATION_TESSERACT"]!)
+    process.arguments = [url.path, "stdout", "--psm", "6"]
+    let output = Pipe()
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return String(data: data, encoding: .utf8) ?? ""
+}
+
 @main
 struct ConversationViewProbe {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         var windows: [NSWindow] = []
         var strips: [[String: Any]] = []
@@ -99,7 +123,43 @@ struct ConversationViewProbe {
         let notice = TaskNotification(summary: "Background tests completed", status: "completed", exitCode: 0)
         let notification = host(TaskNotificationView(notice: notice), width: 640)
         windows.append(notification.window)
+        var sendNotices: [[String: Any]] = []
+        for (kind, actions) in [(SendNotice.Kind.retrying, [SendNotice.Action.sendNow, .withdraw]),
+                                (.needsPerson, [.tryAgain, .withdraw]), (.refused, [.tryAgain, .withdraw])] {
+            let shown = SendNotice(key: "unsent", kind: kind, status: "Not sent", detail: "The image could not be copied",
+                                   reason: "copy-blocked", fix: "Move the directory, then send again", then: nil,
+                                   failures: 2, actions: actions)
+            let presses = Presses()
+            let hosted = host(SendNoticeView(notice: shown) { presses.recovery.append($0.rawValue) }
+                .environment(\.colorScheme, .light).background(Theme.surface.conversation.color), width: 640)
+            windows.append(hosted.window)
+            // SwiftUI draws the labels over the AppKit buttons. Read the actual
+            // drawing; without an assistive client the buttons have no AX names.
+            let drawing = hosted.window.contentView!
+            let png = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(kind.rawValue + ".png")
+            let renderedText = try await renderedWords(drawing, to: png)
+            for button in hosted.buttons { button.performClick(nil) }
+            sendNotices.append(["kind": kind.rawValue, "clicks": presses.recovery, "rendered_text": renderedText])
+        }
+        let settings = ConversationSettings(model: "opus[1m]")
+        let create = ConversationCreateArgs(request_id: "refused", provider: "claude", workspace: "/tmp/project",
+                                            settings: settings)
+        let failure = OutboxFailure(code: 1, reason: "copy-blocked", message: "copy-blocked: the image could not be copied",
+                                    retryable: false, fix: "Move the directory, then send again", consecutive: 1)
+        let failedDraft = FailedConversationDraft(id: "refused", create: create, failure: failure,
+                                                 messages: [], createdAt: "2026-10-14T12:00:00Z")
+        let withFix = host(FailedConversationDraftView(draft: failedDraft, changeFolder: {}, copy: {}, discard: {})
+            .frame(width: 640), width: 640)
+        windows.append(withFix.window)
+        var withoutFix = failedDraft
+        withoutFix.failure.fix = nil
+        let plainDraft = host(FailedConversationDraftView(draft: withoutFix, changeFolder: {}, copy: {}, discard: {})
+            .frame(width: 640), width: 640)
+        windows.append(plainDraft.window)
         let result: [String: Any] = ["strips": strips, "rows": rows, "blockers": blockers,
+                                     "send_notices": sendNotices,
+                                     "failed_draft": ["with_fix_height": withFix.size.height,
+                                                       "without_fix_height": plainDraft.size.height],
                                      "task_notice": ["height": notification.size.height,
                                                       "detail": notice.detail, "buttons": notification.buttons.count],
                                      "visible_windows": NSApp.windows.filter(\.isVisible).count]

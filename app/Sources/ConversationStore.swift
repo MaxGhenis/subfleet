@@ -32,6 +32,8 @@ struct SidebarEntry: Identifiable, Equatable {
     var liveElsewhere: Bool
     var continuable: Bool
     var continueBlocker: String?
+    /// A message of this conversation is not going through (C-29.17): the worst kind.
+    var sendProblem: SendNotice.Kind? = nil
 
     /// A stopped turn or uncertain delivery needs the person's decision even
     /// when no approval card is waiting.
@@ -467,6 +469,9 @@ struct ConversationStoreState: Equatable {
     var providerFilter: String?
     var grouping: SidebarGrouping = .recency
     var laneLabels: [String: String] = [:]
+    /// The outbox's open entries and their notices, by key (C-29.17).
+    private(set) var sends: [String: OutboxEntry] = [:]
+    private(set) var sendNotices: [String: SendNotice] = [:]
 
     /// The Dock badge.
     var pendingApprovalCount: Int { pendingApprovals.values.reduce(0, +) }
@@ -542,6 +547,7 @@ struct ConversationStoreState: Equatable {
         }
         // Its events are read again from where they stopped (C-27.5).
         if let conversationID { timelines[conversationID]?.startReading() }
+        if let conversationID { restoreUnsent(in: conversationID) }
     }
 
     @discardableResult
@@ -599,6 +605,88 @@ struct ConversationStoreState: Equatable {
     /// The person's text for a message this app sent (the receipt carries none).
     mutating func setPersonText(_ text: String, conversationID: String, messageID: String) {
         timelines[conversationID]?.setPersonText(text, for: messageID)
+    }
+
+    // MARK: Sends not going through
+
+    /// An unchanged pump need not publish the state again.
+    func differs(sends entries: [OutboxEntry]) -> Bool {
+        let open = entries.filter(\.isOpen)
+        return open.count != sends.count || open.contains { sends[$0.key] != $0 }
+    }
+
+    mutating func apply(sends entries: [OutboxEntry]) {
+        let open = entries.filter(\.isOpen)
+        sends = Dictionary(open.map { ($0.key, $0) }, uniquingKeysWith: { $1 })
+        sendNotices = Outbox.notices(open)
+        for conversationID in Set(open.map(\.conversation)) where timelines[conversationID] != nil {
+            restoreUnsent(in: conversationID)
+        }
+    }
+
+    /// A previous run's unsent messages get their bubbles in outbox order.
+    /// Draft-keyed messages belong to the saved conversation draft (C-29.17).
+    private mutating func restoreUnsent(in conversationID: String) {
+        guard !conversationID.hasPrefix(Outbox.draftPrefix), var timeline = timelines[conversationID] else { return }
+        let entries = sends.values
+            .filter { $0.kind == .messageSubmit && $0.conversation == conversationID }
+            .sorted { $0.order < $1.order }
+        for entry in entries where timeline.turn(entry.key) == nil {
+            timeline.addLocal(messageID: entry.key, text: entry.message?.text ?? "",
+                              attachments: entry.message?.attachments ?? [], settings: entry.message?.settings)
+        }
+        timeline.orderLocalMessages(entries.map(\.key))
+        timelines[conversationID] = timeline
+    }
+
+    /// A receipt supersedes the send's notice. Waiting shows only while a
+    /// message ahead of it still shows why it has not been sent.
+    func sendNotice(conversationID: String, messageID: String) -> SendNotice? {
+        guard let entry = sends[messageID], entry.kind == .messageSubmit,
+              entry.conversation == conversationID, !conversationID.hasPrefix(Outbox.draftPrefix),
+              let notice = sendNotices[messageID], unreceipted(conversationID, messageID) else { return nil }
+        if notice.kind == .waiting {
+            guard stuckSend(in: conversationID, before: entry.order) != nil else { return nil }
+        }
+        return notice
+    }
+
+    private func unreceipted(_ conversationID: String, _ messageID: String) -> Bool {
+        timelines[conversationID]?.turn(messageID)?.messageState == nil
+    }
+
+    /// The status line uses the notice's words in place of "Sending" (C-29.17).
+    func statusText(conversationID: String, messageID: String, assistant: String = "Claude") -> String? {
+        sendNotice(conversationID: conversationID, messageID: messageID)?.status
+            ?? timelines[conversationID]?.statusText(of: messageID, assistant: assistant)
+    }
+
+    /// The first stuck message, excluding ones that only wait behind another.
+    func stuckSend(in conversationID: String, before order: Int? = nil) -> SendNotice? {
+        guard !conversationID.hasPrefix(Outbox.draftPrefix) else { return nil }
+        return sends.values
+            .filter { entry in entry.kind == .messageSubmit && entry.conversation == conversationID
+                && (order.map { entry.order < $0 } ?? true) }
+            .sorted { $0.order < $1.order }
+            .lazy.compactMap { entry -> SendNotice? in
+                guard let notice = self.sendNotices[entry.key], notice.kind != .waiting,
+                      self.unreceipted(conversationID, entry.key) else { return nil }
+                return notice
+            }.first
+    }
+
+    /// Stopped creates have recoverable drafts; retrying creates have no
+    /// conversation in which to show their notice yet.
+    var createNotices: [SendNotice] {
+        sends.values.filter { $0.kind == .conversationCreate }.sorted { $0.order < $1.order }
+            .compactMap { sendNotices[$0.key] }.filter { $0.kind == .retrying }
+    }
+
+    func sendProblem(in conversationID: String) -> SendNotice.Kind? {
+        let kinds = sends.values.filter { $0.kind == .messageSubmit && $0.conversation == conversationID }
+            .compactMap { sendNotice(conversationID: conversationID, messageID: $0.key)?.kind }
+        for kind in [SendNotice.Kind.needsPerson, .refused, .retrying] where kinds.contains(kind) { return kind }
+        return nil
     }
 
     /// Fold an outbox report: receipts, steers answered, and the conversations creates made.
@@ -751,7 +839,8 @@ struct ConversationStoreState: Equatable {
                 pendingApprovals: pendingApprovals[conversation.conversation_id] ?? conversation.pending_approvals,
                 active: conversation.active, blockedBy: conversation.blocked_by,
                 liveElsewhere: conversation.live_elsewhere ?? false,
-                continuable: true, continueBlocker: nil))
+                continuable: true, continueBlocker: nil,
+                sendProblem: sendProblem(in: conversation.conversation_id)))
         }
         let bound = Set(conversations.compactMap { c in c.native_session_id.map { "\(c.provider):\($0)" } })
         for item in catalog?.items ?? [] where providerFilter == nil || item.provider == providerFilter {
@@ -989,6 +1078,11 @@ final class ConversationEngine {
         try sender.withdraw(messageID)
     }
 
+    /// The outbox's open entries, for the conversation views (C-29.17).
+    func openSends() -> [OutboxEntry] { outbox.entries.filter(\.isOpen) }
+
+    func sendNow(_ key: String) throws { try outbox.sendNow(key) }
+
     enum RecallOutcome: Equatable {
         /// Taken back before the provider read it: its words and images go back to
         /// the composer. The receipt is the daemon's (`cancelled`), or the tombstone
@@ -1044,7 +1138,9 @@ final class ConversationEngine {
             switch try withdraw(messageID) {
             case .withdrawn(let receipt): return receipt
             case .inDaemon(let receipt):
-                return try stop(stopAction(for: messageID, state: receipt.state, outboxEntry: nil))
+                // A message already settled has nothing to stop, but its receipt
+                // still replaces the local "Sending" row (C-29.17).
+                return try stop(stopAction(for: messageID, state: receipt.state, outboxEntry: nil)) ?? receipt
             case .inFlight: return nil
             }
         case .cancel(let messageID):

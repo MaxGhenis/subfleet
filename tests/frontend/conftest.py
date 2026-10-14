@@ -19,6 +19,8 @@ needs_swift = pytest.mark.skipif(sys.platform != "darwin" or shutil.which("xcrun
                                  reason="native Swift frontend validation requires macOS developer tools")
 # The ⌘K palette's matching and the text scale (C-29.12, C-29.13).
 CORE_PROBE.append(ROOT / "tests/frontend/CoreProbeSearch.swift")
+# A send's notice stays with its person bubble (C-29.17).
+CORE_PROBE.append(ROOT / "tests/frontend/CoreProbeSendFailures.swift")
 
 
 @pytest.fixture(scope="session")
@@ -42,7 +44,8 @@ def pytest_runtest_makereport(item, call):
 @pytest.fixture(scope="session")
 def conversation_view_probe(tmp_path_factory) -> Path:
     return compile_probe(tmp_path_factory.mktemp("subfleet-conversation-view") / "probe",
-                         ROOT / "tests/frontend/ConversationViewProbe.swift", "SUBFLEET_VIEW_TEST")
+                         ROOT / "tests/frontend/ConversationViewProbe.swift", "SUBFLEET_VIEW_TEST",
+                         module_cache=ROOT / "build/frontend-module-cache")
 
 
 @pytest.fixture(scope="session")

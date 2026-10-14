@@ -443,6 +443,8 @@ struct CoreProbe {
             let code = MarkdownBounds.code(text, maxLines: Int(arguments[3]) ?? 40)
             emit(["shown_lines": code.shown.split(separator: "\n", omittingEmptySubsequences: false).count,
                   "hidden_lines": code.hiddenLines])
+        case "send-layout":
+            emit(try runSendLayout(readFile(arguments[2])))
         case "fold":
             emit(try runFold(readFile(arguments[2])))
         case "questions":
