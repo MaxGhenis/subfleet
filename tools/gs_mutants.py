@@ -1,16 +1,18 @@
 """Mutants of the guard sync r2's hook edit (the two Axiom blocks and the Claude prefilter line), of its fix
 r1 (the git config pin, the batched reads and the blocks' parsing, plus review r1's M3), of its fix r2 (each
-folder resolved before git runs, the time budget, raw staged names, --no-relative) and of its fix r3 (each cd
+folder resolved before git runs, the time budget, raw staged names, --no-relative), of its fix r3 (each cd
 splitting only its own words, a cd target's `..` by name beside its physical spelling, the cap on pairs
-examined), each to be killed by a named test.
+examined), and of its fix r4 (the byte budget, command-size cap, and TRUST rebuild), each to be killed by a
+named test.
 
     python tools/gs_mutants.py --scratch <dir containing /sf->
 
 Re-created on 2026-11-14, for the merge of release/217 into the guard sync, from the Mutants table of the r2
 build report (docs/reports/2026-11-11-guard-sync.md); the build's own script was not kept. Each mutant is
-applied alone to the hook in a fresh `git archive` of HEAD under the scratch directory (never to this
-checkout), and SELECTION runs there: DriftTests, the two pins and the undo/rebuild checks, and both Axiom
-rules' `blocked` decision cases. A kill is a failed test (a junit <failure>): an error, a skip or a pass is
+applied alone in a fresh `git archive` of HEAD under the scratch directory (never to this checkout).
+`--working-tree` copies the same export paths from the checkout when changes cannot be committed.
+SELECTION runs there: DriftTests, the two pins and the undo/rebuild checks, and both Axiom rules' decision
+cases. A kill is a failed test (a junit <failure>): an error, a skip or a pass is
 not. Each mutant names the test that must kill it; every other failure is listed beside it. The unmutated
 control must pass every selected test first. Prints one JSON row per run; exit 0 only when the control passes
 and every mutant is killed by its named test. Exports are removed afterwards.
@@ -35,12 +37,15 @@ DOC = "docs/private-guard-overlay.md"
 SYNC = "tests/unit/test_guard_sync.py"
 OVERLAY = "tests/unit/test_guard_overlay.py"
 BASE = "tests/unit/test_guard_subfleet_root.py"
-FILES = [SYNC, OVERLAY, BASE]
+PIN_TEST = "tests/unit/test_guard_pin_0169.py"
+FILES = [SYNC, OVERLAY, BASE, PIN_TEST]
 SELECTION = ("DriftTests or test_private_overlay_bytes or test_gs_undoing or test_merge_undoing"
              " or test_only_the_roots or (axiom_brief_regime and blocked) or (hand_authored_rulespec and blocked)"
              " or test_fix_r1 or fsmonitor or staged_file_count or later_rules or test_fix_r2 or spelled"
              " or time_budget or not_there or too_many_places or relative_diff or test_fix_r3 or grandchild"
-             " or long_cd_chain or link_and_dotdot or physical_spelling or folder_and_command_pairs")
+             " or long_cd_chain or link_and_dotdot or physical_spelling or folder_and_command_pairs"
+             " or test_fix_r4 or axiom_parse_stays_within_byte_limits or trust_rebuilds_pr333"
+             " or relative_cd_does_not_resplit_a_long_base")
 #: The first prefilter literal's line, which the Claude hook's prefilter line (claude-blocks/prefilter.txt) heads.
 PREFILTER_HEAD = "printf '%s' \"$command\" | grep -qE 'pending_deployments|"
 #: The first literal's git term since the fix r1 (2026-11-15); before it, `git([[:space:]]+-C…)?[[:space:]]+commit`.
@@ -80,6 +85,16 @@ CD_LOGICAL = "else { cur = cdl(cur, v); pcur = join(pcur, v) }"
 CD_PHYSICAL = "          if (!(pcur in known)) { known[pcur] = 1; dirs[++nd] = pcur }\n"
 PAIR_CAPS = ('          if ((wk += 1 + nc + np) > 4096) { print "TOOMANY"; exit }\n',
              '          if ((wk += 1 + nc) > 4096) { print "TOOMANY"; exit }\n')
+BYTE_CHARGE = '    function charge(n) { if ((path_bytes += n) > 4000000) { print "TOOMANY"; exit } }\n'
+CD_CHARGE = 'charge(length(cur) + length(pcur))'
+CD_SWAP_CHARGE = f"            {CD_CHARGE}\n"
+SIZE_CAP = '  (LC_ALL=C; [ "${#command}" -le 65536 ]) || block '
+OPTION_SCAN_CHARGES = (
+    ('          o = w[j]; charge(length(o) + 1)\n', '          o = w[j]\n', 2),
+    ('            v = w[++j]; if (j <= n) charge(length(v) + 1)\n', '            v = w[++j]\n', 2),
+    ('            if (++j <= n) charge(length(w[j]) + 1)\n', '            j++\n', 1),
+)
+PR333_REBUILD = '    text = text[:start] + text[d0169:end] + kit.TAIL\n'
 BRIEF_RESOLVE = ("pf_abs=$(CDPATH= cd -P -- \"${ab_dir:-/}\" 2>/dev/null || exit 1; { pwd -P || printf '%s\\n' "
                  "\"${ab_dir:-/}\"; } 2>/dev/null; echo x) || continue")
 BUDGET = '[ "$hr_n" -le 2 ] || [ $((SECONDS - hr_t0)) -lt 15 ] || block "$hr_late"'
@@ -129,8 +144,7 @@ MUTATIONS = {
     # the fix r3 (2026-11-26): each of its changes reverted alone
     "15-join-splits-the-folder-again": ("both blocks' join back to the fix r2's, which splits the stored folder again "
                                         "at every cd (the physical spelling's walk is quadratic again)",
-                                        f"{SYNC}::test_a_long_cd_chain_stays_within_its_cpu_bound"
-                                        "[hand-cd_a-4000-overlay]"),
+                                        f"{SYNC}::test_a_relative_cd_does_not_resplit_a_long_base"),
     "16-no-logical-dotdot": ("a cd target's `..` kept for cd -P again, in both blocks (cur = join, not cdl)",
                              f"{SYNC}::test_a_cd_through_a_link_and_dotdot_is_judged_where_the_shell_lands"),
     "17-no-physical-spelling": ("a cd target's physical spelling no longer a folder to check, in both blocks",
@@ -141,13 +155,40 @@ MUTATIONS = {
                                        "whole path again (norm(pcur \"/\" v)), in both blocks",
                                        f"{SYNC}::test_a_long_cd_chain_stays_within_its_cpu_bound"
                                        "[hand-cd_a..-4000-overlay]"),
+    # the fix r4: the path and option-scan byte charges, the size cap and provenance rebuild
+    "20-no-byte-budget": ("the byte budget removed from both blocks",
+                           f"{SYNC}::test_axiom_parse_stays_within_byte_limits[hand-B60-overlay]"),
+    "21-only-new-folders-counted": ("the path charge for cd, pushd and popd counts only new folders",
+                                    f"{SYNC}::test_axiom_parse_stays_within_byte_limits[hand-B60-overlay]"),
+    "22-no-swap-charge": ("the byte charge for a previous-folder swap removed from both blocks",
+                           f"{SYNC}::test_axiom_parse_stays_within_byte_limits[hand-E60-overlay]"),
+    "23-no-size-cap": ("the command-size cap removed from both Axiom blocks",
+                        f"{SYNC}::test_axiom_parse_stays_within_byte_limits[hand-N700-overlay]"),
+    "24-pr333-keeps-fix-r4": ("the reconstructed #333 TRUST keeps this round's provenance sentence",
+                               f"{PIN_TEST}::test_the_repositorys_trust_rebuilds_pr333_byte_for_byte"),
+    "25-no-option-scan-charge": ("the option-scan word charges removed from both blocks",
+                                  f"{SYNC}::test_axiom_parse_stays_within_byte_limits[hand-F60-overlay]"),
 }
 
 #: What the selection needs of HEAD.
 EXPORTED = ["subfleet", "tests", "tools", "private", "bin", "pyproject.toml", DOC]
 
 
-def export(destination: Path) -> None:
+def export(destination: Path, *, working_tree: bool = False) -> None:
+    if working_tree:
+        entries = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *EXPORTED],
+            check=True, capture_output=True,
+        ).stdout
+        destination.mkdir(parents=True)
+        for entry in entries.split(b"\0")[:-1]:
+            path = Path(os.fsdecode(entry))
+            source = ROOT / path
+            if source.exists() or source.is_symlink():
+                target = destination / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target, follow_symlinks=False)
+        return
     archive = subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", "HEAD", *EXPORTED],
                              check=True, capture_output=True).stdout
     destination.mkdir(parents=True)
@@ -164,8 +205,9 @@ def once(text: str, old: str, new: str) -> str:
 
 
 def mutate(tree: Path, name: str) -> None:
-    path = tree / HOOK
-    text = path.read_text(encoding="utf-8")
+    path = tree / (PIN_TEST if name == "24-pr333-keeps-fix-r4" else HOOK)
+    original = path.read_bytes()
+    text = original.decode("utf-8")
     brief = (tree / BLOCKS / "axiom-brief-regime.sh").read_text(encoding="utf-8")
     hand = (tree / BLOCKS / "hand-authored-rulespec.sh").read_text(encoding="utf-8")
     if name == "1-drop-hand-authored-rulespec":
@@ -222,9 +264,37 @@ def mutate(tree: Path, name: str) -> None:
         assert text.count(CD_LOGICAL) == 2
         text = text.replace(CD_LOGICAL, 'else { cur = cdl(cur, v); pcur = v ~ /\\.\\./ ? norm(substr(v, 1, 1) == "/" ? v '
                                         ': pcur "/" v) : join(pcur, v) }')
+    elif name == "20-no-byte-budget":
+        assert text.count(BYTE_CHARGE) == 2
+        text = text.replace(BYTE_CHARGE, "    function charge(n) {}\n")
+    elif name == "21-only-new-folders-counted":
+        assert text.count(CD_CHARGE) == 4
+        text = text.replace(CD_CHARGE, "charge(((cur in known) ? 0 : length(cur)) + "
+                            "(pcur != cur && !(pcur in known) ? length(pcur) : 0))")
+    elif name == "22-no-swap-charge":
+        assert text.count(CD_SWAP_CHARGE) == 2
+        text = text.replace(CD_SWAP_CHARGE, "")
+    elif name == "23-no-size-cap":
+        lines = text.splitlines(keepends=True)
+        axiom_caps = [line for line in lines if line.startswith(SIZE_CAP)
+                      and ('"[axiom-brief-regime]' in line or '"[hand-authored-rulespec]' in line)]
+        assert len(axiom_caps) == 2
+        for line in axiom_caps:
+            text = once(text, line, "")
+    elif name == "24-pr333-keeps-fix-r4":
+        text = once(text, PR333_REBUILD,
+                    '    fix_r4 = re.search(r" \\d{4}-\\d{2}-\\d{2}, guard sync fix r4 ", text[d0169:])\n'
+                    '    kept = text[d0169 + fix_r4.start():-len(kit.TAIL)] if fix_r4 else ""\n'
+                    '    text = text[:start] + text[d0169:end] + kept + kit.TAIL\n')
+    elif name == "25-no-option-scan-charge":
+        for charged, uncharged, count in OPTION_SCAN_CHARGES:
+            assert text.count(charged) == count, charged
+            text = text.replace(charged, uncharged)
     else:
         raise KeyError(name)
-    path.write_text(text, encoding="utf-8")
+    changed = text.encode("utf-8")
+    assert changed != original, path
+    path.write_bytes(changed)
 
 
 def pytest(tree: Path, scratch: Path, named: list[str] | None = None) -> dict[str, str]:
@@ -232,11 +302,23 @@ def pytest(tree: Path, scratch: Path, named: list[str] | None = None) -> dict[st
     ``named`` node ids alone."""
     report = scratch / f"{tree.name}.xml"
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "GUARD_DIFF_CACHE")}
-    env["TMPDIR"] = str(scratch)
-    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}",
-                    f"--basetemp={scratch / ('pytest-gsm-' + tree.name)}",
-                    *(named if named else ["-k", SELECTION, *FILES])],
-                   cwd=tree, env=env, capture_output=True)
+    runtime = Path(env.get("TMPDIR", str(scratch))).resolve()
+    if not runtime.is_relative_to(scratch.parent.resolve()):
+        runtime = scratch
+    env["TMPDIR"] = str(runtime)
+    basetemp = runtime / f"pytest-{scratch.name}-{tree.name}"
+    try:
+        run = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--timeout=540", f"--junitxml={report}",
+             f"--basetemp={basetemp}", *(named if named else ["-k", SELECTION, *FILES])],
+            cwd=tree, env=env, capture_output=True,
+        )
+        for line in run.stdout.decode(errors="replace").splitlines():
+            if line.startswith("pruned "):
+                print(line, file=sys.stderr, flush=True)
+    finally:
+        if basetemp.exists():
+            shutil.rmtree(basetemp)
     outcomes: dict[str, str] = {}
     for case in ElementTree.parse(report).getroot().iter("testcase"):
         kinds = {child.tag for child in case}
@@ -255,6 +337,7 @@ def main() -> int:
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--only", nargs="*", default=list(MUTATIONS))
     parser.add_argument("--no-control", action="store_true", help="skip the control (it ran in an earlier call)")
+    parser.add_argument("--working-tree", action="store_true", help="export current files instead of HEAD")
     parser.add_argument("--named-only", action="store_true",
                         help="run only the named tests (the control: every mutant's), not the whole SELECTION")
     args = parser.parse_args()
@@ -265,7 +348,7 @@ def main() -> int:
     try:
         if not args.no_control:
             control = scratch / "control"
-            export(control)
+            export(control, working_tree=args.working_tree)
             named = {MUTATIONS[name][1] for name in MUTATIONS}
             outcome = pytest(control, scratch, sorted(named) if args.named_only else None)
             control_ok = bool(outcome) and all(value == "passed" for value in outcome.values()) \
@@ -275,10 +358,8 @@ def main() -> int:
                               "not_passed": sorted(k for k, v in outcome.items() if v != "passed")}), flush=True)
         for name in args.only:
             tree = scratch / name
-            export(tree)
-            original = (tree / HOOK).read_bytes()
+            export(tree, working_tree=args.working_tree)
             mutate(tree, name)
-            assert (tree / HOOK).read_bytes() != original
             test = MUTATIONS[name][1]
             outcome = pytest(tree, scratch, [test] if args.named_only else None)
             killed = outcome.get(test) == "failed"

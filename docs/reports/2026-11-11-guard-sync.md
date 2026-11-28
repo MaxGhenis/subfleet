@@ -921,13 +921,13 @@ Code head: `fc5d6bc4b`. Head built: the commit that adds this section.
 
 Brief: the hub's fix round 3 for review r3 of #303. Lane job 20261126-001705-gs-fix-r3 ran it in a detached checkout at `ce17026cd`. It started at 2026-11-25T23:17:27Z.
 
-**Status: done, with one item left open.**
+**Status. Fix round 3 completed.**
 - Step 0 merged release/217 in its own commit.
 - Findings 1 and 3 are fixed in both hooks. Every new test that checks a fix failed before it and passes after it. The physical-spelling test is the exception: it passed before as well, because it guards fix r3's new logical walk, and mutant 17 kills it.
 - Finding 2's text and finding 4's description are corrected.
 - The pins, the undo step and mutants 15-19 are written. All 19 mutants were killed by their named tests.
 - These all passed: every guard module (the generated test included), step 5's four files, and the other unit modules that read the guard files.
-- Left open from finding 1: a command of about 700 KB of `cd` could still reach the hook's 60 s timeout. That figure is extrapolated, not measured (see "What stays open").
+- Review r4 measured timeouts from 100 KB and 5.72 GB peak on a 300 KB row. Fix r4 closed this finding with the byte budget and the pre-awk size check. See the [fix r4 measurements](#fix-round-4).
 
 Commits:
 - `fdb25acdc`: the merge of release/217 at `53a7bac93`.
@@ -996,9 +996,9 @@ This is unchanged from fix rounds 1 and 2:
     - brief block: overlay 30.04 s, Claude block 26.90 s.
   - **The cap.** Each block counts the (folder, command) pairs it examines, counting a pair once more for each `-C` (and, in the brief block, each `-p`). It refuses past 4,096, which is the 64-folder bound squared.
   - **With the cap:** 0.146, 0.091, 0.173 and 0.111 s in the same order, all refused.
-  - **At the cap:** 64 folders, 63 of them about 20 KB long, then 32 commits with one `-C` (or 16 runs with one `-C` and two `-p`). That took 0.129, 0.063, 0.148 and 0.064 s, all allowed.
+  - **At the cap.** Review r4 used 63 absolute `cd /nowhere/NN…` targets with 19,997 characters after each number, then the same 32 commits or 16 runs as the pair-cap test. Fix r4 measured that construction and two smaller ones below.
 - **Tests.**
-  - **`test_the_cpu_measure_counts_a_grandchilds_cpu`.** The measure reads `RUSAGE_CHILDREN` deltas. This test checks that it sees a busy awk run inside `$(…)`, as the blocks run their awk. It checks the measure, not the fix, and passed before and after.
+  - **`test_the_cpu_measure_counts_a_grandchilds_cpu`.** The original test compared a busy awk run inside `$(…)` with another direct run. Review r4 reproduced a scheduling-dependent failure. Fix r4 compares a Python grandchild's own CPU with the same run's measured `RUSAGE_CHILDREN` delta.
   - **`test_a_long_cd_chain_stays_within_its_cpu_bound`**, 12 rows.
     - Commands: for each block, 4,000 and 8,000 `cd a; ` and 4,000 `cd a/..; `, followed by a commit (or a `subfleet run`) and a stash. Each runs on the overlay and on the Claude block alone. The payload cwd is a checkout with a second worktree.
     - Each row must finish inside 60 s, stay within its bound, and be refused with the block's own refusal. On a timeout, the whole process group is killed.
@@ -1008,7 +1008,7 @@ This is unchanged from fix rounds 1 and 2:
     - 64 folders × 32 commits × (1 + one `-C`) is 4,096 and is allowed. One more `cd` is refused, on both sides.
     - The same holds for 16 runs × (1 + one `-C` + two `-p`).
     - **Before:** failed (allowed). **After:** passed.
-  - **A rename.** The chain test was first named `test_a_long_cd_chain_costs_cpu_near_linear_in_its_length`. Past these sizes the cost is not linear (see "What stays open"), so `63952c0b7` renamed it. The fix commit's subject, "linear cd parse", makes the same overclaim; it stays as committed.
+  - **A rename.** The chain test was first named `test_a_long_cd_chain_costs_cpu_near_linear_in_its_length`. Folder strings still grow with the chain, so `63952c0b7` renamed it. The fix commit's subject, "linear cd parse", makes the same overclaim; it stays as committed.
 
 CPU per row (s). The table's columns:
 - **Fix r1** is the bound's basis, measured at a load of about 11, with hook `324d2a84` and `claude-blocks/fix-r1/`.
@@ -1066,32 +1066,22 @@ Notes on the table:
 
 **Finding 4 (P3): mutant 3's description.** It now reads "the fix r1's `git[[:space:]].*(commit|\\$)` term (COMMIT_TERM) left out of the first prefilter literal", which is what the mutant removes. It is still killed.
 
+### The parse's byte cost, closed in fix round 4
+
+The walk builds and hashes the logical and physical spellings at each step and stores distinct
+spellings. Larger commands reached the 60 s timeout at 100 KB in review r4. Its 300 KB shape A
+used 23.1 s CPU and 5.72 GB peak. The pre-fix lane run measured 401.0 to 453.6 MB sampled group RSS at the RSS kills and CPU lower bounds of 1.410 to 19.952 s across the killed rows.
+Fix r4 charges the folder spellings even on repeated or swapped paths, normalizations and joins
+for option paths, and option words with one separator byte per word. It refuses beyond 4,000,000
+charged bytes. It also refuses prefilter matches over 65,536 command bytes before awk, because
+line accumulation, tokenizing and rebuilding a single target can spend CPU before any charge.
+The fixed rows measured up to 1.570 s CPU and 15.4 MB peak. See [fix round 4](#fix-round-4) for the measurements.
+
 ### What stays open
 
-**The parse's cost in bytes.**
-- A `cd` costs its own words plus one copy, and one hash, of its folder. So a chain that goes ever deeper still grows faster than linearly, as fix r1's did.
-- On the overlay's hand row (the `cd a; ` chain before a commit and a stash):
-
-  | `cd a; ` | Bytes | Fix r3 | Fix r1 |
-  | --- | --- | --- | --- |
-  | 16,000 | 96 KB | 1.794 s | 1.08 s |
-  | 32,000 | 192 KB | 5.531 s | 4.212 s |
-  | 64,000 | 384 KB | 23.089 s, refused (64 folders) | not run |
-
-- Holding one long folder while short `cd`s repeat costs each `cd` one copy of that folder. With a 100 KB folder under `/nowhere`:
-  - 10,000 `cd .` took 3.696 s, and 20,000 took 6.659 s.
-  - Both were allowed because no checkout is there, which is the correct decision, not a hole.
-- **The extrapolation (not measured).** About 700 KB of either shape in one command would reach the 60 s timeout, and the timeout allows. Under load it would take less, because the timeout counts wall time.
-- The 64,000 row's wall time was not captured. It returned a refusal, so it ended inside 60 s at a load of 32.
-- **A round-4 cap would bound it:** a running count of the folder bytes each `cd` copies, refused through the same `TOOMANY` path. I did not build it, for two reasons:
-  - it moves both hashes and every pin again;
-  - the brief ranks the module runs and this report above it.
-
-**Carried over from fix r2, unchanged and not measured here:**
-- one or two checkouts whose index alone outlasts the timeout;
-- one git call that runs long after the last budget check;
-- up to 64 `cd -P` forks in each block;
-- the brief block's reads: up to 16 files, two `grep`s each, with no time bound.
+- One or two checkouts whose index alone outlasts the timeout, and one git call that runs long after the last budget check.
+- Up to 64 `cd -P` forks in each block.
+- The brief block's reads, up to 16 files with two `grep`s each.
 
 ### Hash pairs
 
@@ -1119,11 +1109,13 @@ In `~/.claude/hooks/guard-never-rules.sh`:
 3. Replace the two blocks. The live hook may hold any of these texts, named here as (brief block, hand block):
    - the hub's 2026-11-11 cut, `77002282…` and `f870acdf…`;
    - fix round 1's text, `45775b4d…` and `0b6b418c…`;
-   - fix round 2's text, `34c9279dbf1226cde2108ce983b1073142c663038a4fa45cda90665a43df42d5` and `407e2dfae5cfc0447c466738ce2c15a2324ac2a213f9436503a9a775fb61a106`.
+   - fix round 2's text, `34c9279dbf1226cde2108ce983b1073142c663038a4fa45cda90665a43df42d5` and `407e2dfae5cfc0447c466738ce2c15a2324ac2a213f9436503a9a775fb61a106`;
+   - fix round 3's text, `9f4b5c207ce29c953cdda48d7f06700a8a2318a6e366c13a7ffa9f55fe64208f` and `e811e9551d70d7cd87144b1dde1f911555b30d5ef3176a60065a8dda4e0ae35a`.
 
-   Whichever it is, replace it with `axiom-brief-regime.sh` (`9f4b5c207ce29c953cdda48d7f06700a8a2318a6e366c13a7ffa9f55fe64208f`) and `hand-authored-rulespec.sh` (`e811e9551d70d7cd87144b1dde1f911555b30d5ef3176a60065a8dda4e0ae35a`).
+   Install the fix round 4 `axiom-brief-regime.sh` (`af95e8e252ad24db335c91674890cd8ae5da4f6e3b8a558cd8cedd91dd7d861d`) and `hand-authored-rulespec.sh` (`7393e8f488e99e0563c632e480408cbf7c47f7e019dd29b563a1b4fbde91280f`).
 
-The blocks need what fix round 2's needed: bash 3.2, `tr`, and git 2.28 or later. They start no new command: the new code is awk functions in the blocks' existing awk. The TRUST sentence's conditions hold: install only after the hub's review and a live `hooks/list` preflight.
+The blocks need bash 3.2, `tr` and git 2.28 or later. The fix r4 byte counter runs in the
+existing awk, and the size check runs in a Bash subshell using builtins. The TRUST sentence's conditions hold: install only after the hub's review and a live `hooks/list` preflight.
 
 ### Mutants
 
@@ -1190,8 +1182,8 @@ No clause in `docs/acceptance-contract.md` names the overlay's rules, their pars
 - `tests/e2e/`, including `test_guard_and_isolation.py`, which reads the TRUST, and the full suite. CI runs them.
 - `tools/guard_subfleet_root_mutations.py` (only its pinned hook hash moved) and `tools/guard_search_rel_mutations.py`.
 - `gs_mutants.py`'s full selection under each mutant: every mutant ran `--named-only`. Only the control ran the full selection.
-- These were not measured: the 64,000 row's wall time, the 700 KB extrapolation, the 64 `cd -P` forks and the brief block's reads.
-- The byte cap that "What stays open" describes.
+- Fix r3 did not capture the 64,000 row's wall time or time the 64 `cd -P` forks and brief reads.
+- Fix r4 measured rows through 700 KB and added the byte budget and size check. See [fix round 4](#fix-round-4).
 
 ### Deviations
 

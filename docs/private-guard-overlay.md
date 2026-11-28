@@ -753,11 +753,12 @@ against the fix r1's 0.24 s, and the brief block alone did not finish 3,000 in 2
 killed at its 60 s timeout allows, and nothing bounded that work: the 64-path refusal counts keys,
 and the budget covers only git calls. Both Axiom blocks now keep every stored folder (the payload
 cwd, `$HOME`, each `cd` or `pushd` target and the one before it) in `norm`'s form as they read the
-words, and `join` splits only the new word and appends it, so a `cd` costs its own words and one
-copy of its folder, and no stored folder is split again. On review r3's rows (4,000 and 8,000
-`cd a; `, and 4,000 `cd a/..; `, before a commit or a `subfleet run`) the hook now takes 0.11 to
-0.47 s of CPU on either side; `test_a_long_cd_chain_stays_within_its_cpu_bound` bounds
-each row at 10 times the fix r1's CPU, never under 1 s.
+words. `join` splits the new word and appends it to the stored folder, and `cdl` builds the logical
+spelling. The walk copies and hashes both spellings and retains each distinct spelling.
+On review r3's rows (4,000 and 8,000 `cd a; ` and 4,000 `cd a/..; ` before a commit or a
+`subfleet run`), fix r3 took 0.11 to 0.47 s of CPU on either side.
+`test_a_long_cd_chain_stays_within_its_cpu_bound` bounds each row at 10 times the fix r1's CPU,
+never under 1 s.
 
 Each `git … commit` and each `subfleet run` is still judged from every folder met before it, so
 2,000 `cd` and then 2,000 commits that each name one absolute `-C` cost four million path joins
@@ -765,8 +766,11 @@ while giving one key, which the 64 never counts: without a bound that took 13.8 
 was allowed. Each block now counts every (folder, command) pair it examines, once more for each
 `-C` (and, in the brief block, `-p`) word applied to it, and refuses past 4,096, the 64-folder
 bound squared, so 64 folders can still each meet 64 commands; it never allows past the cap
-(`test_too_many_folder_and_command_pairs_are_refused`). At the cap, with 64 folders of about
-20 KB each, either block took 0.06 to 0.15 s.
+(`test_too_many_folder_and_command_pairs_are_refused`). Its at-cap test uses the payload cwd and
+63 relative targets (`cd d0; … cd d62`), then 32 `git -C /nowhere/x commit -m x` commands or
+16 `subfleet run -C /nowhere/TheAxiomFoundation -p /nowhere/b.md -p /nowhere/c.md` commands.
+Fix r4 measured 0.192, 0.053, 0.175 and 0.052 s of CPU, all allowed, in hand overlay, hand Claude,
+brief overlay and brief Claude order.
 
 Review r3 also found that the blocks resolved a `cd` target physically (`cd -P`), while bash and
 zsh resolve it logically by default: from `a/`, with `a/link` → `x/y`, `cd link/../rs` lands in
@@ -778,18 +782,39 @@ is still judged where it lands; both spellings count toward the 64. `-C`, `--git
 and `subfleet run`'s `-C` and `-p` keep `..` as written, since git and subfleet resolve them
 physically (`subfleet/cli.py` opens the brief, then calls `resolve()`).
 
-What the fix r3 leaves open:
+### The guard sync fix r4 (2026-11-28)
 
-- The parse's bound: a `cd` costs its own words and one copy of its folder, and a command's
-  (folder, command) pairs stop at 4,096. A folder grows with the chain, so a long relative chain
-  still costs more than linear time in bytes copied, as the fix r1's did: on the overlay, 1.8 s of
-  CPU at 16,000 `cd a; ` (96 KB) and 5.5 s at 32,000 (192 KB), against the fix r1's 1.1 and 4.2 s,
-  and 23.1 s at 64,000 (384 KB), refused. A long folder held while short `cd`s repeat costs each
-  `cd` a copy of it: with a 100 KB folder, 3.7 s at 10,000 `cd .` and 6.7 s at 20,000, allowed
-  because no checkout is there. Extrapolated from these, not measured, about 700 KB of either shape
-  in one command reaches the 60 s timeout, and less under load, since the timeout counts wall time;
-  the timeout allows. A running count of the folder bytes each `cd` copies, refused through the same
-  `TOOMANY`, would bound it; that is left to the hub.
+Review r4 measured 4.66 s CPU, 80.6 s wall and 652 MB peak for the hand overlay at 100 KB of
+`cd a; ` at load 47–66. At 300 KB it reached 23.1 s CPU, 65.7 s wall and 5.72 GB. At 100 KB
+of `cd a/..; ` the hand Claude block took 2.87 s CPU, 70.7 s wall and 749 MB. The overlay
+also exceeded 60 s on both 300 KB rows that repeated `cd .` from a long folder. A hook
+killed at 60 s allows. The pre-fix lane run measured 401.0 to 453.6 MB sampled group RSS at the
+RSS kills and CPU lower bounds of 1.410 to 19.952 s across the killed rows. The report gives
+every row. [Fix round 4 measurements](reports/2026-11-11-guard-sync.md#fix-round-4)
+
+Each block now refuses once its accounting exceeds 4,000,000 bytes. The count includes normalized
+cwd and home, both logical and physical path spellings after each `cd`, `pushd` and `popd`
+even when already seen, swaps and bare `cd` included, paths returned by joining `-C` and `-p`
+operands or normalizing a git-dir, and every word read by an option scan with one separator
+byte per word. The pair, folder and brief caps still apply.
+
+A prefilter match also refuses commands over 65,536 bytes before awk. Matching happens on
+individual lines. This can refuse a large heredoc next to an otherwise allowed commit or
+`subfleet run`. Budget-only runs exceeded the CPU bound during work that precedes a charge,
+including accumulating newlines and rebuilding one long target one component at a time.
+The early overlay checks and each Axiom keyword scan squeeze consecutive empty lines.
+Both Axiom size checks and awk parsers receive the original command. The overlay also uses
+the original text for denial logging.
+
+Review r4's near-1.26 MB at-cap construction used 63 absolute targets of the form
+`/nowhere/NN` followed by 19,997 characters and the same commit or run tails. At fix r3 it
+was allowed in 1.97, 0.32, 2.23 and 0.44 s of CPU in the order above. The base overlay took
+0.92 s. Fix r4 refused at the size check in 0.736, 0.165, 0.699 and 0.162 s. With the 63 absolute targets
+evenly sized to bring each command to exactly 65,536 bytes, fix r4 allowed in
+0.203, 0.058, 0.206 and 0.063 s.
+
+Three open items carry over from the previous rounds.
+
 - One or two checkouts whose index alone outlasts the timeout, and one git call that runs long
   after the last budget check, as in the fix r2.
 - Up to 64 `cd -P` forks in each block (each a fork with no exec) before git runs or a brief is
@@ -797,15 +822,16 @@ What the fix r3 leaves open:
 - The brief block's reads: up to 16 regular files, each read by up to two `grep`s, with no time
   bound; not measured.
 
-The hub makes the same block edits in the Claude hook (`<rule>.sh`); the fix r2's text stays as
-`claude-blocks/fix-r2/<rule>.sh`. Its rollback is the pair after the merge of release/217 (hook
-`7c96811e…`, TRUST `2e16c035…`): undoing its step gives both byte for byte
-(`test_fix_r3_undoing_its_step_gives_the_merged_pair`).
+The Claude fixtures carry the same block bytes as the overlay. The previous text stays
+in `claude-blocks/fix-r2/` and `claude-blocks/fix-r3/`. The r4 rollback is hook `899b43ec…`
+and TRUST `fa0df26c…`. `test_fix_r4_undoing_its_step_gives_the_fix_r3_pair` rebuilds both
+byte for byte. The r3 undo then gives the pair after its release/217 merge, hook
+`7c96811e…` and TRUST `2e16c035…`.
 
 | File | SHA-256 |
 | --- | --- |
-| `never-rules-hook.sh` | `899b43ec41dcbdb673298e6c22d14caea88f450ff33405789d8513a013657038` |
-| `TRUST` | `fa0df26c35087bf9116b9c6793490d70116ec13dac9a46576bb67287da35ad85` |
+| `never-rules-hook.sh` | `4bfd33da3949f985d7e438008cbc310d300c5a2bc1ffa56f6e729e9c6676ac8e` |
+| `TRUST` | `89fe360674743e08c8483b309a75c781fd75c9523e15f5ae4805b08f8614d3ac` |
 
 TRUST is the installed TRUST of 2026-09-29 (`b3193b97…`), changing only `hook_sha256` and
 appending eight dated provenance additions (D-LANE-SCOPE1's three sentences, r2's one, r3's one,
@@ -816,8 +842,8 @@ root and swapped in; `tests/unit/test_guard_subfleet_root.py` states and checks 
 invariants against the original hook, and `docs/reports/2026-10-24-guard-subfleet-root.md`
 holds the install steps, the live checks, the known limits and the rollback, which restores
 hook `a60d1c51…` with TRUST `b3193b97…`. D-CODEX-0169 (below) then moved `codex_version` to
-`codex-cli 0.169.1` and appended one more dated sentence, and the guard sync fix r3 appended one
-after it.
+`codex-cli 0.169.1` and appended one more dated sentence. Guard sync fix r3 appended one
+after it, followed by another in fix r4.
 
 ### Codex pin 0.169.1 (D-CODEX-0169, 2026-11-17)
 
@@ -830,7 +856,9 @@ from TRUST's `codex_version`. D-CODEX-0169 (#333, merged into release/217 at `02
 `4ff9cb8603f9e84e3fe1870a07c71a7616b08384909b2bc4900035054607cf14` with #333's TRUST,
 `9fb9bcf7beecb09d79e2ce0729c807ef08577fa827121d8281a5ce14017cb7d2` (hook `af5e7239…`). The guard
 sync's fix round 3 merged release/217 and made the same two edits in the guard sync's TRUST, after its
-four sentences; the table above gives that merged TRUST, not #333's.
+four sentences. In the D-CODEX-0169 sentence, “this hook” meant `af5e7239`, and no
+codex-cli 0.169.1 preflight has run with `7c96811e`, `899b43ec` or `4bfd33da`. Install
+still requires the hub's review and a live `hooks/list` preflight.
 
 The live guard keeps hook `e869dd4c…` until D-SEARCH-REL1's `af5e7239…` gets its own install decision,
 so the hub installs a TRUST, `0224cb3f…`, that differs from #333's TRUST in `hook_sha256` only. It

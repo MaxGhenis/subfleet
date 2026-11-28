@@ -173,30 +173,35 @@ def test_private_overlay_bytes_remain_the_original_reviewed_pair():
     reads and rewrote both Axiom blocks' command parsing (hook 324d2a84…),
     its fix r2 (2026-11-17) resolved each folder before git runs, bounded
     the rulespec git work by a 15 s budget and read staged names raw (hook
-    7c96811e…), and its fix r3 (2026-11-26) made the blocks' cd parse
-    linear, read a cd target's .. by name beside its physical spelling and
-    capped the pairs they examine (hook 899b43ec…); TRUST pins those bytes.
-    That TRUST is the
+    7c96811e…), and its fix r3 (2026-11-26) reused normalized folders in
+    the cd walk, read a cd target's .. by name beside its physical spelling
+    and capped the pairs they examine (hook 899b43ec…). Its fix r4
+    (2026-11-28) caps cumulative path and option scan bytes and refuses
+    commands over 65,536 bytes when a block's prefilter matches. Early overlay
+    grep checks and both Axiom prefilters squeeze empty-line runs. The Axiom
+    blocks size and parse the full input. TRUST pins those bytes and is the
     installed one of 2026-09-29 (b3193b97…, the codex-cli 0.159.0 pin; with
     hook a60d1c51… it is the rollback) with the new hook hash and eight dated provenance
     additions appended (D-LANE-SCOPE1's three sentences, r2's one, r3's one,
     r3b's one, whose mount clause r3c corrected, and the guard sync's four),
     and D-CODEX-0169 (2026-11-17) moved its codex_version to codex-cli
     0.169.1 and appended one more sentence (TRUST d284687f… before it), and
-    the fix r3 appended one more (TRUST 2e16c035… before it).
+    the fix r3 appended one more (TRUST 2e16c035… before it). Fix r4
+    appended one more (TRUST fa0df26c… before it).
     The 2026-09-05 TRUST (0b9d688e…) pins codex-cli 0.153.3 and must never be
     staged. Any other edit fails here; tests/unit/test_guard_subfleet_root.py
     rebuilds the original from this one."""
     repo = Path(__file__).resolve().parents[2]
     directory = repo / "private/guard"
     expected = {
-        "never-rules-hook.sh": "899b43ec41dcbdb673298e6c22d14caea88f450ff33405789d8513a013657038",
-        "TRUST": "fa0df26c35087bf9116b9c6793490d70116ec13dac9a46576bb67287da35ad85",
+        "never-rules-hook.sh": "4bfd33da3949f985d7e438008cbc310d300c5a2bc1ffa56f6e729e9c6676ac8e",
+        "TRUST": "89fe360674743e08c8483b309a75c781fd75c9523e15f5ae4805b08f8614d3ac",
     }
     for name, digest in expected.items():
         assert hashlib.sha256((directory / name).read_bytes()).hexdigest() == digest
         assert not (repo / "subfleet/guard" / name).exists()
-    guard.load_guard(hook_path=directory / "never-rules-hook.sh", trust_path=directory / "TRUST")
+    guard.load_guard(state_root=directory.parent, hook_path=directory / "never-rules-hook.sh",
+                     trust_path=directory / "TRUST")
     assert subprocess.run(["/bin/bash", "-n", str(directory / "never-rules-hook.sh")]).returncode == 0
 
 

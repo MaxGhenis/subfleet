@@ -53,6 +53,12 @@ def pr333_text() -> str:
     return text.replace(hook, PR333_HOOK_SHA256)
 
 
+def test_the_repositorys_trust_rebuilds_pr333_byte_for_byte():
+    text = pr333_text()
+    assert sha(text.encode("utf-8")) == PR333_TRUST_SHA256
+    assert not re.search(r" \d{4}-\d{2}-\d{2}, guard sync ", text)
+
+
 @pytest.fixture(scope="module")
 def pr333(tmp_path_factory) -> Path:
     """#333's TRUST as a file, for the kit's repo_trust parameter."""

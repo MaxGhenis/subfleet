@@ -17,13 +17,18 @@
 # commit's -C applied); a folder that is not there is skipped and not counted. So `cd a && cd b && git commit`
 # can be refused under load: b is the third. Staged names are read raw (-z, --no-relative), so
 # each name under the anchor is looked up with its own bytes, and one holding a newline is denied.
-# Guard sync fix r3 (2026-11-26): each folder stays in that form as the words are read, so a cd costs its own
-# words and one copy of its folder, never a new split of it. A cd/pushd target's `..` takes off the word before
-# it, as bash and zsh do by default; where its physical spelling (`..` kept, as cd -P, set -P or zsh's
+# Guard sync fix r3 (2026-11-26): join splits each new target word and appends it to the normalized folder.
+# A cd/pushd target's `..` takes off the word before it, as bash and zsh do by default; where its physical
+# spelling (`..` kept, as cd -P, set -P or zsh's
 # CHASE_LINKS resolve it) differs, that folder is checked too, and both count toward the 64. -C, --git-dir and
 # GIT_DIR= keep `..` as written, as git resolves them. More than 4096 folders to examine (each folder for each
 # git … commit after it, once more for each -C) is refused.
-if printf '%s' "$command" | grep -qE 'git[[:space:]].*(commit|\\$)'; then
+# Guard sync fix r4 (2026-11-28): refuse past 4000000 bytes of folder spellings, joined or normalized
+# option paths and option words scanned (each word counted with one separator byte).
+# Commands over 65536 bytes are refused before awk reads and splits the text.
+# Squeeze empty lines for the keyword check. The size check and awk use the full text.
+if printf '%s' "$command" | LC_ALL=C tr -s '\n' | grep -qE 'git[[:space:]].*(commit|\\$)'; then
+  (LC_ALL=C; [ "${#command}" -le 65536 ]) || block "[hand-authored-rulespec] This command exceeds the 65536-byte parsing limit. Commit from one checkout per command."
   hr_t0=$SECONDS
   hr_list=$(printf '%s' "$command" | LC_ALL=C awk -v cwd="$cwd" -v home="$HOME" '
     function expand(p) {
@@ -43,7 +48,7 @@ if printf '%s' "$command" | grep -qE 'git[[:space:]].*(commit|\\$)'; then
       return o
     }
     # norm(base "/" p) for a folder base already in the form norm gives, or norm(p) for an absolute p: only the
-    # words of p are split, so a stored folder is copied once and never split again
+    # words of p are split, and the resulting folder can still grow with the chain
     function join(base, p,   a, n, i, r) {
       p = expand(p)
       if (substr(p, 1, 1) == "/") base = "/"
@@ -75,10 +80,12 @@ if printf '%s' "$command" | grep -qE 'git[[:space:]].*(commit|\\$)'; then
       for (i = 1; i <= t; i++) r = r "/" st[i]
       return r == "" ? base : (base == "/" ? r : base r)
     }
+    function charge(n) { if ((path_bytes += n) > 4000000) { print "TOOMANY"; exit } }
     { text = text $0 "\n" }
     END {
       if (cwd == "") cwd = "."
       cwd = norm(cwd); if (home != "") home = norm(home)
+      charge(length(cwd) + length(home))
       gsub(/\\\n/, "", text); gsub(/\$\{HOME\}/, "$HOME", text); gsub(/["'\''\\]/, "", text)
       gsub(/[;&|()`{}<>\n]/, " ; ", text)
       n = split(text, w, /[ \t]+/)
@@ -87,13 +94,21 @@ if printf '%s' "$command" | grep -qE 'git[[:space:]].*(commit|\\$)'; then
         t = w[i]
         if (t == ";") { gd_env = ""; continue }
         if (t == "cd" || t == "pushd" || t == "popd") {
-          for (k = i + 1; k <= n && (w[k] ~ /^-[LPe@]+$/ || w[k] == "--"); k++) ;
+          for (k = i + 1; k <= n; k++) {
+            o = w[k]; charge(length(o) + 1)
+            if (o !~ /^-[LPe@]+$/ && o != "--") break
+          }
           v = (t == "popd") ? "-" : w[k]
-          if (v == "-") { v = cur; cur = prev; prev = v; v = pcur; pcur = pprev; pprev = v; continue }
+          if (v == "-") {
+            v = cur; cur = prev; prev = v; v = pcur; pcur = pprev; pprev = v
+            charge(length(cur) + length(pcur))
+            continue
+          }
           # cur: where the shell lands resolving `..` by name; pcur: resolving links first, `..` kept for cd -P
           prev = cur; pprev = pcur
           if (k > n || v == ";" || v == "") cur = pcur = home
           else { cur = cdl(cur, v); pcur = join(pcur, v) }
+          charge(length(cur) + length(pcur))
           if (!(cur in known)) { known[cur] = 1; dirs[++nd] = cur }
           if (!(pcur in known)) { known[pcur] = 1; dirs[++nd] = pcur }
           continue
@@ -102,19 +117,27 @@ if printf '%s' "$command" | grep -qE 'git[[:space:]].*(commit|\\$)'; then
         if (t != "git" && t !~ /\/git$/) continue
         nc = 0; gd = gd_env
         for (j = i + 1; j <= n; j++) {
-          o = w[j]
-          if (o == "-C") { cs[++nc] = w[++j]; continue }
-          if (o == "--git-dir") { gd = w[++j]; continue }
+          o = w[j]; charge(length(o) + 1)
+          if (o == "-C" || o == "--git-dir") {
+            v = w[++j]; if (j <= n) charge(length(v) + 1)
+            if (o == "-C") cs[++nc] = v; else gd = v
+            continue
+          }
           if (o ~ /^--git-dir=/) { gd = substr(o, 11); continue }
-          if (o == "-c" || o == "--work-tree" || o == "--namespace" || o == "--config-env" || o == "--attr-source") { j++; continue }
+          if (o == "-c" || o == "--work-tree" || o == "--namespace" || o == "--config-env" || o == "--attr-source") {
+            if (++j <= n) charge(length(w[j]) + 1)
+            continue
+          }
           if (o !~ /^-/) break
         }
         if (w[j] != "commit") continue
-        if (gd != "") gd = norm(expand(gd), 1)
+        if (gd != "") { gd = norm(expand(gd), 1); charge(length(gd)) }
         for (k = 1; k <= nd; k++) {
           if ((wk += 1 + nc) > 4096) { print "TOOMANY"; exit }
           d = dirs[k]
-          for (c = 1; c <= nc; c++) if (cs[c] != "" && cs[c] != ";") d = join(d, cs[c])
+          for (c = 1; c <= nc; c++) if (cs[c] != "" && cs[c] != ";") {
+            d = join(d, cs[c]); charge(length(d))
+          }
           key = d "\037" gd
           if (key in seen) continue
           seen[key] = 1
@@ -125,7 +148,7 @@ if printf '%s' "$command" | grep -qE 'git[[:space:]].*(commit|\\$)'; then
       for (k = 1; k <= no; k++) print out[k]
     }')
   if [ "$hr_list" = "TOOMANY" ]; then
-    block "[hand-authored-rulespec] This command names more than 64 folders to commit from (each cd/pushd target, with each git -C applied), or more than 4096 folders to examine (each folder for each git commit after it, once more for each -C); the guard cannot check them all in time. Commit from one checkout per command."
+    block "[hand-authored-rulespec] This command names more than 64 folders to commit from (each cd/pushd target, with each git -C applied), or more than 4096 folders to examine (each folder for each git commit after it, once more for each -C), or exceeds the 4000000-byte parsing budget; the guard cannot check them all in time. Commit from one checkout per command."
   fi
   hr_late="[hand-authored-rulespec] The guard's 15 s budget for checking staged indexes ran out before it checked every folder this command commits from; it does not let an unchecked commit through. Commit from one checkout per command, or retry when the host is less busy."
   # Each folder is keyed by its physical path (the trailing x keeps a newline that ends it) and its git dir,

@@ -205,9 +205,12 @@ FR2_HOOK_SHA256 = "7c96811e0c0ff0a90b4d9a62fee4fc55a69c2018e2d44ef59c78915499b2b
 FR2_TRUST_SHA256 = "d284687f16ab6fac7fccf08f457013afff3f761d243ad97246aa8de95ba0dee6"
 #: TRUST after the merge of release/217 (53a7bac93) into the guard sync: the fix r2's with D-CODEX-0169's two edits.
 MERGED_TRUST_SHA256 = "2e16c035c3d1d54b0ede029fc6a82e4a527e400c3f2cdbd9b4983daada72c76c"
-#: The overlay's hook after the guard sync fix r3 (2026-11-26: a linear cd parse, a cd target's `..` by name beside
-#: its physical spelling, a cap on the pairs examined); TRUST's hook_sha256.
-NEW_HOOK_SHA256 = "899b43ec41dcbdb673298e6c22d14caea88f450ff33405789d8513a013657038"
+#: The overlay's hook after the guard sync fix r3 (2026-11-26: stored folders reused without splitting them
+#: again, a cd target's `..` by name beside its physical spelling, a cap on the pairs examined), with its TRUST.
+FR3_HOOK_SHA256 = "899b43ec41dcbdb673298e6c22d14caea88f450ff33405789d8513a013657038"
+FR3_TRUST_SHA256 = "fa0df26c35087bf9116b9c6793490d70116ec13dac9a46576bb67287da35ad85"
+#: The overlay's hook after the guard sync fix r4; TRUST's hook_sha256.
+NEW_HOOK_SHA256 = "4bfd33da3949f985d7e438008cbc310d300c5a2bc1ffa56f6e729e9c6676ac8e"
 #: D-CODEX-0169's sentence starts so; its two TRUST edits are that sentence and the codex_version line.
 D0169_START = " 2026-11-17, D-CODEX-0169:"
 
@@ -652,13 +655,43 @@ GS4_BLOCKS = "".join((_FIX / "fix-r2" / f"{rule}.sh").read_text(encoding="utf-8"
                      for rule in ("axiom-brief-regime", "hand-authored-rulespec"))
 GS4_TEXT = [(GS4_BLOCKS, GS3_BLOCKS)]
 R3_TEXT = GS4_TEXT + R3_TEXT
-#: The guard sync fix r3 (2026-11-26, review r3 of #303): the two Axiom blocks' new text (claude-blocks/<rule>.sh) in
-#: place of the fix r2's (claude-blocks/fix-r2/<rule>.sh), as (fix r3 text, fix r2 text). It edits nothing outside the
-#: blocks. Undone before GS4_TEXT.
-GS5_BLOCKS = "".join((_FIX / f"{rule}.sh").read_text(encoding="utf-8")
+#: The guard sync fix r3 (2026-11-26, review r3 of #303): the two Axiom blocks' text in place of the fix r2's
+#: (claude-blocks/fix-r2/<rule>.sh), as (fix r3 text, fix r2 text). Undone before GS4_TEXT. Since fix r4 the
+#: fix r3 text is kept as claude-blocks/fix-r3/<rule>.sh.
+GS5_BLOCKS = "".join((_FIX / "fix-r3" / f"{rule}.sh").read_text(encoding="utf-8")
                      for rule in ("axiom-brief-regime", "hand-authored-rulespec"))
 GS5_TEXT = [(GS5_BLOCKS, GS4_BLOCKS)]
 R3_TEXT = GS5_TEXT + R3_TEXT
+#: The guard sync fix r4 (review r4 of #303): the two Axiom blocks' text in place of the fix r3's, and the
+#: overlay's empty-line squeeze for early Bash prefilters. Undone before GS5_TEXT.
+GS6_BLOCKS = "".join((_FIX / f"{rule}.sh").read_text(encoding="utf-8")
+                     for rule in ("axiom-brief-regime", "hand-authored-rulespec"))
+GS6_TEXT = [
+    (GS6_BLOCKS, GS5_BLOCKS),
+    (r"""# step after the shared region. The overlay also squeezes empty lines for the
+# early Bash grep checks, and restores the original text for the Axiom blocks.
+""", r"""# step after the shared region; everything else is Claude-hook text verbatim.
+"""),
+    ("guard_full_command=$command\n", ""),
+    (r"""  local reason=$1 command="$guard_full_command"
+  shopt -u nocasematch  # Match the patch marker with its exact case.
+  if [ "$tool" = "Bash" ] && [[ "$command" == *'*** Begin Patch'* ]]; then
+""", r"""  local reason=$1
+  if [ "$tool" = "Bash" ] && printf '%s' "$command" | grep -qE '\*\*\* Begin Patch'; then
+"""),
+    (r"""# The early grep checks need a keyword on a nonempty line. Squeeze runs of
+# empty lines for those checks.
+if [[ "$command" == *$'\n\n'* ]]; then
+  command=$(printf '%s' "$command" | LC_ALL=C tr -s '\n') || command=$guard_full_command
+fi
+
+""", ""),
+    (r"""# >>> Codex Bash prefilter ends. Restore the command for the Axiom blocks. >>>
+command=$guard_full_command
+
+""", ""),
+]
+R3_TEXT = GS6_TEXT + R3_TEXT
 #: The sentence the fix r2 appended to TRUST's provenance (its only TRUST edit besides hook_sha256).
 FR2_PROVENANCE = (
     " 2026-11-17, guard sync fix r2 (review r2 of #303): the fix r1's bound of 16 places counted path strings, so"
@@ -676,6 +709,22 @@ FR2_PROVENANCE = (
 #: The sentence the fix r3 appended to TRUST's provenance, after D-CODEX-0169's (its only TRUST edit besides
 #: hook_sha256).
 FR3_PROVENANCE = " 2026-11-26, guard sync fix r3 (review r3 of #303): the fix r2's join split and rebuilt the whole path at every cd, so a relative cd chain cost the square of its length (13 s of CPU at 4,000 cd), and a chain that outlasts the 60 s timeout is allowed; both Axiom blocks now keep each folder normalized as they read the words and split only each new word; a cd or pushd target's .. takes off the word before it, as bash and zsh do by default, and where its physical spelling (.. kept, as cd -P resolves it) differs that folder is checked too; each block refuses more than 4096 (folder, command) pairs to examine, each -C or -p counted once more. The blocks are the text the hub installs in the Claude hook. The build recomputed hook_sha256 for the new bytes, and hooks_trust_hash and override again did not move; installed only after the hub's review and a live hooks/list preflight."
+
+
+#: The sentence fix r4 appended after fix r3's. Its other TRUST edit changed hook_sha256.
+FR4_PROVENANCE = (
+    " 2026-11-28, guard sync fix r4 (review r4 of #303): both Axiom blocks refuse past 4000000 cumulative"
+    " bytes of normalized cwd and home, both folder spellings at each cd, pushd or popd, joined or normalized"
+    " option paths, and scanned option words (one extra byte per word). Each block also refuses commands over"
+    " 65536 bytes when its prefilter matches. Early Codex grep checks and each Axiom keyword scan squeeze"
+    " runs of empty lines. The full command reaches each Axiom block's size check and awk."
+    " In D-CODEX-0169, 'this hook' meant af5e7239. No codex-cli 0.169.1 preflight has run with 7c96811e,"
+    " 899b43ec or this round's hook (4bfd33da)."
+    " The blocks are the text the hub installs in the Claude hook. The build recomputed hook_sha256 for"
+    " the new bytes and kept hooks_trust_hash and override. The new hook is installed only after the hub's"
+    " review and a live hooks/list preflight."
+)
+FR4_TRUST_TEXT = [(NEW_HOOK_SHA256, FR3_HOOK_SHA256), (FR4_PROVENANCE + '"\n}\n', '"\n}\n')]
 
 
 def rebuild_r2(text: str) -> str:
@@ -1143,9 +1192,9 @@ def test_gs_undoing_the_r2_step_gives_the_guard_sync_hook():
     tests/unit/test_guard_search_rel.py removes it (its parser block whole, SR_TEXT and its flag undone), which
     gives #303's hook before the merge (GS2_HOOK_SHA256): the merge kept every byte of the guard sync's line.
     Since the fix r1 (2026-11-15) its step (GS3_TEXT) is undone first, since the fix r2 (2026-11-17) its step
-    (GS4_TEXT) before that, and since the fix r3 (2026-11-26) its step (GS5_TEXT) before that."""
+    (GS4_TEXT) before that, then fix r3 (GS5_TEXT) and fix r4 (GS6_TEXT) in reverse order."""
     from tests.unit.test_guard_search_rel import rebuild_r12d   # that module imports this one at its top
-    text = undo(HOOK.read_text(encoding="utf-8"), GS5_TEXT + GS4_TEXT + GS3_TEXT)
+    text = undo(HOOK.read_text(encoding="utf-8"), GS6_TEXT + GS5_TEXT + GS4_TEXT + GS3_TEXT)
     assert text.count(GS2_BLOCKS + "# --- corpus-squash:") == 1
     gs2 = rebuild_r12d(text)
     assert hashlib.sha256(gs2).hexdigest() == GS2_HOOK_SHA256
@@ -1157,20 +1206,18 @@ def test_merge_undoing_the_guard_sync_gives_the_d_search_rel1_hook():
     the guard sync's two steps (GS2_TEXT, then GS_TEXT) gives D-SEARCH-REL1's hook (SR_HOOK_SHA256), release/217's
     before the merge. With the test above, which gives #303's from this one, the merged hook is r12d with both
     lines' edits and nothing else. Since the fix r1 (2026-11-15) its step (GS3_TEXT) is undone first, since the
-    fix r2 (2026-11-17) its step (GS4_TEXT) before that, and since the fix r3 (2026-11-26) its step (GS5_TEXT) before
-    that."""
+    fix r2 (2026-11-17) its step (GS4_TEXT) before that, preceded by fix r4 (GS6_TEXT) and fix r3 (GS5_TEXT)."""
     text = HOOK.read_text(encoding="utf-8")
-    assert hashlib.sha256(undo(text, GS5_TEXT + GS4_TEXT + GS3_TEXT + GS2_TEXT + GS_TEXT).encode("utf-8")).hexdigest() \
-        == SR_HOOK_SHA256
+    text = undo(text, GS6_TEXT + GS5_TEXT + GS4_TEXT + GS3_TEXT + GS2_TEXT + GS_TEXT)
+    assert hashlib.sha256(text.encode("utf-8")).hexdigest() == SR_HOOK_SHA256
 
 
 def test_fix_r1_undoing_its_step_gives_the_merged_hook():
     """The guard sync fix r1 (2026-11-15) changed the merged hook (GSM_HOOK_SHA256, its rollback) only by its step:
     undoing GS3_TEXT, each edit found exactly once, gives the merged hook byte for byte. Its two blocks sit back to
     back before corpus-squash, and the git config pin comes once, before the Bash branch. Since the fix r2
-    (2026-11-17) its step (GS4_TEXT) is undone first, and since the fix r3 (2026-11-26) its step (GS5_TEXT) before
-    that."""
-    text = undo(HOOK.read_text(encoding="utf-8"), GS5_TEXT + GS4_TEXT)
+    (2026-11-17) its step (GS4_TEXT) is undone first, preceded by fix r4 (GS6_TEXT) and fix r3 (GS5_TEXT)."""
+    text = undo(HOOK.read_text(encoding="utf-8"), GS6_TEXT + GS5_TEXT + GS4_TEXT)
     assert text.count(GS3_BLOCKS + "# --- corpus-squash:") == 1
     assert text.count(GS3_TEXT[1][0]) == 1 and text.index(GS3_TEXT[1][0]) < text.index("# ---------- Bash branch")
     assert hashlib.sha256(undo(text, GS3_TEXT).encode("utf-8")).hexdigest() == GSM_HOOK_SHA256
@@ -1183,12 +1230,12 @@ def test_fix_r2_undoing_its_step_gives_the_fix_r1_pair():
     fix r2's provenance sentence removed gives the fix r1 TRUST byte for byte. The new blocks sit back to back before
     corpus-squash. Since release/217 (D-CODEX-0169, 2026-11-17) merged in, its two TRUST edits, its sentence and the
     codex_version line, are undone first, which gives the fix r2's TRUST (FR2_TRUST_SHA256) byte for byte. Since the
-    fix r3 (2026-11-26) its step is undone before that: GS5_TEXT in the hook, and in TRUST its sentence and hook hash."""
-    text = undo(HOOK.read_text(encoding="utf-8"), GS5_TEXT)
+    fix r3 (2026-11-26) its step is undone before that, and fix r4 before fix r3, each in the hook and TRUST."""
+    text = undo(HOOK.read_text(encoding="utf-8"), GS6_TEXT + GS5_TEXT)
     assert text.count(GS4_BLOCKS + "# --- corpus-squash:") == 1
     assert hashlib.sha256(undo(text, GS4_TEXT).encode("utf-8")).hexdigest() == FR1_HOOK_SHA256
-    trust = undo(TRUST.read_text(encoding="utf-8"),
-                 [(NEW_HOOK_SHA256, FR2_HOOK_SHA256), (FR3_PROVENANCE + '"\n}\n', '"\n}\n')])
+    trust = undo(TRUST.read_text(encoding="utf-8"), FR4_TRUST_TEXT +
+                 [(FR3_HOOK_SHA256, FR2_HOOK_SHA256), (FR3_PROVENANCE + '"\n}\n', '"\n}\n')])
     assert trust.count(D0169_START) == 1 and trust.endswith('"\n}\n')
     trust = undo(trust, [(trust[trust.index(D0169_START):], '"\n}\n'), OLD_TRUST_TEXT[1]])
     assert hashlib.sha256(trust.encode("utf-8")).hexdigest() == FR2_TRUST_SHA256
@@ -1202,14 +1249,24 @@ def test_fix_r3_undoing_its_step_gives_the_merged_pair():
     FR2_HOOK_SHA256 with TRUST MERGED_TRUST_SHA256, its rollback) only by its step: undoing GS5_TEXT, the two Axiom
     blocks back to the fix r2's text (claude-blocks/fix-r2/), gives that hook byte for byte; and TRUST with that
     hook's hash back and the fix r3's provenance sentence, the last, removed gives that TRUST byte for byte. The new
-    blocks sit back to back before corpus-squash."""
-    text = HOOK.read_text(encoding="utf-8")
+    blocks sit back to back before corpus-squash. Fix r4's hook and TRUST edits are undone first."""
+    text = undo(HOOK.read_text(encoding="utf-8"), GS6_TEXT)
     assert text.count(GS5_BLOCKS + "# --- corpus-squash:") == 1
     assert hashlib.sha256(undo(text, GS5_TEXT).encode("utf-8")).hexdigest() == FR2_HOOK_SHA256
-    trust = TRUST.read_text(encoding="utf-8")
+    trust = undo(TRUST.read_text(encoding="utf-8"), FR4_TRUST_TEXT)
     assert trust.count(FR3_PROVENANCE + '"\n}\n') == 1 and trust.endswith(FR3_PROVENANCE + '"\n}\n')
-    old = undo(trust, [(NEW_HOOK_SHA256, FR2_HOOK_SHA256), (FR3_PROVENANCE + '"\n}\n', '"\n}\n')])
+    old = undo(trust, [(FR3_HOOK_SHA256, FR2_HOOK_SHA256), (FR3_PROVENANCE + '"\n}\n', '"\n}\n')])
     assert hashlib.sha256(old.encode("utf-8")).hexdigest() == MERGED_TRUST_SHA256
+
+
+def test_fix_r4_undoing_its_step_gives_the_fix_r3_pair():
+    """Undoing the Axiom block and early prefilter edits gives the 9f618c14c hook byte for byte.
+    Restoring its hash and removing the fix r4 provenance gives the matching TRUST."""
+    text = HOOK.read_text(encoding="utf-8")
+    assert text.count(GS6_BLOCKS + "# --- corpus-squash:") == 1
+    assert hashlib.sha256(undo(text, GS6_TEXT).encode("utf-8")).hexdigest() == FR3_HOOK_SHA256
+    trust = undo(TRUST.read_text(encoding="utf-8"), FR4_TRUST_TEXT)
+    assert hashlib.sha256(trust.encode("utf-8")).hexdigest() == FR3_TRUST_SHA256
 
 
 # ---------------------------------------------------------------- TRUST

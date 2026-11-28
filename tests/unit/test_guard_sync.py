@@ -48,6 +48,10 @@ Two changes, each held to an invariant below:
   taken off by name, as bash and zsh do, beside its physical spelling, so `cd link/../rs` is judged where the
   shell lands. Each block refuses past 4,096 (folder, command) pairs examined. The fix r2 text is kept under
   ``claude-blocks/fix-r2/``.
+* Fix r4 (2026-11-28, review r4 of #303): copying and hashing both folder spellings throughout a long
+  chain still outlasted the 60 s timeout. Both blocks now bound the cumulative bytes of folder spellings,
+  joined and normalized option paths, and scanned option words. A matching prefilter also triggers a
+  65,536-byte command limit. The fix r3 text stays under ``claude-blocks/fix-r3/``.
 
 Invariants:
 
@@ -86,9 +90,11 @@ I6 (bounded work) The hand-authored-rulespec block's git processes do not grow w
    and starts no git call for a later one once 15 s have passed, then denies
    (``test_the_hand_block_denies_when_its_time_budget_…``); either block refuses more than 64
    paths to resolve, and the brief block more than 16 distinct briefs (``test_too_many_places_…``). Since
-   fix r2 the git work's bound is time, not a count of path strings. Since fix r3 the parse is bounded too:
-   a `cd` costs its own words and one copy of its folder (``test_a_long_cd_chain_…``, by CPU), and each
-   block refuses past 4,096 (folder, command) pairs examined (``test_too_many_folder_and_command_pairs_…``).
+   fix r2 the git work's bound is time. Fix r3 caps (folder, command) pairs examined at 4,096
+   (``test_too_many_folder_and_command_pairs_…``). Fix r4 refuses past 4,000,000 cumulative bytes. It counts
+   the initial normalized folders, both folder spellings after each cd/pushd/popd, each option path joined or
+   normalized, and each scanned option word plus one byte.
+   A block also refuses commands over 65,536 bytes when its prefilter matches.
 I9 (where the shell lands) A `cd` or `pushd` target is judged where a logical shell lands, its `..` taken off by
    name (``test_a_cd_through_a_link_and_dotdot_…``), and where a shell that resolves links first lands, its
    `..` kept for `cd -P` (``test_the_physical_spelling_of_a_cd_target_…``); `-C` keeps `..` as git does.
@@ -108,10 +114,10 @@ import io
 import json
 import os
 import re
-import resource
-import signal
 import subprocess
+import sys
 import unittest
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -120,6 +126,7 @@ from hypothesis import strategies as st
 
 from subfleet import cli, hooks
 from subfleet.guard import preflight as guard
+from tests.guard_measure import Measurement, timed
 
 REPO = Path(__file__).resolve().parents[2]
 HOOK = REPO / "private/guard/never-rules-hook.sh"
@@ -144,16 +151,20 @@ RULE_BLOCKS = ["tg-getupdates", "keychain-dump", "trust-root", "axiom-brief-regi
 AXIOM_BEFORE_SHA256 = {"axiom-brief-regime": "77002282d3c865f10e1f640595ebcbd9a244a024d97e8df97dba9496941bd571",
                        "hand-authored-rulespec": "f870acdf650677c3fea2856e1b1044668bad043152b9f7273099353c3595558c"}
 PREFILTER_BEFORE_SHA256 = "c46d8eec748c649daaae06b0982bb5fc0cf6011918a35144d0ea1de06596781f"
-#: The fix r3's blocks (2026-11-26) and the fix r1's prefilter line (2026-11-15), which the hub installs in the
+#: The fix r4's blocks (2026-11-28) and the fix r1's prefilter line (2026-11-15), which the hub installs in the
 #: Claude hook, and the git config pin both hooks carry after their input read.
-AXIOM_SHA256 = {"axiom-brief-regime": "9f4b5c207ce29c953cdda48d7f06700a8a2318a6e366c13a7ffa9f55fe64208f",
-                "hand-authored-rulespec": "e811e9551d70d7cd87144b1dde1f911555b30d5ef3176a60065a8dda4e0ae35a"}
+AXIOM_SHA256 = {"axiom-brief-regime": "af95e8e252ad24db335c91674890cd8ae5da4f6e3b8a558cd8cedd91dd7d861d",
+                "hand-authored-rulespec": "7393e8f488e99e0563c632e480408cbf7c47f7e019dd29b563a1b4fbde91280f"}
+#: The fix r3's blocks (2026-11-26), kept byte for byte under ``claude-blocks/fix-r3/`` for the undo chain
+#: (tests/unit/test_guard_subfleet_root.py: undoing GS6_TEXT gives the fix r3 hook).
+AXIOM_R3_SHA256 = {"axiom-brief-regime": "9f4b5c207ce29c953cdda48d7f06700a8a2318a6e366c13a7ffa9f55fe64208f",
+                   "hand-authored-rulespec": "e811e9551d70d7cd87144b1dde1f911555b30d5ef3176a60065a8dda4e0ae35a"}
 #: The fix r2's blocks (2026-11-17), kept byte for byte under ``claude-blocks/fix-r2/`` for the undo chain
-#: (tests/unit/test_guard_subfleet_root.py: undoing GS5_TEXT gives the fix r2 hook from this one).
+#: (tests/unit/test_guard_subfleet_root.py: undoing GS5_TEXT after GS6_TEXT gives the fix r2 hook).
 AXIOM_R2_SHA256 = {"axiom-brief-regime": "34c9279dbf1226cde2108ce983b1073142c663038a4fa45cda90665a43df42d5",
                    "hand-authored-rulespec": "407e2dfae5cfc0447c466738ce2c15a2324ac2a213f9436503a9a775fb61a106"}
 #: The fix r1's blocks (2026-11-15), kept byte for byte under ``claude-blocks/fix-r1/`` for the undo chain
-#: (tests/unit/test_guard_subfleet_root.py: undoing GS4_TEXT gives the fix r1 hook from this one).
+#: (tests/unit/test_guard_subfleet_root.py: undoing GS4_TEXT after the newer steps gives the fix r1 hook).
 AXIOM_R1_SHA256 = {"axiom-brief-regime": "45775b4dd77fcac19c71c3e341559dcd129ad634e2848b8b74d2380dfe2781d4",
                    "hand-authored-rulespec": "0b6b418cf137ef56bbfc0a92b558f412b1fe4c602f6d11b517792f1aceca969b"}
 PREFILTER_SHA256 = "2acb063ed0efa2a3c87b671bbd43fda4bf72436e72372ab8156f349540aff678"
@@ -204,8 +215,7 @@ class DriftTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256((BLOCKS / f"{rule}.sh").read_bytes()).hexdigest(), digest, rule)
 
     def test_the_fix_r1_blocks_are_kept_byte_for_byte_and_are_not_in_the_overlay(self):
-        """Fix r2: ``claude-blocks/fix-r1/<rule>.sh`` is the fix r1's text (the undo chain reads it); ``pinned()``
-        reads only ``claude-blocks/*.sh``, so the overlay carries the fix r2's text, not these."""
+        """The fix r1 text under ``claude-blocks/fix-r1/`` supplies the undo chain."""
         data = HOOK.read_bytes()
         for rule, digest in AXIOM_R1_SHA256.items():
             block = (BLOCKS / "fix-r1" / f"{rule}.sh").read_bytes()
@@ -215,14 +225,23 @@ class DriftTests(unittest.TestCase):
                          ["axiom-brief-regime.sh", "hand-authored-rulespec.sh"])
 
     def test_the_fix_r2_blocks_are_kept_byte_for_byte_and_are_not_in_the_overlay(self):
-        """Fix r3: ``claude-blocks/fix-r2/<rule>.sh`` is the fix r2's text (the undo chain reads it); ``pinned()``
-        reads only ``claude-blocks/*.sh``, so the overlay carries the fix r3's text, not these."""
+        """The fix r2 text under ``claude-blocks/fix-r2/`` supplies the undo chain."""
         data = HOOK.read_bytes()
         for rule, digest in AXIOM_R2_SHA256.items():
             block = (BLOCKS / "fix-r2" / f"{rule}.sh").read_bytes()
             self.assertEqual(hashlib.sha256(block).hexdigest(), digest, rule)
             self.assertEqual(data.count(block), 0, rule)
         self.assertEqual(sorted(p.name for p in (BLOCKS / "fix-r2").iterdir()),
+                         ["axiom-brief-regime.sh", "hand-authored-rulespec.sh"])
+
+    def test_the_fix_r3_blocks_are_kept_byte_for_byte_and_are_not_in_the_overlay(self):
+        """The fix r3 text under ``claude-blocks/fix-r3/`` supplies the undo chain."""
+        data = HOOK.read_bytes()
+        for rule, digest in AXIOM_R3_SHA256.items():
+            block = (BLOCKS / "fix-r3" / f"{rule}.sh").read_bytes()
+            self.assertEqual(hashlib.sha256(block).hexdigest(), digest, rule)
+            self.assertEqual(data.count(block), 0, rule)
+        self.assertEqual(sorted(p.name for p in (BLOCKS / "fix-r3").iterdir()),
                          ["axiom-brief-regime.sh", "hand-authored-rulespec.sh"])
 
     def test_the_overlay_keeps_its_nine_rule_blocks_in_order(self):
@@ -1013,49 +1032,21 @@ def test_a_relative_diff_config_hides_no_staged_file(tmp_path):
 
 # ---------------------------------------------------------------- fix r3: the parse's cost, logical `..`, the cap
 
-#: The hook's timeout (60 s, which allows); a timed run past it is killed with its process group and fails.
-HOOK_TIMEOUT_S = 60
-
-
-def timed(argv: list[str], stdin: str, env: dict, cwd: Path) -> tuple[float, str | None]:
-    """(CPU seconds of ``argv`` and of every descendant it waited for, its stdout, or None after the timeout).
-    ``RUSAGE_CHILDREN`` deltas around the run read the CPU (test_the_cpu_measure_counts_a_grandchilds_cpu checks
-    that a `$(…)` subshell's awk shows there). The run gets its own session, so on a timeout its whole process
-    group, subshells and awk included, is killed and reaped: a plain kill of the hook's bash left review r3's awk
-    running with ppid 1."""
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            env=env, cwd=cwd, start_new_session=True)
-    try:
-        out, err = proc.communicate(stdin, timeout=HOOK_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.communicate()
-        out = None
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    if out is not None:
-        assert proc.returncode == 0, err
-    return after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime, out
-
-
-def timed_overlay(fix: AxiomFixture, command: str, cwd: Path, hook: Path = HOOK) -> tuple[float, str | None]:
-    """``AxiomFixture.overlay``, timed: (CPU seconds, the reason, empty when allowed, or None after the timeout)."""
+def timed_overlay(fix: AxiomFixture, command: str, cwd: Path, hook: Path = HOOK) -> Measurement:
+    """Measure ``AxiomFixture.overlay`` and return its denial reason (empty when allowed)."""
     (fix.root / "fs").mkdir(exist_ok=True)
     env = {"PATH": fix.env["PATH"], "HOME": str(fix.home), "CODEX_GUARD_LOG": os.devnull,
            "CODEX_GUARD_TEST_FSROOT": str(fix.root / "fs")}
-    cpu, out = timed(["/bin/bash", str(hook)], payload(command, cwd), env, fix.root)
-    if not out:
-        return cpu, out
-    decision = json.loads(out)["hookSpecificOutput"]
+    measured = timed(["/bin/bash", str(hook)], payload(command, cwd), env, fix.root)
+    if not measured.output:
+        return measured
+    decision = json.loads(measured.output)["hookSpecificOutput"]
     assert decision["permissionDecision"] == "deny"
-    return cpu, decision["permissionDecisionReason"]
+    return replace(measured, output=decision["permissionDecisionReason"])
 
 
-def timed_claude(fix: AxiomFixture, block: str, command: str, cwd: Path) -> tuple[float, str | None]:
-    """``AxiomFixture.claude`` for the block text ``block``, timed: (CPU seconds, the reason or None)."""
+def timed_claude(fix: AxiomFixture, block: str, command: str, cwd: Path) -> Measurement:
+    """Measure ``AxiomFixture.claude`` for the supplied block text."""
     script = fix.root / f"harness-timed-{hashlib.sha256(block.encode()).hexdigest()[:12]}.sh"
     if not script.exists():
         script.write_text(payload_harness() + block + "exit 0\n", encoding="utf-8")
@@ -1064,15 +1055,25 @@ def timed_claude(fix: AxiomFixture, block: str, command: str, cwd: Path) -> tupl
 
 
 def test_the_cpu_measure_counts_a_grandchilds_cpu(tmp_path):
-    """The CPU bounds below read RUSAGE_CHILDREN, which counts a descendant's CPU only once its parent has waited
-    for it. A busy awk loop run inside `$(…)` by bash, as the blocks run their awk, shows its CPU there."""
-    loop = "BEGIN { for (i = 0; i < 3000000; i++) s += i; print s }"
+    """A busy grandchild inside Bash's `$(…)` reports the CPU the nested measurement should see."""
+    script = tmp_path / "busy.py"
+    reported = tmp_path / "rusage.txt"
+    script.write_text(
+        "import resource\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "sum(i * i for i in range(5_000_000))\n"
+        "used = resource.getrusage(resource.RUSAGE_SELF)\n"
+        "Path(sys.argv[1]).write_text(str(used.ru_utime + used.ru_stime))\n",
+        encoding="utf-8",
+    )
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}   # the session's, as the keychain exec guard needs
-    direct, out = timed(["/usr/bin/awk", loop], "", env, tmp_path)
-    nested, wrapped = timed(["/bin/bash", "-c", f"x=$(/usr/bin/awk '{loop}'); printf '%s\\n' \"$x\""], "", env,
-                            tmp_path)
-    assert out == wrapped and direct > 0.05, (direct, out, wrapped)
-    assert nested >= 0.7 * direct, (direct, nested)
+    nested = timed(["/bin/bash", "-c", 'x=$("$1" "$2" "$3")', "grandchild", sys.executable,
+                    str(script), str(reported)], "", env, tmp_path)
+    assert not nested.kill_reason, nested.summary()
+    grandchild_cpu = float(reported.read_text(encoding="utf-8"))
+    assert grandchild_cpu > 0.05
+    assert nested.cpu_s >= 0.8 * grandchild_cpu, (grandchild_cpu, nested.cpu_s)
 
 
 #: Review r3's P1. Fix r2's `join` split and rebuilt the whole path at every `cd`, so a relative `cd` chain cost the
@@ -1084,6 +1085,7 @@ CHAIN_ROWS = [("hand", "cd a; ", 4000), ("hand", "cd a; ", 8000), ("hand", "cd a
 CHAIN_TAIL = {"hand": "git commit -m x; git stash",
               "brief": "subfleet run -C /nowhere/TheAxiomFoundation -p b.md; git stash"}
 CHAIN_RULE = {"hand": "hand-authored-rulespec", "brief": "axiom-brief-regime"}
+CHAIN_TOOMANY = {"hand": HAND_TOOMANY, "brief": BRIEF_TOOMANY}
 #: The CPU bound (s) per (block, word, count, side): 10 times fix r1's CPU on that row and side, measured once
 #: (fix r1's overlay hook 324d2a84… and its blocks in claude-blocks/fix-r1/; the measurements are in the report's
 #: fix round 3 section), and never under 1 s, since 10 times a few hundredths of a second is CPU jitter under -n 4.
@@ -1103,25 +1105,100 @@ CHAIN_CPU_BOUND = {
 @pytest.mark.parametrize("side", ["overlay", "claude"])
 @pytest.mark.parametrize("block,word,count", CHAIN_ROWS,
                          ids=[f"{b}-{w.strip(' ;').replace(' ', '_').replace('/', '')}-{n}" for b, w, n in CHAIN_ROWS])
-def test_a_long_cd_chain_stays_within_its_cpu_bound(block, word, count, side, tmp_path):
+def test_a_long_cd_chain_stays_within_its_cpu_bound(block, word, count, side, tmp_path, record_property):
     """Fix r3 (review r3's P1): every stored folder is kept normalized as the words are read, so a `cd` normalizes
     only its own words and appends them to a folder already in that form; nothing re-splits a stored folder. The
     hook's CPU (its children's included) stays within CHAIN_CPU_BOUND on each row, on the overlay and on the
     Claude block alone; the payload cwd is a checkout with a second worktree. Both sides refuse every row with
     the block's own refusal (the overlay must deny each row, and the Claude block gives the overlay block's
     reason). A run past the 60 s hook timeout is killed with its process group and fails."""
-    fix = AxiomFixture(tmp_path)
-    fix.git(fix.plain, "worktree", "add", "-q", "-b", "wt", str(fix.home / "plain-wt"))
+    fix = chain_fixture(tmp_path)
     command = word * count + CHAIN_TAIL[block]
-    if side == "overlay":
-        cpu, reason = timed_overlay(fix, command, fix.plain)
-    else:
-        cpu, reason = timed_claude(fix, (BLOCKS / f"{CHAIN_RULE[block]}.sh").read_text(encoding="utf-8"), command,
-                                   fix.plain)
+    measured = measure_axiom(fix, block, side, command)
+    record_measurement(record_property, command, measured)
     bound = CHAIN_CPU_BOUND[block, word, count, side]
-    assert reason is not None, f"killed at the {HOOK_TIMEOUT_S} s timeout after {cpu:.2f} s of CPU (bound {bound} s)"
-    assert cpu <= bound, f"{cpu:.2f} s of CPU, over the {bound} s bound"
-    assert reason.startswith(HAND_TOOMANY if block == "hand" else BRIEF_TOOMANY), reason[:300]
+    assert measured.cpu_s <= bound, f"{measured.summary()} (bound {bound} s)"
+    assert measured.output.startswith(CHAIN_TOOMANY[block]), measured.summary()
+
+
+@needs_jq
+def test_a_relative_cd_does_not_resplit_a_long_base(tmp_path, record_property):
+    """A long absolute target and 32 short relative hops fit the byte budget."""
+    fix = chain_fixture(tmp_path)
+    command = "cd /nowhere/" + "a/" * 29_000 + "; " + "cd a; " * 32 + CHAIN_TAIL["hand"]
+    measured = measure_axiom(fix, "hand", "overlay", command)
+    record_measurement(record_property, command, measured)
+    assert measured.cpu_s < 2, f"{measured.summary()} (2 s bound)"
+    assert measured.output.startswith("[stash-shared] "), measured.summary()
+
+
+def chain_fixture(root: Path) -> AxiomFixture:
+    fix = AxiomFixture(root)
+    fix.git(fix.plain, "worktree", "add", "-q", "-b", "wt", str(fix.home / "plain-wt"))
+    return fix
+
+
+def measure_axiom(fix: AxiomFixture, block: str, side: str, command: str) -> Measurement:
+    if side == "overlay":
+        return timed_overlay(fix, command, fix.plain)
+    fixture = (BLOCKS / f"{CHAIN_RULE[block]}.sh").read_text(encoding="utf-8")
+    return timed_claude(fix, fixture, command, fix.plain)
+
+
+def record_measurement(record_property, command: str, measured: Measurement) -> None:
+    record_property("guard_measure", json.dumps({"bytes": len(command.encode()), **asdict(measured)}))
+    if measured.emergency:
+        pytest.exit(measured.summary(), returncode=1)
+    assert not measured.kill_reason, measured.summary()
+
+
+# ---------------------------------------------------------------- fix r4: the byte budget and size limit
+
+def axiom_shape_prefix(shape: str, size: int) -> str:
+    if shape in ("A", "DOT"):
+        hop = "cd a; " if shape == "A" else "cd a/..; "
+        return hop * (size // len(hop))
+    if shape in ("B", "E"):
+        folder = "/nowhere" + ("/" + "b" * 99) * (size // 200)
+        hop = "cd .; " if shape == "B" else "cd -; "
+        return f"cd {folder}; " + hop * (size // (2 * len(hop)))
+    if shape == "N":
+        return "\n" * size
+    if shape == "D":
+        return "cd " + "a/" * (size // 2) + "; "
+    if shape == "F":
+        return "git -C " * 9000 + "; "
+    assert shape == "Fb"
+    return "subfleet run " * 4900 + "; "
+
+
+AXIOM_BYTE_SHAPES = [(shape, size) for shape in ("A", "B", "DOT") for size in (100_000, 300_000, 700_000)]
+AXIOM_BYTE_SHAPES += [("B", 60_000), ("E", 60_000), ("N", 700_000), ("D", 700_000)]
+AXIOM_BYTE_ROWS = [
+    pytest.param(block, shape, size, id=f"{block}-{shape}{size // 1000}")
+    for block in CHAIN_RULE for shape, size in AXIOM_BYTE_SHAPES
+] + [
+    pytest.param("hand", "F", 60_000, id="hand-F60"),
+    pytest.param("brief", "Fb", 60_000, id="brief-F60b"),
+]
+
+
+@needs_jq
+@pytest.mark.parametrize("side", ["overlay", "claude"])
+@pytest.mark.parametrize("block,shape,size", AXIOM_BYTE_ROWS)
+def test_axiom_parse_stays_within_byte_limits(block, shape, size, side, tmp_path, record_property):
+    """Each block refuses large walks and option scans with its own reason, below the CPU and RSS bounds."""
+    fix = chain_fixture(tmp_path)
+    command = axiom_shape_prefix(shape, size) + CHAIN_TAIL[block]
+    measured = measure_axiom(fix, block, side, command)
+    record_measurement(record_property, command, measured)
+    assert measured.cpu_s < 2, measured.summary()
+    assert measured.peak_bytes < 100_000_000, measured.summary()
+    reason = measured.output
+    size_prefix = f"[{CHAIN_RULE[block]}] This command exceeds the 65536-byte parsing limit"
+    if len(command.encode()) > 65536 and reason.startswith(size_prefix):
+        return
+    assert reason.startswith(CHAIN_TOOMANY[block]) and "4000000" in reason, measured.summary()
 
 
 def link_fixture(fix: AxiomFixture) -> tuple[Path, Path]:

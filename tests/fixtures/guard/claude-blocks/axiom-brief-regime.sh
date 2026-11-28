@@ -10,13 +10,18 @@
 # Guard sync fix r2 (2026-11-17): a path's `.` and repeated `/` collapse, and each brief's folder is
 # resolved (cd -P, pwd -P) before the brief is read, so every spelling that resolves to one brief is read
 # once. More than 64 paths to resolve, or more than 16 distinct briefs, is refused.
-# Guard sync fix r3 (2026-11-26): each folder stays in that form as the words are read, so a cd costs its own
-# words and one copy of its folder, never a new split of it. A cd/pushd target's `..` takes off the word before
-# it, as bash and zsh do by default; where its physical spelling (`..` kept, as cd -P, set -P or zsh's
+# Guard sync fix r3 (2026-11-26): join splits each new target word and appends it to the normalized folder.
+# A cd/pushd target's `..` takes off the word before it, as bash and zsh do by default; where its physical
+# spelling (`..` kept, as cd -P, set -P or zsh's
 # CHASE_LINKS resolve it) differs, that folder is read from too, and both count toward the 64. -C and -p keep
 # `..` as written, as subfleet resolves them. More than 4096 folders to examine (each folder for each
 # subfleet run after it, once more for each -C and -p) is refused.
-if printf '%s' "$command" | grep -qE 'subfleet[[:space:]]+run'; then
+# Guard sync fix r4 (2026-11-28): refuse past 4000000 bytes of folder spellings, joined or normalized
+# option paths and option words scanned (each word counted with one separator byte).
+# Commands over 65536 bytes are refused before awk reads and splits the text.
+# Squeeze empty lines for the keyword check. The size check and awk use the full text.
+if printf '%s' "$command" | LC_ALL=C tr -s '\n' | grep -qE 'subfleet[[:space:]]+run'; then
+  (LC_ALL=C; [ "${#command}" -le 65536 ]) || block "[axiom-brief-regime] This command exceeds the 65536-byte parsing limit. Dispatch one subfleet run per command."
   ab_list=$(printf '%s' "$command" | LC_ALL=C awk -v cwd="$cwd" -v home="$HOME" '
     function expand(p) {
       if (p == "~" || p == "$HOME") return home
@@ -35,7 +40,7 @@ if printf '%s' "$command" | grep -qE 'subfleet[[:space:]]+run'; then
       return o
     }
     # norm(base "/" p, file) for a folder base already in the form norm gives, or norm(p, file) for an absolute p:
-    # only the words of p are split, so a stored folder is copied once and never split again
+    # only the words of p are split, and the resulting folder can still grow with the chain
     function join(base, p, file,   a, n, i, r) {
       p = expand(p)
       if (substr(p, 1, 1) == "/") base = "/"
@@ -69,10 +74,12 @@ if printf '%s' "$command" | grep -qE 'subfleet[[:space:]]+run'; then
       for (i = 1; i <= t; i++) r = r "/" st[i]
       return r == "" ? base : (base == "/" ? r : base r)
     }
+    function charge(n) { if ((path_bytes += n) > 4000000) { print "TOOMANY"; exit } }
     { text = text $0 "\n" }
     END {
       if (cwd == "") cwd = "."
       cwd = norm(cwd); if (home != "") home = norm(home)
+      charge(length(cwd) + length(home))
       gsub(/\\\n/, "", text); gsub(/\$\{HOME\}/, "$HOME", text); gsub(/["'\''\\]/, "", text)
       gsub(/[;&|()`{}<>\n]/, " ; ", text)
       n = split(text, w, /[ \t]+/)
@@ -80,22 +87,34 @@ if printf '%s' "$command" | grep -qE 'subfleet[[:space:]]+run'; then
       for (i = 1; i <= n; i++) {
         t = w[i]
         if (t == "cd" || t == "pushd" || t == "popd") {
-          for (k = i + 1; k <= n && (w[k] ~ /^-[LPe@]+$/ || w[k] == "--"); k++) ;
+          for (k = i + 1; k <= n; k++) {
+            o = w[k]; charge(length(o) + 1)
+            if (o !~ /^-[LPe@]+$/ && o != "--") break
+          }
           v = (t == "popd") ? "-" : w[k]
-          if (v == "-") { v = cur; cur = prev; prev = v; v = pcur; pcur = pprev; pprev = v; continue }
+          if (v == "-") {
+            v = cur; cur = prev; prev = v; v = pcur; pcur = pprev; pprev = v
+            charge(length(cur) + length(pcur))
+            continue
+          }
           # cur: where the shell lands resolving `..` by name; pcur: resolving links first, `..` kept for cd -P
           prev = cur; pprev = pcur
           if (k > n || v == ";" || v == "") cur = pcur = home
           else { cur = cdl(cur, v); pcur = join(pcur, v) }
+          charge(length(cur) + length(pcur))
           if (!(cur in known)) { known[cur] = 1; dirs[++nd] = cur }
           if (!(pcur in known)) { known[pcur] = 1; dirs[++nd] = pcur }
           continue
         }
         if ((t != "subfleet" && t !~ /\/subfleet$/) || w[i + 1] != "run") continue
         nc = 0; np = 0
-        for (j = i + 2; j <= n && w[j] != ";"; j++) {
-          o = w[j]
-          if (o == "-C" || o == "-p") { v = w[++j]; if (v == ";") break }
+        for (j = i + 2; j <= n; j++) {
+          o = w[j]; charge(length(o) + 1)
+          if (o == ";") break
+          if (o == "-C" || o == "-p") {
+            v = w[++j]; if (j <= n) charge(length(v) + 1)
+            if (v == ";") break
+          }
           else if (o ~ /^-[Cp]=/) v = substr(o, 4)
           else if (o ~ /^-[Cp]./) v = substr(o, 3)
           else continue
@@ -104,10 +123,13 @@ if printf '%s' "$command" | grep -qE 'subfleet[[:space:]]+run'; then
         for (k = 1; k <= nd && np; k++) {
           if ((wk += 1 + nc + np) > 4096) { print "TOOMANY"; exit }
           ax = !nc && index(dirs[k], "TheAxiomFoundation")
-          for (c = 1; c <= nc; c++) if (index(join(dirs[k], cs[c]), "TheAxiomFoundation")) ax = 1
+          for (c = 1; c <= nc; c++) {
+            d = join(dirs[k], cs[c]); charge(length(d))
+            if (index(d, "TheAxiomFoundation")) ax = 1
+          }
           if (!ax) continue
           for (q = 1; q <= np; q++) {
-            f = join(dirs[k], ps[q], 1)
+            f = join(dirs[k], ps[q], 1); charge(length(f))
             if (f in seen) continue
             seen[f] = 1
             if (++no > 64) { print "TOOMANY"; exit }
@@ -117,7 +139,7 @@ if printf '%s' "$command" | grep -qE 'subfleet[[:space:]]+run'; then
       }
       for (k = 1; k <= no; k++) print out[k]
     }')
-  ab_many="[axiom-brief-regime] This command names more than 16 briefs to read, or more than 64 paths to them (each -p from each folder the shell can be in), or more than 4096 folders to examine (each folder for each subfleet run after it, once more for each -C and -p); the guard cannot read them all in time. Dispatch one subfleet run per command."
+  ab_many="[axiom-brief-regime] This command names more than 16 briefs to read, or more than 64 paths to them (each -p from each folder the shell can be in), or more than 4096 folders to examine (each folder for each subfleet run after it, once more for each -C and -p), or exceeds the 4000000-byte parsing budget; the guard cannot read them all in time. Dispatch one subfleet run per command."
   [ "$ab_list" != "TOOMANY" ] || block "$ab_many"
   # Each brief is keyed by its folder's physical path (the trailing x keeps a newline that ends it) and
   # its name; a brief that is not a file is not read, as before.
