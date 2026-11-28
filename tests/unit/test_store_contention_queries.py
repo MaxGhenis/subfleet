@@ -131,6 +131,7 @@ NOT_FINITE = (float("nan"), float("inf"), float("-inf"))
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_the_probe_record_is_the_newest_for_its_holder(tmp_path, seed):
+    """The lookup agrees with a scan for raw events, add_event, and older twins."""
     rng = random.Random(seed)
     daemon = Daemon(tmp_path / "state")
     try:
@@ -142,7 +143,14 @@ def test_the_probe_record_is_the_newest_for_its_holder(tmp_path, seed):
                 record["holder"] = holder
             if rng.random() < .2:
                 record["utilization"] = rng.choice(NOT_FINITE)
-            event(daemon.store, rng.choice(("probe.state", "probe.state", "timer.run")), record)
+            kind = rng.choice(("probe.state", "probe.state", "timer.run"))
+            how = rng.choice(("raw", "add_event", "legacy"))
+            if how == "raw":
+                event(daemon.store, kind, record)
+            else:
+                daemon.store.add_event(kind, data=record)
+                if how == "legacy":
+                    event(daemon.store, kind, {})
         for asked in ("probe:a", "probe:b", "probe:c", "probe:none", "7"):
             assert same(daemon._probe_record(asked), old_probe_record(daemon.store, asked)), asked
     finally:

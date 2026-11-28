@@ -503,11 +503,12 @@ class _Writer:
     def event(self, kind: str, *, data: Mapping[str, Any] | None = None, **keys: Any) -> None:
         """Append one `events` row inside the caller's transaction (C-3.2).
 
-        `Store.add_event` opens its own transaction, which then logs a second row
-        of the same kind; an import that writes thousands of `tickle` rows needs
-        exactly one row per fact. Outside a transaction the connection is in
-        autocommit (`isolation_level=None`, `synchronous=FULL`), so the row is
-        durable on return either way.
+        `Store.add_event` opens a transaction of its own (a savepoint inside the
+        caller's) for each row. An import that writes thousands of `tickle` rows
+        writes each one directly. Both paths write one row per fact (C-3.2).
+        Older stores can hold an empty audit row after each `add_event` payload.
+        Outside a transaction the connection is in autocommit
+        (`isolation_level=None`, `synchronous=FULL`), so the row is durable on return.
         """
         if not self.writable:
             return

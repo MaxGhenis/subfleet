@@ -262,8 +262,8 @@ def pin_notice_jobs(query: Callable[[str, Sequence[Any]], Iterable[Any]],
     ids = sorted({key[0] for key in wanted})
     # Exactly the events that name one of these notices, newest first, with no
     # window (`events_pin_notice`): events naming no notice (a pin with no one to
-    # tell, C-15.8, and every event's empty audit row) once crowded a deliverable
-    # notice's event out of the newest 1,000 and left that notice unnamed. The
+    # tell, C-15.8, and empty audit rows left by older stores) once crowded a
+    # deliverable notice's event out of the newest 1,000 and left it unnamed. The
     # CASE keeps json_extract off a payload json_valid refuses, since SQLite does
     # not promise to test WHERE terms in written order. Such a row names no notice:
     # a pin record holds strings, ints and lists of strings, never a float, and an
@@ -399,6 +399,10 @@ class Store:
         # C-3.8: per open transaction, innermost last, the changes its nested transactions
         # (at any depth) made and then rolled back, which `total_changes` still counts.
         self._undone: list[int] = []
+        # C-3.2: the writer counts inserts into events, including inserts later rolled
+        # back. Each transaction separately tracks its children's rolled-back inserts.
+        self._event_inserts = [0]
+        self._undone_event_inserts: list[int] = []
         # D-ADMIT-IDLE1: connection-local mutation notices, published only after
         # the outer transaction commits. No persistent schema or polling read.
         self._admission_watch: Callable[[str], None] | None = None
@@ -461,13 +465,24 @@ class Store:
                                             (utc_now(), "schema.applied", _json({"version": SCHEMA_VERSION})))
                 self.connection.commit()
                 os.chmod(self.path, 0o600)
+            self._columns = {
+                row["name"]: {col["name"] for col in self.connection.execute(f'PRAGMA table_info("{row["name"]}")')}
+                for row in self.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not self.read_only:
+                # Let the callback retain only the count, so the Store can be collected.
+                event_inserts = self._event_inserts
+
+                def count_event_insert() -> None:
+                    event_inserts[0] += 1
+
+                self.connection.create_function("subfleet_count_event_insert", 0, count_event_insert)
+                self.connection.execute(
+                    "CREATE TEMP TRIGGER subfleet_event_insert AFTER INSERT ON main.events "
+                    "BEGIN SELECT subfleet_count_event_insert(); END")
         except BaseException:
             self.connection.close()
             raise
-        self._columns = {
-            row["name"]: {col["name"] for col in self.connection.execute(f'PRAGMA table_info("{row["name"]}")')}
-            for row in self.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
 
     def _migrate(self, version: int) -> None:
         """C-3.1: carry an older database forward, one numbered step at a time.
@@ -550,6 +565,12 @@ class Store:
                     data: Mapping[str, Any] | None = None) -> Iterator[sqlite3.Connection]:
         """C-3.2: serialize a mutation and its audit event; nested calls use savepoints.
 
+        Events inserted by `add_event`, raw SQL or nested transactions are already
+        records of this transaction. The default audit covers kept changes other
+        than those inserts. An explicit name from `audit_as` covers any kept
+        change (C-3.8). Older stores can hold the empty audit rows that `add_event`
+        used to leave after its payload.
+
         C-3.7: never inside a `snapshot()` on the same thread (`SnapshotWriteError`);
         another thread's transaction is how a commit reaches a snapshot's lifetime."""
         if self.read_only:
@@ -567,16 +588,19 @@ class Store:
             self.connection.execute("BEGIN IMMEDIATE" if depth == 0 else f"SAVEPOINT {savepoint}")
             self._depth += 1
             before = self.connection.total_changes
-            audit = {"kind": kind, "data": data, "job_id": job_id, "attempt_id": attempt_id, "lane_id": lane_id}
+            inserts_before = self._event_inserts[0]
+            audit = {"kind": kind, "data": data, "job_id": job_id, "attempt_id": attempt_id, "lane_id": lane_id,
+                     "explicit": False}
             self._audits.append(audit)
             self._undone.append(0)
+            self._undone_event_inserts.append(0)
             try:
                 yield self.connection
-                # C-3.8: what this transaction kept, net of what its nested transactions rolled
-                # back. It decides the event (unless the name is None) and, at the top level,
-                # the generation (whatever the name: a repeated wait still moved a clock).
-                kept = self.connection.total_changes - before != self._undone[-1]
-                if kept and audit["kind"] is not None:
+                # C-3.8: both counts are net of what nested transactions rolled back.
+                kept_changes = self.connection.total_changes - before - self._undone[-1]
+                kept_inserts = self._event_inserts[0] - inserts_before - self._undone_event_inserts[-1]
+                if audit["kind"] is not None and kept_changes and (
+                        audit["explicit"] or kept_changes > kept_inserts):
                     # C-3.8: the ids too are the entry's, which `audit_as` may have set.
                     self.connection.execute(
                         "INSERT INTO events(ts,kind,job_id,attempt_id,lane_id,data_json) VALUES (?,?,?,?,?,?)",
@@ -588,7 +612,8 @@ class Store:
                     # one's children rolled back: hand that on, or a grandchild's undone
                     # write would make the parent record an event.
                     self._undone[-2] += self._undone[-1]
-                elif kept:
+                    self._undone_event_inserts[-2] += self._undone_event_inserts[-1]
+                elif kept_changes:
                     self.generation += 1
                 if depth == 0:
                     notices = tuple(sorted(self._admission_pending))
@@ -602,10 +627,12 @@ class Store:
                     self.connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                     self.connection.execute(f"RELEASE SAVEPOINT {savepoint}")
                     self._undone[-2] += self.connection.total_changes - before
+                    self._undone_event_inserts[-2] += self._event_inserts[0] - inserts_before
                 raise
             finally:
                 self._audits.pop()
                 self._undone.pop()
+                self._undone_event_inserts.pop()
                 self._depth -= 1
         if self._admission_watch is not None:
             for category in notices:
@@ -629,7 +656,7 @@ class Store:
         with self._lock:
             if not self._audits:
                 raise RuntimeError("audit_as: no transaction is open on this thread")
-            self._audits[-1].update(kind=kind, data=data, **ids)
+            self._audits[-1].update(kind=kind, data=data, explicit=True, **ids)
 
     def query(self, sql: str, params: Sequence[Any] = ()) -> list[Row]:
         if self._reads_elsewhere():

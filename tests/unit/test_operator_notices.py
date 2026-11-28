@@ -798,12 +798,12 @@ def test_c11_8_a_pin_notice_goes_to_its_caller_else_the_configured_operator(core
 
 
 def test_c11_8_pins_with_no_one_to_tell_never_hide_a_deliverable_pin_notice(core):
-    """C-11.8, C-15.2 a pin notice's job is found however many pins since had no one
-    to tell: their events (and every event's empty audit row) name no notice, and once
-    pushed a deliverable notice's event out of the newest 1,000, leaving it unnamed."""
+    """C-11.8, C-15.2 find the pin notice's job even after more than 1,000 pins
+    with no one to tell. Their events name no notice and once crowded a
+    deliverable notice's event out of the newest 1,000, leaving it unnamed."""
     told = pin_job(core, "pin-caller", "s-caller")
     core._pin_notice(told, STUCK, {}, "2026-10-03T12:00:00Z")
-    for index in range(520):                         # 1,040 event rows, all newer
+    for index in range(1001):                        # 1,001 newer event rows
         core._pin_notice(pin_job(core, f"pin-orphan-{index}", None), STUCK, {}, "2026-10-03T12:01:00Z")
     assert core.store.one("SELECT count(*) n FROM events WHERE kind='job.pin_noticed'")["n"] > 1000
     (pending,) = core.dispatch("notice.pending", {"session_id": "s-caller"})["notices"]

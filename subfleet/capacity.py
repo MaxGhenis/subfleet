@@ -199,9 +199,9 @@ def desktop_identity(profile: Any, *, cached_label: str | None = None,
 def last_desktop_identity(events: Iterable[Any]) -> dict[str, Any] | None:
     """The newest recorded desktop identity, or nothing (C-10.3).
 
-    Rows are scanned newest first for one that actually carries an identity:
-    every store mutation also writes an audit event of the same kind (C-3.2),
-    and that companion row has no payload of its own.
+    Rows are scanned newest first for one that actually carries an identity.
+    A store written before this change holds an empty audit row of the same
+    kind after each recorded identity (C-3.2).
     """
     rows = sorted((_row(item) for item in events),
                   key=lambda row: row.get("event_id") or 0, reverse=True)

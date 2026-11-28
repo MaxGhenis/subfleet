@@ -290,4 +290,4 @@ def test_c3_8_a_transaction_records_an_event_exactly_when_it_or_a_committed_desc
     assert [row["kind"] for row in stored_events] == kept_events, tree
     assert [int(row["text"]) for row in stored_rows] == rows, tree
     assert store.generation == generation + (1 if committed and rows else 0), tree
-    assert (len(store._audits), len(store._undone), store._depth) == (0, 0, 0), tree
+    assert (store._audits, store._undone, store._undone_event_inserts, store._depth) == ([], [], [], 0), tree
