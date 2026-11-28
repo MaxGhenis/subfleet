@@ -789,8 +789,10 @@ Review r4 measured 4.66 s CPU, 80.6 s wall and 652 MB peak for the hand overlay 
 of `cd a/..; ` the hand Claude block took 2.87 s CPU, 70.7 s wall and 749 MB. The overlay
 also exceeded 60 s on both 300 KB rows that repeated `cd .` from a long folder. A hook
 killed at 60 s allows. The pre-fix lane run measured 401.0 to 453.6 MB sampled group RSS at the
-RSS kills and CPU lower bounds of 1.410 to 19.952 s across the killed rows. The report gives
-every row. [Fix round 4 measurements](reports/2026-11-11-guard-sync.md#fix-round-4)
+RSS kills and CPU lower bounds of 1.410 to 19.952 s across the killed rows. After the fix, each
+of the 56 rows was refused with its block's reason in at most 1.633 s of CPU and 16.0 MB peak
+(the finishing round's run `f07-v2-guard-sync-overlay-pin`). The report gives every row.
+[Fix round 4 measurements](reports/2026-11-11-guard-sync.md#fix-round-4)
 
 Each block now refuses once its accounting exceeds 4,000,000 bytes. The count includes normalized
 cwd and home, both logical and physical path spellings after each `cd`, `pushd` and `popd`

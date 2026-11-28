@@ -1075,7 +1075,7 @@ Fix r4 charges the folder spellings even on repeated or swapped paths, normaliza
 for option paths, and option words with one separator byte per word. It refuses beyond 4,000,000
 charged bytes. It also refuses prefilter matches over 65,536 command bytes before awk, because
 line accumulation, tokenizing and rebuilding a single target can spend CPU before any charge.
-The fixed rows measured up to 1.570 s CPU and 15.4 MB peak. See [fix round 4](#fix-round-4) for the measurements.
+In the finishing round's run of the guard sync modules (`f07-v2-guard-sync-overlay-pin`, at `3298cc2c0`), the 56 fixed rows measured up to 1.633 s CPU (brief N700 overlay) and 16.0 MB peak (brief DOT700 overlay). See [fix round 4](#fix-round-4) for the measurements.
 
 ### What stays open
 
@@ -1115,7 +1115,9 @@ In `~/.claude/hooks/guard-never-rules.sh`:
    Install the fix round 4 `axiom-brief-regime.sh` (`af95e8e252ad24db335c91674890cd8ae5da4f6e3b8a558cd8cedd91dd7d861d`) and `hand-authored-rulespec.sh` (`7393e8f488e99e0563c632e480408cbf7c47f7e019dd29b563a1b4fbde91280f`).
 
 The blocks need bash 3.2, `tr` and git 2.28 or later. The fix r4 byte counter runs in the
-existing awk, and the size check runs in a Bash subshell using builtins. The TRUST sentence's conditions hold: install only after the hub's review and a live `hooks/list` preflight.
+existing awk, and the size check runs in a Bash subshell using builtins. Each block's prefilter now
+pipes the command through `LC_ALL=C tr -s '\n'` before its `grep`, so the live hook starts one more
+`tr` process per block for each Bash command that reaches that block's prefilter. The TRUST sentence's conditions hold: install only after the hub's review and a live `hooks/list` preflight.
 
 ### Mutants
 
