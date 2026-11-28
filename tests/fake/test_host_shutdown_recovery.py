@@ -1046,7 +1046,9 @@ def stage_reboot(daemon, job_id, seq, *, basis: str) -> str:
     daemon's `daemon.lock` record get a synthetic earlier boot (C-4.7). With
     `next-boot` the receipt's end is moved to 18 s before this host's real boot
     and the lock has no stop; with `daemon-stopping` the lock says the last daemon
-    began to stop 18 s before the provider ended."""
+    began to stop 18 s before the provider ended. Returns the provider's end to the
+    second, as the attempt's detail states it: the guardian's receipt keeps
+    milliseconds, which `host_shutdown` drops."""
     adir = daemon.root / "jobs" / job_id / f"a{seq}"
     receipt = json.loads((adir / "exit.json").read_text())
     if basis == "next-boot":
@@ -1059,7 +1061,7 @@ def stage_reboot(daemon, job_id, seq, *, basis: str) -> str:
     with sqlite3.connect(daemon.root / "state.sqlite3") as db:
         db.execute("UPDATE attempts SET boot_id=? WHERE attempt_id=?", (OLD_BOOT, f"{job_id}/a{seq}"))
     (daemon.root / "daemon.lock").write_text(json.dumps(lock_record(stopping_at=stopping)))
-    return receipt["finished_at"]
+    return stamp(datetime.fromisoformat(receipt["finished_at"].replace("Z", "+00:00")).timestamp())
 
 
 @pytest.mark.parametrize("basis", ["next-boot", "daemon-stopping"])
