@@ -1076,6 +1076,29 @@ def test_the_cpu_measure_counts_a_grandchilds_cpu(tmp_path):
     assert nested.cpu_s >= 0.8 * grandchild_cpu, (grandchild_cpu, nested.cpu_s)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the libproc sampler is Darwin's (CI runs macOS)")
+def test_the_measure_samples_its_group_when_ps_does_not_answer_in_time(monkeypatch):
+    """Fix r4's finishing round: `/bin/ps -A` lists every process on the host (1,356 here) and took up to 0.45 s
+    of wall time at load 31-37, past the sampler's 0.25 s timeout, so 26 of the 229 guard sync tests raised
+    `TimeoutExpired` from the sampler instead of measuring. A sample whose ps does not answer in time reads the
+    group through libproc, as one does where the sandbox refuses ps."""
+    import tests.guard_measure as guard_measure
+
+    def slow_ps(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        monkeypatch.setattr(guard_measure.subprocess, "run", slow_ps)
+        members = guard_measure._sample(child.pid)
+    finally:
+        monkeypatch.undo()
+        child.kill()
+        child.wait()
+    assert [pid for pid, _, _ in members] == [child.pid]
+    assert members[0][1] > 0
+
+
 #: Review r3's P1. Fix r2's `join` split and rebuilt the whole path at every `cd`, so a relative `cd` chain cost the
 #: square of its length (13 s of CPU at 4,000 `cd a; ` on the overlay, against fix r1's 0.24 s). Each row is
 #: ``count`` copies of ``word`` and then that block's tail: the hand block's runs on `git commit`, the brief block's
