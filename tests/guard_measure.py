@@ -51,7 +51,7 @@ def _sample(group: int) -> list[tuple[int, int, float]]:
     try:
         listing = subprocess.run(["/bin/ps", "-A", "-o", "pgid=,pid=,rss=,time="],
                                  check=True, stdout=subprocess.PIPE, text=True, timeout=0.25)
-    except PermissionError:
+    except (PermissionError, subprocess.TimeoutExpired):
         if sys.platform != "darwin":
             raise
         return _sample_darwin(group)
@@ -98,7 +98,8 @@ def _mach_seconds_per_tick() -> float:
 
 
 def _sample_darwin(group: int) -> list[tuple[int, int, float]]:
-    """Sample only our process group where the macOS sandbox bars launching setuid ps."""
+    """Sample only our process group where the macOS sandbox bars launching setuid ps, or where ps, which lists
+    every process on the host, does not answer within its timeout under load."""
     proc_pgrp_only, proc_pidtaskinfo = 2, 4
     lib = _libproc()
     capacity = 16
