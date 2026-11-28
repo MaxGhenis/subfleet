@@ -310,18 +310,23 @@ placing jobs in its existing class, tier and FIFO order.
 - `admission.global_starts_per_min` sets the maximum reservations across all
   lanes during the last 60 seconds.
 
-Both limits default to `null` (off). An enabled limit and the lane window each
-take a positive integer. Admission uses `attempts.reserved_at`, counts completed
-attempts for the rest of their window, and applies each committed reservation
-to the remaining budget in the same pass. Attended turns and priority jobs use
-the machine guard's exemption rules, including priority ancestry.
+Both limits default to `null` (off). An enabled limit takes a positive integer.
+The lane window accepts a positive integer number of seconds, at most 3600.
+Admission uses `attempts.reserved_at`, counts completed attempts for the rest of
+their window, and applies each committed reservation to the remaining budget in
+the same pass. Future-dated reservations count as in C-6.18. Attended turns and
+priority jobs use the machine guard's exemption rules, including priority ancestry.
 
 For budgeted work, a lane at its start limit is excluded like a full lane.
 The existing selection can try another admissible lane for the current job
-before the pass considers a later job. At the global limit, budgeted work waits
-until reservations age out. A job held by the budget waits as `start-budget`
-with a recheck due by the applicable expiry. An unchanged wait writes no event.
-The check runs in the admission pass and uses its existing recheck machinery.
+before the pass considers a later job. A job held only by lane budgets keeps its
+FIFO place as a job behind full lanes does (C-6.9), so a capped pool keeps its last
+slot for it. At the global limit, budgeted work waits until reservations age
+out. A job held by the budget waits as `start-budget` with a recheck due by
+the applicable expiry. An unchanged wait writes no event.
+The check runs in the admission pass. A held job's `next_check_at` gates its next look, as for any capacity wait
+(C-6.10); the idle rest is clipped to the earliest budget expiry, so admission wakes when a budget reopens, and a job
+whose lanes also had no free slot is brought forward when one frees.
 `subfleet status` reports the settings and rolling counts for enabled budgets.
 
 ## Invariants and the tests that check them

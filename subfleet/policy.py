@@ -708,8 +708,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit < 1):
             fail(f"admission.{key}", "must be a positive integer, or null for no start budget")
     window = settings["lane_start_window_s"]
-    if not isinstance(window, int) or isinstance(window, bool) or window < 1:
-        fail("admission.lane_start_window_s", "must be a positive integer number of seconds")
+    if not isinstance(window, int) or isinstance(window, bool) or not 1 <= window <= 3600:
+        fail("admission.lane_start_window_s", "must be a positive integer number of seconds, at most 3600")
     guard = settings["machine_guard"]
     callers = settings["priority_callers"]
     if callers is not None:

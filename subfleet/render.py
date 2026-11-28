@@ -393,10 +393,11 @@ def start_budget_lines(reading: Any) -> list[str]:
         return []
     lines = []
     if lane := reading.get("lane"):
-        usage = lane["used"] or {"no lanes enrolled": 0}
-        for lane_id, used in sorted(usage.items()):
-            lines.append(f"lane start budget: {used}/{lane['limit']} starts used in the last "
-                         f"{lane['window_s']} s ({lane_id})")
+        limit = lane["limit"]
+        near = ", ".join(f"{lane_id} {used}/{limit}" for lane_id, used in sorted(lane["used"].items())
+                         if used > 0 and used >= limit - 1)
+        summary = f"at or near the limit: {near}" if near else "no lane near its limit"
+        lines.append(f"lane start budget: {limit} per {lane['window_s']} s; {summary}")
     if fleet := reading.get("global"):
         lines.append(f"global start budget: {fleet['used']}/{fleet['limit']} starts used in the last "
                      f"{fleet['window_s']} s")

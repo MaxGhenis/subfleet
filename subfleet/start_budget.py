@@ -55,12 +55,12 @@ class StartBudget:
         since = lane_cutoff if budget.lane_limit is not None else global_cutoff
         if budget.global_limit is not None:
             since = min(since, global_cutoff)
-        # Read whole boundary seconds through attempts_reserved, then compare
-        # parsed times so that a fractional reservation can expire mid-second.
+        # Start at the whole cutoff second, then compare parsed times for
+        # fractional expiries. Future starts still count after a clock rollback.
         rows = query(
             "SELECT a.lane_id,a.reserved_at,j.job_id,j.kind,j.caller_session,j.parent_job_id "
-            "FROM attempts a JOIN jobs j USING(job_id) WHERE a.reserved_at BETWEEN ? AND ?",
-            (_stamp(since)[:19], _stamp(instant)[:19] + "~"),
+            "FROM attempts a JOIN jobs j USING(job_id) WHERE a.reserved_at >= ?",
+            (_stamp(since)[:19],),
         )
         jobs = {row["job_id"]: dict(row) for row in rows}
         family = priority_jobs(list(jobs.values()))
@@ -73,8 +73,7 @@ class StartBudget:
                 when = _instant(row["reserved_at"])
             except ValueError:
                 continue
-            if when <= instant:
-                budget._record(row["lane_id"], when, lane=when > lane_cutoff, global_=when > global_cutoff)
+            budget._record(row["lane_id"], when, lane=when > lane_cutoff, global_=when > global_cutoff)
         return budget
 
     def record(self, lane_id: str, reserved_at: str) -> None:

@@ -6319,9 +6319,10 @@ class Daemon:
         The wait records are in memory, so nothing could bring a persisted wait
         forward when capacity came free, and what each job was waiting for may
         have changed while no daemon ran. A route wait (C-6.12) is looked at too:
-        a restart is how the fix for what it met arrives. A latest transient
-        attempt instead has C-4.5's durable retry deadline; restarting must not
-        bring that wait forward, including legacy rows.
+        a restart is how the fix for what it met arrives. A start-budget wait
+        needs a look to recover its scope and any physical slot wait (C-6.25).
+        A latest transient attempt instead has C-4.5's durable retry deadline;
+        restarting must not bring that capacity wait forward, including legacy rows.
         """
         now = utcnow()
         with self.store.transaction("admission.recovered") as tx:
@@ -6329,6 +6330,9 @@ class Daemon:
                        "AND next_check_at>? AND (wait_reason='route' OR NOT EXISTS ("
                        "SELECT 1 FROM attempts a WHERE a.job_id=jobs.job_id AND a.outcome_class='transient' "
                        "AND a.seq=(SELECT MAX(seq) FROM attempts WHERE job_id=jobs.job_id)))", (now, now))
+            tx.execute("UPDATE jobs SET next_check_at=? WHERE state='waiting' AND wait_reason=? "
+                       "AND substr(next_check_at,1,19)>=? AND next_check_at!=?",
+                       (now, start_budget.REASON, now[:19], now))
 
     def _timer_turn(self, lane: Lane, purpose: str, holder: str, *, cancel, deadline) -> Outcome:
         if cancel.is_set() or time.monotonic() >= deadline:
@@ -7965,7 +7969,7 @@ class Daemon:
             self.store.audit_as(None)
 
     def _wait_for_start_budget(self, tx, job: dict, opened: tuple, deadline: datetime,
-                               holds: dict, tally: dict) -> None:
+                               holds: dict, tally: dict, *, lane_slot_wait: bool | None = None) -> None:
         """C-6.25: write only a changed wait and remember the earliest due look."""
         reason = start_budget.REASON
         next_check = deadline.isoformat().replace("+00:00", "Z")
@@ -7974,9 +7978,19 @@ class Daemon:
             tx.execute("UPDATE jobs SET state='waiting',wait_reason=?,next_check_at=? WHERE job_id=?",
                        (reason, next_check, job["job_id"]))
         self._audit_wait(opened, job, None, hold, next_check, wait_reason=reason)
-        self._capacity_waits.pop(job["job_id"], None)
-        self._capacity_news.pop(job["job_id"], None)
-        holds[job["job_id"]] = hold
+        self._remember_start_budget_wait(job["job_id"], hold, deadline, holds, tally,
+                                         lane_slot_wait=lane_slot_wait)
+
+    def _remember_start_budget_wait(self, job_id: str, hold: dict, deadline: datetime,
+                                    holds: dict, tally: dict, *, lane_slot_wait: bool | None = None) -> None:
+        # Only lane-budget waits keep a FIFO place. Only those that also met
+        # a physical refusal can be brought forward when a slot frees.
+        if lane_slot_wait is not None:
+            self._capacity_wait(job_id, start_budget.REASON, hold, expedite=lane_slot_wait)
+        else:
+            self._capacity_waits.pop(job_id, None)
+        self._capacity_news.pop(job_id, None)
+        holds[job_id] = hold
         tally["start_budget_due"] = min(deadline, tally.get("start_budget_due", deadline))
 
     def _refresh_hold(self, job_id: str, hold: dict) -> None:
@@ -8397,9 +8411,9 @@ class Daemon:
         episodes_after_commits(task_hold_read[0])
         for job in scheduler.ordered_jobs(self.policy, queued, liveness, ancestors=priority_jobs):
             # Save news before any temporary guard can skip this waiter. Repeated
-            # news coalesces; only ordinary expedited capacity waits retain it.
+            # news coalesces; only waits for physical capacity retain it.
             known = self._capacity_waits.get(job["job_id"])
-            if job["wait_reason"] == "capacity" and known and known["expedite"]:
+            if job["wait_reason"] in ("capacity", start_budget.REASON) and known and known["expedite"]:
                 if freed:
                     self._capacity_news[job["job_id"]] = True
             else:
@@ -8648,7 +8662,9 @@ class Daemon:
                 holds[job["job_id"]] = {"reason": job["wait_reason"]}
                 continue
             known = self._capacity_waits.get(job["job_id"])
-            if known and job["wait_reason"] != "capacity":
+            budget_wait = job["wait_reason"] == start_budget.REASON
+            if known and job["wait_reason"] != "capacity" and not (
+                    budget_wait and known["label"] == start_budget.REASON):
                 # C-6.10: the wait is no longer a capacity wait. A workspace
                 # deferral (C-6.8) took it over, and that clock counts retries: a
                 # look brought forward by an unrelated lease would spend one, and
@@ -8674,17 +8690,22 @@ class Daemon:
                 waiter[0] == predecessor and not waiter[3] for waiter in older_waiters(tier))
             saved_news = self._capacity_news.pop(job["job_id"], False)
             hurried = bool((freed or saved_news) and known and known["expedite"]) or turn_came or unblocked
-            if (job["wait_reason"] != start_budget.REASON and job["next_check_at"]
-                    and job["next_check_at"] > utcnow() and not hurried):
+            next_check = job["next_check_at"]
+            budget_due = datetime.fromisoformat(next_check) if budget_wait and next_check else None
+            if next_check and (budget_due > datetime.fromisoformat(utcnow()) if budget_due is not None
+                               else next_check > utcnow()) and not hurried:
+                if budget_due is not None:
+                    tally["start_budget_due"] = min(budget_due, tally.get("start_budget_due", budget_due))
                 # C-11.8: a job every lane refuses now for a reason no wait ends waits
                 # for nothing another job could take, however its clock was set (a
                 # transient retry's 60 s, or lanes that turned since its last look).
                 # Asked only where a hold can follow (`hold_scope`), and once per
                 # model and job shape per pass.
                 lease_held = bool(known and known["hold"].get("reason") == "lease-held")
-                asked = job["wait_reason"] == "capacity" and (scope is not None or lease_held)
+                queues_for_slot = job["wait_reason"] == "capacity" or (budget_wait and known is not None)
+                asked = queues_for_slot and (scope is not None or lease_held)
                 for_good, routable = unadmittable_now() if asked else (None, True)
-                if job["wait_reason"] == "capacity" and routable and not for_good:
+                if queues_for_slot and routable and not for_good:
                     # C-6.9: a lease wait, those kept for an older job too, is no slot wait.
                     waiting_for = (frozenset([*(known["hold"].get("leases") or ()), *(known["hold"].get("queued") or ())])
                                    if lease_held else frozenset())
@@ -8714,12 +8735,21 @@ class Daemon:
                 holds[job["job_id"]] = {"reason": "attempt-live"}
                 continue
             if count_start and budget.global_deadline is not None:
+                deadline = budget.global_deadline
+                next_check = deadline.isoformat().replace("+00:00", "Z")
+                if (job["state"] == "waiting" and job["wait_reason"] == start_budget.REASON
+                        and job["next_check_at"] == next_check):
+                    # An unchanged wait only updates this pass's hold. It cannot
+                    # overwrite a task hold that committed after the queue read.
+                    hold = {"reason": start_budget.REASON, "next_check_at": next_check}
+                    self._remember_start_budget_wait(job["job_id"], hold, deadline, holds, tally)
+                    continue
                 with self.store.transaction(ADMISSION_EVENT, job_id=job["job_id"]) as tx:
                     current = self._job(job["job_id"])
                     if (current["state"] in ("queued", "waiting") and not current["cancel_requested_at"]
                             and self._task_held_at_write(tx, current, holds) is None):
                         opened = (current["state"], current["wait_reason"], current["exclusions"])
-                        self._wait_for_start_budget(tx, current, opened, budget.global_deadline, holds, tally)
+                        self._wait_for_start_budget(tx, current, opened, deadline, holds, tally)
                 continue
             if (kind == "detached" and not previous and job["sandbox"] == "workspace-write"
                     and not job["in_place"] and not job.get("worktree") and job.get("push_branch") is None):
@@ -9242,14 +9272,13 @@ class Daemon:
                                 provider_hold = {"provider": provider, "live": provider_count,
                                                  "max_active_attempts": provider_limit,
                                                  "key": f"providers.{provider}.max_active_attempts"}
-                        if count_start and not decision.chosen_lane and not (fifo_behind or provider_behind or at_limit):
+                        if (count_start and not decision.chosen_lane
+                                and not (fifo_behind or provider_behind or at_limit or provider_at_limit)):
                             deadline, slot_wait = budget.lane_wait(decision)
                             if deadline is not None:
-                                # A budget-only lane cannot free a slot in this pass.
-                                # Keep FIFO for any lanes that are also waiting for a slot.
-                                if slot_wait:
-                                    wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
-                                self._wait_for_start_budget(tx, job, opened, deadline, holds, tally)
+                                wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
+                                self._wait_for_start_budget(tx, job, opened, deadline, holds, tally,
+                                                            lane_slot_wait=slot_wait)
                                 status = "held"
                                 break
                         if not decision.chosen_lane or at_limit or provider_at_limit or provider_behind or fifo_behind:
