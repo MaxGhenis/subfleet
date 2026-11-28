@@ -18,6 +18,7 @@ giving the attempt and `daemon.lock` a synthetic earlier boot.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -33,8 +34,9 @@ import pytest
 from subfleet import daemon as daemon_module
 from subfleet import host_shutdown
 from subfleet.adapters.registry import register
-from subfleet.contracts import Launch, Outcome, OutcomeClass, Reading, ReadingLabel
+from subfleet.contracts import TRANSIENT_RETRY_DELAY_S, Launch, Outcome, OutcomeClass, Reading, ReadingLabel
 from subfleet.daemon import Daemon, after, utcnow
+from subfleet.frozen_stream import InvalidFrozenStream
 from subfleet.procs import Containment
 from tests.fake.conftest import Harness
 from tests.fake.test_state_contract import receipt_fixture, reserve, state_daemon  # noqa: F401
@@ -533,6 +535,145 @@ def test_c4_7_a_replay_keeps_the_verdict_finalization_pinned(rebooted, monkeypat
     assert daemon.store.get_job(job_id)["state"] == "waiting"
 
 
+def uncommitted_finalization(daemon, job_id, monkeypatch, owner, method):
+    """Leave the pinned verdict on disk and roll back the acceptance transaction."""
+    def lost_commit(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, method, lost_commit)
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            run_attempt(daemon, job_id, rc=143)
+    [attempt] = daemon.store.list_attempts(job_id)
+    assert attempt["state"] == "finalizing"
+    return attempt, daemon.root / "jobs" / job_id / "a1" / "finalization.json"
+
+
+def advance_past_shutdown_boot(daemon):
+    daemon._ident["boot_id"], daemon._boot_at, daemon._previous_boot = (
+        "0000000a-0000-4000-8000-000000000000", "2026-10-03T00:00:00Z", None)
+
+
+@pytest.mark.parametrize("failure", ["invalid", "uncheckable"])
+def test_c4_7_a_replay_whose_stream_check_fails_keeps_the_pinned_verdict(rebooted, monkeypatch, failure):
+    """C-4.2, C-4.3, C-4.7: resetting an unreadable stream's verdict on replay
+    preserves the host-shutdown verdict and its uncharged retry."""
+    daemon, harness = rebooted(lock=lock_record())
+    job_id = daemon.dispatch("submit", harness.submit_args())["job_id"]
+    attempt, result_path = uncommitted_finalization(daemon, job_id, monkeypatch, host_shutdown, "charged_now")
+    pin = json.loads(result_path.read_text())[host_shutdown.EVIDENCE_KEY]
+    assert pin is not None and pin["next_boot_id"] == NEW_BOOT
+    advance_past_shutdown_boot(daemon)
+
+    def fail_check(*args):
+        if failure == "invalid":
+            raise InvalidFrozenStream(errno.ESTALE, "recorded frozen stream is invalid")
+        raise OSError(errno.EIO, "could not read frozen stream")
+
+    monkeypatch.setattr(daemon_module, "restore_stream", fail_check)
+    if failure == "uncheckable":
+        for _ in range(daemon_module.STREAM_CHECK_TRIES - 1):
+            with pytest.raises(OSError, match="could not read frozen stream"):
+                daemon._finalize(attempt)
+    daemon._finalize(attempt)
+
+    finished = daemon.store.get_attempt(attempt["attempt_id"])
+    assert finished["outcome_class"] == "transient"
+    assert evidence(finished)[host_shutdown.EVIDENCE_KEY] == pin
+    assert host_shutdown.exempt(finished)
+    assert finished["outcome_detail"] == host_shutdown.detail(pin)
+    job = daemon.store.get_job(job_id)
+    assert job["state"] == "waiting" and job["next_check_at"] <= utcnow()
+    republished = json.loads(result_path.read_text())
+    assert republished[host_shutdown.EVIDENCE_KEY] == pin
+    assert republished["stream_capture"]["status"] == "unreadable"
+    if failure == "uncheckable":
+        assert republished["stream_capture"]["reason"] == "copy cannot be checked"
+
+
+def test_c4_7_a_replay_whose_stream_check_fails_keeps_a_null_pin(rebooted, monkeypatch):
+    """C-4.2, C-4.3, C-4.7: a verdict pinned null in the attempt's own boot
+    stays null when replay in the next boot resets the saved stream verdict."""
+    daemon, harness = rebooted(boot=OLD_BOOT, boot_seconds=BOOT_SECONDS - 86400)
+    job_id = daemon.dispatch("submit", harness.submit_args())["job_id"]
+    attempt, result_path = uncommitted_finalization(daemon, job_id, monkeypatch, daemon, "_earlier_transients")
+    assert json.loads(result_path.read_text())[host_shutdown.EVIDENCE_KEY] is None
+    daemon._ident["boot_id"], daemon._boot_at, daemon._previous_boot = NEW_BOOT, BOOT_AT, None
+
+    def invalid_copy(*args):
+        raise InvalidFrozenStream(errno.ESTALE, "recorded frozen stream is invalid")
+
+    monkeypatch.setattr(daemon_module, "restore_stream", invalid_copy)
+    daemon._finalize(attempt)
+
+    finished = daemon.store.get_attempt(attempt["attempt_id"])
+    assert host_shutdown.EVIDENCE_KEY not in evidence(finished)
+    assert not host_shutdown.exempt(finished)
+    assert host_shutdown.charged(daemon.store.list_attempts(job_id)) == 1
+    assert json.loads(result_path.read_text())[host_shutdown.EVIDENCE_KEY] is None
+
+
+@pytest.mark.parametrize("killed_by", ["recovery", "operator"])
+def test_c4_7_a_pinned_host_shutdown_that_gains_killed_by_ends_unknown(rebooted, monkeypatch, killed_by):
+    """C-4.7, C-9.2: a later killed_by would downgrade the pinned shutdown to
+    unknown when the adapter said ok. This order is unreachable in production."""
+    class OkAdapter(FakeAdapter):
+        def classify(self, attempt_dir, launch, exit_info):
+            return Outcome(OutcomeClass.OK, "fixture adapter reported completion")
+
+    daemon, harness = rebooted(lock=lock_record(), adapter=OkAdapter)
+    job_id = daemon.dispatch("submit", harness.submit_args())["job_id"]
+    attempt, result_path = uncommitted_finalization(daemon, job_id, monkeypatch, host_shutdown, "charged_now")
+    pin = json.loads(result_path.read_text())[host_shutdown.EVIDENCE_KEY]
+    assert pin is not None
+    aid = attempt["attempt_id"]
+    daemon.store.update_attempt(aid, killed_by=killed_by)
+    if killed_by == "operator":
+        daemon.store.update_job(job_id, cancel_requested_at=utcnow())
+    advance_past_shutdown_boot(daemon)
+    daemon._finalize(daemon.store.get_attempt(aid))
+
+    finished = daemon.store.get_attempt(aid)
+    job = daemon.store.get_job(job_id)
+    assert finished["outcome_class"] == "unknown"
+    if killed_by == "recovery":
+        assert finished["state"] == "failed"
+        assert finished["outcome_detail"].startswith("stopped by recovery")
+        assert job["state"] == "waiting"
+    else:
+        assert finished["state"] == "interrupted"
+        assert (job["state"], job["rc"]) == ("cancelled", 130)
+    assert evidence(finished)[host_shutdown.EVIDENCE_KEY] == pin
+    assert host_shutdown.exempt(finished)
+    assert evidence(finished)["provider_verdict"]["killed_by"] == killed_by
+
+
+def test_c4_7_a_host_shutdown_keeps_no_backoff_under_a_task_hold(rebooted):
+    """C-4.7, C-11.10: a hold keeps no backoff for a host shutdown's retry.
+    Without the recorded due time the legacy fallback would impose a delay."""
+    daemon, harness = rebooted(lock=lock_record())
+    job_id = daemon.dispatch("submit", harness.submit_args())["job_id"]
+    attempt = run_attempt(daemon, job_id, rc=143)
+    assert host_shutdown.exempt(attempt)
+    job = daemon.store.get_job(job_id)
+    assert (job["state"], job["wait_reason"]) == ("waiting", "capacity")
+    found = evidence(attempt)
+    now = utcnow()
+    assert found["retry_due_at"] == job["next_check_at"] <= now
+    with daemon.store.transaction() as tx:
+        assert daemon._kept_retry(tx, job_id, "waiting", "capacity", job["next_check_at"], now) is None
+
+    found.pop("retry_due_at")
+    aid = attempt["attempt_id"]
+    with daemon.store.transaction("test.legacy_attempt", attempt_id=aid) as tx:
+        tx.execute("UPDATE attempts SET evidence_json=? WHERE attempt_id=?", (json.dumps(found), aid))
+    accepted = daemon.store.one("SELECT ts FROM events WHERE kind='attempt.accepted' AND attempt_id=?", (aid,))
+    fallback = stamp(datetime.fromisoformat(accepted["ts"]).timestamp() + TRANSIENT_RETRY_DELAY_S)
+    with daemon.store.transaction() as tx:
+        assert daemon._kept_retry(tx, job_id, "waiting", "capacity", job["next_check_at"], now) == {
+            "wait_reason": "capacity", "next_check_at": fallback}
+
+
 def test_c4_7_daemon_lock_carries_the_stop_and_the_previous_boot(rebooted):
     """C-4.7, C-5.8: a stopping daemon writes when it began to stop into
     `daemon.lock`; the next daemon, in another boot, takes that record as the
@@ -568,7 +709,10 @@ def test_c4_7_daemon_lock_carries_the_stop_and_the_previous_boot(rebooted):
     third.close()
     fourth, _ = rebooted(root=harness.root, boot="0000000b-0000-4000-8000-000000000000")
     assert fourth._previous_boot["boot_id"] == NEW_BOOT  # a newer boot: the last daemon of NEW_BOOT
-    events = started_events(fourth)
+    events = [json.loads(row["data_json"]) for row in fourth.store.query(
+        "SELECT data_json FROM events WHERE kind='daemon.started' ORDER BY event_id")]
+    assert len(events) == 4
+    assert all(events)
     assert [event["boot_id"] for event in events] == [OLD_BOOT, NEW_BOOT, NEW_BOOT,
                                                        "0000000b-0000-4000-8000-000000000000"]
     assert [(event["previous_boot"] or {}).get("boot_id") for event in events] == [None, OLD_BOOT, OLD_BOOT, NEW_BOOT]

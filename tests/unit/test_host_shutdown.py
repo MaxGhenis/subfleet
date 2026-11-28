@@ -1,25 +1,19 @@
-"""C-4.7: a provider the host's shutdown ended is `transient`, retried, and not charged.
+"""C-4.7: recognize a host shutdown and exempt a job's first three.
 
-The rule and the attempt budget are pure functions of recorded facts
-(`subfleet/host_shutdown.py`), which the daemon calls from finalization and
-admission. The cases below replay the 2026-09-30 reboot from its recorded facts,
-and the properties hold for every input:
+The cases below replay the 2026-09-30 reboot from its recorded facts and check
+how shutdowns are reported. The properties cover the predicates and counts:
 
-- no host shutdown within a job's first `RETRIES` is ever counted against
-  `max_attempts`: every retry decision for another attempt is the one the same
-  history reaches with those shutdowns removed, and each of them is retried
-  whatever the job's budget and its class;
-- past `RETRIES` a host shutdown is charged like a transient, so a job that
-  restarts its own host still ends, within `RETRIES + max_attempts` attempts,
-  and no reboot alone ends a job while it has charged attempts left;
-- with no host shutdown in a job's history, the decision is the one C-4.5 made
-  before C-4.7 (`seq < max_attempts` and the class allows it): a differential
-  check against that rule;
-- a cancel always ends the job;
 - the verdict is given exactly when every condition holds (an attempt the daemon
   did not signal, that a signal ended, from an earlier boot, ending in one of
   the two windows), and it is deterministic;
-- in the boot it ended in, such an attempt is held, and only then.
+- in the boot it ended in, the hold depends on the signal, the recorded facts,
+  and the hold window or the daemon stopping;
+- the first `RETRIES` host shutdowns in a history are exempt, and the next is
+  chargeable once all `RETRIES` exemptions have been used.
+
+The daemon owns the budget decision. In `tests/fake/test_host_shutdown_recovery.py`,
+the daemon-level property and the wall-time, lane-fault and unlaunched-attempt
+tests exercise the rule through the daemon.
 """
 
 from __future__ import annotations
@@ -201,15 +195,11 @@ def test_c4_7_marks_are_read_from_rows_json_and_parsed_evidence():
         assert hs.marked(junk) is None
 
 
-def test_c4_7_the_incident_jobs_would_have_retried():
-    """C-4.5, C-4.7: two `limited` attempts and a third the reboot ended. Before,
-    the third was the last (`seq < max_attempts` was false); now it is not charged."""
+def test_c4_7_the_incident_counts_two_attempts_and_reports_the_shutdown():
+    """C-4.5, C-4.7: two `limited` attempts count and the notice reports that
+    the third attempt was an uncharged host shutdown."""
     limited = {"evidence_json": json.dumps({"classification": {}})}
     shutdown = {"evidence_json": json.dumps({hs.EVIDENCE_KEY: judge()})}
-    assert hs.retry_after(cancel=False, max_attempts=3, earlier=[limited, limited], shutdown=True, eligible=False)
-    # Its retry is the third charged attempt: a fourth would not run.
-    assert not hs.retry_after(cancel=False, max_attempts=3, earlier=[limited, limited, shutdown],
-                              shutdown=False, eligible=True)
     assert hs.charged([limited, limited, shutdown]) == 2
     line = hs.notice_line([{"seq": 1, **limited}, {"seq": 3, **shutdown}], 3)
     assert line == ("host shutdown: the host shut down or restarted under attempt a3 at 2026-09-30T01:44:41Z; "
@@ -217,26 +207,15 @@ def test_c4_7_the_incident_jobs_would_have_retried():
     assert hs.notice_line([limited]) == ""
 
 
-def test_c4_7_past_the_first_shutdowns_they_are_charged_like_transients():
-    """C-4.7: the first `RETRIES` host shutdowns are retried uncharged whatever the
-    budget; later ones count against `max_attempts` as a transient does, so a job
-    whose own work restarts the host still ends, and only by spending its
-    budget. A cancel ends the job at once."""
+def test_c4_7_later_shutdowns_are_counted_and_reported_as_charged():
+    """C-4.7: a host shutdown is charged after `RETRIES` exemptions, as the
+    attempt detail and notice report."""
     free = {hs.EVIDENCE_KEY: judge()}
     counted = {hs.EVIDENCE_KEY: {**judge(), "charged": True}}
     for before in range(hs.RETRIES):
         assert not hs.charged_now([free] * before)
-        assert hs.retry_after(cancel=False, max_attempts=1, earlier=[free] * before,
-                              shutdown=True, eligible=False)
     assert hs.charged_now([free] * hs.RETRIES)
-    assert not hs.retry_after(cancel=False, max_attempts=1, earlier=[free] * hs.RETRIES,
-                              shutdown=True, eligible=False)                   # its first charged attempt is its last
-    assert hs.retry_after(cancel=False, max_attempts=2, earlier=[free] * hs.RETRIES,
-                          shutdown=True, eligible=False)
-    assert not hs.retry_after(cancel=False, max_attempts=2, earlier=[free] * hs.RETRIES + [counted],
-                              shutdown=True, eligible=False)
     assert hs.charged([free] * hs.RETRIES + [counted]) == 1
-    assert not hs.retry_after(cancel=True, max_attempts=99, earlier=[], shutdown=True, eligible=True)
     assert "counts against its attempts" in hs.detail({**judge(), "charged": True})
     rows = [{"seq": n + 1, hs.EVIDENCE_KEY: free[hs.EVIDENCE_KEY]} for n in range(hs.RETRIES)]
     rows.append({"seq": hs.RETRIES + 1, hs.EVIDENCE_KEY: counted[hs.EVIDENCE_KEY]})
@@ -245,9 +224,8 @@ def test_c4_7_past_the_first_shutdowns_they_are_charged_like_transients():
 
 # --- properties --------------------------------------------------------------
 
-#: An attempt in a generated history: a host shutdown, or an ordinary attempt
-#: whose class does or does not allow a retry (C-4.5's `eligible`).
-ATTEMPT = st.one_of(st.just(("shutdown", False)), st.tuples(st.just("charged"), st.booleans()))
+#: An attempt in a generated history: a host shutdown or an ordinary charged attempt.
+ATTEMPT = st.sampled_from(["shutdown", "charged"])
 FREE = {hs.EVIDENCE_KEY: {"ended_at": ENDED_AT}}
 COUNTED = {hs.EVIDENCE_KEY: {"ended_at": ENDED_AT, "charged": True}}
 ORDINARY = {"classification": {}}
@@ -268,82 +246,17 @@ def simulate(kinds):
     return rows
 
 
-def expected_retry(kinds, *, max_attempts, eligible, shutdown, cancel):
-    """C-4.5 and C-4.7 restated without the code: what the daemon must decide
-    after an attempt that follows `kinds`."""
-    shutdowns = sum(kind == "shutdown" for kind in kinds)
-    charged_before = sum(kind == "charged" for kind in kinds) + max(0, shutdowns - hs.RETRIES)
-    if cancel:
-        return False
-    if shutdown and shutdowns < hs.RETRIES:
-        return True
-    return (eligible or shutdown) and charged_before + 1 < max_attempts
-
-
 @settings(max_examples=400, deadline=None)
-@given(history=st.lists(ATTEMPT, max_size=12), max_attempts=st.integers(1, 6), eligible=st.booleans(),
-       shutdown=st.booleans(), cancel=st.booleans())
-def test_c4_7_property_host_shutdowns_are_never_charged(history, max_attempts, eligible, shutdown, cancel):
-    """C-4.7: no host shutdown within a job's first `RETRIES` is charged. Every
-    other decision is the one the same history reaches with those shutdowns
-    removed, a later host shutdown deciding as an ordinary attempt whose class
-    allows a retry (a transient); one of the first is always retried (barring a
-    cancel)."""
-    kinds = [kind for kind, _ in history]
-    rows = simulate(kinds)
+@given(history=st.lists(ATTEMPT, max_size=12))
+def test_c4_7_property_only_the_first_shutdowns_in_a_history_are_exempt(history):
+    """C-4.7: count the exemptions and charged attempts in a history and
+    check whether the next host shutdown is charged."""
+    rows = simulate(history)
     free = [row for row in rows if hs.exempt(row)]
-    decided = hs.retry_after(cancel=cancel, max_attempts=max_attempts, earlier=rows,
-                             shutdown=shutdown, eligible=eligible)
-    assert decided == expected_retry(kinds, max_attempts=max_attempts, eligible=eligible,
-                                     shutdown=shutdown, cancel=cancel)
-    assert hs.charged_now(rows) == (sum(kind == "shutdown" for kind in kinds) >= hs.RETRIES)
-    if shutdown and len(free) < hs.RETRIES:
-        assert decided == (not cancel)
-    else:
-        without = [row for row in rows if not hs.exempt(row)]
-        assert decided == hs.retry_after(cancel=cancel, max_attempts=max_attempts, earlier=without,
-                                         shutdown=False, eligible=eligible or shutdown)
-    assert len(free) == min(hs.RETRIES, sum(kind == "shutdown" for kind, _ in history))
+    shutdowns = history.count("shutdown")
+    assert hs.charged_now(rows) == (shutdowns >= hs.RETRIES)
+    assert len(free) == min(hs.RETRIES, shutdowns)
     assert hs.charged(rows) == len(rows) - len(free)
-
-
-@settings(max_examples=300, deadline=None)
-@given(earlier=st.integers(0, 10), max_attempts=st.integers(1, 6), eligible=st.booleans(), cancel=st.booleans())
-def test_c4_7_property_without_shutdowns_the_budget_is_c4_5s(earlier, max_attempts, eligible, cancel):
-    """C-4.5, differential: with no host shutdown, `retry_after` is the rule the
-    daemon applied before C-4.7, `not cancel and seq < max_attempts and eligible`."""
-    rows = simulate(["charged"] * earlier)
-    seq = earlier + 1
-    assert hs.retry_after(cancel=cancel, max_attempts=max_attempts, earlier=rows, shutdown=False,
-                          eligible=eligible) == (not cancel and seq < max_attempts and eligible)
-
-
-@settings(max_examples=300, deadline=None)
-@given(outcomes=st.lists(ATTEMPT, min_size=1, max_size=30), max_attempts=st.integers(1, 6))
-def test_c4_7_property_a_job_runs_its_budget_whatever_the_reboots(outcomes, max_attempts):
-    """C-4.7, end to end over a job's life: attempts run in order until one is not
-    retried. However the host shutdowns fall, the job runs at most `max_attempts`
-    charged attempts and `RETRIES` uncharged ones, so at most
-    `RETRIES + max_attempts` in all; it stops only when an attempt's class
-    forbids a retry or its charged attempts reach `max_attempts`, never on an
-    uncharged host shutdown."""
-    rows, kinds = [], []
-    for kind, eligible in outcomes:
-        shutdown = kind == "shutdown"
-        again = hs.retry_after(cancel=False, max_attempts=max_attempts, earlier=list(rows),
-                               shutdown=shutdown, eligible=eligible)
-        assert again == expected_retry(kinds, max_attempts=max_attempts, eligible=eligible,
-                                       shutdown=shutdown, cancel=False)
-        kinds.append(kind)
-        rows = simulate(kinds)
-        if not again:
-            last = rows[-1]
-            assert not hs.exempt(last)
-            assert hs.charged(rows) == max_attempts or (not shutdown and not eligible)
-            break
-    assert hs.charged(rows) <= max_attempts
-    assert sum(hs.exempt(row) for row in rows) <= hs.RETRIES
-    assert len(rows) <= hs.RETRIES + max_attempts
 
 
 @settings(max_examples=400, deadline=None)

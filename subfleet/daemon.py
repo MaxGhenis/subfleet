@@ -332,6 +332,7 @@ SALVAGE_TRIES = 3
 #: C-4.3/C-9.2: tries to check a saved verdict's copy before recording that it
 #: cannot be checked. Like salvage, this count is in memory and resets on restart.
 STREAM_CHECK_TRIES = 3
+_NO_HOST_SHUTDOWN_PIN = object()
 #: C-5.9: allow a runner whose cwd is its last evidence to leave the tree.
 CWD_SETTLE_S = 30.0
 #: D-KILL4: kill-protocol rounds one attempt's finalization may run before writers
@@ -12141,6 +12142,7 @@ class Daemon:
         launch = self._saved_launch(a)
         result_path = adir / "finalization.json"
         result = self._read_json(result_path)
+        pinned_shutdown = _NO_HOST_SHUTDOWN_PIN
         # Round-3 receipts kept the failure only in outcome evidence. They are
         # durable verdicts too, even though their stream token is null.
         stream_failure = ((result.get("stream_capture")
@@ -12178,6 +12180,8 @@ class Daemon:
                 # Proven invalidity or exhausted checks fail capture, without
                 # another read of the live candidate. Initial capture failures
                 # still settle immediately and remain sticky on every replay.
+                if result is not None:
+                    pinned_shutdown = result.get(host_shutdown.EVIDENCE_KEY, _NO_HOST_SHUTDOWN_PIN)
                 result = None
                 frozen_stream, stream_receipt = None, {}
                 stream_failure = {"status": "unreadable", "error_type": type(exc).__name__,
@@ -12247,9 +12251,12 @@ class Daemon:
                 # C-4.7: the host-shutdown verdict is pinned beside the adapter's,
                 # since it rests on this boot and on what daemon.lock said at this
                 # daemon's start, which a replay after another restart would not see.
+                # A replay whose stream check fails keeps the pin, including null.
+                if pinned_shutdown is _NO_HOST_SHUTDOWN_PIN:
+                    pinned_shutdown = self._host_shutdown(job, actual, receipt)
                 result = {"outcome": dataclasses.asdict(outcome), "attestation": dataclasses.asdict(attest),
                           "rule": FINALIZATION_RULE, "stream": stream_token,
-                          host_shutdown.EVIDENCE_KEY: self._host_shutdown(job, actual, receipt)}
+                          host_shutdown.EVIDENCE_KEY: pinned_shutdown}
                 if stream_failure:
                     result["stream_capture"] = {**stream_failure, "class": outcome.cls.value}
                 self._publish("finalization", result_path, json_bytes(result))
@@ -12327,10 +12334,19 @@ class Daemon:
         if shutdown is not None:
             # C-4.7: the host's shutdown ended it, whatever the adapter made of the
             # provider's last words (on 2026-09-30 one was `limited` and two were
-            # `transient` from the agent's own prose). Never `killed_by` (the rule
-            # requires it null), never rc 0, so neither override above applies;
-            # a transient writes no closure (C-9.5), and the readings stand. The
-            # detail says whether it is charged, which the transaction decides.
+            # `transient` from the agent's own prose). This replaces whatever class
+            # the adapter, Codex's completion proof or the empty-deliverable rule
+            # above gave it; a transient writes no closure (C-9.5), and the readings
+            # stand. A verdict needs `killed_by` null, no `kill.json` and a signal's
+            # rc, and it is pinned only once the attempt has a receipt; no path sets
+            # `killed_by` on such a row since (the wall and the kill protocol act only
+            # on attempts with no receipt, and an offline kill refuses one). So C-9.2's
+            # killed rule in the transaction below, which reads `stopped_ok` from
+            # before this override, never applies to it. Were a replay ever to find
+            # `killed_by` set, that rule would make a pinned host shutdown whose
+            # adapter said `ok` (or a wall stop) `unknown`, its host-shutdown evidence
+            # kept. The detail says whether it is charged, which the transaction decides.
+            # A replay that fails its stream check keeps the pinned verdict.
             outcome = dataclasses.replace(outcome, cls=OutcomeClass.TRANSIENT,
                                           detail=host_shutdown.detail(shutdown), closure=None)
         if not lost and self._answered(outcome, provider_verdict["class"]):
@@ -13237,7 +13253,10 @@ class Daemon:
         data = {"pid": self._ident["pid"], "boot_id": self._ident["boot_id"], "boot_at": self._boot_at,
                 "version": __version__, "previous_boot": self._previous_boot}
         try:
-            self.store.add_event("daemon.started", data=data)
+            with self.store.transaction("daemon.started") as tx:
+                tx.execute("INSERT INTO events(ts,kind,data_json) VALUES (?,?,?)",
+                           (utcnow(), "daemon.started", _event_json(data)))
+                self.store.audit_as(None)
         except sqlite3.Error as exc:
             self.log.warning("daemon.started was not recorded: %s", type(exc).__name__)
 

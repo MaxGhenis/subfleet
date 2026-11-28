@@ -6,7 +6,7 @@ count against the job's `max_attempts` (C-4.5). Everything here is a pure functi
 attempt's row and exit receipt, the boot the daemon runs in, and what the last
 daemon of the attempt's boot wrote in `daemon.lock` as it stopped. The daemon
 pins the verdict in `finalization.json` the first time it finalizes the attempt
-(C-4.2), so a replay reaches the same class however many boots later it runs.
+(C-4.2), so a replay uses the same host-shutdown verdict however many boots later it runs.
 
 Incident: 2026-09-30, the host restarted at 01:44Z. The daemon logged
 `stopping` at 01:44:23Z, fourteen running Claude attempts on claude-5 ended at
@@ -239,29 +239,8 @@ def charged_now(earlier: Iterable[Any]) -> bool:
     return sum(1 for attempt in earlier if exempt(attempt)) >= RETRIES
 
 
-def retry_after(*, cancel: bool, max_attempts: int, earlier: Iterable[Any],
-                shutdown: bool, eligible: bool) -> bool:
-    """C-4.5, C-4.7: whether the job tries again after this attempt.
-
-    `earlier` is every attempt of the job before this one (rows or evidence).
-    A host shutdown is retried uncharged, whatever its class and budget, while
-    the job has had fewer than `RETRIES` uncharged ones; after that it is
-    charged, and retried while the budget lasts whatever `eligible` says, since
-    it is still no lane's transient. Every other attempt is charged, so a
-    job tries again while fewer than `max_attempts` charged attempts have run,
-    this one included, and this attempt's class allows it (`eligible`, C-4.5's
-    rule). A cancel ends the job either way.
-    """
-    if cancel:
-        return False
-    free = [exempt(attempt) for attempt in earlier]
-    if shutdown and free.count(True) < RETRIES:
-        return True
-    return (eligible or shutdown) and free.count(False) + 1 < max_attempts
-
-
 def charged(attempts: Iterable[Any]) -> int:
-    """How many of these attempts count against the job's `max_attempts`."""
+    """Count the attempts that C-4.7 leaves chargeable."""
     return sum(1 for attempt in attempts if not exempt(attempt))
 
 

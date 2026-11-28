@@ -256,15 +256,15 @@ def test_the_release_daemon_and_prune_share_the_lifetime_lock(tmp_path, monkeypa
     _seed(tmp_path, [])
     original = _tables(tmp_path / 'state.sqlite3')
     service = Daemon(tmp_path)
-    # C-4.7: the start itself appends its `daemon.started` event (plus C-3.2's audit row
-    # for that write, which carries `{}`) and changes nothing else.
-    started = _tables(tmp_path / 'state.sqlite3')
-    assert {name for name in started if started[name] != original.get(name)} <= {'events', 'sqlite_sequence'}
-    assert started['events'][:len(original['events'])] == original['events']
-    added = _events(tmp_path / 'state.sqlite3')[len(original['events']):]
-    assert {kind for kind, _ in added} == {'daemon.started'}
-    assert len([data for _, data in added if data != '{}']) == 1
     try:
+        # C-4.7: the start appends one `daemon.started` event with its boot data.
+        started = _tables(tmp_path / 'state.sqlite3')
+        assert {name for name in started if started[name] != original.get(name)} <= {'events', 'sqlite_sequence'}
+        assert started['events'][:len(original['events'])] == original['events']
+        added = _events(tmp_path / 'state.sqlite3')[len(original['events']):]
+        assert {kind for kind, _ in added} == {'daemon.started'}
+        assert len(added) == 1
+        assert added[0][1] != '{}'
         with pytest.raises(pruning.PruneRefused, match='a daemon holds') as refusal:
             pruning.prune(tmp_path, apply=True, confirm=True, write_report=False)
         assert refusal.value.code == 7
