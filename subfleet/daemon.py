@@ -534,10 +534,10 @@ REVIVE_EVENT = "session.revived"
 RETIRE_EVENT = "session.retired"
 UNRETIRE_EVENT = "session.unretired"
 
-#: `store.transaction` writes its own audit event under the kind it is given,
-#: and `_session_events` reads the NEWEST row of each kind. Naming the audit
-#: event after the record would therefore shadow the record with a summary that
-#: carries no dedupe key — so the two are deliberately different kinds.
+#: The default `store.transaction` audit records a kept change other than an
+#: event insert (C-3.2). `_session_events` reads the newest row of each kind.
+#: A separate audit kind keeps an audit without a dedupe key from shadowing
+#: the session record.
 def audit_kind(event: str) -> str:
     return event.rsplit(".", 1)[0] + ".recorded"
 
@@ -4717,8 +4717,9 @@ class Daemon:
         if now - self._last_machine_sample_wall >= 60.0:
             sample = {key: value for key, value in reading.items() if key != "sampled_at"}
             sample["recorded_at"] = now
-            # One sample and its normal C-3.2 audit row per minute; both kinds
-            # retain at most 1,440 rows. Restart restores the minute gate too.
+            # Record at most one sample per minute. A prune that deletes a row
+            # also records `machine.sample.retention` (C-3.2). Both kinds retain
+            # at most 1,440 rows. Restart restores the minute gate too.
             with self.store.transaction("machine.sample.retention") as tx:
                 for kind in ("machine.sample", "machine.sample.retention"):
                     tx.execute("DELETE FROM events WHERE kind=? AND event_id NOT IN "

@@ -2282,9 +2282,8 @@ class DeletePath:
         """The job's one `retention.tree_deleted` event, carrying the marker.
         The look for an earlier one and the write share a transaction, so a
         restart that finishes the deletion again never writes a second. The
-        block writes its own row and turns the transaction's audit row off, as
-        the daemon's hold writes do: `Store.add_event` would add an empty audit
-        row of the same kind after it."""
+        block writes its own row and silences the transaction's audit with
+        `audit_as(None)`. `Store.add_event` also writes a single row (C-3.2)."""
         with self.store.transaction(EVENT, job_id=job_id) as tx:
             self.store.audit_as(None)
             previous = tx.execute("SELECT data_json FROM events WHERE kind=? AND job_id=? LIMIT 1", (EVENT, job_id)).fetchone()
