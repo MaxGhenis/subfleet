@@ -2381,13 +2381,16 @@ def _check_archive(root: Path, name: str, base: Path | None = None) -> dict[str,
     problems: list[str] = []
     fd = rfs.open_dir(base / "files")
     try:
-        seen: dict[str, tuple[str, int]] = {}
+        seen: dict[str, tuple[str, int | None]] = {}
         for label, tree in manifest["trees"].items():
             for entry in tree["entries"]:
                 store = entry.get("store")
                 if not store:
                     continue
-                content = (entry["sha256"], entry["size"])
+                # An entry recorded without a size still checks (C-11.5:
+                # existing archives remain readable); a store shared by an
+                # entry with a size and one without is a mismatch.
+                content = (entry["sha256"], entry.get("size"))
                 if store in seen:
                     if seen[store] != content:
                         problems.append(f"{label}/{entry['p']}: shared store sha256 or size mismatch")

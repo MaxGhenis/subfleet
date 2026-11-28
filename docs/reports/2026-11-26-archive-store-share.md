@@ -434,3 +434,22 @@ reported no checks for the branch.
 - Keep “Hub run on 3c21e5d3b: 911 passed and 4 skipped” labeled as the
   original-head result. Add the fix-round lane result and the hub's
   collected-head result after the hub runs it.
+
+## Follow-up: entries without a size
+
+CI on the merge head `4c4bb5b71` failed
+`tests/unit/test_prune_217.py::test_a_pre_prune_archive_stays_readable_and_restorable`
+with `KeyError: 'size'`. That test's hand-built archive has a stored entry
+with no `size`, and the shared-store check in `_check_archive` read the field
+with a hard index. `check_archive` now reads an entry's size with
+`entry.get("size")`, so an archive whose stored entries record no size stays
+readable, as C-11.5 promises for existing archives. Entries that share a
+store must still agree, so a store shared by an entry with a size and one
+without fails the check. `test_c11_5_archive_check_rejects_a_shared_entry_without_size`
+covers both orders. Builder readback (`_verify_store`) and `_read_back`,
+which `_Copies.holds` also calls when a resumed retirement rechecks its
+copies or reclaims its sources, still require `size`. They read only
+manifests that the same retirement's builder wrote, and every Subfleet
+archive writer records `size` on a stored entry. The new test adds two
+cases, so `test_retention_store_share.py` now has 26; the "24 cases" in
+the PR body changes above becomes 26.

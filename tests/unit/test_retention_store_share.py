@@ -528,6 +528,29 @@ def test_archive_check_rejects_inconsistent_shared_entry_metadata(world, field):
     assert any("b-second" in problem for problem in checked["problems"])
 
 
+@pytest.mark.parametrize("missing", ["a-first", "b-second"])
+def test_c11_5_archive_check_rejects_a_shared_entry_without_size(world, missing):
+    """D-STORE-SHARE1, C-11.5: an entry with no `size` is read, not a KeyError.
+
+    `check_archive` falls back to no size so an existing archive whose entries
+    lack one stays readable, and a store shared by an entry with a size and one
+    without still fails the check. Both orders are checked because the walk
+    compares each later entry with the first one it saw for the store.
+    """
+    w = world
+    job_id = "shared-without-size"
+    w.job(job_id, worktree=False, files={"a-first": DATA, "b-second": DATA})
+    assert run(w)["pruned"] == [job_id]
+    manifest = read_manifest(w, job_id)
+    archived = entries(manifest, "job")
+    assert archived["a-first"]["store"] == archived["b-second"]["store"]
+    del archived[missing]["size"]
+    (archive(w, job_id) / "manifest.json").write_text(json.dumps(manifest))
+    checked = rarch.check_archive(w.root, job_id)
+    assert not checked["ok"]
+    assert "job/b-second: shared store sha256 or size mismatch" in checked["problems"]
+
+
 @pytest.mark.documented_limitation
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires APFS clone xattr semantics")
 def test_shared_restore_uses_the_stored_copys_xattrs(world):
