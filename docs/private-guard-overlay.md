@@ -769,8 +769,8 @@ bound squared, so 64 folders can still each meet 64 commands; it never allows pa
 (`test_too_many_folder_and_command_pairs_are_refused`). Its at-cap test uses the payload cwd and
 63 relative targets (`cd d0; … cd d62`), then 32 `git -C /nowhere/x commit -m x` commands or
 16 `subfleet run -C /nowhere/TheAxiomFoundation -p /nowhere/b.md -p /nowhere/c.md` commands.
-Fix r4 measured 0.192, 0.053, 0.175 and 0.052 s of CPU, all allowed, in hand overlay, hand Claude,
-brief overlay and brief Claude order.
+Fix r4 measured 0.150, 0.039, 0.176 and 0.046 s of CPU, all allowed, in hand overlay, hand Claude,
+brief overlay and brief Claude order (the finishing round's run `f50-v8-at-cap`).
 
 Review r3 also found that the blocks resolved a `cd` target physically (`cd -P`), while bash and
 zsh resolve it logically by default: from `a/`, with `a/link` → `x/y`, `cd link/../rs` lands in
@@ -811,9 +811,9 @@ the original text for denial logging.
 Review r4's near-1.26 MB at-cap construction used 63 absolute targets of the form
 `/nowhere/NN` followed by 19,997 characters and the same commit or run tails. At fix r3 it
 was allowed in 1.97, 0.32, 2.23 and 0.44 s of CPU in the order above. The base overlay took
-0.92 s. Fix r4 refused at the size check in 0.736, 0.165, 0.699 and 0.162 s. With the 63 absolute targets
+0.92 s. Fix r4 refused at the size check in 0.649, 0.125, 0.770 and 0.163 s. With the 63 absolute targets
 evenly sized to bring each command to exactly 65,536 bytes, fix r4 allowed in
-0.203, 0.058, 0.206 and 0.063 s.
+0.208, 0.072, 0.280 and 0.071 s (both in `f50-v8-at-cap`).
 
 Three open items carry over from the previous rounds.
 
