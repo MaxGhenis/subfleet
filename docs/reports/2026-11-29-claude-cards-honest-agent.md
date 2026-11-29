@@ -1,8 +1,8 @@
 # The Claude cards sensor sends an honest agent (D-CARDS-UA1, C-9.10)
 
-2026-11-29. Built on release/217 at 355384a30. No live read with the new agent has been made: the build had no
-access to any login's token, and the first live read will be the installed daemon's. What the server answers to the
-new agent, expected to be a `surface` refusal, is therefore unverified.
+2026-11-29. Base: release/217 at 355384a30. No one has yet read what the server answers to the new agent: the build
+had no access to any login's token, and the installed daemon makes the first live read. The expected answer, a
+`surface` refusal, rests on inference.
 
 ## Why
 
@@ -25,12 +25,12 @@ names itself (`subfleet/2 (codex_cli_rs compatible)`, `subfleet/adapters/codex.p
 - **Removed.** These served only the borrowed agent: `cli_version` (which ran `claude --version`),
   `FALLBACK_CLI_VERSION`, `_CLI_VERSION`, the `Sensor`'s `version` argument and its memoised agent, the timer's
   `version=` wiring, `test_cli_version_parsed_and_fallback`, and the `claude-version` helper rows of
-  `tests/unit/test_launch_env_helpers.py` and `tests/unit/test_launch_env_mutations.py`. The heal (C-23.47) still
-  runs the real CLI and is unchanged. The dated reports that name `claude_cards.cli_version`
-  (`2026-10-14-launch-env-allowlist.md`, `2026-10-28-pr278-review-r1.md`) are left as they were.
-- **Not readable, not ineligible.** The sensor takes `surface` (observed to follow the User-Agent on 2026-10-05)
-  and `cli_version` (inferred from its name) as the bundle's two reasons about the caller
-  (`claude_cards.CALLER_REASONS`). A block refused for one says nothing about the account:
+  `tests/unit/test_launch_env_helpers.py` and `tests/unit/test_launch_env_mutations.py`. This change leaves alone
+  the heal (C-23.47), which still runs the real CLI, and the dated reports that name `claude_cards.cli_version`
+  (`2026-10-14-launch-env-allowlist.md`, `2026-10-28-pr278-review-r1.md`).
+- **Not readable, not ineligible.** The sensor takes `surface` (which followed the User-Agent in the 2026-10-05
+  comparison) and `cli_version` (by inference from its name) as the bundle's two reasons about the caller
+  (`claude_cards.CALLER_REASONS`). A block the server refuses for one says nothing about the account:
   - with no earlier listing, `subfleet cards` shows "reset cards not readable outside Claude Code (server:
     surface)" in place of "no reset card (ineligible: surface)";
   - beside cards kept from an earlier listing (`cards_unlisted`), it shows "cards as listed <t>; not readable
@@ -52,9 +52,9 @@ names itself (`subfleet/2 (codex_cli_rs compatible)`, `subfleet/adapters/codex.p
   `use_unknown`, `listed_at` and `cards_readable`. Its alert says "<login> held <card> unused as last listed <t>;
   if it was not used since, it was lost with its plan", and why the use is unknown; its line says "reset card lost
   with the plan if not used since its last listing".
-- **status.json.** Each `claude.cards.accounts[]` row gains `cards_readable`. It is false when the stored block, or
-  the read recorded beside kept cards, is refused for a reason about the caller, and true otherwise. The menu can
-  then tell "not readable" from "no card".
+- **status.json.** Each `claude.cards.accounts[]` row gains `cards_readable`. The sensor sets it false when the
+  server refused the stored block, or the read beside kept cards, for a reason about the caller, and true otherwise.
+  The menu can then tell "not readable" from "no card".
 - **Alerts.** The expiry and lapse-risk alerts of a card kept beside a refusal about the caller say "the sensor
   cannot read reset cards outside Claude Code (server: <reason>; read at <t>), so whether it has been used since is
   unknown: check Settings, Usage". The warning's `unlisted` is then "server: <reason>" and it carries
@@ -63,8 +63,8 @@ names itself (`subfleet/2 (codex_cli_rs compatible)`, `subfleet/adapters/codex.p
 
 ## What each answer now shows
 
-The table assumes the profile read succeeds. The row marked "expected" is inferred from the 2026-10-05 comparison
-and has not been observed with the new agent.
+The table assumes the profile read succeeds. The row marked "expected" rests on inference from the 2026-10-05
+comparison, and no one has seen it with the new agent.
 
 | Usage read answers | No earlier listing | Earlier listing kept | `cards_readable` |
 |---|---|---|---|
@@ -77,13 +77,13 @@ and has not been observed with the new agent.
 
 Every row's status for a 200 is `ok`. Card loss records follow the rules above.
 
-## What is unverified
+## Unverified
 
-- **The server's answer to the new agent.** The expected `surface` refusal is an inference from one comparison on
-  one account on 2026-10-05, made with another agent. If the server answers with grants, they are listed as before.
-  If it answers with another reason, that reason is shown as today.
-- **Whether `cli_version` is about the caller.** This is inferred from its name in Claude Code 2.1.286's bundle and
-  from the 2026-10-05 report's note that a changed gate would read as `surface` or `cli_version`.
+- **The server's answer to the new agent.** The expected `surface` refusal rests on inference from one comparison
+  on one account on 2026-10-05, which used another agent. If the server answers with grants, the sensor lists them as
+  before. If it answers with another reason, the sensor shows that reason as it does today.
+- **Whether `cli_version` is about the caller.** Only its name in Claude Code 2.1.286's bundle and the 2026-10-05
+  report's note that a changed gate would read as `surface` or `cli_version` suggest it.
 - **A refusal that gives no reason.** An `eligible: false` block with no `ineligible_reason` still reads "no reset
   card (ineligible: unknown)" with `cards_readable` true. If the server answers the new agent that way, the line
   would make the claim this change avoids; no one has observed that answer.
@@ -120,11 +120,11 @@ first set passed 234 of 234 and the same 24 modules passed 2,039 of 2,039.
   honestly.
 - The Claude adapter's own profile and usage reads send no User-Agent of their own (`subfleet/adapters/claude.py`,
   profile and usage requests), so by inference they go out with urllib's default.
-- `claude_cards.MAX_BODY_BYTES` is never read.
-- A card absent from a listing after a stretch of only failed reads is still recorded `expired`, and so is one
-  that ended during such a stretch before a lapse, while the display calls the same card "use unknown" until then.
-  Both are guesses of the kind the no-guessed-losses rule removes after reads that listed none; this change covers
-  only that case.
-- A kept card that has not ended, beside a refusal about the caller, is still described in the present tense: its
-  alert says the login "holds" it and its line says "usable now", from the last listing. The alert's caveat
-  follows, but the subject and line could be worded as of the listing.
+- Nothing reads `claude_cards.MAX_BODY_BYTES`.
+- `lost_since` still records `expired` for a card absent from a listing after a stretch of only failed reads, and
+  for one that ended during such a stretch before a lapse, while the display calls the same card "use unknown" until
+  then. Both are guesses of the kind the no-guessed-losses rule removes after reads that listed none; this change
+  covers only that case.
+- The sensor still describes a kept card that has not ended, beside a refusal about the caller, in the present
+  tense: its alert says the login "holds" it and its line says "usable now", from the last listing. The alert's
+  caveat follows, but the subject and line could speak as of the listing.
