@@ -140,9 +140,77 @@ def fail(code: Exit | int, message: str, fix: str | None = None) -> int:
 
 # --- environment -------------------------------------------------------------
 
-def session_id(env: dict[str, str] | None = None) -> str | None:
+def _caller_markers(env: dict[str, str]) -> tuple[bool, bool]:
+    return ("CLAUDECODE" in env or "CLAUDE_CODE_SESSION_ID" in env,
+            "CODEX_THREAD_ID" in env or "CODEX_SESSION_ID" in env)
+
+
+def _ancestor_caller_family() -> str | None:
+    """Identify the nearest model executable when nested callers inherit both markers."""
+    pid, seen = os.getppid(), set()
+    for _ in range(64):
+        if pid <= 1 or pid in seen:
+            return None
+        seen.add(pid)
+        try:
+            result = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                                    capture_output=True, text=True, timeout=0.5, check=False)
+            if result.returncode:
+                return None
+            parent, executable = result.stdout.strip().split(maxsplit=1)
+            pid = int(parent)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        name = Path(executable.strip()).name.lower()
+        if name in ("claude", "codex"):
+            return name
+    return None
+
+
+def session_id(env: dict[str, str] | None = None, *, family: str | None = None) -> str | None:
     env = os.environ if env is None else env
-    return (env.get("CLAUDE_CODE_SESSION_ID") or env.get("SUBFLEET_SESSION_ID") or "").strip() or None
+    if all(_caller_markers(env)):
+        family = family or caller_family(env=env)
+        names = (("CLAUDE_CODE_SESSION_ID", "SUBFLEET_SESSION_ID") if family == "claude" else
+                 ("SUBFLEET_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID") if family == "codex" else
+                 ("SUBFLEET_SESSION_ID",))
+        return next((env[name].strip() for name in names if env.get(name, "").strip()), None)
+    return (env.get("CLAUDE_CODE_SESSION_ID") or env.get("SUBFLEET_SESSION_ID")
+            or env.get("CODEX_THREAD_ID") or env.get("CODEX_SESSION_ID") or "").strip() or None
+
+
+def caller_family(explicit: str | None = None,
+                  env: dict[str, str] | None = None) -> str | None:
+    """The submitting model's family, with caller overrides before detection.
+
+    Codex CLI 0.159.0 injects CODEX_THREAD_ID and CODEX_SESSION_ID into every
+    command after its shell environment policy (unified_exec/process_manager.rs).
+    Homes and package-manager markers identify an installation, not a caller.
+    """
+    env = os.environ if env is None else env
+    value = explicit if explicit is not None else env.get("SUBFLEET_CALLER_FAMILY")
+    if value is not None:
+        if value not in ("claude", "codex"):
+            source = "--caller-family" if explicit is not None else "SUBFLEET_CALLER_FAMILY"
+            raise ValueError(f"{source}: invalid caller family {value!r}; choose claude or codex")
+        return value
+    claude, codex = _caller_markers(env)
+    if claude and codex:
+        return _ancestor_caller_family()
+    if claude:
+        return "claude"
+    if codex:
+        return "codex"
+    return None
+
+
+def _review_caller_family(task: str | None, explicit: str | None = None) -> str | None:
+    family = caller_family(explicit)
+    if task == "review" and family is None and all(_caller_markers(os.environ)):
+        raise ProtocolError("review: cannot identify the caller family from the process ancestry",
+                            Exit.REFUSED, "pass --caller-family claude or --caller-family codex",
+                            reason="refused-args")
+    return family
 
 
 def cmd_wake(args: argparse.Namespace) -> int:
@@ -280,8 +348,10 @@ def in_claude_session(env: dict[str, str] | None = None) -> bool:
         (env.get("CLAUDE_CODE_SESSION_ID") or "").strip())
 
 
-def caller_pid(env: dict[str, str] | None = None) -> int | None:
+def caller_pid(env: dict[str, str] | None = None, *, family: str | None = None) -> int | None:
     env = os.environ if env is None else env
+    if family == "codex" or all(_caller_markers(env)) and (family or caller_family(env=env)) != "claude":
+        return None
     try:
         value = int((env.get("CLAUDE_PID") or "").strip())
     except ValueError:
@@ -397,6 +467,10 @@ def job_row(row: dict[str, Any]) -> dict[str, Any]:
         "duration_s": merged.get("duration_s"),
         "notice": _first(merged, "notice", "notify", "notice_state"),
         "caller_session": merged.get("caller_session"),
+        "caller_family": merged.get("caller_family"),
+        "review_subject": merged.get("review_subject"),
+        "review_round": merged.get("review_round"),
+        "task": merged.get("task"),
         "workdir": merged.get("workdir"),
         "outcome_class": merged.get("outcome_class"),
         "receipts": merged.get("receipts") or {},
@@ -417,7 +491,8 @@ def format_runs(rows: Sequence[dict[str, Any]]) -> str:
     id_width = max(24, *(len(str(row["id"] or "-")) for row in normalised))
     lines = [
         f"{'id':<{id_width}} {'family':<7} {'model':<16} {'lane':<12} "
-        f"{'rc':>9} {'bytes':>9} {'seconds':>8} {'notice':<10} {'caller':<10} workdir"
+        f"{'rc':>9} {'bytes':>9} {'seconds':>8} {'notice':<10} {'caller':<10} "
+        "workdir"
     ]
     for row in normalised:
         state = row["state"]
@@ -434,6 +509,8 @@ def format_runs(rows: Sequence[dict[str, Any]]) -> str:
         seconds = as_number(row["duration_s"])
         duration = "-" if seconds is None else f"{seconds:.1f}"
         caller = row["caller_session"] or ""
+        review_label = (f"  {row['name'] or '-'} [round {row['review_round']}]"
+                        if row["task"] == "review" and row["review_round"] is not None else "")
         lines.append(
             f"{str(row['id'] or '-'):<{id_width}} "
             f"{str(row['family'] or '-'):<7.7} "
@@ -441,7 +518,7 @@ def format_runs(rows: Sequence[dict[str, Any]]) -> str:
             f"{str(row['lane'] or '-'):<12.12} "
             f"{rc:>9.9} {int(as_number(row['out_bytes']) or 0):>9} {duration:>8} "
             f"{str(row['notice'] or '-'):<10.10} {(caller[:8] or '-'):<10.10} "
-            f"{row['workdir'] or '-'}"
+            f"{row['workdir'] or '-'}{review_label}"
         )
     return "\n".join(lines)
 
@@ -848,6 +925,13 @@ def _prompt_path(args: argparse.Namespace, request_id: str,
 
 def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
     """Client-side admission checks that never need a daemon (C-6.1, C-6.5)."""
+    review_fields = getattr(args, "subject", None) is not None or getattr(args, "round", None) is not None
+    if review_fields and args.task != "review":
+        return None, fail(Exit.INVALID_INPUT, "run: --subject and --round require --task review")
+    if getattr(args, "round", None) is not None and getattr(args, "subject", None) is None:
+        return None, fail(Exit.INVALID_INPUT, "run: --round requires --subject")
+    if getattr(args, "round", None) is not None and args.round < 1:
+        return None, fail(Exit.INVALID_INPUT, "run: --round must be at least 1")
     if args.task and not args.tier:
         return None, fail(Exit.INVALID_INPUT, "run: --tier is required with --task")
     if args.tier and not args.task:
@@ -920,6 +1004,12 @@ def _prepare_submit(args: argparse.Namespace,
             return None, fail(Exit.INVALID_INPUT,
                               "run: --allow-unmeasured-reserve requires a nonblank reason of at most 2000 characters")
     _apply_deprecations(args)
+    try:
+        family = _review_caller_family(args.task, getattr(args, "caller_family", None))
+    except ValueError as exc:
+        return None, fail(Exit.INVALID_INPUT, f"run: {exc}")
+    except ProtocolError as exc:
+        return None, _protocol_failure(exc)
     workdir, error = _validate_run(args)
     if error is not None:
         return None, error
@@ -954,8 +1044,11 @@ def _prepare_submit(args: argparse.Namespace,
         in_place=bool(args.in_place),
         independent=bool(args.independent),
         parent_job_id=args.parent or os.environ.get("SUBFLEET_TURN_JOB"),
-        caller_session=session_id(),
-        caller_pid=caller_pid(),
+        caller_session=session_id(family=family),
+        caller_family=family,
+        review_subject=getattr(args, "subject", None),
+        review_round=getattr(args, "round", None),
+        caller_pid=caller_pid(family=family),
         no_preamble=bool(args.no_preamble),
         dry_run=bool(args.dry_run or args.why),
         isolated_review=bool(getattr(args, "isolated_review", False)),
@@ -1048,6 +1141,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     minted = not args.request_id
     try:
         client = _client(args)
+        _require_review_capability(client, submit)
         if submit.push_branch is not None:
             refused = _push_unsupported(client, "run")
             if refused is not None:
@@ -1274,6 +1368,15 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
         prepared.append((options["name"], submit))
 
     client, root = _client(args), _root(args)
+    try:
+        for _, submit in prepared:
+            _require_review_capability(client, submit)
+    except DaemonUnavailable as exc:
+        return _daemon_down(exc)
+    except DaemonError as exc:
+        return _daemon_error(exc)
+    except ProtocolError as exc:
+        return _protocol_failure(exc)
     if any(submit.push_branch is not None for _, submit in prepared):
         try:
             refused = _push_unsupported(client, "run --batch")
@@ -1461,6 +1564,47 @@ def _jobs_from_wait(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return jobs
 
 
+#: C-15.10: how many skipped job ids `wait`'s one line names before "and N more".
+RETIRED_SHOWN = 5
+
+
+def _retired_from_wait(result: dict[str, Any]) -> list[str]:
+    """C-15.10: the resolved jobs a `wait` answer says retention retired during its poll."""
+    named = result.get("retired")
+    return [job_id for job_id in named if isinstance(job_id, str) and job_id] if isinstance(named, list) else []
+
+
+def _unknown_job(exc: BaseException) -> str | None:
+    """C-15.10: the job id an `unknown job <id>` refusal names (exit 2), else None.
+
+    The daemon names the id only when it is a job id's shape (`refusals`); a bare
+    `unknown job` names none, and nothing here guesses which job it meant."""
+    if not isinstance(exc, DaemonError) or exc.code != int(Exit.INVALID_INPUT):
+        return None
+    match = re.fullmatch(r"unknown job (\S+)", str(exc))
+    return match.group(1) if match else None
+
+
+def _retired_note(retired: set[str]) -> str:
+    """C-15.10: the one line `wait` prints for the resolved jobs it skipped."""
+    shown = sorted(retired)
+    count = len(shown)
+    names = ", ".join(shown[:RETIRED_SHOWN]) + (
+        f" and {count - RETIRED_SHOWN} more" if count > RETIRED_SHOWN else "")
+    return (f"{PROG} wait: skipped {count} retired job{'' if count == 1 else 's'}, which retention "
+            f"removed from the store while this wait ran: {names}")
+
+
+def _note_retired_before_error(retired: set[str], retired_in_answers: set[str], exc: Exception) -> None:
+    """C-15.10: report skipped jobs before the wait's error. Omit a job skipped only
+    on an older daemon's refusal when the ending error refuses it again. Keep any
+    job an answer named in `retired`."""
+    refused = _unknown_job(exc)
+    skipped = retired - {refused} if refused is not None and refused not in retired_in_answers else retired
+    if skipped:
+        note(_retired_note(skipped))
+
+
 def _wait_summary(job: dict[str, Any]) -> str:
     row = job_row(job)
     state = str(row["state"] or "unknown").upper()
@@ -1497,6 +1641,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
     # that mentions another job must not change what this call blocks on or
     # what it exits with (C-17.3).
     adopting = bool(mine) or bool(last) or not requested
+    retired: set[str] = set()       # C-15.10: resolved jobs retention retired meanwhile
+    retired_in_answers: set[str] = set()
     idle_polls = 0
     busy: DaemonError | None = None
     busy_streak = 0
@@ -1535,6 +1681,14 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 if timeout is not None and time.monotonic() - started >= timeout:
                     timed_out = True
                     break
+                # C-15.10: a daemon older than `retired` calls a job retention
+                # retired under a resolver's poll unknown. One this call did not
+                # name is skipped, once; the next poll's `list` no longer names it.
+                gone = _unknown_job(exc) if adopting else None
+                if gone is not None and gone not in requested and gone not in retired:
+                    retired.add(gone)
+                    pending.discard(gone)
+                    continue
                 # C-16.7: a daemon at its connection cap answers "try again
                 # shortly" before it reads the poll. The loop does, backing off,
                 # inside `--timeout` (review of the descriptor hotfix, F8). A
@@ -1568,10 +1722,20 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     pause = min(pause, left)
                 time.sleep(pause)
                 continue
+            except OSError as exc:
+                # The client lets some transport errors out raw (e.g. creating the
+                # socket in _call_once). Add the skipped line before main reports it.
+                _note_retired_before_error(retired, retired_in_answers, exc)
+                raise
             if timeout is not None and time.monotonic() - started > timeout:
                 timed_out = True
                 break
             busy, busy_streak, unverified_since = None, 0, None
+            if adopting:
+                reported = {job_id for job_id in _retired_from_wait(result) if job_id not in requested}
+                retired_in_answers.update(reported)
+                retired.update(reported)
+                pending -= retired
             jobs = {job_id: job for job_id, job in _jobs_from_wait(result).items()
                     if adopting or job_id in requested}
             progress = False
@@ -1587,6 +1751,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
             if not pending and (finished or jobs):
                 break
             if not pending and not finished and not result.get("timeout"):
+                if retired:
+                    note(_retired_note(retired))
                 note(f"{PROG} wait: nothing to wait for")
                 return int(Exit.OK)
             idle_polls = 0 if progress else idle_polls + 1
@@ -1598,10 +1764,13 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     pause = min(pause, max(0.0, timeout - (time.monotonic() - started)))
                 time.sleep(pause)
     except DaemonUnavailable as exc:
+        _note_retired_before_error(retired, retired_in_answers, exc)
         return _daemon_down(exc)
     except DaemonError as exc:
+        _note_retired_before_error(retired, retired_in_answers, exc)
         return _daemon_error(exc)
     except ProtocolError as exc:
+        _note_retired_before_error(retired, retired_in_answers, exc)
         return _protocol_failure(exc)
 
     worst = int(Exit.OK)
@@ -1633,6 +1802,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
             note(f"{PROG} wait: nothing reached a terminal state in "
                  f"{elapsed:.0f}s (timeout)")
         worst = max(worst, int(Exit.WAIT_TIMEOUT))
+    if retired:
+        note(_retired_note(retired))
     return worst
 
 
@@ -1643,8 +1814,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
         mine = session_id()
         if mine is None:
             return fail(Exit.INVALID_INPUT,
-                        "wait: --mine needs CLAUDE_CODE_SESSION_ID "
-                        "(run it from a Claude session)")
+                        "wait: --mine needs CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, "
+                        "CODEX_SESSION_ID or SUBFLEET_SESSION_ID")
     if not ids and not args.mine and not args.last:
         return fail(Exit.INVALID_INPUT, "wait: name a job id, or use --mine or --last")
     if ids and not getattr(args, "json", False):
@@ -1685,6 +1856,17 @@ def _push_unsupported(client: Client, verb: str) -> int | None:
                 f"would drop the branch and never push; it is older than this CLI", RESTART_DAEMON)
 
 
+def _require_review_capability(client: Client, submit: protocol.SubmitArgs) -> None:
+    """C-25.1: an older daemon must never silently discard review metadata."""
+    if all(value is None for value in (submit.review_subject, submit.review_round, submit.caller_family)):
+        return
+    if protocol.REVIEW_SUBJECT_CAPABILITY not in _daemon_capabilities(client):
+        raise ProtocolError(
+            f"this daemon does not advertise `{protocol.REVIEW_SUBJECT_CAPABILITY}`; "
+            "it is older than this CLI and would discard the review subject, round or caller family",
+            Exit.DAEMON_UNAVAILABLE, RESTART_DAEMON, reason="refused-args")
+
+
 def _listed(row: dict[str, Any], *, kind: str | None, include_turns: bool) -> bool:
     """C-26.12 on the client: does this `list` row answer the request?
 
@@ -1717,8 +1899,8 @@ def cmd_runs(args: argparse.Namespace) -> int:
         mine = session_id()
         if mine is None:
             return fail(Exit.INVALID_INPUT,
-                        "runs: --mine needs CLAUDE_CODE_SESSION_ID "
-                        "(run it from a Claude session)")
+                        "runs: --mine needs CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, "
+                        "CODEX_SESSION_ID or SUBFLEET_SESSION_ID")
     offline = False
     honoured = True
     try:
@@ -2256,6 +2438,10 @@ def _source_lane(source: dict[str, Any]) -> str | None:
 def cmd_resume(args: argparse.Namespace) -> int:
     """Continue a job on the lane that owns its provider-side thread."""
     try:
+        family = caller_family(getattr(args, "caller_family", None))
+    except ValueError as exc:
+        return fail(Exit.INVALID_INPUT, f"resume: {exc}")
+    try:
         client = _client(args)
         source = client.call("show", _asdict(protocol.ShowArgs(job_id=args.id)))
     except DaemonUnavailable as exc:
@@ -2271,6 +2457,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
     # CLI's cwd when the real job/worktree was inside the envelope.
     if isinstance(source.get("job"), dict):
         source = {**source, **source["job"]}
+    if source.get("task") == "review" and family is None and all(_caller_markers(os.environ)):
+        return fail(Exit.REFUSED, "resume: cannot identify the review caller family from the process ancestry",
+                    "pass --caller-family claude or --caller-family codex")
     exclusions = source.get("exclusions", source.get("exclusions_json", []))
     if isinstance(exclusions, str):
         try:
@@ -2301,11 +2490,15 @@ def cmd_resume(args: argparse.Namespace) -> int:
         name=source.get("name"),
         parent_job_id=args.id,
         independent=True,  # a continuation may follow an explicitly cancelled job
-        caller_session=session_id(),
-        caller_pid=caller_pid(),
+        caller_session=session_id(family=family),
+        caller_family=family,
+        caller_pid=caller_pid(family=family),
+        review_subject=source.get("review_subject"),
+        review_round=source.get("review_round"),
     )
     minted = not args.request_id
     try:
+        _require_review_capability(client, submit)
         result = client.call_settled("submit", _asdict(submit), request_id=request_id,
                                      minted=minted, on_lost=_resubmitting("resume", request_id))
     except OutcomeUnknown as exc:
@@ -3688,6 +3881,12 @@ def build_parser() -> argparse.ArgumentParser:
                       help=argparse.SUPPRESS)          # deprecated (C-17.2)
     p_run.add_argument("--tier", choices=TIER_CHOICES,
                        help="minimum capability for --task")
+    p_run.add_argument("--caller-family", choices=("claude", "codex"),
+                       help="submitting model family (overrides SUBFLEET_CALLER_FAMILY and detection)")
+    p_run.add_argument("--subject", metavar="TEXT",
+                       help="review subject: a GitHub PR URL or caller key (requires --task review)")
+    p_run.add_argument("--round", type=int, metavar="N",
+                       help="review round, 1 to 4 (default: next accepted round for --subject)")
     p_run.add_argument("-m", dest="m", metavar="MODEL",
                        help="pin a live policy model (" + ", ".join(MODEL_CHOICES) + "); never falls back (sol is retired → astra)")
     pins = p_run.add_mutually_exclusive_group()
@@ -3845,6 +4044,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("prompt", nargs="?")
     p_resume.add_argument("-o", "--output", help="also write the final response here")
     p_resume.add_argument("--request-id", metavar="ID", type=ids.request_id_arg)
+    p_resume.add_argument("--caller-family", choices=("claude", "codex"),
+                          help="submitting model family (overrides caller detection)")
     _add_json(p_resume)
     p_resume.set_defaults(handler=cmd_resume)
 
