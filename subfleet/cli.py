@@ -2248,11 +2248,13 @@ def cmd_runs_show(args: argparse.Namespace) -> int:
     # C-18.5: expose the evidence record as an additive per-attempt field of the
     # metadata object, including offline shows of attempts the newer daemon
     # finalized. Nothing is printed between that object and `--- out.md ---`,
-    # whose shape agents parse (C-17.1).
+    # whose shape agents parse (C-17.1). An answer without attempts (an older
+    # daemon) keeps its exact shape: the field is additive, never a new key.
     from .usage_report import usage_of
-    job = {**job, "attempts": [{**attempt, "usage": usage_of(attempt)}
-                                if usage_of(attempt) is not None else attempt
-                                for attempt in job.get("attempts", [])]}
+    if "attempts" in job:
+        job = {**job, "attempts": [{**attempt, "usage": usage_of(attempt)}
+                                    if usage_of(attempt) is not None else attempt
+                                    for attempt in job["attempts"]]}
     job.setdefault("review", (job.get("job") or {}).get("review"))
     if args.json:
         emit(job)
