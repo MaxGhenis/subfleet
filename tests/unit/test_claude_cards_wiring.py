@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
 from datetime import datetime, timedelta, timezone
@@ -79,6 +80,8 @@ def test_the_daemons_sensor_sends_subfleets_own_agent(rig, monkeypatch):
     monkeypatch.setattr(adapter, "_urlopen", opener)
     monkeypatch.setattr(cc.subprocess, "run", lambda *args, **kwargs: pytest.fail("the sensor ran a subprocess"))
     sensor = timer._card_sensor()
+    # No version hook that could call the CLI, bound when the module loaded and so past the patch above.
+    assert "version" not in inspect.signature(cc.Sensor).parameters and not hasattr(sensor, "_version")
     assert sensor._get(cc.PROFILE_URL, "tok-secret")[0] == 200
     assert [request.get_header("User-agent") for request in seen] == [agent]
 
