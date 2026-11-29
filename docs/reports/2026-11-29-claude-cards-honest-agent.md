@@ -111,7 +111,8 @@ blocks.
 On the working tree committed as fd82d0d48, the first set (`test_claude_cards.py`, `test_claude_cards_wiring.py`,
 `test_launch_env_helpers.py`, `test_launch_env_mutations.py`) passed 224 of 224. At fd82d0d48 every test module
 that names `card_lines`, `status_json`, `card_condition`, `lost_since`, `claude_cards` or `Sensor`, together with
-the contract readers, ran as 24 modules and passed 2,029 of 2,029.
+the contract readers, ran as 24 modules and passed 2,029 of 2,029. After the review fixes, at d7f1cbddf, the
+first set passed 234 of 234 and the same 24 modules passed 2,039 of 2,039.
 
 ## Follow-ups (not in this change)
 
