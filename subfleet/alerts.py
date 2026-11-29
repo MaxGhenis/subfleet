@@ -206,7 +206,7 @@ def card_condition(warning: Mapping[str, Any], now: datetime) -> dict[str, Any] 
         listed = (f"This is the card as last listed {warning.get('listed_at') or 'before'}; the sensor cannot read "
                   f"reset cards outside Claude Code ({warning.get('unlisted')}; read at "
                   f"{warning.get('unlisted_at') or 'a later time'}), so whether it has been used since is unknown: "
-                  f"check Settings > Usage. ")
+                  f"check Settings, Usage. ")
     elif warning.get("unlisted"):
         listed = (f"This is the card as last listed {warning.get('listed_at') or 'before'}; the read at "
                   f"{warning.get('unlisted_at') or 'a later time'} listed none ({warning.get('unlisted')}), so check "
@@ -234,6 +234,15 @@ def card_condition(warning: Mapping[str, Any], now: datetime) -> dict[str, Any] 
         body = (f"{who} has ${warning.get('remaining_dollars'):.2f} of {warning.get('label')} left; {reasons}. "
                 f"When two of these accounts' plans ended (2026-09-30, 2026-10-04) their usage stopped showing "
                 f"the credit. {never}")
+    elif kind == "card-lost" and warning.get("use_unknown"):
+        # D-CARDS-UA1: the reads since the card's last listing listed none, so whether it was used
+        # before the plan lapsed is unknown; it went with the plan only if it was not.
+        unseen = ("The sensor cannot read reset cards outside Claude Code" if warning.get("cards_readable") is False
+                  else "The reads since then listed no cards")
+        subject = f"claude: a limit reset on {login} may have been lost with its plan"
+        body = (f"{who} held {', '.join(warning.get('grants') or ())} unused as last listed "
+                f"{warning.get('listed_at') or 'before'}; if it was not used since, it was lost with its plan (seen "
+                f"{warning.get('at')}). {unseen}, so whether it was used since is unknown.")
     elif kind == "card-lost":
         why = "with its plan" if warning.get("reason") == "lapse" else "unused at its end"
         subject = f"claude: a limit reset on {login} was lost {why}"

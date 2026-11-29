@@ -61,12 +61,15 @@ no grants (one comparison on one account). Subfleet does not present itself as
 Claude Code to get an answer the server gives only to Claude Code, whatever the
 read would return. The server is therefore expected (inferred, not observed) to
 answer this agent with the same `surface` refusal: no read with this agent has
-been made. `surface` and `cli_version` are about the caller, not the account
-(`CALLER_REASONS`), so a block refused for one is shown as not readable outside
-Claude Code, never as no card or as an ineligible account. A card whose end
-passed after the read that last listed it is shown with its use unknown, never
-as ended unused, and a listing that comes back without a card whose end fell
-while reads listed none records no loss.
+been made. `surface` (observed to follow the User-Agent, 2026-10-05) and
+`cli_version` (inferred from its name) are taken as reasons about the caller,
+not the account (`CALLER_REASONS`), so a block refused for one is shown as not
+readable outside Claude Code, never as no card or as an ineligible account, and
+a kept listing that held no card reads "cards as listed <t>: none". A card whose
+end passed after the read that last listed it is shown with its use unknown,
+never as ended unused. A listing that comes back without a card whose end fell
+while reads listed none records no loss; a lapse seen after such reads records
+no card whose end has passed, and records one still live with its use unknown.
 """
 
 from __future__ import annotations
@@ -104,10 +107,12 @@ MAX_BODY_BYTES = 1 << 20
 #: D-CARDS-UA1: the one User-Agent every sensor request carries. It names
 #: Subfleet's sensor and claims no other product.
 USER_AGENT = f"subfleet/{__version__} (claude-cards sensor)"
-#: `ineligible_reason` values about the caller, not the account (Claude Code
-#: 2.1.286's bundle lists them beside `tier`, `seat` and the others;
-#: docs/reports/2026-10-05-claude-reset-cards.md). A block refused for one says
-#: only that the sensor cannot read cards outside Claude Code.
+#: `ineligible_reason` values taken as about the caller, not the account. Claude
+#: Code 2.1.286's bundle lists them beside `tier`, `seat` and the others
+#: (docs/reports/2026-10-05-claude-reset-cards.md) without saying what each
+#: means: `surface` was observed to follow the User-Agent (2026-10-05, one
+#: comparison), and `cli_version` is inferred from its name. A block refused for
+#: one says only that the sensor cannot read cards outside Claude Code.
 CALLER_REASONS = frozenset({"surface", "cli_version"})
 SNAPSHOT_FILE = "claude-cards.json"
 PLAN_ENDS_FILE = "claude-plan-ends.json"
@@ -427,6 +432,8 @@ def warnings(accounts: Iterable[Mapping[str, Any]], now: datetime, *, warn_days:
       (Claude Code's own test: eligible and not claimed), unless it has expired.
     * `card-lost`, `credit-lost`: what the last good read held and a later read
       found gone with the plan or past its end, for `warn_days` after it was seen.
+      A card lost with its plan after reads that listed none carries
+      `use_unknown`, `listed_at` and `cards_readable` (see `lost_since`).
     Only an `ok` read says anything about cards; a failed read neither raises nor
     clears a warning beyond what its last good snapshot said.
     """
@@ -498,8 +505,11 @@ def warnings(accounts: Iterable[Mapping[str, Any]], now: datetime, *, warn_days:
             if seen is None or not timedelta(0) <= now - seen <= timedelta(days=warn_days):
                 continue
             if item.get("grant"):
+                # A loss seen after reads that listed none carries its last listing and an unknown use.
                 out.append({**base, "kind": "card-lost", "key": f"{label}:lost:{item['grant']}",
-                            "grants": [item["grant"]], "at": item["at"], "reason": item.get("reason")})
+                            "grants": [item["grant"]], "at": item["at"], "reason": item.get("reason"),
+                            **{key: item[key] for key in ("use_unknown", "listed_at", "cards_readable")
+                               if key in item}})
             else:
                 out.append({**base, "kind": "credit-lost", "key": f"{label}:credit-lost:{item['credit']}",
                             "credits": [{"key": item["credit"], "label": item.get("label"),
@@ -526,7 +536,12 @@ def lost_since(previous: Mapping[str, Any] | None, current: Mapping[str, Any],
     end, as last seen, has passed by this read is recorded `expired` instead:
     past its end it was gone whatever the plan did. (When an `ok` read after its
     end, one that listed no cards, still found the plan live, the end came
-    first; otherwise which came first is unknown.)
+    first; otherwise which came first is unknown.) When the reads since the
+    cards' last listing listed none (`cards_unlisted`), nothing saw a card
+    since that listing (D-CARDS-UA1): one whose end has passed is not recorded,
+    since it may have been used before its end, and one still live is recorded
+    `lapse` with `use_unknown`, `listed_at` and `cards_readable`, since it went
+    with the plan only if it was not used since.
 
     `expired`: an `ok` read now, after a card's or credit's end, still shows the
     card unused or no longer lists it, or shows the credit with money left or no
@@ -546,8 +561,9 @@ def lost_since(previous: Mapping[str, Any] | None, current: Mapping[str, Any],
     known = {item.get("grant") or item.get("credit") for item in lost_items(previous)}
     # Cards kept through `ok` reads that listed none were last listed at `listed_at`, and are judged
     # from that listing, as they are when the reads between failed: one that ended meanwhile is
-    # still recorded by the next read that lists cards.
-    listed = parse_time((previous.get("cards_unlisted") or {}).get("listed_at")) or then
+    # recorded by the next read that still lists it unused.
+    unlisted = previous.get("cards_unlisted") or {}
+    listed = parse_time(unlisted.get("listed_at")) or then
     held = [grant for grant in unused_cards(previous, listed) if grant["id"] not in known]
     money = [credit for credit in previous.get("credits") or []
              if (credit.get("remaining_dollars") or 0) > 0 and credit.get("key") not in known
@@ -557,7 +573,12 @@ def lost_since(previous: Mapping[str, Any] | None, current: Mapping[str, Any],
         def why(ends: Any) -> str:
             ended = parse_time(ends)
             return "expired" if ended is not None and ended <= now else "lapse"
-        return ([{"grant": grant["id"], "at": at, "reason": why(grant.get("ends_at"))} for grant in held]
+        # D-CARDS-UA1: after reads that listed none, a card's use since its last listing is unknown.
+        # Credits are read by every `ok` read, so they keep the rule above.
+        unknown = ({"use_unknown": True, "listed_at": unlisted.get("listed_at"),
+                    "cards_readable": cards_readable(previous)} if unlisted else {})
+        return ([{"grant": grant["id"], "at": at, "reason": why(grant.get("ends_at")), **unknown} for grant in held
+                 if not (unknown and why(grant.get("ends_at")) == "expired")]
                 + [{"credit": credit["key"], "label": credit.get("label"), "at": at,
                     "reason": why(credit.get("expires_at")), "remaining_dollars": credit.get("remaining_dollars")}
                    for credit in money])
@@ -1048,8 +1069,8 @@ def view(snapshot: Mapping[str, Any] | None, now: datetime, *, warn_days: float,
 
     Pure. Never says a card exists unless an `ok` read (now or before) saw it,
     and never says one ended unused unless a read at or after its end saw it so:
-    a card with a reset left whose end is later than its last listing is
-    `use_unknown` (D-CARDS-UA1). Each account says whether its cards could be
+    a card with a reset left whose end has passed, later than its last listing,
+    is `use_unknown` (D-CARDS-UA1). Each account says whether its cards could be
     read (`cards_readable`) and when they were last listed (`cards_listed_at`).
     """
     accounts = [dict(row) for row in (snapshot or {}).get("accounts") or [] if isinstance(row, dict)]
