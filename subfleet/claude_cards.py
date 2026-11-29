@@ -19,15 +19,12 @@ so using one is always the operator's act, in the Claude app.
 What the endpoints return (Claude Code 2.1.286's bundle, the claude.ai frontend
 in the desktop app's HTTP cache, and live reads, 2026-10-05):
 
-* `GET /api/oauth/usage?cedar_ember=1&skip_spend=1` (Claude Code's own read).
-  Its `cedar_ember` block is `{eligible, ineligible_reason, at_limit, exhausted,
-  grants, next_grant_id, weekly_resets_at, cooldown_until, event_props}`; each
-  grant is `{id, label, resets_total, resets_left, starts_at, ends_at, clears,
-  paused, usable_now, use_requires_limit, percent_used, blocking}`. Asked with
-  User-Agent `claude-code/2.1.286` the server answered `eligible: false,
-  ineligible_reason: "surface"` with no grants, and with Claude Code's own,
-  `claude-cli/<version> (external, cli)`, it listed the grant (one comparison on
-  one account, 2026-10-05), so the sensor sends Claude Code's.
+* `GET /api/oauth/usage?cedar_ember=1&skip_spend=1` (the read Claude Code makes
+  for reset cards). Its `cedar_ember` block is `{eligible, ineligible_reason,
+  at_limit, exhausted, grants, next_grant_id, weekly_resets_at, cooldown_until,
+  event_props}`; each grant is `{id, label, resets_total, resets_left,
+  starts_at, ends_at, clears, paused, usable_now, use_requires_limit,
+  percent_used, blocking}`.
   The same payload carries dollar blocks. Claude Code does not read them; the
   claude.ai frontend reads `iguana_necktie` as the claimed cloud-session credit
   (`limit_dollars`, `remaining_dollars`), takes its expiry from the claim
@@ -54,6 +51,22 @@ label is a display name (C-1.4), so the name binding never records an identity;
 it does decide whether a heal may be spent and whether a hold covers the login,
 which lanes are shown beside it, and which lane ids a declared plan end may be
 filed under.
+
+The sensor names itself (D-CARDS-UA1): every request carries `USER_AGENT`,
+`subfleet/<version> (claude-cards sensor)`, which claims no other product. It
+used to send Claude Code's own agent, `claude-cli/<version> (external, cli)`,
+because on 2026-10-05 the server listed the grant to that agent and answered
+`claude-code/2.1.286` with `eligible: false, ineligible_reason: "surface"` and
+no grants (one comparison on one account). Subfleet does not present itself as
+Claude Code to get an answer the server gives only to Claude Code, whatever the
+read would return. The server is therefore expected (inferred, not observed) to
+answer this agent with the same `surface` refusal: no read with this agent has
+been made. `surface` and `cli_version` are about the caller, not the account
+(`CALLER_REASONS`), so a block refused for one is shown as not readable outside
+Claude Code, never as no card or as an ineligible account. A card whose end
+passed after the read that last listed it is shown with its use unknown, never
+as ended unused, and a listing that comes back without a card whose end fell
+while reads listed none records no loss.
 """
 
 from __future__ import annotations
@@ -880,8 +893,9 @@ class Sensor:
         cards, kept = parse_cards(usage.get("cedar_ember")), account.get("cards") or {}
         if (cards is None or not cards["eligible"]) and kept.get("eligible") is True:
             # A block that is missing or ineligible lists nothing, and its silence
-            # says nothing about a card (`surface` was one User-Agent away from
-            # listing one). The last block that listed cards stays, and this read
+            # says nothing about a card: `surface`, the answer expected (unverified)
+            # for Subfleet's own agent, refuses the caller, not the account
+            # (D-CARDS-UA1). The last block that listed cards stays, and this read
             # is recorded beside it.
             before = account.get("cards_unlisted") or {}
             reason = cards["ineligible_reason"] if cards else None
