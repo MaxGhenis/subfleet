@@ -1214,3 +1214,499 @@ No clause in `docs/acceptance-contract.md` names the overlay's rules, their pars
 - **Kept:** `$TMPDIR/uv-cache` (shared) and the worktree's ignored `.venv`.
 
 Head built: the commit that adds this section.
+
+## Fix round 4
+
+Fix round 4 ran in two jobs.
+- **gs-fix-r4** (GPT-6.2 Sol) ran `brief-fix-r4.md` (sha256 prefix `ebfe61e6`) from detached `9f618c14c`, starting at 2026-11-28T05:50:03Z. Git refused its merge (`ORIG_HEAD.lock`) and every `git add` (`index.lock`), so it built and tested in the working tree, and its mutants copied the working tree (`--working-tree`). Its last run started at 07:43:31Z. The provider's content filter stopped the job while it was writing this section, and its last message is empty. The hub committed its tree unchanged as `dbf0821c3` ("Guard sync fix r4, partial: …"), whose only parent is `9f618c14c`, and kept its scratch folder (261 files) as `fix-r4-salvage/sf-gs-fix4/`.
+- **gs-finish-r4** (Claude Opus 5.5) ran `brief-finish-r4.md` from `dbf0821c3`, starting at 2026-11-28T23:00:21Z. It merged release/217, mapped the fix round 4 brief to the diff `9f618c14c..dbf0821c3`, fixed one defect in the measure that its own runs exposed, ran the validation that the saved logs show did not complete, and wrote this section from the Sol job's fragments (`report-head.md`, `report-costs.md`, `report-findings.md`, `report-pins.md`, `report-mutants.md`) and its own results. Below, "the Sol job" is the first job and "this round" the second; run labels starting `f` are this round's.
+
+Commits after `9f618c14c`:
+- `dbf0821c3`: the Sol job's whole tree, as one commit (16 files, +1,128/−247).
+- `26fd29ffd`: the merge of release/217 at `673dd88e0`.
+- `b62483c85`: a test that the measure samples its process group when `/bin/ps` does not answer in time. It fails at this commit.
+- `3298cc2c0`: the fix to the measure (`tests/guard_measure.py`). The hook and both fixtures did not move.
+- `ea191f2b8`: the 56 rows' after-figures in the doc and in fix round 3's section, and the install note on `tr`.
+- `13b6211b1`: the doc's at-cap figures from this round's V8 run (`f50-v8-at-cap`).
+- Then this section.
+
+**Status.**
+- **Step 0 (the merge): done** in this round (`26fd29ffd`). It merged cleanly, the contract checks hold, and V1 passed (f01, f02).
+- **Finding 1 (the byte budget, the size check, the measure, the 56 rows): done** by the Sol job. At this head all 56 rows pass (f07). On `9f618c14c`'s hook and fixtures every row fails and the other three tests pass (V4, f40).
+- **The measure's `ps` timeout: fixed** in this round, test first (`b62483c85` red in f05, `3298cc2c0` green in f06 and f07).
+- **Finding 2 (the D-CODEX-0169 sentence): done** by the Sol job. Its rebuild test passes (f01, f07), and mutant 24 is killed.
+- **Finding 3 (the grandchild test): done** by the Sol job. This round's ten contended runs passed 10 of 10 at this head (V5).
+- **Finding 4 (a killed run's CPU): done** by the Sol job, as the measure above.
+- **Finding 5 (the at-cap construction): done** by the Sol job. This round's V8 (f50) gives the same three decisions, and the doc now cites its figures.
+- **Pins, the undo step and the mutants: done.** The pins match the files, and the r4 undo test passes (f02). The control passed 144 of 144, and all 25 mutants were killed by their named test alone, on `git archive` exports of this round's commits (V3: f09 to f14).
+- **D1 to D5:** kept as the Sol job left them; each is checked below.
+- **The other guard modules (V6): 15 of 251 tests timed out; no assertion failed.** The collection split `test_guard_subfleet_root.py` into 83 and 84 ids and `test_guard_search_rel.py` into 42 and 42 (f20).
+  - root-a (f21): 74 passed, 1 skipped, 3 failed and 5 errors, in 1,595 s.
+  - root-b (f22): 80 passed and 4 failed, in 856 s.
+  - search-a (f23): 41 passed and 1 skipped, in 90 s.
+  - search-b (f24): 38 passed, 1 skipped and 3 errors, in 616 s. The Sol job's run of this half (`18-guard-search-b`) was cut.
+  - **What failed.** Twelve of the 15 hit pytest's 540 s timeout: eight in the setup of fixtures that judge a whole corpus, the other four in property and real-shell tests that run the hook over many commands. The other three hit `run_hook`'s 120 s limit on one hook call. Those calls ran in the module's four-thread pool, so each worker had four hooks running at once.
+  - **Load.** The 1-minute load read 21 to 79 at the starts and ends of these runs, from other work on the host.
+  - **The Sol job's runs.** After D3, at loads of 20 to 35, root-a passed 81 with 2 skipped in 482 s, root-b passed 84 in 134 s, and search-a passed 41 with 1 skipped in 11 s.
+  - **Cause, not isolated.** The hook did not change between those runs and this head, and this round ran the same commands, so load is the likely cause. This round did not isolate it. These tests run the hook over whole corpora of commands, and D3 adds one `tr` per block to every call that reaches the Axiom prefilters, so they are the first to time out on a loaded host. This round reran root-b's four failures and search-b's three errors once, alone, in one call (f60, 01:43 to 01:57Z, load 45 to 57). The three root-b tests that had hit the 120 s limit passed (`test_r8_command_pins_agree_with_real_shells`, `test_r8_scoped_searches_stay_allowed`, `test_review_r7_pins_r7s_unpinned_readings`). `test_r3c_property_the_hook_agrees_with_an_independent_reference` and search-b's three corpus-fixture tests timed out at 540 s again. Root-a's eight were not rerun (see Not run). So 12 of the 251 tests have no pass in this round's runs: root-a's eight, `test_r3c_property…` and search-b's three, and each timed out with no assertion failing. The Sol job's runs after D3 passed root-a's eight and `test_r3c_property…`; no run of either job has passed search-b's three on fix r4's blocks.
+- **The contract, index and reader modules (V7): passed:** 447 (f30) and 228 (f31).
+- **The generated-staged test (V9): not run** (see Not run).
+
+### Step 0: the merge of release/217
+
+`26fd29ffd` merges `673dd88e0de3249d3c24980800f570d92985e4e3` into `dbf0821c3`. That release/217 head carries #310 (`f89e2030e`, effort env), #295 (`a4d21501e`, tree thrash) and #313 (`673dd88e0`, review verdict).
+- **Clean.** The merge base is `53a7bac93`. The 289 files release/217 changed since then and the 29 files this branch changed share none, and git merged without a conflict.
+- **No guard file moved.** `git diff --stat dbf0821c3 26fd29ffd` is empty over the hook, TRUST, the fixtures, `tests/guard_measure.py`, the five guard test modules, `tools/gs_mutants.py`, `tools/guard_subfleet_root_mutations.py`, `docs/private-guard-overlay.md` and this report.
+- **The contract.** `docs/acceptance-contract.md` at the merge is release/217's file byte for byte; this branch never changed it after `53a7bac93`.
+  - Sections 1 to 30 run in order.
+  - 258 clauses are defined, and none twice.
+  - The change log has 375 entries and keeps all 368 of this branch's side. The three gaps in clause numbering (C-6.15, C-6.19 and C-15.7) exist on both parents.
+  - The Sol job checked the release object the same way and counted 367 and 374 entries (`report-head.md:9`).
+- **V1 at the merge.** `test_guard_overlay.py test_guard_pin_0169.py`: 50 passed (f01). `test_guard_subfleet_root.py -k "trust or undoing or overlay"`: 10 passed (f02). Each is one more than the Sol job's step 0 runs on the start commit (49 and 9, runs 01 and 02): the new rebuild test and the r4 undo test.
+
+### The measure's ps timeout (this round)
+
+- **What failed.** V2 at the merge failed 26 of its 229 tests (f03). Rerun alone, 14 of the 26 failed again (f04). Every failure was `subprocess.TimeoutExpired` raised by `_sample`'s `/bin/ps -A -o pgid=,pid=,rss=,time=` (timeout 0.25 s, `tests/guard_measure.py:52-53`), from 25 rows and the grandchild test. No assertion failed.
+- **Cause.** `ps -A` lists every process on the host (1,356 here) and took 0.05 to 0.45 s of wall time at load 31-37. `_sample` fell back to its libproc sampler only on `PermissionError`. The Sol job's sandbox refused `/bin/ps` outright (run 03 failed 57 tests on that `PermissionError`; `report-head.md:19`), so every figure the Sol job measured came from the libproc sampler, and the timeout never showed there.
+- **The test.** `b62483c85` adds `test_the_measure_samples_its_group_when_ps_does_not_answer_in_time`: it forces `ps` to time out and expects the group's one member. It failed at that commit with the same `TimeoutExpired` (f05).
+- **The fix.** `3298cc2c0` takes the libproc sampler on Darwin when `ps` times out, as well as when it is refused (`tests/guard_measure.py:54`). `ps` stays the first sampler. The 0.2 s interval and the 400 MB, 60 s and 2 GB limits are unchanged; a sample that falls back takes at most about 0.45 s, within the ruling's 0.5 s. The new test passed (f06), and V2 then passed 230 of 230 (f07). On Linux a timeout still raises; CI runs on macOS.
+- **What it changes.** The sampler decides kills and their lower bounds only. A completed row takes its CPU from `RUSAGE_CHILDREN` and its peak from `ru_maxrss`, so the fix changes no completed row's figures. No pin moved.
+
+### Finding 1 (P1): the blocks' work had no bound in bytes
+
+**Cause.** Fix r3's walk builds two spellings of each folder at every `cd`, `pushd` and `popd`, copies them, and hashes each in `known[]`. The Sol job confirmed the drafter's reading of where each shape's cost lies (`report-head.md:13`) and added shapes N and D (`report-head.md:21`):
+- **A** (`cd a; ` repeated): each hop makes a new folder two bytes longer. `cdl` copies the base and appends, `join` appends, and the block keeps each new spelling twice, as a `known[]` key and a `dirs[]` entry. CPU and memory grow with the square of the chain.
+- **`cd a/..`** (DOT): `cdl` takes `a` off again, so the logical spelling stays the payload cwd, while the physical spelling keeps `/a/..` and grows five bytes per hop, new each time: the square again.
+- **B** (`cd .` after one long folder): the first hop builds the long folder once. Each `cd .` then copies it into both spellings and hashes both; neither is new. The cost is the folder's bytes times the hop count, with flat memory.
+- **E** (`cd -` after one long folder): each swap copies the current and previous spellings without calling `cdl` or `join`, so it costs like B.
+- **F** (`git -C ` or `subfleet run ` repeated): each option scan restarts at every command word and rereads the words after it, before it builds a path or counts a pair.
+- **N** (700,000 newlines): awk builds its input a line at a time (`text = text $0 "\n"`) before the walk starts.
+- **D** (one `cd` into `a/` × 350,000): `cdl` and `join` each rebuild that one target a word at a time, inside one step, before any count after the step.
+
+Review r4 measured shape A at 100 KB on the hand overlay at 4.66 s CPU, 80.6 s wall and 652 MB peak, and at 300 KB at 23.1 s CPU, 65.7 s wall and 5.72 GB. DOT at 100 KB on the Claude hand block took 2.87 s CPU and 70.7 s wall with 749 MB. Both 300 KB B overlay rows passed 90 s under load. Base (`af5e7239`) denied each with `[stash-shared]` within 10 s, and a hook killed at its 60 s timeout allows.
+
+**Change, in both blocks, in the overlay and in both fixtures, byte-identical.**
+- **The byte budget.** `charge(n)` adds `n` to a running count and prints `TOOMANY`, then exits, once the count passes 4,000,000 (`private/guard/never-rules-hook.sh:468`, `:642`). The shell turns `TOOMANY` into the block's existing refusal, whose message now ends its list with "or exceeds the 4000000-byte parsing budget" (`:533`, `:710`). It counts:
+  - after every `cd`, `pushd` and `popd` step, the length of both spellings, new or not, the bare `cd` that goes home included (`:495`, `:670`);
+  - the `-` swap, before its `continue` (`:488`, `:663`);
+  - each word an option scan reads, plus one: the `cd` option words (`:482`, `:657`), the `subfleet run` scan (`:503`, `:506`) and the `git` scan (`:679`, `:681`, `:687`);
+  - each `-C` and `-p` join (`:518`, `:523`, `:698`) and the `--git-dir` normalization (`:693`);
+  - and, beyond the ruling, the normalized payload cwd and home once at the start (`:473`, `:647`).
+- **The size check.** Inside each block's prefilter `if` and before its awk, `(LC_ALL=C; [ "${#command}" -le 65536 ]) || block "<tag> This command exceeds the 65536-byte parsing limit. …"`, with the block's own tag and message (`:415`, `:590`). The prefilters match line by line, so a command over 64 KB that names `git … commit` or `subfleet run` on one line is refused even where it would otherwise be allowed, for example beside a large heredoc. The doc says so (`docs/private-guard-overlay.md:803-805`).
+
+**Why the size check.** The brief allowed it only if the budget could not bound some shape. Run 05 (the budget alone) passed 38 of the 56 rows and missed a bound on 18: every A700 and DOT700 row, both B700 overlay rows, and all eight N700 and D700 rows. The 12 B60, E60, F60 and F60b rows were each refused by the budget. `/usr/bin/awk` 20200816 alone, on synthetic text, separated the time spent before any charge (runs 06 and 08b):
+
+| Synthetic input | Operation | CPU s |
+| --- | --- | --- |
+| A300 | Read, then read + map, then read + map + regex split | 0.022 / 0.188 / 1.056 |
+| A700 | Same three measurements | 0.058 / 1.009 / 5.222 |
+| 25,000 / 50,000 / 100,000 LF records | Repeated line concatenation | 0.057 / 0.209 / 0.876 |
+| N700 | Repeated line concatenation | ≥12.915, killed at 60 s |
+| D50 / D100 | One component-by-component rebuild | 0.144 / 0.401 |
+| D700 | One component-by-component rebuild | ≥8.247, killed at 60 s |
+
+A single `cd` in D700 makes two such rebuilds. The size check stops the whole input before either awk starts. With the budget alone, and a 104-byte payload cwd, the count first passed 4,000,000 bytes here (runs 07 and 08a):
+
+| Shape | First charge past 4,000,000 bytes |
+| --- | --- |
+| A100 | Hop 1,363 on each block |
+| DOT100 | Hop 1,223 on each block |
+| B60 / B100 / B300 / B700 | Hop 67 / 40 / 13 / 6, counting the first, long-folder hop |
+| E60 | Hop 131: the long folder, then 130 swaps |
+| F60 / F60b | Command word 127 on both; the hand scan at option word 12,797, the brief scan at option word 2,095 |
+
+These agree with the drafter's estimates (about 1,350 for A and 1,200 for DOT).
+
+**The rows.** `test_axiom_parse_stays_within_byte_limits` has 56 rows (`tests/unit/test_guard_sync.py:1180-1224`): A, DOT and B at 100, 300 and 700 KB; B60 and E60; N700 and D700; each on both blocks and both sides (the overlay, and the Claude fixture alone); and F60 on the hand block and F60b on the brief block, each on both sides. Each row must be refused with its block's reason in under 2 s of CPU and under 100 MB peak, and runs under the 400 MB and 60 s kill. `CHAIN_ROWS` keep their bounds and their `TOOMANY` decision (`:1106-1144`); the at-cap and places tests did not change.
+
+Each cell gives CPU seconds / peak MB / decision. A completed row gives the largest reaped descendant's `ru_maxrss`; a killed row gives the sampled group RSS and the CPU lower bound (≥). `TOOMANY` is the block's budget refusal, `size` its 65,536-byte refusal, `stash` the overlay's later `[stash-shared]` refusal, and `allow` the fixture allowing. "Before" is run 04 (the tests on fix r3's hook and blocks, in the Sol job's working tree), "Budget alone" is run 05, and the last column is this round's V2 at this head (f07). All commands went in as data to scratch harnesses.
+
+| Case | Bytes | Before | Budget alone | Budget and size limit |
+|---|---|---|---|---|
+| hand A100 overlay | 100,022 | ≥1.639 / ≥401.0 / RSS kill | 0.282 / 18.9 / TOOMANY | 0.167 / 4.9 / size |
+| hand A100 claude | 100,022 | ≥1.499 / ≥408.0 / RSS kill | 0.225 / 18.9 / TOOMANY | 0.041 / 3.3 / size |
+| brief A100 overlay | 100,058 | ≥1.664 / ≥418.9 / RSS kill | 0.415 / 19.0 / TOOMANY | 0.150 / 4.3 / size |
+| brief A100 claude | 100,058 | ≥1.410 / ≥404.3 / RSS kill | 0.235 / 19.0 / TOOMANY | 0.050 / 3.5 / size |
+| hand A300 overlay | 300,026 | ≥2.783 / ≥411.7 / RSS kill | 1.453 / 37.1 / TOOMANY | 0.228 / 8.3 / size |
+| hand A300 claude | 300,026 | ≥2.424 / ≥422.5 / RSS kill | 0.992 / 37.1 / TOOMANY | 0.047 / 4.2 / size |
+| brief A300 overlay | 300,062 | ≥2.491 / ≥405.8 / RSS kill | 1.294 / 37.0 / TOOMANY | 0.335 / 7.8 / size |
+| brief A300 claude | 300,062 | ≥2.518 / ≥402.3 / RSS kill | 1.094 / 36.7 / TOOMANY | 0.047 / 4.4 / size |
+| hand A700 overlay | 700,022 | ≥6.981 / ≥421.8 / RSS kill | 6.285 / 69.7 / TOOMANY | 0.456 / 9.7 / size |
+| hand A700 claude | 700,022 | ≥7.089 / ≥422.2 / RSS kill | 6.350 / 69.7 / TOOMANY | 0.117 / 7.7 / size |
+| brief A700 overlay | 700,058 | ≥7.042 / ≥405.1 / RSS kill | 5.946 / 69.5 / TOOMANY | 0.612 / 10.3 / size |
+| brief A700 claude | 700,058 | ≥6.606 / ≥403.7 / RSS kill | ≥3.805 / ≥53.7 / time kill | 0.073 / 7.7 / size |
+| hand DOT100 overlay | 100,025 | ≥1.500 / ≥403.4 / RSS kill | 0.395 / 18.5 / TOOMANY | 0.164 / 5.0 / size |
+| hand DOT100 claude | 100,025 | ≥1.563 / ≥439.9 / RSS kill | 0.146 / 18.4 / TOOMANY | 0.034 / 3.5 / size |
+| brief DOT100 overlay | 100,061 | ≥1.478 / ≥442.0 / RSS kill | 0.265 / 18.4 / TOOMANY | 0.140 / 4.2 / size |
+| brief DOT100 claude | 100,061 | ≥1.617 / ≥416.0 / RSS kill | 0.161 / 18.4 / TOOMANY | 0.055 / 3.4 / size |
+| hand DOT300 overlay | 300,023 | ≥2.067 / ≥422.4 / RSS kill | 1.072 / 34.5 / TOOMANY | 0.230 / 7.1 / size |
+| hand DOT300 claude | 300,023 | ≥1.955 / ≥408.5 / RSS kill | 0.878 / 34.7 / TOOMANY | 0.055 / 4.5 / size |
+| brief DOT300 overlay | 300,059 | ≥2.162 / ≥418.7 / RSS kill | 0.816 / 34.7 / TOOMANY | 0.302 / 7.9 / size |
+| brief DOT300 claude | 300,059 | ≥1.956 / ≥430.7 / RSS kill | 0.612 / 34.6 / TOOMANY | 0.059 / 4.5 / size |
+| hand DOT700 overlay | 700,019 | ≥5.221 / ≥415.8 / RSS kill | 4.426 / 62.5 / TOOMANY | 0.564 / 11.1 / size |
+| hand DOT700 claude | 700,019 | ≥4.569 / ≥416.1 / RSS kill | 3.986 / 63.6 / TOOMANY | 0.084 / 7.7 / size |
+| brief DOT700 overlay | 700,055 | ≥4.805 / ≥402.1 / RSS kill | ≥2.927 / ≥53.9 / time kill | 0.645 / 16.0 / size |
+| brief DOT700 claude | 700,055 | ≥4.606 / ≥453.6 / RSS kill | ≥2.890 / ≥56.4 / time kill | 0.082 / 7.7 / size |
+| hand B100 overlay | 100,037 | 1.770 / 9.8 / stash | 0.184 / 9.2 / TOOMANY | 0.192 / 5.0 / size |
+| hand B100 claude | 100,037 | 1.588 / 9.8 / allow | 0.102 / 9.6 / TOOMANY | 0.031 / 3.4 / size |
+| brief B100 overlay | 100,073 | 1.605 / 9.8 / stash | 0.267 / 9.2 / TOOMANY | 0.130 / 4.7 / size |
+| brief B100 claude | 100,073 | 1.730 / 9.8 / allow | 0.119 / 9.3 / TOOMANY | 0.033 / 3.5 / size |
+| hand B300 overlay | 300,039 | 13.412 / 20.8 / stash | 0.759 / 20.2 / TOOMANY | 0.217 / 6.1 / size |
+| hand B300 claude | 300,039 | 12.897 / 21.1 / allow | 0.346 / 19.8 / TOOMANY | 0.073 / 4.5 / size |
+| brief B300 overlay | 300,075 | ≥12.000 / ≥27.9 / time kill | 0.577 / 20.0 / TOOMANY | 0.293 / 7.6 / size |
+| brief B300 claude | 300,075 | 12.639 / 21.7 / allow | 0.451 / 20.6 / TOOMANY | 0.074 / 5.1 / size |
+| hand B700 overlay | 700,037 | ≥8.387 / ≥55.2 / time kill | 2.228 / 42.8 / TOOMANY | 0.457 / 9.7 / size |
+| hand B700 claude | 700,037 | ≥16.099 / ≥51.2 / time kill | 1.881 / 41.4 / TOOMANY | 0.093 / 9.0 / size |
+| brief B700 overlay | 700,073 | ≥12.768 / ≥54.1 / time kill | 2.074 / 42.5 / TOOMANY | 0.490 / 13.2 / size |
+| brief B700 claude | 700,073 | ≥19.952 / ≥53.5 / time kill | 1.779 / 42.4 / TOOMANY | 0.128 / 9.1 / size |
+| hand B60 overlay | 60,039 | 0.709 / 6.3 / stash | 0.195 / 6.5 / TOOMANY | 0.169 / 6.4 / TOOMANY |
+| hand B60 claude | 60,039 | 0.601 / 6.4 / allow | 0.050 / 6.3 / TOOMANY | 0.059 / 6.4 / TOOMANY |
+| brief B60 overlay | 60,075 | 0.710 / 6.4 / stash | 0.170 / 6.3 / TOOMANY | 0.178 / 6.5 / TOOMANY |
+| brief B60 claude | 60,075 | 0.560 / 6.4 / allow | 0.063 / 6.3 / TOOMANY | 0.110 / 6.5 / TOOMANY |
+| hand E60 overlay | 60,039 | 0.321 / 6.2 / stash | 0.167 / 6.2 / TOOMANY | 0.172 / 6.4 / TOOMANY |
+| hand E60 claude | 60,039 | 0.129 / 6.3 / allow | 0.079 / 6.4 / TOOMANY | 0.064 / 6.4 / TOOMANY |
+| brief E60 overlay | 60,075 | 0.241 / 6.2 / stash | 0.199 / 6.4 / TOOMANY | 0.160 / 6.1 / TOOMANY |
+| brief E60 claude | 60,075 | 0.101 / 6.2 / allow | 0.062 / 6.2 / TOOMANY | 0.077 / 6.3 / TOOMANY |
+| hand F60 overlay | 63,028 | ≥14.949 / ≥14.0 / time kill | 0.803 / 8.2 / TOOMANY | 0.876 / 8.2 / TOOMANY |
+| hand F60 claude | 63,028 | ≥8.940 / ≥13.3 / time kill | 0.738 / 8.2 / TOOMANY | 0.997 / 8.2 / TOOMANY |
+| brief F60b overlay | 63,764 | ≥10.852 / ≥10.6 / time kill | 0.534 / 4.9 / TOOMANY | 0.433 / 4.8 / TOOMANY |
+| brief F60b claude | 63,764 | ≥8.302 / ≥10.3 / time kill | 0.518 / 4.9 / TOOMANY | 0.339 / 4.8 / TOOMANY |
+| hand N700 overlay | 700,026 | ≥14.049 / ≥22.8 / time kill | ≥8.065 / ≥26.7 / time kill | 1.194 / 11.8 / size |
+| hand N700 claude | 700,026 | ≥9.085 / ≥21.2 / time kill | ≥7.707 / ≥24.0 / time kill | 0.712 / 11.9 / size |
+| brief N700 overlay | 700,062 | ≥16.492 / ≥23.1 / time kill | ≥3.229 / ≥27.3 / time kill | 1.633 / 13.8 / size |
+| brief N700 claude | 700,062 | ≥15.908 / ≥24.4 / time kill | ≥2.895 / ≥24.2 / time kill | 0.637 / 10.4 / size |
+| hand D700 overlay | 700,031 | ≥12.039 / ≥94.1 / time kill | ≥6.758 / ≥95.0 / time kill | 0.605 / 12.6 / size |
+| hand D700 claude | 700,031 | ≥8.461 / ≥90.1 / time kill | ≥3.505 / ≥89.8 / time kill | 0.105 / 9.0 / size |
+| brief D700 overlay | 700,067 | ≥9.660 / ≥96.4 / time kill | ≥2.892 / ≥93.3 / time kill | 0.499 / 15.3 / size |
+| brief D700 claude | 700,067 | ≥9.945 / ≥90.9 / time kill | ≥4.774 / ≥90.6 / time kill | 0.124 / 9.7 / size |
+
+- **Before:** all 56 rows failed (run 04): 24 killed at 400 MB, 17 killed at 60 s and 15 completed with the wrong decision or over a bound. The largest sampled group RSS was 453.6 MB; the 2 GB stop never fired.
+- **After:** all 56 passed (f07), in at most 1.633 s CPU (brief N700 overlay) and 16.0 MB peak (brief DOT700 overlay).
+- **The N700 overlay rows sit closest to their bound.** The hand row measured 3.417 s in run 09 (before D1), 2.140 s in run 16 (before D3, a failure), 1.570 s in run 09d, 1.439 s in run 09e and 1.194 s in f07; the brief row 3.127, 1.070, 1.124 and 1.633 s. See D1 and D3 below.
+- **Red at the final tests (V4, f40).** This round exported this head into `$R/red` and wrote in `9f618c14c`'s hook (`899b43ec…`) and its two fixtures (`9f4b5c20…`, `e811e955…`, fix round 3's text). It then ran the rows, the grandchild test, the #333 rebuild test and the long-base row there, with `PYTHONPATH` set to the export (01:28 to 01:41Z; the 1-minute load read 21 at the start and 27 at the end).
+  - All 56 rows failed: 20 killed at 400 MB, 25 killed at 60 s, and 11 completed with the wrong decision or over a bound. The largest sampled group RSS was 449.7 MB, and the 2 GB stop never fired.
+  - The other three passed, as expected: the grandchild test and the #333 rebuild test do not read the blocks, and the long-base row tests fix r3's join, which fix r3's blocks already have.
+  - The Sol job's run 04 on the same text, in its working tree, had 24 RSS kills, 17 time kills and 15 completed failures. The split moved with the load; every row failed in both runs.
+  - `$R/red` was deleted afterwards (27 MB).
+
+**Mutants.** 20 (the budget removed) and 21 (only new folders counted) are each killed by the hand B60 overlay row, 22 (the swap not counted) by the hand E60 overlay row, 23 (the size check removed) by the hand N700 overlay row, and 25 (the option-scan counts removed) by the hand F60 overlay row. Mutant 25 removes the `subfleet run` and `git` scan counts and keeps the `cd` option-word counts (`:482`, `:657`). See "Mutants" for the results and the tree each ran on.
+
+### Finding 2 (P2): the D-CODEX-0169 sentence's "this hook"
+
+- **Cause.** TRUST's D-CODEX-0169 sentence says preflight verified trust "with this hook". At `53a7bac93` that hook was `af5e7239`; in the merged TRUST it reads as the pinned hook, and no codex-cli 0.169.1 preflight ran with `7c96811e` or `899b43ec`.
+- **Change.** The D-CODEX-0169 sentence is untouched. Fix r4's dated sentence, the last in TRUST, says that in D-CODEX-0169 "this hook" meant `af5e7239`, and that no codex-cli 0.169.1 preflight has run with `7c96811e`, `899b43ec` or this round's hook (`4bfd33da`). It names hooks by 8 hex digits only, contains neither ` 2026-11-17, D-CODEX-0169:` nor ` 2026-11-11, guard sync (`, and ends as `test_trust_pins_the_new_hook_bytes` requires. The doc's D-CODEX-0169 section says the same (`docs/private-guard-overlay.md:861-863`).
+- **The test.** `test_the_repositorys_trust_rebuilds_pr333_byte_for_byte` (`tests/unit/test_guard_pin_0169.py:56-59`) calls `pr333_text()` in its body and asserts the #333 digest `9fb9bcf7…` and that no dated guard sync sentence is left. It passed on the start commit's TRUST (run 04) and passes at this head (f01, f07). Mutant 24 (the rebuild keeps fix r4's sentence) fails it rather than erroring. `tools/guard_pin_0169.py` is byte for byte as before.
+
+### Finding 3 (P2): the flaky grandchild test
+
+- **Cause.** The old test compared the nested measure with a direct awk run, which can land on another core type; review r4 saw 2 failures in 7 runs (0.0966 s against 0.149 s, and 0.1249 s against 0.1865 s).
+- **Change** (`tests/unit/test_guard_sync.py:1057-1076`). The grandchild is a `sys.executable` busy loop run inside Bash's `$(…)`, as the blocks run their awk. It writes its own `RUSAGE_SELF` user plus system CPU to a file in `tmp_path`. The test requires that figure to exceed 0.05 s and the nested measure to be at least 0.8 of it. The session's `PATH` stays; the direct run is gone.
+- **Ten runs.** This round ran `tests/unit/test_guard_sync.py -k 'grandchild or long_cd_chain'` ten times in a row with four workers (f-contended-01 to -10, 00:15 to 00:31Z). Each run holds the grandchild test and the 12 long-chain rows, so the grandchild ran beside three workers timing awk. All 13 tests passed in each of the ten runs, in 35 to 109 s wall, at 1-minute loads of 31 to 102 from other work on the host. The Sol job's ten runs (contended-01 to -10, 07:16 to 07:20Z) also all passed 13 of 13, but on block text before D3; this round's ran at this head.
+
+### Finding 4 (P3): a killed run's CPU
+
+- **Cause.** `timed()` reported only the reaped bash's CPU on a kill, so review r4's pre-fix chain rows read "after 0.03-0.11 s of CPU" while their awk spun.
+- **Change** (`tests/guard_measure.py`). Each timed case runs in a fresh Python runner, so `RUSAGE_CHILDREN`'s `ru_maxrss` is that case's peak, converted from bytes (macOS) or KB (Linux) (`:208-221`). The target gets its own session. Every 0.2 s the measuring process samples the group (`:22`, `:166-190`) and kills it past 400 MB of summed RSS or at 60 s; a process past 2 GB stops every later measurement (`:175-179`, `:197-201`). On a kill it adds the last sampled CPU of the group's members other than the hook's bash to the `RUSAGE_CHILDREN` delta (`:187`, `:203`), and the message calls the figure a lower bound (`:35-37`). Runs 04 and 05 show the effect: their killed rows report 1.4 to 20 s of CPU, not a few hundredths.
+- The Sol job's note of "a synthetic 40 MB watchdog probe" (67.2 MB, 0.264 s; `report-findings.md:16`) has no log among the saved files.
+
+### Finding 5 (P3): the at-cap construction
+
+Every construction starts at the payload cwd with 63 hops. The hand tail is 32 `git -C /nowhere/x commit -m x` commands, and the brief tail 16 `subfleet run -C /nowhere/TheAxiomFoundation -p /nowhere/b.md -p /nowhere/c.md` commands. Each gives 4,096 pairs, option applications included.
+
+This round's V8 (`f50-v8-at-cap`, `$R/at_cap.py`, a copy of the Sol job's script, at this head, 01:41 to 01:42Z, load 32 to 50) measured:
+
+| 63 hops | Bytes, hand / brief | Hand CPU s, overlay / Claude | Brief CPU s, overlay / Claude | Peak MB, largest | Decision |
+| --- | --- | --- | --- | --- | --- |
+| Relative `cd d0; … cd d62` | 1,484 / 1,756 | 0.150 / 0.039 | 0.176 / 0.046 | 4.5 | allow |
+| Absolute `cd /nowhere/NN` plus 19,997 characters per hop (review r4's) | 1,261,809 / 1,262,081 | 0.649 / 0.125 | 0.770 / 0.163 | 17.4 | size refusal |
+| Absolute `/nowhere/NN` paths, suffixes sized to bring the command to 65,536 bytes | 65,536 / 65,536 | 0.208 / 0.072 | 0.280 / 0.071 | 5.3 | allow |
+
+Each decision matches the Sol job's run below. The CPU figures differ from it by at most 0.087 s, at a higher load (32 to 50, against 30). `docs/private-guard-overlay.md:772-773` and `:814-816` now give V8's figures (`13b6211b1`).
+
+The Sol job's `10b-final-at-cap` (`saved/at_cap.py`, after D3, at load 30) measured:
+
+| 63 hops | Bytes, hand / brief | Hand CPU s, overlay / Claude | Brief CPU s, overlay / Claude | Peak MB, largest | Decision |
+| --- | --- | --- | --- | --- | --- |
+| Relative `cd d0; … cd d62` | 1,484 / 1,756 | 0.192 / 0.053 | 0.175 / 0.052 | 4.4 | allow |
+| Absolute `cd /nowhere/NN` plus 19,997 characters per hop (review r4's) | 1,261,809 / 1,262,081 | 0.736 / 0.165 | 0.699 / 0.162 | 18.7 | size refusal |
+| Absolute `/nowhere/NN` paths, suffixes sized to bring the command to 65,536 bytes | 65,536 / 65,536 | 0.203 / 0.058 | 0.206 / 0.063 | 5.1 | allow |
+
+Review r4 allowed its absolute 1.26 MB construction on fix r3, in 1.97 / 0.32 s (hand) and 2.23 / 0.44 s (brief), overlay / Claude, and in 0.92 s on base's overlay.
+
+### The edits beyond the ruling
+
+The Sol job made four changes the fix round 4 brief did not ask for. D3 is of a kind the brief's line 76 ruled out ("Don't rework how the blocks read, map or split the command to meet the bounds"). The hub keeps them for its scoped check. Lines are in `private/guard/never-rules-hook.sh` unless another file is named.
+
+- **D1. The overlay squeezes empty lines for its early checks.** After the apply_patch branch, a command holding two newlines in a row is replaced by `printf '%s' "$command" | LC_ALL=C tr -s '\n'`, falling back to the full text if `tr` fails (`:334-338`). The full text stays in `guard_full_command` (`:156`) and is restored before the Axiom blocks (`:389-390`); the header says so (`:115-116`).
+  - **Why.** With the size check in place, the N700 overlay rows still took 3.417 s (hand) and 3.127 s (brief) in run 09, over the 2 s bound, while the Claude blocks alone took about 0.4 s. A scratch overlay that skipped the first prefilter group still took 2.925 and 2.565 s; one that squeezed the text for every check took 3.252 and 2.734 s (run 09a). Squeezing for the early checks alone gave 1.856 and 1.410 s (run 09b). The cost was the early `grep` calls each reading 700,000 empty lines.
+  - **Check, rule by rule.** Squeezing deletes empty lines and keeps every other line's bytes and order, so it can change a decision only through a check that can match an empty line or that spans lines. None between `:338` and `:389` does:
+    - the first prefilter group (`:358-364`): every alternative of all six `grep -qE` literals needs a keyword on the line (`stash`, `git … commit`, `subfleet run`, a searcher's name, the patch marker, a `$'…'` escape, `=find` and the rest), and the fourth literal's `tr -d` deletes no newline;
+    - `[tg-getupdates]` (`:369-372`): each of its three patterns needs text;
+    - `[keychain-dump]` (`:375-380`): `dump-keychain` and `(^|[[:space:]])-d([[:space:]]|$)` need text, and `grep -oE '[^[:space:]]+\.keychain(-db)?'` prints nothing for an empty line;
+    - `[trust-root]` (`:383-387`): `AXIOM_[A-Z_]*PUBLIC_KEY` and each mutation alternative need text.
+    Each is a line-oriented `grep` without `-z`, so no pattern spans lines. The command substitution also drops trailing newlines, which removes only empty lines. So dropping empty lines changes no decision, and no sentence about it is false.
+- **D2. `block()` matches the patch marker with `[[ … ]]` on the full command** (`:165-168`), in place of `printf '%s' "$command" | grep -qE '\*\*\* Begin Patch'`, after `shopt -u nocasematch`.
+  - **Why.** Inside `block()`, `command` is now a local copy of `guard_full_command`, so the log line and the marker check see the full text when an early check calls `block()` while `command` holds the squeezed text. The `[[ … ]]` match avoids one more `grep` over a large command.
+  - **Check.** `block()` always ends in `exit 0` (`:180`), and the hook calls it in its own shell, not inside a pipeline or `$(…)`, so neither the `shopt` change nor the local `command` reaches a later rule. The quoted pattern `*'*** Begin Patch'*` matches the literal bytes, case-sensitively once `nocasematch` is off, as `grep -E` without `-i` did. The marker check only appends the codex-lane suffix to a reason; it never turns an allow into a deny or back.
+- **D3. Both Axiom blocks' prefilters pipe through `LC_ALL=C tr -s '\n'`** before their `grep` (`:414`, `:589`; `claude-blocks/axiom-brief-regime.sh:23`, `claude-blocks/hand-authored-rulespec.sh:30`). This is block text, so the live Claude hook gains one `tr` process per block for each Bash command that reaches that block's prefilter. The install notes now say so.
+  - **Why.** After D1, the first combined module run still measured 2.140 s on the hand N700 overlay row (run 16, its one failure; `report-costs.md:27`). With the squeeze in both keyword scans that row took 1.439 s (run 09e), and run 16b passed 229 of 229.
+  - **Check.** `subfleet[[:space:]]+run` needs text on its line. Each alternative of `git[[:space:]].*(commit|\\$)` needs `git` on its line, and a line ending in `\` keeps that ending when the empty lines after it go. `grep` reads line by line, so no match spans lines. Squeezing cannot change which lines match, and the size check and awk still read the full `$command`. The overlay sets no `pipefail`, so the `if` takes `grep -q`'s status, as `printf | grep -q` did before. The live Claude hook's own settings are outside this repository and were not read.
+- **D4. `test_private_overlay_bytes_remain_the_original_reviewed_pair` passes `state_root=directory.parent`** (`tests/unit/test_guard_overlay.py:203-204`).
+  - **Why.** The Sol job's first mutant control (run 12) failed this one test. Its export reproduction (run 12b) shows `PersonalPathRefused` from `subfleet/home_paths.py:312`: in an export under `~/.subfleet/worktrees/…`, the test's `SUBFLEET_HOME` named a live root.
+  - **Check.** `load_guard` uses `state_root` only to call `guard_paths` (`subfleet/guard/preflight.py:243`). `guard_paths` builds `directory` from `state_root`, or from `_state_root()` when it is `None` (`:227`), before it picks the paths; with `hook_path` and `trust_path` both given it returns those two and never uses `directory`, and it does not read the `SUBFLEET_GUARD_TRUST` override (`:228-231`). Everything else `load_guard` checks runs as before: TRUST's fields, the hook's digest against TRUST, the executable bit, `hooks_trust_hash` and `override` (`:244-266`). So the test checks the same pair as before. It no longer exercises `_state_root()`'s `SUBFLEET_HOME` lookup (`:783-786`), which says nothing about the pair.
+- **D5. The commit history.** Git refused the Sol job's commits, so there are no separate tests, fix, pin and doc commits, and no red run at a tests-only commit. Its red run (run 04) ran the new tests in its working tree before the fix, on fix r3's hook and blocks. It corrected the fix round 3 section's text in place (listed under "Passages corrected in place"). This round's V4 ran the final tests against `9f618c14c`'s hook and fixtures (under finding 1).
+
+### Mutants
+
+`tools/gs_mutants.py` has 25 mutants. Fix round 4 added 20 to 25 and re-pointed 15.
+
+**The trees.**
+- **This round** exported `git archive HEAD` (the tool's default).
+  - The control (f09) ran at `3298cc2c0` and passed all 144 selected tests.
+  - The mutant calls (f10 to f14, `--named-only --no-control`, five mutants per call) ran at `ea191f2b8`. That commit differs from `3298cc2c0` only in `docs/private-guard-overlay.md` and this report, so the mutants ran on the hook, fixtures and tests of this head.
+- **The Sol job** copied its working tree (`--working-tree`).
+  - Mutants 1 to 22 and 25 ran between 07:06 and 07:15Z. That was before D3: run 16 at 07:20Z still had the old prefilters, and run 09e at 07:26Z had the new ones.
+  - Its final control (run 12d, 07:27Z) passed 144 of 144 after D3.
+  - Mutants 23 and 24 reran after D3 (`mutant-23-final` and `mutant-24-final`, 07:29 and 07:30Z).
+  - So only this round's runs test mutants 1 to 22 and 25 against the final block text.
+
+**Mutant 15** (join back to fix r2's, which splits the stored folder again at every `cd`).
+- **The old row survived.** The budget shortens the 4,000-hop chain, so the mutant's extra cost on its old named row (`hand-cd_a-4000-overlay`) sits near that row's 1.16 s bound. In a direct probe the row took 0.189 s without the mutant and 1.260 s with it (run 11). In the Sol job's mutation export the mutant survived the row (`mutant-15-original`).
+- **The new row.** `test_a_relative_cd_does_not_resplit_a_long_base` enters an absolute `/nowhere/` folder with 29,000 `a/` components, then takes 32 relative `cd a` hops and the hand tail. That makes 58,232 command bytes, under the size check, and the walk stays below the byte budget. The probe measured 0.730 s and 21.1 MB without the mutant and 7.039 s and 21.4 MB with it. Both reached `[stash-shared]`. The row requires that decision and under 2 s of CPU.
+- **Results.** The new row killed the mutant in the Sol job and in this round (f12). Without the mutant it passed at `3298cc2c0` in V2 (f07) and in the control (f09), whose 144 tests must include every mutant's named test (`tools/gs_mutants.py:352-355`). A scratch-only dotdot variant of that construction measured 1.034 / 7.278 s; it is not in the suite.
+
+**Mutant 19** (a `..` target's physical spelling normalized by splitting the whole path again) keeps its old named row, `hand-cd_a..-4000-overlay`. The probe measured 0.215 s without it and 3.551 s with it, against a 2.01 s bound (run 11). The row killed it in both jobs.
+
+| Mutant | What it changes | Named test | This round | The Sol job |
+| --- | --- | --- | --- | --- |
+| 1-drop-hand-authored-rulespec | the [hand-authored-rulespec] block removed whole | `DriftTests::test_every_pinned_block_is_in_the_overlay_byte_for_byte` | killed (f10) | killed |
+| 2-one-byte-in-axiom-brief-regime | [axiom-brief-regime]'s message: `This brief` -> `this brief` | `DriftTests::test_every_pinned_block_is_in_the_overlay_byte_for_byte` | killed (f10) | killed |
+| 3-commit-term-out-of-the-prefilter | the fix r1's `git[[:space:]].*(commit\|\\$)` term (COMMIT_TERM) left out of the first prefilter literal | `DriftTests::test_the_first_prefilter_literal_is_the_claude_hooks_line` | killed (f10) | killed |
+| 4-swap-the-two-blocks | [hand-authored-rulespec] before [axiom-brief-regime] | `DriftTests::test_the_overlay_keeps_its_nine_rule_blocks_in_order` | killed (f10) | killed |
+| 5-m3-corpus-squash-reads-the-hand-blocks-folder | `cwd=${gdir:-$cwd}` at the top of corpus-squash (review r1's M3) | `test_later_rules_decide_alike_after_an_axiom_command[corpus-squash]` | killed (f10) | killed |
+| 6-no-git-config-pin | the core.fsmonitor pin line removed | `test_no_git_call_runs_the_repositorys_fsmonitor[git -C names the checkout]` | killed (f11) | killed |
+| 7-the-supplied-hand-block | [hand-authored-rulespec] back to the hub's 2026-11-11 cut (per-file reads) | `test_the_staged_file_count_does_not_multiply_git_processes` | killed (f11) | killed |
+| 8-hand-keys-by-path-text | [hand-authored-rulespec] keys each folder by its path text again: no `.` collapse in join, no cd -P/pwd -P (a missing folder still skipped) | `test_one_checkout_spelled_many_ways_is_checked_once` | killed (f11) | killed |
+| 9-no-time-budget | the three budget checks before the hand block's git calls removed | `test_the_hand_block_denies_when_its_time_budget_is_spent` | killed (f11) | killed |
+| 10-quoted-staged-names | the hand block's diff without -z and the tr (git's quoted names again) | `test_same_decisions_axiom_hand_authored_rulespec[a non-ASCII rule name w/o manifest blocked]` | killed (f11) | killed |
+| 11-a-newline-name-looked-up | a staged name holding \001 (a newline) looked up, not denied | `test_same_decisions_axiom_hand_authored_rulespec[a newline in the name blocked, a \\001 manifest staged]` | killed (f12) | killed |
+| 12-relative-diff | --no-relative dropped from the hand block's diff | `test_a_relative_diff_config_hides_no_staged_file` | killed (f12) | killed |
+| 13-brief-keys-by-path-text | [axiom-brief-regime] keys each brief by its path text again: no `.` collapse in join, no cd -P/pwd -P | `test_one_brief_spelled_17_ways_is_read_once` | killed (f12) | killed |
+| 14-git-runs-in-a-missing-folder | a folder cd -P cannot enter goes to git as written, instead of being skipped | `test_a_folder_that_is_not_there_starts_no_git_process` | killed (f12) | killed |
+| 15-join-splits-the-folder-again | both blocks' join back to the fix r2's, which splits the stored folder again at every cd (the physical spelling's walk is quadratic again) | `test_a_relative_cd_does_not_resplit_a_long_base` | killed (f12) | killed; survived by `test_a_long_cd_chain_stays_within_its_cpu_bound[hand-cd_a-4000-overlay]` (`mutant-15-original`) |
+| 16-no-logical-dotdot | a cd target's `..` kept for cd -P again, in both blocks (cur = join, not cdl) | `test_a_cd_through_a_link_and_dotdot_is_judged_where_the_shell_lands` | killed (f13) | killed |
+| 17-no-physical-spelling | a cd target's physical spelling no longer a folder to check, in both blocks | `test_the_physical_spelling_of_a_cd_target_is_still_judged` | killed (f13) | killed |
+| 18-no-pair-cap | the cap on (folder, command) pairs removed from both blocks | `test_too_many_folder_and_command_pairs_are_refused` | killed (f13) | killed |
+| 19-dotdot-spelling-split-again | the physical spelling of a target holding `..` normalized by splitting the whole path again (norm(pcur "/" v)), in both blocks | `test_a_long_cd_chain_stays_within_its_cpu_bound[hand-cd_a..-4000-overlay]` | killed (f13) | killed |
+| 20-no-byte-budget | the byte budget removed from both blocks | `test_axiom_parse_stays_within_byte_limits[hand-B60-overlay]` | killed (f13) | killed |
+| 21-only-new-folders-counted | the path charge for cd, pushd and popd counts only new folders | `test_axiom_parse_stays_within_byte_limits[hand-B60-overlay]` | killed (f14) | killed |
+| 22-no-swap-charge | the byte charge for a previous-folder swap removed from both blocks | `test_axiom_parse_stays_within_byte_limits[hand-E60-overlay]` | killed (f14) | killed |
+| 23-no-size-cap | the command-size cap removed from both Axiom blocks | `test_axiom_parse_stays_within_byte_limits[hand-N700-overlay]` | killed (f14) | killed (`mutant-23-final`); killed |
+| 24-pr333-keeps-fix-r4 | the reconstructed #333 TRUST keeps this round's provenance sentence | `test_the_repositorys_trust_rebuilds_pr333_byte_for_byte` | killed (f14) | killed (`mutant-24-final`); killed |
+| 25-no-option-scan-charge | the option-scan word charges removed from both blocks | `test_axiom_parse_stays_within_byte_limits[hand-F60-overlay]` | killed (f14) | killed |
+
+This round: 25 of 25 killed by the named test alone, with no test errors: True.
+
+Each call's run file records its start and end times, load, free disk and the `du -sm` of this round's scratch folder.
+
+### The new pair, the undo step and the install list
+
+| File | SHA-256 |
+| --- | --- |
+| `private/guard/never-rules-hook.sh` | `4bfd33da3949f985d7e438008cbc310d300c5a2bc1ffa56f6e729e9c6676ac8e` |
+| `private/guard/TRUST` | `89fe360674743e08c8483b309a75c781fd75c9523e15f5ae4805b08f8614d3ac` |
+| Claude brief fixture (`claude-blocks/axiom-brief-regime.sh`) | `af95e8e252ad24db335c91674890cd8ae5da4f6e3b8a558cd8cedd91dd7d861d` |
+| Claude hand fixture (`claude-blocks/hand-authored-rulespec.sh`) | `7393e8f488e99e0563c632e480408cbf7c47f7e019dd29b563a1b4fbde91280f` |
+| Kept fix r3 brief fixture (`claude-blocks/fix-r3/axiom-brief-regime.sh`) | `9f4b5c207ce29c953cdda48d7f06700a8a2318a6e366c13a7ffa9f55fe64208f` |
+| Kept fix r3 hand fixture (`claude-blocks/fix-r3/hand-authored-rulespec.sh`) | `e811e9551d70d7cd87144b1dde1f911555b30d5ef3176a60065a8dda4e0ae35a` |
+
+- **TRUST** changes only `hook_sha256` and appends one dated sentence after fix r3's: "2026-11-28, guard sync fix r4 (review r4 of #303): both Axiom blocks refuse past 4000000 cumulative bytes of normalized cwd and home, both folder spellings at each cd, pushd or popd, joined or normalized option paths, and scanned option words (one extra byte per word). Each block also refuses commands over 65536 bytes when its prefilter matches. Early Codex grep checks and each Axiom keyword scan squeeze runs of empty lines. The full command reaches each Axiom block's size check and awk. In D-CODEX-0169, 'this hook' meant af5e7239. No codex-cli 0.169.1 preflight has run with 7c96811e, 899b43ec or this round's hook (4bfd33da). The blocks are the text the hub installs in the Claude hook. The build recomputed hook_sha256 for the new bytes and kept hooks_trust_hash and override. The new hook is installed only after the hub's review and a live hooks/list preflight."
+- **Rollback:** fix r3's pair, hook `899b43ec41dcbdb673298e6c22d14caea88f450ff33405789d8513a013657038` with TRUST `fa0df26c35087bf9116b9c6793490d70116ec13dac9a46576bb67287da35ad85`.
+- **Undo step.** `GS6_TEXT` (`tests/unit/test_guard_subfleet_root.py:667-694`) maps the two new blocks back to `claude-blocks/fix-r3/` and undoes the overlay's other edits (the header line, `guard_full_command`, `block()`'s marker match, the squeeze and the restore). `test_fix_r4_undoing_its_step_gives_the_fix_r3_pair` rebuilds `899b43ec…` and `fa0df26c…` byte for byte. `GS5_BLOCKS` now reads `fix-r3/`; every older undo test and the search-rel r12d rebuild (`tests/unit/test_guard_search_rel.py:165`) undo `GS6_TEXT` first, and the fix r3 and fix r2 undo tests undo fix r4's TRUST edits first. `AXIOM_R3_SHA256` and a drift test pin the kept fix r3 text (`tests/unit/test_guard_sync.py:160-161`, `:237-245`).
+- **Where the pins live:** `tests/unit/test_guard_overlay.py:197-198`; `NEW_HOOK_SHA256` in `tests/unit/test_guard_subfleet_root.py:210` and `tools/guard_subfleet_root_mutations.py:38`; `AXIOM_SHA256` (`tests/unit/test_guard_sync.py:156-157`); the doc's table (`docs/private-guard-overlay.md:833-836`).
+- **The install list** is fix round 3's "The Claude hook edits the hub makes at install", updated in place: it names fix round 3's text (`9f4b5c20…`, `e811e955…`) as one more state the live hook may be in, gives the two new fixture digests, and now says that each block's prefilter starts one more `tr` process per command that reaches it (D3).
+
+### Passages corrected in place
+
+Lines are at this section's commit. The Sol job made every correction below except the four marked "this round".
+- **`private/guard/never-rules-hook.sh`** (the same text sits in both fixtures):
+  - the header's Codex-only note, which now names the empty-line squeeze (`:115-116`);
+  - both blocks' fix r3 comments: "a cd costs its own words and one copy of its folder, never a new split of it" became "join splits each new target word and appends it to the normalized folder" (`:404-406`, `:579-581`; `claude-blocks/axiom-brief-regime.sh:13-15`, `claude-blocks/hand-authored-rulespec.sh:20-22`);
+  - both `join` comments: "so a stored folder is copied once and never split again" became "and the resulting folder can still grow with the chain" (`:433-434`, `:609-610`; fixtures `:42-43` and `:50-51`);
+  - the new fix r4 comments (`:410-413`, `:585-588`; fixtures `:19-22` and `:26-29`).
+- **`tests/unit/test_guard_sync.py`:** the fix r4 bullet beside fix r3's (`:51-54`); I6, which now states the budget and the size check (`:93-97`); the fixture pin comments (`:154-161`).
+- **`tests/unit/test_guard_overlay.py`:** `test_private_overlay_bytes_remain_the_original_reviewed_pair`'s docstring: fix r3 "made the blocks' cd parse linear" became "reused normalized folders in the cd walk", and it adds fix r4's changes and TRUST sentence (`:176-190`).
+- **`docs/private-guard-overlay.md`:**
+  - fix r3's walk: "a `cd` costs its own words and one copy of its folder" became "The walk copies and hashes both spellings and retains each distinct spelling" (`:756-761`);
+  - the at-cap example, which now states the test's construction and fix r4's figures (`:769-773`);
+  - this round: the at-cap figures, from V8 (`f50-v8-at-cap`) in place of `10b-final-at-cap` (`:772-773`, `:814-816`);
+  - fix r3's open item ("about 700 KB … less under load") is dropped and replaced by the section "The guard sync fix r4" (`:785-816`); the other three open items carry over (`:818-825`);
+  - this round: the 56 rows' after-figures in that section (`:792-794`);
+  - the rollback text, the pair table and the paragraph under it (`:827-831`, `:835-836`, `:847-848`);
+  - the D-CODEX-0169 clarification (`:861-863`).
+- **This report, fix round 3's section:**
+  - the status line and the open-item bullet (`:924`, `:930`);
+  - the at-cap bullet (`:999`), the grandchild test bullet (`:1001`) and the rename bullet, which no longer cites "What stays open" (`:1011`);
+  - "The parse's cost in bytes" became "The parse's byte cost, closed in fix round 4" (`:1069-1079`). That replaced fix r3's measurements of 16,000, 32,000 and 64,000 `cd a; ` (1.794, 5.531 and 23.089 s) and of `cd .` after a 100 KB folder (3.696 and 6.659 s), its 700 KB extrapolation and its note on a round-4 cap; they remain at `9f618c14c` (`docs/reports/2026-11-11-guard-sync.md:1071-1094`). "What stays open" keeps three items (`:1081-1084`);
+  - this round: that passage's figures, "up to 1.570 s CPU and 15.4 MB peak" from run 09d's one row, became f07's 56 rows (`:1078`);
+  - the install list: fix r3's text as one more state the live hook may be in, and the new fixture digests (`:1112-1115`); and, this round, the note that each block's prefilter starts one more `tr` process (`:1117-1120`);
+  - "Not run", whose two items about the 700 KB figure and the byte cap became one pointing here (`:1187-1188`).
+
+### Runs
+
+**The Sol job's runs** (from `$R/saved/*.run`; `$R` was its scratch folder `build/sf-gs-fix4`). Each pytest row ran `uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-<label>" -q -rs` and the arguments shown; `python` is `uv --no-cache run --no-sync python`. Free disk is `df -H /`. Loads are the 1-minute average before and after. Every run checked WRITE_STOP first.
+
+| Run | UTC start–end | Load (1 min) | Free | Result | Exit | Command |
+| --- | --- | --- | --- | --- | --- | --- |
+| 01-overlay-pin | 05:51:46–05:51:54 | 30.03→30.81 | 72G | 49 passed | 0 | `pytest tests/unit/test_guard_overlay.py tests/unit/test_guard_pin_0169.py` |
+| 02-root-baseline | 05:52:21–05:52:32 | 28.26→30.04 | 72G | 9 passed | 0 | `pytest tests/unit/test_guard_subfleet_root.py -k trust\ or\ undoing\ or\ overlay` |
+| 03-before | 05:55:24–05:57:01 | 33.06→28.28 | 75G | 57 failed, 1 passed | 1 | `pytest tests/unit/test_guard_sync.py tests/unit/test_guard_pin_0169.py -k axiom_parse_stays_within_byte_limits\ or\ grandchild\ or\ repositorys_trust_rebuilds_pr333 --junitxml $R/03-before.xml -o junit_family=xunit1` |
+| 04-before-native | 05:58:15–06:06:19 | 38.55→43.32 | 75G | 56 failed, 2 passed | 1 | `pytest tests/unit/test_guard_sync.py tests/unit/test_guard_pin_0169.py -k axiom_parse_stays_within_byte_limits\ or\ grandchild\ or\ repositorys_trust_rebuilds_pr333 --junitxml $R/04-before-native.xml -o junit_family=xunit1` |
+| 05-budget-only | 06:07:35–06:15:06 | 22.13→31.37 | 73G | 18 failed, 38 passed | 1 | `pytest tests/unit/test_guard_sync.py -k axiom_parse_stays_within_byte_limits --junitxml $R/05-budget-only.xml -o junit_family=xunit1` |
+| 06-awk-alone | 06:15:55–06:18:20 | 33.98→48.26 | 73G | 12 records | 1 | `python $R/awk_cost.py` |
+| 07-trip-points | 06:18:20–06:19:50 | 48.26→36.90 | 73G | 14 records | 1 | `python $R/trip_points.py` |
+| 08a-trip-scans | 06:20:05–06:20:28 | 30.75→25.07 | 72G | 2 records | 0 | `python $R/trip_points.py F Fb` |
+| 08b-awk-newlines | 06:20:28–06:21:30 | 25.07→27.50 | 72G | see log | 0 | `python $R/awk_newlines.py` |
+| 09-fixed-rows | 06:21:36–06:26:21 | 27.86→27.26 | 72G | 2 failed, 71 passed | 1 | `pytest tests/unit/test_guard_sync.py -k axiom_parse_stays_within_byte_limits\ or\ long_cd_chain\ or\ link_and_dotdot\ or\ physical_spelling\ or\ folder_and_command_pairs\ or\ too_many_places --junitxml $R/09-fixed-rows.xml -o junit_family=xunit1` |
+| 09a-overlay-profile | 06:27:59–06:29:59 | 45.20→34.62 | 72G | 4 records | 0 | `python $R/profile_overlay.py` |
+| 09b-overlay-early | 06:30:44–06:31:21 | 31.18→36.17 | 73G | 2 records | 0 | `python $R/compact_overlay.py` |
+| 09c-final-rows | 06:32:42–06:38:46 | 29.84→20.51 | 73G | 73 passed | 0 | `pytest tests/unit/test_guard_sync.py -k axiom_parse_stays_within_byte_limits\ or\ long_cd_chain\ or\ link_and_dotdot\ or\ physical_spelling\ or\ folder_and_command_pairs\ or\ too_many_places --junitxml $R/09c-final-rows.xml -o junit_family=xunit1` |
+| 09d-final-N700 | 06:39:43–06:40:17 | 22.69→30.35 | 72G | 4 passed | 0 | `pytest tests/unit/test_guard_sync.py -k axiom_parse_stays_within_byte_limits\ and\ N700 --junitxml $R/09d-final-N700.xml -o junit_family=xunit1` |
+| 10-at-cap | 06:40:19–06:41:04 | 30.35→29.73 | 72G | 12 records | 0 | `python $R/at_cap.py` |
+| 11-mutant-probe | 06:41:05–06:43:37 | 29.73→21.56 | 72G | 8 records | 0 | `python $R/measure_mutant_cpu.py` |
+| 12-mutant-control | 06:43:58–06:58:34 | 20.65→24.12 | 73G | control failed (143 tests) | 1 | `python tools/gs_mutants.py --scratch $R --working-tree --only` |
+| 12a-overlay-pin-diagnose | 06:59:11–06:59:19 | 16.69→17.43 | 74G | 1 passed | 0 | `pytest tests/unit/test_guard_overlay.py::test_private_overlay_bytes_remain_the_original_reviewed_pair` |
+| 12b-control-export | 06:59:50–07:00:02 | 18.03→17.94 | 74G | 1 failed | 1 | `python $R/diagnose_control.py` |
+| 12c-mutant-control | 07:01:06–07:05:00 | 22.87→30.57 | 73G | control passed (143 tests) | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --only` |
+| mutant-15-original | 07:05:01–07:05:13 | 30.57→29.42 | 74G | 15 survived | 1 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 15-join-splits-the-folder-again` |
+| mutant-19-dotdot-spelling-split-again | 07:05:13–07:05:28 | 29.42→31.85 | 74G | 19 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 19-dotdot-spelling-split-again` |
+| 13-long-base-control | 07:06:22–07:06:29 | 32.59→31.98 | 74G | 1 passed | 0 | `pytest tests/unit/test_guard_sync.py::test_a_relative_cd_does_not_resplit_a_long_base --junitxml $R/13-long-base-control.xml -o junit_family=xunit1` |
+| mutant-15-join-splits-the-folder-again | 07:06:30–07:06:44 | 31.82→31.64 | 74G | 15 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 15-join-splits-the-folder-again` |
+| mutant-1-drop-hand-authored-rulespec | 07:06:44–07:06:51 | 31.64→31.58 | 74G | 1 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 1-drop-hand-authored-rulespec` |
+| mutant-2-one-byte-in-axiom-brief-regime | 07:06:51–07:07:01 | 31.58→32.40 | 74G | 2 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 2-one-byte-in-axiom-brief-regime` |
+| mutant-3-commit-term-out-of-the-prefilter | 07:07:02–07:07:09 | 32.40→34.21 | 74G | 3 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 3-commit-term-out-of-the-prefilter` |
+| mutant-4-swap-the-two-blocks | 07:07:09–07:07:19 | 34.21→34.54 | 74G | 4 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 4-swap-the-two-blocks` |
+| mutant-5-m3-corpus-squash-reads-the-hand-blocks-folder | 07:07:19–07:07:30 | 34.54→35.85 | 74G | 5 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 5-m3-corpus-squash-reads-the-hand-blocks-folder` |
+| mutant-6-no-git-config-pin | 07:07:31–07:07:39 | 35.85→35.22 | 74G | 6 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 6-no-git-config-pin` |
+| mutant-7-the-supplied-hand-block | 07:07:39–07:08:25 | 35.22→36.76 | 74G | 7 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 7-the-supplied-hand-block` |
+| mutant-8-hand-keys-by-path-text | 07:08:25–07:08:51 | 36.76→35.73 | 73G | 8 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 8-hand-keys-by-path-text` |
+| mutant-9-no-time-budget | 07:08:51–07:11:01 | 35.73→23.06 | 73G | 9 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 9-no-time-budget` |
+| mutant-10-quoted-staged-names | 07:11:01–07:11:13 | 23.06→20.52 | 73G | 10 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 10-quoted-staged-names` |
+| mutant-11-a-newline-name-looked-up | 07:11:14–07:11:22 | 20.52→19.13 | 74G | 11 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 11-a-newline-name-looked-up` |
+| mutant-12-relative-diff | 07:11:22–07:11:30 | 19.13→19.43 | 74G | 12 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 12-relative-diff` |
+| mutant-13-brief-keys-by-path-text | 07:11:31–07:11:37 | 19.43→19.31 | 74G | 13 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 13-brief-keys-by-path-text` |
+| mutant-14-git-runs-in-a-missing-folder | 07:11:37–07:11:55 | 19.31→19.73 | 74G | 14 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 14-git-runs-in-a-missing-folder` |
+| mutant-16-no-logical-dotdot | 07:11:55–07:12:08 | 19.73→19.39 | 74G | 16 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 16-no-logical-dotdot` |
+| mutant-17-no-physical-spelling | 07:12:08–07:12:20 | 19.39→20.15 | 74G | 17 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 17-no-physical-spelling` |
+| mutant-18-no-pair-cap | 07:12:21–07:12:31 | 20.15→19.22 | 74G | 18 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 18-no-pair-cap` |
+| mutant-20-no-byte-budget | 07:12:31–07:12:43 | 19.22→18.73 | 74G | 20 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 20-no-byte-budget` |
+| mutant-21-only-new-folders-counted | 07:12:43–07:13:00 | 18.73→20.70 | 74G | 21 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 21-only-new-folders-counted` |
+| mutant-22-no-swap-charge | 07:13:00–07:13:29 | 20.70→20.39 | 74G | 22 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 22-no-swap-charge` |
+| mutant-23-no-size-cap | 07:13:29–07:14:46 | 20.39→17.53 | 74G | 23 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 23-no-size-cap` |
+| mutant-24-pr333-keeps-fix-r4 | 07:14:46–07:15:11 | 17.53→14.51 | 74G | 24 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 24-pr333-keeps-fix-r4` |
+| mutant-25-no-option-scan-charge | 07:15:12–07:16:46 | 14.51→23.07 | 74G | 25 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 25-no-option-scan-charge` |
+| contended-01 | 07:16:53–07:17:18 | 22.83→26.30 | 73G | 13 passed | 0 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| contended-02 | 07:17:19–07:17:51 | 26.30→29.63 | 73G | 13 passed | 0 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| contended-03 | 07:17:54–07:18:40 | 29.63→33.15 | 73G | 13 passed | 0 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| contended-04 | 07:18:43–07:19:22 | 32.17→38.60 | 73G | 13 passed | 0 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| contended-05 | 07:19:25–07:19:44 | 37.59→36.22 | 73G | 13 passed | 0 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| contended-06 | 07:19:46–07:20:00 | 34.36→32.83 | 73G | 13 passed | 0 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| contended-07 | 07:20:00–07:20:14 | 31.72→30.19 | 73G | 13 passed | 0 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| contended-08 | 07:20:15–07:20:23 | 30.19→28.09 | 73G | 13 passed | 0 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| contended-09 | 07:20:23–07:20:30 | 28.09→27.41 | 73G | 13 passed | 0 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| contended-10 | 07:20:32–07:20:39 | 27.41→26.81 | 73G | 13 passed | 0 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| 16-guard-sync-overlay-pin | 07:20:39–07:22:50 | 26.81→23.60 | 73G | 1 failed, 228 passed | 1 | `pytest tests/unit/test_guard_sync.py tests/unit/test_guard_overlay.py tests/unit/test_guard_pin_0169.py -k not\ generated_staged --junitxml $R/16-guard-sync-overlay-pin.xml -o junit_family=xunit1` |
+| 09e-final-N700 | 07:26:41–07:26:55 | 33.43→32.24 | 74G | 4 passed | 0 | `pytest tests/unit/test_guard_sync.py -k axiom_parse_stays_within_byte_limits\ and\ N700 --junitxml $R/09e-final-N700.xml -o junit_family=xunit1` |
+| 10b-final-at-cap | 07:26:55–07:27:06 | 30.94→28.40 | 74G | 12 records | 0 | `python $R/at_cap.py` |
+| 12d-final-mutant-control | 07:27:06–07:29:35 | 28.40→36.51 | 74G | control passed (144 tests) | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --only` |
+| mutant-23-final | 07:29:35–07:30:44 | 36.51→31.18 | 74G | 23 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 23-no-size-cap` |
+| mutant-24-final | 07:30:44–07:30:50 | 31.18→31.33 | 74G | 24 killed | 0 | `python tools/gs_mutants.py --scratch $R --working-tree --named-only --no-control --only 24-pr333-keeps-fix-r4` |
+| 16b-guard-sync-overlay-pin | 07:30:50–07:32:57 | 31.33→20.20 | 74G | 229 passed | 0 | `pytest tests/unit/test_guard_sync.py tests/unit/test_guard_overlay.py tests/unit/test_guard_pin_0169.py -k not\ generated_staged --junitxml $R/16b-guard-sync-overlay-pin.xml -o junit_family=xunit1` |
+| 17-collect-root-search | 07:32:59–07:33:02 | 20.20→19.62 | 74G | see log | 0 | `pytest tests/unit/test_guard_subfleet_root.py tests/unit/test_guard_search_rel.py -k not\ generated_staged --collect-only` |
+| 18-guard-root-a | 07:33:02–07:41:04 | 19.62→22.34 | 74G | 81 passed, 2 skipped | 0 | `pytest @$R/root-a.ids -k not\ generated_staged` |
+| 18-guard-root-b | 07:41:05–07:43:19 | 22.34→27.63 | 74G | 84 passed | 0 | `pytest @$R/root-b.ids -k not\ generated_staged` |
+| 18-guard-search-a | 07:43:20–07:43:31 | 27.63→24.17 | 74G | 41 passed, 1 skipped | 0 | `pytest @$R/search-a.ids -k not\ generated_staged` |
+| 18-guard-search-b | 07:43:31–(cut) | 24.17 | 74G | cut: the job stopped during this run; no end or exit line | — | `pytest @$R/search-b.ids -k not\ generated_staged` |
+
+Notes on the Sol job's runs:
+- 03-before: all 57 failures were `PermissionError` on `/bin/ps` (the sandbox), before the measure had its libproc fallback; 04-before-native is the valid red run.
+- 06-awk-alone exited 1 on the script's own assertion after the N700 line read was killed (its 12 records are the awk-alone figures); 07-trip-points exited 1 on a `ValueError` reading one marker after 14 records, and 08a measured the two F shapes it missed.
+- 09-fixed-rows failed only the two N700 overlay rows (3.417 and 3.127 s): see D1. 16-guard-sync-overlay-pin failed only the hand N700 overlay row (2.140 s): see D3.
+- 12-mutant-control failed only `test_private_overlay_bytes_remain_the_original_reviewed_pair` (143 tests): see D4. 12c passed 143, and 12d, after the long-base row was added, 144.
+- Mutants 1-22 and 25 ran at 07:05-07:16Z, on working-tree copies of the block text before D3 (added after run 16, 07:20-07:22Z). Only mutants 23 and 24 ran again afterwards (07:29-07:30Z). contended-01 to -10 also ran on the text before D3.
+- 18-guard-root-a's 2 skips and 18-guard-search-a's 1 skip each need `SUBFLEET_CLAUDE_UNSCOPED_SEARCH` (the Claude hook's `unscoped_search.py`, outside this repository).
+
+**This round's runs.** The same pytest prefix; free disk is `df -k /System/Volumes/Data`'s Available column, in decimal GB. Each run checked WRITE_STOP (absent each time), recorded the time, free disk and load, and refused to start more than 10,800 s after 23:00:21Z or under 60 GB free. "Basetemp" is the pytest basetemp's `du -sk` just before the wrapper deleted it. `du -sm $R` is this round's scratch folder after each run, in MB. The `gs_mutants` calls have no basetemp: each made its own `sf-mutants-*` export under `$R` and deleted it on exit. f15 ran while f11's export was still present, so its folder read 111 MB. f08 has no end: the tool's background limit stopped it after about 30 min (see Deviations). The f-contended rows are V5. Loads stayed between 21 and 102 throughout, from other work on the host.
+
+| Run | UTC start–end | Load (1 min) | Free | Result | Exit | Basetemp | `du -sm $R` | Command |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| f01-v1-overlay-pin | 23:04:12–23:04:39 | 35.90→37.07 | 71.5 GB | 50 passed | 0 | 0.9 MB | 4 | `pytest tests/unit/test_guard_overlay.py tests/unit/test_guard_pin_0169.py` |
+| f02-v1-root | 23:04:39–23:04:56 | 37.07→36.19 | 71.4 GB | 10 passed | 0 | 0.4 MB | 4 | `pytest -k trust\ or\ undoing\ or\ overlay tests/unit/test_guard_subfleet_root.py` |
+| f03-v2-guard-sync-overlay-pin | 23:05:02–23:09:10 | 35.61→37.50 | 71.4 GB | 26 failed, 203 passed | 1 | 44.5 MB | 5 | `pytest tests/unit/test_guard_sync.py tests/unit/test_guard_overlay.py tests/unit/test_guard_pin_0169.py -k not\ generated_staged --junitxml $R/f03-v2-guard-sync-overlay-pin.xml -o junit_family=xunit1` |
+| f04-v2-rerun-failures | 23:10:35–23:11:13 | 29.90→34.18 | 71.1 GB | 14 failed, 12 passed | 1 | 6.9 MB | 5 | `pytest @$R/f03-failed.ids --junitxml $R/f04-v2-rerun-failures.xml -o junit_family=xunit1` |
+| f05-slow-ps-red | 23:13:43–23:13:53 | 22.77→21.02 | 70.5 GB | 1 failed | 1 | 0.0 MB | 5 | `pytest tests/unit/test_guard_sync.py::test_the_measure_samples_its_group_when_ps_does_not_answer_in_time` |
+| f06-slow-ps-green | 23:14:20–23:15:05 | 22.42→40.11 | 69.9 GB | 1 passed | 0 | 0.0 MB | 5 | `pytest tests/unit/test_guard_sync.py::test_the_measure_samples_its_group_when_ps_does_not_answer_in_time` |
+| f07-v2-guard-sync-overlay-pin | 23:15:17–23:19:38 | 37.75→35.20 | 69.3 GB | 230 passed | 0 | 44.5 MB | 5 | `pytest tests/unit/test_guard_sync.py tests/unit/test_guard_overlay.py tests/unit/test_guard_pin_0169.py -k not\ generated_staged --junitxml $R/f07-v2-guard-sync-overlay-pin.xml -o junit_family=xunit1` |
+| f08-v3-control | 23:20:26–— | 37.09 | 68.9 GB | no exit recorded | — | — | — | `python tools/gs_mutants.py --scratch $R --only` |
+| f09-v3-control-n4 | 23:53:59–23:58:51 | 46.18→72.83 | 65.6 GB | control passed (144 tests) | 0 | — | 6 | `python tools/gs_mutants.py --scratch $R --only` |
+| f10-v3-mutants-01-05 | 23:59:27–00:02:16 | 66.36→59.94 | 65.3 GB | 1 killed, 2 killed, 3 killed, 4 killed, 5 killed | 0 | — | 6 | `python tools/gs_mutants.py --scratch $R --named-only --no-control --only 1-drop-hand-authored-rulespec 2-one-byte-in-axiom-brief-regime 3-commit-term-out-of-the-prefilter 4-swap-the-two-blocks 5-m3-corpus-squash-reads-the-hand-blocks-folder` |
+| f11-v3-mutants-06-10 | 00:02:16–00:07:32 | 59.94→64.84 | 65.1 GB | 6 killed, 7 killed, 8 killed, 9 killed, 10 killed | 0 | — | 6 | `python tools/gs_mutants.py --scratch $R --named-only --no-control --only 6-no-git-config-pin 7-the-supplied-hand-block 8-hand-keys-by-path-text 9-no-time-budget 10-quoted-staged-names` |
+| f15-bytes-check | 00:06:39–00:06:58 | 65.27→66.26 | 64.3 GB | 4 records | 0 | — | 111 | `python $R/bytes_check.py` |
+| f12-v3-mutants-11-15 | 00:07:32–00:09:12 | 64.84→52.84 | 64.5 GB | 11 killed, 12 killed, 13 killed, 14 killed, 15 killed | 0 | — | 6 | `python tools/gs_mutants.py --scratch $R --named-only --no-control --only 11-a-newline-name-looked-up 12-relative-diff 13-brief-keys-by-path-text 14-git-runs-in-a-missing-folder 15-join-splits-the-folder-again` |
+| f13-v3-mutants-16-20 | 00:09:12–00:10:59 | 52.84→55.04 | 64.6 GB | 16 killed, 17 killed, 18 killed, 19 killed, 20 killed | 0 | — | 6 | `python tools/gs_mutants.py --scratch $R --named-only --no-control --only 16-no-logical-dotdot 17-no-physical-spelling 18-no-pair-cap 19-dotdot-spelling-split-again 20-no-byte-budget` |
+| f14-v3-mutants-21-25 | 00:11:00–00:14:41 | 55.04→56.78 | 64.5 GB | 21 killed, 22 killed, 23 killed, 24 killed, 25 killed | 0 | — | 6 | `python tools/gs_mutants.py --scratch $R --named-only --no-control --only 21-only-new-folders-counted 22-no-swap-charge 23-no-size-cap 24-pr333-keeps-fix-r4 25-no-option-scan-charge` |
+| f-contended-01 | 00:15:24–00:16:05 | 45.17→39.13 | 64.3 GB | 13 passed | 0 | 3.4 MB | 6 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| f-contended-02 | 00:16:08–00:17:17 | 38.80→32.92 | 64.7 GB | 13 passed | 0 | 3.4 MB | 6 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| f-contended-03 | 00:17:21–00:18:24 | 30.92→36.43 | 64.7 GB | 13 passed | 0 | 3.4 MB | 6 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| f-contended-04 | 00:18:32–00:20:34 | 38.53→84.00 | 64.8 GB | 13 passed | 0 | 3.4 MB | 6 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| f-contended-05 | 00:20:59–00:23:13 | 89.94→98.78 | 64.8 GB | 13 passed | 0 | 3.4 MB | 6 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| f-contended-06 | 00:23:21–00:24:45 | 101.94→83.32 | 64.7 GB | 13 passed | 0 | 3.4 MB | 6 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| f-contended-07 | 00:24:55–00:26:26 | 79.55→44.23 | 64.6 GB | 13 passed | 0 | 3.4 MB | 6 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| f-contended-08 | 00:26:32–00:28:04 | 43.17→33.59 | 64.7 GB | 13 passed | 0 | 3.4 MB | 6 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| f-contended-09 | 00:28:17–00:30:10 | 31.76→68.86 | 64.7 GB | 13 passed | 0 | 3.4 MB | 6 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| f-contended-10 | 00:30:19–00:31:15 | 75.29→77.00 | 63.5 GB | 13 passed | 0 | 3.4 MB | 6 | `pytest tests/unit/test_guard_sync.py -k grandchild\ or\ long_cd_chain` |
+| f20-v6-collect-root-search | 00:31:43–00:32:04 | 78.88→77.50 | 64.4 GB | see log | 0 | — | 6 | `pytest tests/unit/test_guard_subfleet_root.py tests/unit/test_guard_search_rel.py -k not\ generated_staged --collect-only` |
+| f21-v6-guard-root-a | 00:32:05–00:58:46 | 77.50→21.31 | 64.3 GB | 3 failed, 74 passed, 1 skipped, 5 error | 1 | 2.5 MB | 6 | `pytest @$R/f-root-a.ids -k not\ generated_staged` |
+| f22-v6-guard-root-b | 00:58:50–01:13:14 | 21.92→45.33 | 65.1 GB | 4 failed, 80 passed | 1 | 10.1 MB | 6 | `pytest @$R/f-root-b.ids -k not\ generated_staged` |
+| f23-v6-guard-search-a | 01:13:34–01:15:19 | 43.09→43.16 | 63.6 GB | 41 passed, 1 skipped | 0 | 1.0 MB | 6 | `pytest @$R/f-search-a.ids -k not\ generated_staged` |
+| f24-v6-guard-search-b | 01:15:21–01:25:42 | 43.16→42.70 | 63.3 GB | 38 passed, 1 skipped, 3 error | 1 | 2.6 MB | 6 | `pytest @$R/f-search-b.ids -k not\ generated_staged` |
+| f30-v7-contract-index | 01:25:52–01:26:49 | 39.89→24.33 | 65.8 GB | 447 passed | 0 | 20.5 MB | 6 | `pytest tests/fake/test_state_contract.py tests/unit/test_invariants_index.py tests/unit/test_test_module_names.py tests/unit/test_handler_refusals.py` |
+| f31-v7-trust-doctor | 01:27:05–01:27:57 | 22.92→22.38 | 65.8 GB | 228 passed | 0 | 4.2 MB | 6 | `pytest tests/unit/test_guard_trust.py tests/unit/test_review_publish_env_round8.py tests/unit/test_doctor.py tests/unit/test_round10_refusal_context.py` |
+| f40-v4-red | 01:28:13–01:41:06 | 20.80→27.40 | 65.6 GB | 56 failed, 3 passed | 1 | 15.9 MB | 33 | `pytest tests/unit/test_guard_sync.py tests/unit/test_guard_pin_0169.py -k axiom_parse_stays_within_byte_limits\ or\ grandchild\ or\ repositorys_trust_rebuilds_pr333\ or\ relative_cd_does_not_resplit_a_long_base --junitxml $R/f40-v4-red.xml -o junit_family=xunit1` |
+| f50-v8-at-cap | 01:41:21–01:42:20 | 32.02→50.06 | 65.4 GB | 12 records | 0 | — | 33 | `python build/sf-gs-finish-r4/at_cap.py` |
+| f60-v6-rerun | 01:43:05–01:57:14 | 57.26→52.27 | 65.2 GB | 1 failed, 3 passed, 3 error | 1 | 3.2 MB | 7 | `pytest @build/sf-gs-finish-r4/f-rerun7.ids -k not\ generated_staged` |
+
+### Not run
+
+- The full suite and `tests/e2e/`. CI runs them after the hub pushes.
+- `tests/unit/test_guard_sync.py::test_same_decisions_on_generated_staged_files` (V9). The brief allows it only with at least 40 min left before the test cutoff (02:00:21Z), and less than that remained when V6 ended. Review r4's run of it took 562 s. Neither job ran it on fix r4's blocks.
+- `gs_mutants.py`'s full selection under each mutant: every mutant call ran `--named-only`, as the brief allows. Only the control ran the full selection.
+- The `xargs -P 4` form of finding 3's ten runs, which `brief-fix-r4.md:148` also asked for. Neither job ran it; this round ran the xdist form the finishing brief names (V5).
+- The Sol job's measuring scripts (`awk_cost.py`, `awk_newlines.py`, `trip_points.py`, `measure_mutant_cpu.py`, `profile_overlay.py`, `compact_overlay.py`, `diagnose_control.py`). They completed, and this section cites their logs.
+- `tools/guard_subfleet_root_mutations.py` and `tools/guard_search_rel_mutations.py`. Only the former's pinned hook hash moved.
+- The sampler fix's Linux path: on Linux a `ps` timeout still raises. CI runs on macOS.
+- The rerun of root-a's eight timed-out tests. In the worst case, two more rounds of 540 s would have ended after the test cutoff, so this round reran only root-b's four and search-b's three (f60).
+- The doc tests after `13b6211b1`, which changed only the at-cap figures in `docs/private-guard-overlay.md`'s prose. The rerun held the four workers until the test cutoff. No test pins those figures: `git grep -F` finds `0.192`, `0.736` and `0.203, 0.058` in no test.
+
+### Deviations
+
+From `brief-finish-r4.md`:
+1. **A code fix.** V2 failed at the merge, so this round fixed `tests/guard_measure.py` under the brief's part 2d: the test first (`b62483c85`, red), then the fix (`3298cc2c0`, green). The hook, the fixtures and every pin stayed as they were.
+2. **The control ran with four workers.** `gs_mutants` runs pytest without `-n`. The first full-selection control (f08) ran serially and was still running after 30 min at load 37-81, when the tool's background limit stopped it. It left its export and basetemp (57 MB), which this round deleted with a guarded `shutil.rmtree`. The rerun (f09) set `PYTEST_ADDOPTS=-n 4`, which `gs_mutants` passes to pytest, and took 4 min 52 s. The mutant calls ran without it, one named test each. The Sol job's fragment says its successful controls used four workers (`report-mutants.md:4`); its saved scripts do not show how.
+3. **Background mode.** f08, f09, the five mutant calls, V5's ten runs (one call), V6's four halves (one call), V4's red run and the V6 rerun (f60) ran in the tool's background mode, since each could pass its 10 min foreground limit. While each ran, this round started no other test run, except f15, a single Python process feeding two harness runs one at a time, beside one mutant call's single pytest process.
+4. **An extra check (f15).** It fed 40,000 `é` (80,000 bytes) and a commit or `subfleet run` line to both blocks on both sides, with `LANG=LC_ALL=en_US.UTF-8` and with no locale. Each was refused by the size check, so the check counts bytes, as the doc says.
+5. **A read-only subagent** checked the part 1 map's file:line citations at `dbf0821c3`. It ran no tests and wrote nothing.
+6. **The live Claude hook refused one Bash heredoc of this round's** (a draft holding the Telegram rule's keyword). The file was written with the editor tool instead; nothing was routed around the hook.
+7. **A second read-only subagent** checked the hub's draft map in `brief-finish-r4.md` against `dbf0821c3` (00:41 to 00:56Z). It ran no tests. One of its shell calls ran `mktemp -d`, which created an empty `/tmp/chk-l3xw`; it removed that folder with `rmdir` at once. That was a write and a delete outside the job worktree, of a folder it had just made, and nothing else.
+8. **Where the V6 rerun went.** The brief's run rules say to rerun any failure once, alone, but not where in the order. V6's root-a half (f21) timed out on eight tests. This round ran V7, V4 and V8 first, since the at-cap figures and the red run feed this section directly. It then started the rerun only if two 540 s rounds could still end near the cutoff. It reran seven of them (f60) at 01:43Z; root-a's eight would have needed two more 540 s rounds past the cutoff.
+
+### Folders
+
+- **This round's scratch folder** is `build/sf-gs-finish-r4` (`$R`) in the job worktree, which git ignores (`build/`).
+  - **Kept:** every run's `.run`, `.log` and `.xml` file; this round's scripts (`run.sh`, the V3 to V6 wrappers, `run_red.sh`, `contract_check.py`, `bytes_check.py`, `at_cap_table.py`, `doc_at_cap.py`, `ledger2.py`, `mutants_table.py`, `fill.py`, `guarded_rm.py`); the section's parts; and `saved/`. `saved/` is this round's copy of the Sol job's saved files (181 files from the hub's `fix-r4-salvage/sf-gs-fix4/saved/`).
+  - **Deleted at the end** with a guarded `shutil.rmtree`: `runtime/` (each run's `TMPDIR`), `hypothesis/` and any `sf-mutants-*` export left behind. Each pytest basetemp was deleted as its run ended, and `red/` (V4's export) right after V8, with the same guarded remover. The resolved path had to sit inside the worktree and under `$R`, with a listed name prefix.
+  - **Size.** After each run, `du -sm $R` read 4 to 7 MB, except for 33 MB after f40 and f50, while `red/` was still there, and 111 MB once, while a `gs_mutants` export was present. The folder stayed under the 200 MB cap. The largest pytest basetemp was 44.5 MB (f03 and f07), and `red/` took 27 MB. At the end, before the cleanup, `$R` held 6,376 KB, of which `runtime/` was 48 KB and `hypothesis/` 436 KB; after it, 5,892 KB.
+- **Outside the worktree.** This round wrote nothing outside it except the subagent's empty `/tmp/chk-l3xw`, created and removed in one call. `/private/tmp/sf-*` listed 99 entries at the start (23:04Z) and 103 at the end (01:59Z). The four new ones, `sf-app-h-*` created at 01:13:23Z, come from `tests/frontend/test_core_protocol.py`'s `mkdtemp(prefix="sf-app-h-")`, which this round never ran. `/private/tmp/sf-failed/` was empty at the start and holds nine `<pid>` folders at the end, created between 23:08Z and 01:54Z. Each is named for e2e or daemon-restart tests (for example `test_c4_7_e2e_a_reboot_under_the_third_attempt_is_retried…`), which this round never ran either. Both come from other jobs on the host, and this round left them in place.
+- **The Sol job's folder** `build/sf-gs-fix4` sat in its own worktree, which this round did not read. The hub's copy is `fix-r4-salvage/sf-gs-fix4/`.
+
+Head built: the commit that adds this section.
