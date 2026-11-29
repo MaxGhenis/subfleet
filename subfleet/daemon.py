@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
 from . import __version__
 from . import capacity, dependencies, descriptors, disk, folders, host_push, ids, lanes_transfer, machine, procs, protocol, ramp, render, route_check, scheduler
-from . import daemon_log, desktop_app, refusals, resource_leases, task_holds
+from . import daemon_log, desktop_app, refusals, resource_leases, review_subject, task_holds
 from .actions import demand_verdict
 from . import attempt_tmp, worktree_add
 from .attempt_tmp import AttemptTemp, env_value, probe_tmpdir_rows
@@ -398,6 +398,12 @@ def _left_out(skipped: dict) -> str:
     count, paths = skipped["count"], skipped["paths"]
     shown = ", ".join(f"'{path}'" for path in paths) + (", ..." if count > len(paths) else "")
     return f"{count} nested repositor{'y' if count == 1 else 'ies'} with no commit, kept only in the worktree: {shown}"
+
+
+def _retired_field(retired: set[str] | None) -> dict:
+    """C-15.10: a `wait` answer's `retired`, the resolved jobs retention retired
+    during the poll, sorted; nothing when there are none."""
+    return {"retired": sorted(retired)} if retired else {}
 
 
 def _lane_fault_of(evidence_json: str | None) -> dict | None:
@@ -3239,6 +3245,18 @@ class Daemon:
         # `turn` is the dispatcher's own block (C-26.1); nothing else passes it.
         if (args.kind == "turn") != (turn is not None):
             raise AdapterError("a turn job needs its conversation's turn block", code=7, reason="turn-block")
+        if args.caller_family is not None and (type(args.caller_family) is not str or
+                                               args.caller_family not in ("claude", "codex")):
+            raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["caller-family"][0], reason="caller-family")
+        if ((args.review_subject is not None or args.review_round is not None) and args.task != "review"
+                or args.review_round is not None and args.review_subject is None):
+            raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
+        if args.review_round is not None and (type(args.review_round) is not int or args.review_round < 1):
+            raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-round"][0], reason="review-round")
+        if args.review_subject is not None:
+            args = dataclasses.replace(args, review_subject=review_subject.normalize_subject(args.review_subject))
+            if args.review_round is not None and args.review_round > 4:
+                review_subject.refuse_limit(args.review_subject)
         if args.push_branch is not None and (args.task == "review" or args.kind == "gate-review"):
             raise AdapterError("reviews cannot publish", code=7, fix="omit --push-branch", reason="review-publish")
         if args.push_branch is not None and args.kind != "dispatch":
@@ -3288,6 +3306,10 @@ class Daemon:
             # An empty task or tier is none: `evaluate` would reject '' on every
             # pass of a job submit had accepted (C-6.12).
             args = dataclasses.replace(args, task=args.task or None, tier=args.tier or None)
+            # A resume takes its source's task, regardless of what its request
+            # claimed above. Review metadata must match that effective task.
+            if args.review_subject is not None and args.task != "review":
+                raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
             from_policy = args.sandbox == protocol.POLICY_SANDBOX
             try:
                 ids.request_id(args.request_id)
@@ -3501,7 +3523,7 @@ class Daemon:
                     round_lease=args.round_lease, resume=resume,
                     unmeasured_reserve_reason=reason, mcp_servers=mcp_servers,
                     push_branch=args.push_branch, push_remote=push_remote, needs_shell=needs_shell,
-                    provider_qos=args.provider_qos)
+                    provider_qos=args.provider_qos, review_subject=args.review_subject, review_round=args.review_round)
                 if turn is not None:
                     # C-6.2 for turns: the message digest, not HEAD or the policy
                     # hash, so a restart can always re-bind the job (review IR-1).
@@ -3706,15 +3728,26 @@ class Daemon:
                          **({"batch": batch} if batch else {}),
                          **({"mcp": mcp_found["sources"]} if mcp_servers else {}),
                          **({"uncommitted": manifest["uncommitted"]} if "uncommitted" in manifest else {})}
-            with self.store.transaction("job.submitted", job_id=job_id, data=submitted or None) as tx:
-                # Recheck the parent in the same transaction as insertion so a
-                # concurrent parent cancellation cannot leave an uncancelled child.
-                if turn is None:
-                    self._validate_conflicts(values, cleared, write_target, output_claim)
-                columns = ",".join(values)
-                tx.execute(f"INSERT INTO jobs ({columns}) VALUES ({','.join('?' for _ in values)})", tuple(values.values()))
-                if retire_fence is not None:
-                    tx.execute("DELETE FROM leases WHERE lease_key=? AND holder=?", retire_fence)
+            try:
+                with self.store.transaction("job.submitted", job_id=job_id, data=submitted or None) as tx:
+                    # Recheck the parent in the same transaction as insertion so a
+                    # concurrent parent cancellation cannot leave an uncancelled child.
+                    if turn is None:
+                        self._validate_conflicts(values, cleared, write_target, output_claim)
+                    if args.review_subject is not None:
+                        values["review_round"] = review_subject.assign_round(tx, args.review_subject, args.review_round)
+                    columns = ",".join(values)
+                    tx.execute(f"INSERT INTO jobs ({columns}) VALUES ({','.join('?' for _ in values)})", tuple(values.values()))
+                    if retire_fence is not None:
+                        tx.execute("DELETE FROM leases WHERE lease_key=? AND holder=?", retire_fence)
+            except protocol.ProtocolError as exc:
+                if exc.reason in ("review-round-limit", "review-round-held"):
+                    # Allocation is serialized after artifact preparation (C-3.3).
+                    # A refused round owns no job: leave no directory that could
+                    # block the next submission from using this generated id.
+                    assert jobdir.parent == self.root / "jobs" and not jobdir.is_symlink()
+                    shutil.rmtree(jobdir)
+                raise
             self._notify()
             return {"job_id": job_id, "request_id": args.request_id, "created": True,
                     **self._where_it_writes(job_id, sandbox.value)}
@@ -3906,6 +3939,10 @@ class Daemon:
         if preamble is None:
             # A source submitted before the manifest said: its prepared prompt did.
             preamble = (self.root / "jobs" / source["job_id"] / "prompt.prepared.md").is_file()
+        # Validate the source's effective task before inheriting its fields;
+        # otherwise a forged review request could silently shed invalid fields.
+        if source["task"] != "review" and (args.review_subject is not None or args.review_round is not None):
+            raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
         # C-12.4: model IDs can have several policy aliases with different
         # efforts (including none), so the source attempt's recorded alias is
         # kept while it still names an entry at the attempt's provider model ID.
@@ -3920,6 +3957,7 @@ class Daemon:
             sandbox=source["sandbox"], in_place=source["sandbox"] == "workspace-write",
             pinned_lane=attempt["lane_id"], pinned_model=pinned_model,
             task=source["task"], tier=source["tier"], allow_desktop=bool(source["allow_desktop"]),
+            review_subject=source.get("review_subject"), review_round=source.get("review_round"),
             exclusions=json.loads(source["exclusions"] or "[]"),
             needs_shell=(args.needs_shell if args.needs_shell is not None else bool(source.get("needs_shell"))),
             independent=True, allow_tmp=True, no_preamble=not preamble, mcp_servers=list(recorded))
@@ -4222,6 +4260,11 @@ class Daemon:
                 raise AdapterError(f"session {session} has a live writable job ({holder}) and a revive is a second instance of it",
                                    fix=f"wait for {holder}, or kill it before reviving or dispatching", reason="revive-writer",
                                    details={"job_id": holder})
+            # A Codex thread has a session id but no Claude writer-process
+            # identity. Keep target, revive and policy-cap checks; only the
+            # process comparison belongs to callers that supply that identity.
+            if job.get("caller_family") == "codex":
+                continue
             theirs = recorded[holder].get("caller_instance")
             if instance is not None and theirs == instance:
                 continue
@@ -5196,8 +5239,14 @@ class Daemon:
         except (TypeError, ValueError):
             raise protocol.ProtocolError("deadline_s must be a number", reason="wait-deadline") from None
         job_ids = args.job_ids
+        # C-15.10: ids this poll resolves itself (`--mine`, `--last`) were rows when
+        # `list` read them, and retention (C-8.4) may retire one before the poll
+        # ends. Such a job is skipped and named in `retired`; an id the caller
+        # named is still unknown when its row is gone (`_job`).
+        retired: set[str] | None = None
         if not job_ids:
             job_ids = [j["job_id"] for j in self.dispatch("list", {"mine": args.mine, "last": 1 if args.last else None})["jobs"]]
+            retired = set()
         # C-15.5: this waiter reads the store when it starts and when the hub,
         # which reads once for every waiter after each commit, says its jobs may
         # be done. It registers before its first read, so no commit is missed; a
@@ -5207,7 +5256,7 @@ class Daemon:
             while True:
                 if read:
                     ready.clear()
-                    answer = self._wait_answer(job_ids)
+                    answer = self._wait_answer(job_ids, retired=retired)
                     if answer is not None:
                         return answer
                     read_at = time.monotonic()
@@ -5220,8 +5269,10 @@ class Daemon:
                     # commit that has not woken this waiter yet, since the hub wakes
                     # only after its own read (reviews r2 and r3, P2). It costs one
                     # read per timed-out poll.
-                    answer = self._wait_answer(job_ids)
-                    return answer if answer is not None else {"timeout": True}
+                    answer = self._wait_answer(job_ids, retired=retired)
+                    # C-15.10: the next poll's `list` no longer names a job retired
+                    # in this one, so a timeout still says which were skipped.
+                    return answer if answer is not None else {"timeout": True, **_retired_field(retired)}
                 if client_gone is not None and client_gone():
                     # C-16.7: no one is left to read the answer. Stop now, not at
                     # the deadline, and free this thread and the client's descriptor.
@@ -5236,10 +5287,19 @@ class Daemon:
                 read = read or (not self.wait_hub.running
                                 and time.monotonic() - read_at >= self.wait_hub.recheck_s)
 
-    def _wait_answer(self, job_ids: list[str]) -> dict | None:
-        """The answer to a `wait` if every job has ended and every export is done."""
+    def _wait_answer(self, job_ids: list[str], *, retired: set[str] | None = None) -> dict | None:
+        """The answer to a `wait` if every job has ended and every export is done.
+
+        With `retired`, the poll resolved its own ids (C-15.10): a listed job whose
+        row retention has since deleted is added to it and left out. Without, a
+        missing row is an unknown job (exit 2)."""
         with self.store.snapshot():         # one committed state for the whole answer
-            jobs = [self._job(j) for j in job_ids]
+            if retired is None:
+                jobs = [self._job(j) for j in job_ids]
+            else:
+                rows = {j: self.store.get_job(j) for j in job_ids}
+                retired.update(j for j, row in rows.items() if row is None)
+                jobs = [row for row in rows.values() if row is not None]
             # C-8.5: a host push's outcome is part of the answer, as an export is.
             pending_exports = any(self.store.one("SELECT 1 FROM leases WHERE holder=? AND (lease_key LIKE 'out:%' "
                                                  "OR lease_key LIKE 'push:%')", (j["job_id"],))
@@ -5251,7 +5311,7 @@ class Daemon:
                     "SELECT * FROM attempts WHERE job_id=? ORDER BY seq DESC LIMIT 1", (job["job_id"],))
                 job["attempt"] = shell_flags(attempt) if attempt is not None else None
                 job["notices"] = self.store.query("SELECT * FROM notices WHERE job_id=? ORDER BY notice_id", (job["job_id"],))
-        return {"jobs": jobs, "timeout": False}
+        return {"jobs": jobs, "timeout": False, **_retired_field(retired)}
 
     def _running_s(self, job_id: str, *, finishing_attempt_id: str | None = None) -> float:
         """D-WALL1: counted provider execution, ending at a known exit.
