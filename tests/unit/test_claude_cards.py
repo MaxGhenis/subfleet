@@ -2,8 +2,9 @@
 
 Payload fixtures are live reads from 2026-10-05 with identifying values replaced:
 an account holding an unused card at its weekly limit, one whose card is used,
-the same endpoint answered without Claude Code's User-Agent (`surface`), the
-cloud-credit claim status, and an active and a lapsed profile.
+the same endpoint refusing a caller that was not Claude Code (`surface`, the
+answer to User-Agent `claude-code/2.1.286`), the cloud-credit claim status, and
+an active and a lapsed profile.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from pathlib import Path
 import pytest
 from hypothesis import HealthCheck, example, given, settings, strategies as st
 
-from subfleet import claude_cards as cc
+from subfleet import __version__ as SUBFLEET_VERSION, claude_cards as cc
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "claude_cards"
 NOW = datetime(2026, 10, 5, 15, 30, tzinfo=timezone.utc)
@@ -45,7 +46,8 @@ def test_unused_card_parsed_from_live_shape():
 
 
 def test_used_card_and_surface_refusal():
-    """C-9.10: a used card has nothing left; without Claude Code's User-Agent the server shows no grant."""
+    """C-9.10: a used card has nothing left; a `surface` refusal (the server's answer to a caller it
+    did not take for Claude Code, 2026-10-05) lists no grant."""
     [grant] = cc.parse_cards(fixture("usage_used_card")["cedar_ember"])["grants"]
     assert grant["resets_left"] == 0 and grant["usable_now"] is False
     refused = cc.parse_cards(fixture("usage_surface_ineligible")["cedar_ember"])
@@ -264,14 +266,16 @@ def sensor(wire, login, *, now=lambda: NOW):
     return cc.Sensor(login_reader=login.read, heal=login.heal, version=lambda: "2.1.286", opener=wire, now=now)
 
 
-def test_read_ok_sends_three_gets_with_claude_codes_agent(tmp_path):
-    """C-9.10: profile, cards and claim, each a GET with Claude Code's own User-Agent; nothing else."""
+def test_read_ok_sends_three_gets_with_subfleets_own_agent(tmp_path):
+    """C-9.10 (D-CARDS-UA1): profile, cards and claim, each a GET with Subfleet's own User-Agent,
+    exactly; nothing else."""
     wire, login = Wire(healthy()), Login()
     row = sensor(wire, login).read(tmp_path / "max@example.org", allow_heal=True)
     assert row["status"] == "ok" and row["identity"].endswith("0000000000aa")
     assert [r.full_url for r in wire.requests] == [cc.PROFILE_URL, cc.CARDS_USAGE_URL, cc.CLOUD_CREDIT_STATUS_URL]
     assert all(r.get_method() == "GET" for r in wire.requests)
-    assert {r.get_header("User-agent") for r in wire.requests} == {"claude-cli/2.1.286 (external, cli)"}
+    assert [r.get_header("User-agent") for r in wire.requests] == [cc.USER_AGENT] * 3
+    assert cc.USER_AGENT == f"subfleet/{SUBFLEET_VERSION} (claude-cards sensor)"
     assert wire.requests[2].get_header("X-organization-uuid") == "00000000-0000-4000-8000-0000000000aa"
     assert row["cards"]["grants"][0]["resets_left"] == 1
     assert row["credits"][0]["remaining_dollars"] == 250.0 and row["cloud_credit_claim"]["state"] == "active"
@@ -921,15 +925,22 @@ def test_cloud_credit_expiry_comes_from_the_claim_first(tmp_path):
 
 
 def test_ended_card_is_shown_as_ended_not_usable(tmp_path):
-    """C-9.10: a card past its end with a reset left reads 'ended unused', never 'usable now'."""
+    """C-9.10: a card past its end with a reset left never reads 'usable now'. A read after its end
+    that still lists it unused shows it 'ended unused'; with no read since its end, its use is
+    unknown (D-CARDS-UA1)."""
     from subfleet import render
     login = Login(expires_in_s=90 * 86400)
     good = _pass(login, Wire(healthy()), NOW, None, tmp_path)
-    shown = cc.view(good, NOW + timedelta(days=18), warn_days=5)
-    text = "\n".join(render.card_lines(shown))
-    assert "reset card ended unused (opus55-launch-promax-20260921" in text and "usable now" not in text
-    compact = "\n".join(render.card_lines(shown, compact=True))
-    assert "card used" not in compact
+    after = NOW + timedelta(days=18)
+    for snapshot, said in ((_pass(login, Wire(healthy()), after, good, tmp_path),
+                            "reset card ended unused (opus55-launch-promax-20260921"),
+                           (good, f"reset card (opus55-launch-promax-20260921) ended 2026-10-22T16:00:00Z, "
+                                  f"use unknown (not read since {cc.iso_utc(NOW)})")):
+        shown = cc.view(snapshot, after, warn_days=5)
+        text = "\n".join(render.card_lines(shown))
+        assert said in text and "usable now" not in text
+        compact = "\n".join(render.card_lines(shown, compact=True))
+        assert "card used" not in compact
 
 
 # --- the #132 review's follow-ups --------------------------------------------------
@@ -961,38 +972,52 @@ def test_a_read_that_lists_no_cards_keeps_the_last_listed_grants(tmp_path):
         later = _pass(login, Wire(_blind(cedar)), when, good, tmp_path)
         row = later["accounts"][0]
         assert row["status"] == "ok" and row["cards"] == listed["cards"]
-        assert row["cards_unlisted"] == {"at": cc.iso_utc(when), "ineligible_reason": reason,
+        assert row["cards_unlisted"] == {"at": cc.iso_utc(when), "since": cc.iso_utc(when), "ineligible_reason": reason,
                                          "missing": missing, "listed_at": listed["read_at"]}
         shown = cc.view(later, when, warn_days=5)
         assert shown["accounts"][0]["unused_cards"] == 1 and kinds(shown["warnings"]) == ["card-expiring"]
         text = "\n".join(render.card_lines(shown))
         assert "1 unused reset card (opus55-launch-promax-20260921" in text
-        assert f"cards as listed {listed['read_at']}; the read at {cc.iso_utc(when)} listed none" in text
+        # D-CARDS-UA1: `surface` is about the caller, so the cards are not readable here, not "listed none".
+        assert (f"cards as listed {listed['read_at']}; the read at {cc.iso_utc(when)} listed none (no cards block)"
+                if missing else f"cards as listed {listed['read_at']}; not readable outside Claude Code since "
+                                f"{cc.iso_utc(when)} (server: surface)") in text
         assert "nothing held" not in "\n".join(render.card_lines(shown, compact=True))
         [menu] = status_json._cards({"claude_cards": shown})["accounts"]
         assert menu["cards_unlisted"] == row["cards_unlisted"] and menu["cards"][0]["id"] == CARD
+        assert menu["cards_readable"] is missing
         [warning] = shown["warnings"]
         assert warning["listed_at"] == listed["read_at"] and warning["key"] == f"{listed['login']}:{CARD}"
-        why = "no cards block" if missing else "ineligible: surface"
         assert warning["unlisted_at"] == cc.iso_utc(when)
         assert (f"This is the card as last listed {listed['read_at']}; the read at {cc.iso_utc(when)} listed "
-                f"none ({why})" in card_condition(warning, when)["body"])
-        # Another read that lists nothing still knows when the cards were last listed ...
+                f"none (no cards block)" if missing else
+                f"This is the card as last listed {listed['read_at']}; the sensor cannot read reset cards outside "
+                f"Claude Code (server: surface; read at {cc.iso_utc(when)})") in card_condition(warning, when)["body"]
+        # Another read that lists nothing still knows when the cards were last listed, and since when
+        # it has had this answer ...
         again = _pass(login, Wire(_blind(cedar)), when + timedelta(hours=6), later, tmp_path)
         assert again["accounts"][0]["cards_unlisted"]["listed_at"] == listed["read_at"]
+        assert again["accounts"][0]["cards_unlisted"]["since"] == cc.iso_utc(when)
         # ... and a read that lists cards again ends the record.
         back = _pass(login, Wire(healthy()), when + timedelta(hours=12), again, tmp_path)
         assert back["accounts"][0]["cards_unlisted"] is None and back["accounts"][0]["cards"] == listed["cards"]
 
 
 def test_an_ineligible_first_read_is_shown_as_ineligible(tmp_path):
-    """C-9.10: with no listing read before it, an ineligible block is what is shown, with its reason."""
+    """C-9.10: with no listing read before it, an ineligible block is what is shown, with its reason;
+    a reason about the caller (`surface`, `cli_version`) says the cards are not readable outside
+    Claude Code, never that there is no card or that the account is ineligible (D-CARDS-UA1)."""
     from subfleet import render
-    later = _pass(Login(expires_in_s=90 * 86400), Wire(_blind({"eligible": False, "ineligible_reason": "surface",
-                                                               "grants": []})), NOW, None, tmp_path)
-    row = later["accounts"][0]
-    assert row["cards"]["eligible"] is False and row["cards_unlisted"] is None
-    assert "no reset card (ineligible: surface)" in "\n".join(render.card_lines(cc.view(later, NOW, warn_days=5)))
+    for reason, said in (("surface", "reset cards not readable outside Claude Code (server: surface)"),
+                         ("cli_version", "reset cards not readable outside Claude Code (server: cli_version)"),
+                         ("tier", "no reset card (ineligible: tier)")):
+        later = _pass(Login(expires_in_s=90 * 86400), Wire(_blind({"eligible": False, "ineligible_reason": reason,
+                                                                   "grants": []})), NOW, None, tmp_path)
+        row = later["accounts"][0]
+        assert row["cards"]["eligible"] is False and row["cards_unlisted"] is None
+        text = "\n".join(render.card_lines(cc.view(later, NOW, warn_days=5)))
+        assert said in text
+        assert ("ineligible" in text) is (reason == "tier") and ("no reset card" in text) is (reason == "tier")
 
 
 def test_another_account_never_inherits_the_old_claims_credit_expiry(tmp_path):
@@ -1226,15 +1251,17 @@ def test_a_kept_cards_lapse_risk_says_when_it_was_listed_and_keeps_its_key(tmp_p
     kept = cc.view(_pass(login, Wire(answers), when, good, tmp_path), when, warn_days=5)["warnings"]
     [risk] = [warning for warning in kept if warning["kind"] == "card-lapse-risk"]
     assert risk["key"] == f"a:{CARD}:lapse" and risk["listed_at"] == good["accounts"][0]["read_at"]
-    assert risk["unlisted"] == "ineligible: surface"
-    assert f"the read at {cc.iso_utc(when)} listed none (ineligible: surface)" in card_condition(risk, when)["body"]
+    assert risk["unlisted"] == "server: surface" and risk["cards_readable"] is False
+    assert (f"the sensor cannot read reset cards outside Claude Code (server: surface; read at {cc.iso_utc(when)})"
+            in card_condition(risk, when)["body"])
     [credit] = [warning for warning in kept if warning["kind"] == "credit-lapse-risk"]
     assert "unlisted" not in credit and "listed none" not in card_condition(credit, when)["body"]
 
 
 def test_a_kept_cards_alert_names_the_read_that_listed_none_not_a_later_failed_one(tmp_path):
     """C-9.10: after a read that listed none, a failed read leaves the cards kept; the alert names
-    the read that listed none, never calls the failed one the read that listed none, and keeps its key."""
+    the read that listed none (here a `surface` answer: not readable outside Claude Code), never the
+    failed one, and keeps its key."""
     from subfleet.alerts import card_condition
     login = Login(expires_in_s=90 * 86400)
     good = _pass(login, Wire(healthy()), NOW, None, tmp_path)
@@ -1246,7 +1273,8 @@ def test_a_kept_cards_alert_names_the_read_that_listed_none_not_a_later_failed_o
     [warning] = cc.view(failed, failed_at, warn_days=5)["warnings"]
     assert warning["key"] == f"a:{CARD}" and warning["unlisted_at"] == cc.iso_utc(blind_at)
     body = card_condition(warning, failed_at)["body"]
-    assert f"the read at {cc.iso_utc(blind_at)} listed none (ineligible: surface)" in body and "latest" not in body
+    assert f"(server: surface; read at {cc.iso_utc(blind_at)})" in body and "latest" not in body
+    assert cc.iso_utc(failed_at) not in body
 
 
 def test_reads_that_list_none_keep_when_cards_were_listed_and_name_the_latest(tmp_path):
@@ -1349,10 +1377,13 @@ def _card_answers(kind):
 
 @given(_CARD_READS)
 @example([("unused", 1), ("blind", 18), ("unused", 1)])      # a card that ends inside a blind spell
+@example([("unused", 1), ("blind", 18), ("absent", 1)])      # ... and a listing that comes back without it
 @settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 def test_a_read_that_lists_no_cards_counts_as_a_failed_one_for_card_loss(tmp_path, reads):
     """C-9.10, differential: for the cards' loss record, an `ok` read whose cards block lists none is
-    a read that failed. Replacing every such read by a failed one changes no card entry."""
+    a read that failed, except that a listing that comes back without a card that ended after such a
+    read records nothing (D-CARDS-UA1: its use is unknown). Replacing every such read by a failed one
+    adds no card entry, and changes none while no listing omits the card."""
     login = Login(expires_in_s=400 * 86400)
 
     def card_losses(sequence):
@@ -1362,7 +1393,10 @@ def test_a_read_that_lists_no_cards_counts_as_a_failed_one_for_card_loss(tmp_pat
             snapshot = _pass(login, Wire(_card_answers(kind)), when, snapshot, tmp_path)
         return [(item["grant"], item["at"], item["reason"])
                 for item in snapshot["accounts"][0].get("lost") or [] if item.get("grant")]
-    assert card_losses(reads) == card_losses([("fails" if kind == "blind" else kind, days) for kind, days in reads])
+    blind, failed = card_losses(reads), card_losses([("fails" if kind == "blind" else kind, days) for kind, days in reads])
+    assert set(blind) <= set(failed)
+    if not any(kind == "absent" for kind, _days in reads):
+        assert blind == failed
 
 
 # --- the reviews of #133: what a login's line says, and why a loss is recorded ---------------------
@@ -1394,7 +1428,10 @@ def test_a_card_that_ended_unused_is_not_also_no_reset_card():
     assert f"reset card ended unused ({CARD}" in line and "no reset card" not in line
     assert _line([used])[0] == "  a [claude-1]: reset card used"
     assert _line([])[0] == "  a [claude-1]: no reset card"
-    assert _line([], eligible=False, reason="surface")[0] == "  a [claude-1]: no reset card (ineligible: surface)"
+    assert _line([], eligible=False, reason="tier")[0] == "  a [claude-1]: no reset card (ineligible: tier)"
+    # D-CARDS-UA1: a reason about the caller is not "no reset card".
+    assert _line([], eligible=False, reason="surface")[0] == (
+        "  a [claude-1]: reset cards not readable outside Claude Code (server: surface)")
 
 
 _GRANTS = st.lists(st.tuples(st.integers(0, 2), st.one_of(st.none(), st.integers(-30 * 24, 30 * 24))),
@@ -1404,15 +1441,19 @@ _GRANTS = st.lists(st.tuples(st.integers(0, 2), st.one_of(st.none(), st.integers
                         "usable_now": left > 0} for index, (left, hours) in enumerate(rows)])
 
 
-@given(_GRANTS, st.booleans())
+@given(_GRANTS, st.sampled_from([None, "surface", "cli_version", "tier"]))
 @example([{"id": CARD, "resets_left": 1, "resets_total": 1, "ends_at": "2026-10-04T15:30:00Z",
-           "usable_now": False}], True)                          # the only card ended unused
+           "usable_now": False}], None)                          # the only card ended unused
+@example([], "surface")                                         # D-CARDS-UA1: not readable, not "no reset card"
 @settings(max_examples=300, deadline=None)
-def test_a_logins_line_names_each_card_and_never_contradicts_itself(grants, eligible):
-    """C-9.10 invariant, for any cards block an `ok` read lists: the login's line names each card with
-    a reset left, as ended unused once its end has passed and as unused before; says "reset card
-    used" exactly when every card listed is used; and says "no reset card" exactly when none is."""
-    line, _compact = _line(grants, eligible=eligible, reason=None if eligible else "surface")
+def test_a_logins_line_names_each_card_and_never_contradicts_itself(grants, reason):
+    """C-9.10 invariant, for any cards block an `ok` read lists (eligible when `reason` is None): the
+    login's line names each card with a reset left, as ended unused once its end has passed and as
+    unused before; says "reset card used" exactly when every card listed is used; says "no reset
+    card" exactly when none is and the block is not refused for a reason about the caller, and "not
+    readable outside Claude Code" exactly when it is (D-CARDS-UA1)."""
+    eligible = reason is None
+    line, _compact = _line(grants, eligible=eligible, reason=reason)
     for grant in grants:
         ends = cc.parse_time(grant["ends_at"])
         if grant["resets_left"] and ends is not None and ends <= NOW:
@@ -1420,7 +1461,9 @@ def test_a_logins_line_names_each_card_and_never_contradicts_itself(grants, elig
         elif grant["resets_left"]:
             assert f"{grant['resets_left']} unused reset card ({grant['id']}), expires" in line
     assert ("reset card used" in line) == (bool(grants) and all(not grant["resets_left"] for grant in grants))
-    assert ("no reset card" in line) == (not grants)
+    caller = reason in ("surface", "cli_version")
+    assert ("no reset card" in line) == (not grants and not caller)
+    assert ("not readable outside Claude Code" in line) == (not grants and caller)
 
 
 _LOSSES = st.lists(st.sampled_from([
@@ -1520,10 +1563,12 @@ def _card_losses_by_the_contract(reads):
     """C-9.10's rule for the one card, written from its words, not from the code. A card the last
     listing read held unused, live at that listing, is recorded once: `expired` by the next listing
     read after its end (the end as that read gives it, else as last seen) that still shows it unused
-    or no longer lists it; or, by the read that finds the plan lapsed, `expired` when its end as last
-    seen has passed by then and `lapse` when it has not. Reads that list none, and failed reads,
-    change nothing."""
+    or no longer lists it, unless an `ok` read since that listing listed none and this one no longer
+    lists it (D-CARDS-UA1: its use is unknown); or, by the read that finds the plan lapsed, `expired`
+    when its end as last seen has passed by then and `lapse` when it has not. Reads that list none,
+    and failed reads, change nothing else."""
     card = listed_at = None             # the last listing's card, (resets_left, ends), and when it listed it
+    unlisted = False                    # an `ok` read since a listing listed none (`cards_unlisted`)
     out, when = [], NOW
     for kind, hours in reads:
         when += timedelta(hours=hours)
@@ -1532,12 +1577,14 @@ def _card_losses_by_the_contract(reads):
             if held:
                 out.append((CARD, cc.iso_utc(when), "expired" if cc.parse_time(card[1]) <= when else "lapse"))
             return out
+        if kind in ("missing", "ineligible") and listed_at is not None:
+            unlisted = True
         if kind in _LISTED_ENDS:
             now_card = None if kind == "absent" else (0 if kind == "used" else 1, _LISTED_ENDS[kind])
             judged = now_card or card
-            if held and cc.parse_time(judged[1]) < when and judged[0] > 0:
+            if held and cc.parse_time(judged[1]) < when and judged[0] > 0 and not (unlisted and now_card is None):
                 out.append((CARD, cc.iso_utc(when), "expired"))
-            card, listed_at = now_card, when
+            card, listed_at, unlisted = now_card, when, False
     return out
 
 
@@ -1553,6 +1600,9 @@ _ORACLE_READS = st.tuples(
 @example([("unused", 24), ("fails", 24 * 18), ("lapse", 24)])          # the same over failed reads
 @example([("unused", 6), ("lapse", 24 * 18)])                          # ended with no read between
 @example([("unused", 24), ("missing", 24 * 3), ("lapse", 24)])         # lapsed before its end: `lapse`
+@example([("unused", 24), ("ineligible", 24 * 18), ("absent", 24)])    # D-CARDS-UA1: back without it, use unknown
+@example([("unused", 24), ("ineligible", 24 * 3), ("fails", 24 * 15), ("absent", 24)])
+@example([("unused", 24), ("fails", 24 * 18), ("absent", 24)])         # failed reads only: still recorded
 @settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 def test_card_losses_follow_the_contracts_rule(tmp_path, reads):
     """C-9.10, against an oracle written from the contract's words (the second review of #133's O1,
@@ -1565,3 +1615,185 @@ def test_card_losses_follow_the_contracts_rule(tmp_path, reads):
     got = [(item["grant"], item["at"], item["reason"])
            for item in snapshot["accounts"][0].get("lost") or [] if item.get("grant")]
     assert got == _card_losses_by_the_contract(reads), reads
+
+
+# --- D-CARDS-UA1: an honest agent, and what it cannot read ------------------------------------------
+
+
+def test_the_agent_names_subfleet_and_no_other_product():
+    """C-9.10 (D-CARDS-UA1): the sensor's one agent names Subfleet's sensor and claims no other
+    product; it needs no CLI version, so nothing asks the installed CLI for one."""
+    assert cc.USER_AGENT == f"subfleet/{SUBFLEET_VERSION} (claude-cards sensor)"
+    assert "claude-cli" not in cc.USER_AGENT and "claude-code" not in cc.USER_AGENT
+    for name in ("cli_version", "FALLBACK_CLI_VERSION", "_CLI_VERSION"):
+        assert not hasattr(cc, name), name
+    with pytest.raises(TypeError):
+        cc.Sensor(login_reader=Login().read, heal=None, version=lambda: "2.1.286")
+
+
+def _honest_answers(kind):
+    """The answers for one row of the design's table: the profile and claim reads are healthy and
+    the usage read answers `kind`."""
+    if kind == "listing":
+        return healthy()
+    if kind in ("surface", "cli_version", "tier"):
+        return _blind({"eligible": False, "ineligible_reason": kind, "grants": []})
+    if kind == "missing":
+        return _blind(None)
+    code = {"403": 403, "500": 500}.get(kind)
+    failure = urllib.error.HTTPError(cc.CARDS_USAGE_URL, code, "x", {}, None) if code else OSError("down")
+    return {**healthy(), cc.CARDS_USAGE_URL: [(failure, None, None)]}
+
+
+_LISTED = cc.iso_utc(NOW)
+_LATER = cc.iso_utc(NOW + timedelta(days=1))
+_UNUSED = f"1 unused reset card ({CARD})"
+#: kind -> (status, what the login's line says with no earlier listing, what it says after one, cards_readable)
+_HONEST_TABLE = {
+    "listing": ("ok", [_UNUSED], [_UNUSED], True),
+    "surface": ("ok", ["reset cards not readable outside Claude Code (server: surface)"],
+                [_UNUSED, f"cards as listed {_LISTED}; not readable outside Claude Code since {_LATER} (server: surface)"],
+                False),
+    "cli_version": ("ok", ["reset cards not readable outside Claude Code (server: cli_version)"],
+                    [_UNUSED, f"cards as listed {_LISTED}; not readable outside Claude Code since {_LATER} "
+                              f"(server: cli_version)"], False),
+    "tier": ("ok", ["no reset card (ineligible: tier)"],
+             [_UNUSED, f"cards as listed {_LISTED}; the read at {_LATER} listed none (ineligible: tier)"], True),
+    "missing": ("ok", ["cloud-session credit $250.00 of $250.00 left"],
+                [_UNUSED, f"cards as listed {_LISTED}; the read at {_LATER} listed none (no cards block)"], True),
+    "403": ("no-scope", ["no-scope: usage HTTP 403"], ["no-scope: usage HTTP 403", f"as last read {_LISTED}", _UNUSED],
+            True),
+    "500": ("unavailable", ["unavailable: usage HTTP 500"],
+            ["unavailable: usage HTTP 500", f"as last read {_LISTED}", _UNUSED], True),
+    "transport": ("unavailable", ["unavailable: usage HTTP None"],
+                  ["unavailable: usage HTTP None", f"as last read {_LISTED}", _UNUSED], True),
+}
+
+
+@pytest.mark.parametrize("earlier", [False, True], ids=["first-read", "after-a-listing"])
+@pytest.mark.parametrize("kind", sorted(_HONEST_TABLE))
+def test_each_answer_to_the_honest_agent_is_shown_for_what_it_is(tmp_path, kind, earlier):
+    """C-9.10 (D-CARDS-UA1), the design's table: a listing, a refusal about the caller (`surface`,
+    `cli_version`) and one about the account (`tier`), a missing block, 403, 500 and a transport
+    failure, each with and without an earlier listing. Every request is a GET with Subfleet's own
+    agent; full and compact output say what the read showed, never "ineligible" or "no reset card"
+    for a refusal about the caller; `status.json` says whether the cards could be read."""
+    from subfleet import render, status_json
+    status, first, after, readable = _HONEST_TABLE[kind]
+    login, wires, previous = Login(expires_in_s=90 * 86400), [], None
+    if earlier:
+        wires.append(Wire(healthy()))
+        previous = _pass(login, wires[-1], NOW, None, tmp_path)
+    wires.append(Wire(_honest_answers(kind)))
+    snapshot = _pass(login, wires[-1], NOW + timedelta(days=1), previous, tmp_path)
+    requests = [request for wire in wires for request in wire.requests]
+    assert requests and {r.full_url for r in requests} <= GOOD_URLS and all(r.get_method() == "GET" for r in requests)
+    assert {r.get_header("User-agent") for r in requests} == {cc.USER_AGENT}
+    assert snapshot["accounts"][0]["status"] == status
+    shown = cc.view(snapshot, NOW + timedelta(days=1), warn_days=5)
+    full = "\n".join(render.card_lines(shown))
+    compact = "\n".join(render.card_lines(shown, compact=True))
+    caller = kind in ("surface", "cli_version")
+    for piece in after if earlier else first:
+        assert piece in full, (piece, full)
+        if status == "ok" or earlier:          # shown in compact: it holds a card or a credit
+            assert piece in compact, (piece, compact)
+    if status != "ok" and not earlier:
+        assert f"  others: 1 {status} (subfleet cards)" in compact
+    if caller:
+        assert "ineligible" not in full + compact and "no reset card" not in full + compact
+        assert "listed none" not in full + compact
+    else:
+        assert "not readable" not in full + compact
+    [menu] = status_json._cards({"claude_cards": shown})["accounts"]
+    assert menu["cards_readable"] is readable
+
+
+@pytest.mark.parametrize("between", ["surface", "missing", "tier", "failed", "stale"])
+def test_a_card_that_ended_after_its_last_listing_is_never_called_unused(tmp_path, between):
+    """C-9.10 (D-CARDS-UA1): a card kept beside reads that listed none (whatever the reason), kept
+    through failed reads, or in a snapshot not read since, whose end passed after the read that last
+    listed it, is shown as ended with its use unknown, never as ended unused, in full and compact
+    output. A listing after its end that still shows it unused says ended unused: that is the
+    server's own word."""
+    from subfleet import render
+    login = Login(expires_in_s=90 * 86400)
+    good = _pass(login, Wire(healthy()), NOW, None, tmp_path)
+    when = NOW + timedelta(days=18)              # the card ended 2026-10-22T16:00Z
+    answers = {"surface": lambda: _blind({"eligible": False, "ineligible_reason": "surface", "grants": []}),
+               "missing": lambda: _blind(None),
+               "tier": lambda: _blind({"eligible": False, "ineligible_reason": "tier", "grants": []}),
+               "failed": _fails_usage}
+    snapshot = good if between == "stale" else _pass(login, Wire(answers[between]()), when, good, tmp_path)
+    shown = cc.view(snapshot, when, warn_days=5)
+    said = f"reset card ({CARD}) ended 2026-10-22T16:00:00Z, use unknown (not read since {_LISTED})"
+    for text in ("\n".join(render.card_lines(shown)), "\n".join(render.card_lines(shown, compact=True))):
+        assert said in text and "ended unused" not in text, text
+    listed = cc.view(_pass(login, Wire(healthy()), when, good, tmp_path), when, warn_days=5)
+    full = "\n".join(render.card_lines(listed))
+    assert f"reset card ended unused ({CARD}, ended 2026-10-22T16:00:00Z)" in full and "use unknown" not in full
+
+
+def test_compact_status_never_tallies_an_unreadable_or_unknown_card_as_nothing_or_unused():
+    """C-9.10 (D-CARDS-UA1): in `status`'s tally of logins holding nothing, a login whose cards cannot
+    be read outside Claude Code is "cards not readable", not "nothing held", and one whose card ended
+    after its last listing is "card ended (use unknown)", not "card ended unused"."""
+    from subfleet import render
+    ended = {"id": CARD, "resets_left": 1, "resets_total": 1, "ends_at": cc.iso_utc(NOW - timedelta(days=1)),
+             "usable_now": False}
+    plan = {"organization_type": "claude_max", "subscription_status": "active"}
+    rows = [{"login": "a", "lanes": [], "status": "ok", "read_at": _LISTED, "plan": plan, "credits": [],
+             "cards": {"eligible": False, "ineligible_reason": "surface", "grants": []}},
+            {"login": "b", "lanes": [], "status": "ok", "read_at": cc.iso_utc(NOW - timedelta(days=2)), "plan": plan,
+             "credits": [], "cards": {"eligible": True, "grants": [ended]}},
+            {"login": "c", "lanes": [], "status": "ok", "read_at": _LISTED, "plan": plan, "credits": [],
+             "cards": {"eligible": True, "grants": [ended]}}]
+    view = cc.view({"version": 1, "read_at": _LISTED, "accounts": rows}, NOW, warn_days=5)
+    assert "  others: 1 card ended (use unknown), 1 card ended unused, 1 cards not readable (subfleet cards)" in (
+        render.card_lines(view, compact=True))
+    assert [account["cards_readable"] for account in view["accounts"]] == [False, True, True]
+
+
+@pytest.mark.parametrize("blind_days", [13, 18], ids=["unlisted-before-the-end", "unlisted-after-the-end"])
+def test_a_listing_that_comes_back_without_a_card_that_ended_unseen_records_no_loss(tmp_path, blind_days):
+    """C-9.10 (D-CARDS-UA1): a card the last listing held unused, whose end fell while reads listed
+    none, is not recorded lost by a listing that comes back without it: whether it was used before
+    its end is unknown. A listing that still shows it past its end with a reset left records it,
+    on the server's own word."""
+    login = Login(expires_in_s=90 * 86400)
+    good = _pass(login, Wire(healthy()), NOW, None, tmp_path)
+    blind = _pass(login, Wire(_blind({"eligible": False, "ineligible_reason": "surface", "grants": []})),
+                  NOW + timedelta(days=blind_days), good, tmp_path)
+    gone = _usage_with()
+    gone["cedar_ember"]["grants"] = []
+    back = NOW + timedelta(days=19)
+    without = _pass(login, Wire({**healthy(), cc.CARDS_USAGE_URL: [(200, gone, None)]}), back, blind, tmp_path)
+    assert without["accounts"][0]["status"] == "ok" and "lost" not in without["accounts"][0]
+    still = _pass(login, Wire(healthy()), back, blind, tmp_path)
+    assert still["accounts"][0]["lost"] == [{"grant": CARD, "at": cc.iso_utc(back), "reason": "expired"}]
+
+
+def test_a_kept_cards_expiry_alert_says_the_sensor_cannot_read_cards_outside_claude_code(tmp_path):
+    """C-9.10 (D-CARDS-UA1): the expiry alert of a card kept beside a refusal about the caller says
+    the sensor cannot read reset cards outside Claude Code and to check Settings > Usage, never that
+    the account is ineligible; beside a refusal about the account it keeps today's wording."""
+    from subfleet.alerts import card_condition
+    login = Login(expires_in_s=90 * 86400)
+    good = _pass(login, Wire(healthy()), NOW, None, tmp_path)
+    when = NOW + timedelta(days=13)              # the card ends 2026-10-22T16:00Z, inside five days
+    for reason in ("surface", "cli_version", "tier"):
+        kept = _pass(login, Wire(_blind({"eligible": False, "ineligible_reason": reason, "grants": []})), when,
+                     good, tmp_path)
+        [warning] = cc.view(kept, when, warn_days=5)["warnings"]
+        body = card_condition(warning, when)["body"]
+        assert warning["kind"] == "card-expiring" and warning["cards_readable"] is (reason == "tier")
+        if reason == "tier":
+            assert warning["unlisted"] == "ineligible: tier"
+            assert f"the read at {cc.iso_utc(when)} listed none (ineligible: tier), so check Settings, Usage." in body
+            assert "outside Claude Code" not in body
+        else:
+            assert warning["unlisted"] == f"server: {reason}"
+            assert (f"This is the card as last listed {_LISTED}; the sensor cannot read reset cards outside Claude "
+                    f"Code (server: {reason}; read at {cc.iso_utc(when)}), so whether it has been used since is "
+                    f"unknown: check Settings > Usage." in body)
+            assert "ineligible" not in body and "listed none" not in body

@@ -66,6 +66,24 @@ def test_cycle_writes_snapshot_records_event_and_spares_held_accounts(rig, tmp_p
     assert "tok-secret" not in (tmp_path / cc.SNAPSHOT_FILE).read_text()
 
 
+def test_the_daemons_sensor_sends_subfleets_own_agent(rig, monkeypatch):
+    """C-9.10 (D-CARDS-UA1): the sensor the timer builds sends Subfleet's own agent through the
+    adapter's network seam, and asks the installed CLI for nothing."""
+    from subfleet.adapters import claude as adapter
+    timer, store, clock, _adapter, enroll = rig
+    agent = cc.USER_AGENT                      # before any request: the agent is a constant
+    seen = []
+
+    def opener(request, timeout):
+        seen.append(request)
+        return 200, b"{}"
+    monkeypatch.setattr(adapter, "_urlopen", opener)
+    monkeypatch.setattr(cc.subprocess, "run", lambda *args, **kwargs: pytest.fail("the sensor ran a subprocess"))
+    sensor = timer._card_sensor()
+    assert sensor._get(cc.PROFILE_URL, "tok-secret")[0] == 200
+    assert [request.get_header("User-agent") for request in seen] == [agent]
+
+
 def test_probe_cycle_publishes_cards_and_raises_expiry_alert(rig, tmp_path):
     """C-9.10, C-18.4: every publication carries the cards; a card ending within five days is an alert."""
     timer, store, clock, adapter, enroll = rig
