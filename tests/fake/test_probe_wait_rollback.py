@@ -9,6 +9,7 @@ from subfleet.contracts import ClockSource, Closure, ClosureReason
 from subfleet.daemon import after
 from tests.fake.test_probe_turn import CUT, Probes, codex_lane, make_due, stand_still, submit
 from tests.fake.test_routing_end_to_end import routing_state  # noqa: F401
+from tests.task_hold_support import hold
 
 
 @contextmanager
@@ -59,7 +60,7 @@ def failed_probe_wait(service, monkeypatch, fault):
 @pytest.mark.parametrize("fault", [None, "decision", "audit", "commit"],
                          ids=["control", "decision", "audit", "commit"])
 def test_c6_10_a_probe_wait_retries_its_decision_after_rollback(routing_state, monkeypatch, fault):  # noqa: F811
-    """A committed A then failed B reaches two decisions, as the no-fault control does."""
+    """C-6.10 a committed A then failed B reaches two decisions, as the no-fault control does."""
     service, harness = routing_state
     stand_still(monkeypatch)
     job_id = submit(service, harness)
@@ -91,6 +92,7 @@ def test_c6_10_a_probe_wait_retries_its_decision_after_rollback(routing_state, m
         assert service.store.list_decisions(job_id) == decisions
         assert [row for row in service.store.list_events(job_id)
                 if row["kind"] == "job.probe_waiting"] == events
+        assert service._recorded_verdicts[job_id] == previous["signature"].removeprefix("probe-wait:")
     for _ in range(2):
         make_due(service, job_id)
         service._admit()
@@ -98,5 +100,41 @@ def test_c6_10_a_probe_wait_retries_its_decision_after_rollback(routing_state, m
     assert restored == previous
     if fault is not None:
         assert restored is previous
-    assert service._capacity_waits[job_id]["signature"] != previous["signature"]
-    assert service._capacity_waits[job_id]["rechecks"] == 1
+    current = service._capacity_waits[job_id]
+    assert current["signature"].startswith("probe-wait:")
+    assert current["signature"] != previous["signature"]
+    assert current["rechecks"] == 1
+    assert service._recorded_verdicts[job_id] == current["signature"].removeprefix("probe-wait:")
+
+
+def test_c6_10_a_task_hold_committed_during_a_probe_leaves_its_verdict_alone(
+        routing_state, monkeypatch):  # noqa: F811
+    """C-6.10, C-11.10 a hold takes the job before its unanswered probe writes a decision."""
+    service, harness = routing_state
+    stand_still(monkeypatch)
+    task = "research"
+    job_id = submit(service, harness, task=task)
+    probes = Probes(service, monkeypatch, [CUT, CUT])
+    service._admit()
+    decisions = service.store.list_decisions(job_id)
+    assert len(decisions) == 1
+    previous = getattr(service, "_recorded_verdicts", {}).get(job_id)
+
+    # Give the next unanswered probe a different verdict from the one already recorded.
+    service.store.put_lane(codex_lane(harness.root, "codex-2"))
+    service.store.put_closure(Closure("codex-2", "account", after(3600), ClosureReason.PROVIDER_LIMIT,
+                                      ClockSource.REPORTED, "fixture"))
+
+    def probe_with_hold(*args):
+        outcome = probes(*args)
+        hold(service, task, after(3600), note="fixture hold")
+        return outcome
+
+    monkeypatch.setattr(service, "_execute_probe", probe_with_hold)
+    make_due(service, job_id)
+    service._admit()
+    assert probes.jobs() == [job_id, job_id]
+    job = service.store.get_job(job_id)
+    assert (job["state"], job["wait_reason"]) == ("waiting", "task-held")
+    assert service.store.list_decisions(job_id) == decisions
+    assert getattr(service, "_recorded_verdicts", {}).get(job_id) == previous

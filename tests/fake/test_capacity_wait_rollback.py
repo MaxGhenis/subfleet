@@ -10,6 +10,7 @@ from subfleet.daemon import ADMISSION_EVENT, after
 from subfleet.policy import load_policy
 from tests.fake.test_capacity_wait_backoff import fleet  # noqa: F401
 from tests.fake.test_routing_end_to_end import routing_state  # noqa: F401
+from tests.fake.test_unrun_worktrees import repo, submit as submit_writer  # noqa: F401
 
 
 @pytest.fixture
@@ -104,12 +105,56 @@ def test_c6_10_a_rolled_back_verdict_does_not_consume_its_decision(full_fleet, m
     previous = service._capacity_waits[job_id]
     fail_new_verdict(service, job_id, monkeypatch, fault)
     restored = service._capacity_waits.get(job_id)
+    assert service._recorded_verdicts[job_id] == previous["signature"]
     service._admit()
     assert len(service.store.list_decisions(job_id)) == 2
     assert restored == previous
-    assert service._capacity_waits[job_id]["rechecks"] == 0
-    assert service._capacity_waits[job_id]["signature"] != previous["signature"]
+    current = service._capacity_waits[job_id]
+    assert current["rechecks"] == 0
+    assert current["signature"] != previous["signature"]
+    assert service._recorded_verdicts[job_id] == current["signature"]
     for _ in range(3):
         service.store.update_job(job_id, next_check_at=after(-1))
         service._admit()
     assert len(service.store.list_decisions(job_id)) == 2
+
+
+def test_c6_10_an_unprepared_look_leaves_the_last_recorded_verdict(fleet, repo):  # noqa: F811
+    """C-6.10, C-6.20 an unprepared look adds no row between two equal capacity verdicts."""
+    service, harness = fleet
+    service.policy["caps"]["max_active_attempts"] = 1
+    holder = service.dispatch("submit", harness.submit_args())["job_id"]
+    service._admit()
+    assert [row["state"] for row in service.store.list_attempts(holder)] == ["reserved"]
+
+    job_id = submit_writer(service, harness, repo, pinned_lane="codex-1")
+    service._admit()
+    first = service._capacity_waits[job_id]
+    assert first["label"] == "fleet-full"
+    decisions = service.store.list_decisions(job_id)
+    assert len(decisions) == 1
+    tree = service.root / "worktrees" / job_id
+    assert not tree.exists()
+
+    closure_id = service.store.put_closure(Closure("codex-1", "account", after(3600),
+                                                  ClosureReason.OPERATOR_HOLD, ClockSource.REPORTED, "fixture"))
+    service.store.update_job(job_id, next_check_at=after(-1))
+    service._admit()
+    unprepared = service._capacity_waits[job_id]
+    assert unprepared["signature"].startswith("unprepared:")
+    assert unprepared["hold"]["unprepared"]
+    assert not tree.exists()
+    assert service.store.list_decisions(job_id) == decisions
+    recorded_during_closure = getattr(service, "_recorded_verdicts", {}).get(job_id)
+
+    with service.store.transaction("fixture.release_closure") as tx:
+        tx.execute("UPDATE closures SET released_at=? WHERE closure_id=?", (after(-1), closure_id))
+    service.store.update_job(job_id, next_check_at=after(-1))
+    service._admit()
+    last = service._capacity_waits[job_id]
+    assert last["label"] == "fleet-full"
+    assert last["signature"] == first["signature"]
+    assert last["rechecks"] == 0
+    assert not tree.exists() and not service.store.list_attempts(job_id)
+    assert service.store.list_decisions(job_id) == decisions
+    assert recorded_during_closure == service._recorded_verdicts[job_id] == first["signature"]

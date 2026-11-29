@@ -72,10 +72,10 @@ under fair capacity (P3), and one lets a quiet fleet sit for minutes (P4's bound
 checks C-15.1: every notice agrees with its job row.
 
 The checks compute what the contract says from the job rows (the chain a pinned job walks, the lane
-a pin names) rather than calling the functions under test. One exception keeps a known
-counterexample out of the search: a look of another wait kind may record its verdict again
-(finding 7). It is pinned as an `xfail` in `tests/fake/test_admission_properties.py` and counted as
-a Hypothesis `event`.
+a pin names) rather than calling the functions under test. One exception kept a known
+counterexample out of the search. A look of another wait kind could record its verdict again
+(finding 7). It was pinned as an `xfail` in `tests/fake/test_admission_properties.py` and counted as
+a Hypothesis `event`. The port of #202 turns it into a regression test, and P4 now asserts the row rule.
 
 It is bounded by default, because every example builds a daemon and its store on disk. A plain
 `pytest` run is 40 examples of at most 30 steps and writes no example database:
@@ -173,9 +173,19 @@ makes one pass must remove its marker.
    verdict-keyed kind. On release/217 the scenario is a terra job whose output path another job
    holds, in a pool of three, pinned to codex-1. An older job waiting for its own output path keeps
    the last slot (C-6.9), so the job waits `slot-kept` at two live and `lease-held` at one. Every
-   evaluation of the job is recorded and reaches one verdict on codex-1, so the rows are not a
-   changed verdict. Three alternations record that verdict three times. The `probe-pending` path never has the decision in hand, so
-   keying on the verdict alone is not a small change.
+   look reaches the same verdict on codex-1. Three alternations record it three times, once at each
+   `slot-kept` look. The `probe-pending` path never has the decision in hand, so keying on the
+   verdict alone is not a small change.
+   **Fixed in the port of #202** (C-6.10). The count stays keyed on the wait's kind. A look held for
+   capacity or by an inconclusive probe records its verdict only when it differs from the one last
+   recorded for the job. That verdict is kept beside the wait record (`Daemon._recorded_verdicts`),
+   so it outlives a detour through `workspace`, `route`, `pin-unadmittable` or a task hold. A rollback
+   restores it along with the previous wait record. The `probe-pending` path and lease waits record
+   nothing. In the PR's unpinned experiment, the lease looks chose codex-1 with one attempt in
+   flight and the slot-kept looks chose codex-2 with two. Recording every look produced six rows.
+   The release/217 regression pins the job to codex-1 and goes from three rows to one. A second
+   regression walks a job that must probe through a kept slot, its probe's held slot and two
+   inconclusive probes with one verdict. It goes from four rows to one.
 
 ### Found on main in September, not re-checked on release/217
 

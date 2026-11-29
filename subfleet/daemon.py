@@ -1237,10 +1237,13 @@ class Daemon:
         self._admission_closure_due = float("inf")
         self._admission_policy_seen = None
         self._admission_thread = threading.local()
-        # C-6.10: job id -> the verdict a capacity wait keeps reaching, and how
-        # often. In memory as C-6.8's count is: a restart forgives the count and
-        # costs one decision row per waiting job.
+        # C-6.10: job id -> the wait's signature, count, clock and latest hold.
+        # A restart forgives the count, as it does C-6.8's.
         self._capacity_waits: dict[str, dict] = {}
+        # C-6.10: job id -> scheduler.verdict_signature of the last decision row
+        # a waiting look added. Kept across changes of wait kind and detours
+        # that drop the wait record. Placement, cleanup and restart forget it.
+        self._recorded_verdicts: dict[str, str] = {}
         # C-6.10: one coalesced news bit per eligible pending waiter. A door
         # hold may skip its capacity check after the pool acknowledges a census.
         # Consume only at that check; pending-job cleanup and restart forget it.
@@ -7799,7 +7802,8 @@ class Daemon:
                 # else waits.
                 # C-6.10: this wait keeps its own clock and is never brought forward
                 # (a released lease must not re-probe the provider), but a probe that
-                # ends the same way adds no second decision row. The clock is
+                # ends the same way adds no second decision row, nor does one that
+                # reaches the verdict a wait of another kind recorded. The clock is
                 # `PROBE_RETRY_S` from the probe's reservation, not from its end: a
                 # probe its deadline stopped has used the whole of it, and its
                 # vehicle, which keeps the turn (C-6.9), is due on the next pass.
@@ -7813,8 +7817,8 @@ class Daemon:
                 next_check = after(60) if quarantined else max(utcnow(), _later(reserved_at, PROBE_RETRY_S))
                 note["next_check_at"] = next_check
                 with self._capacity_wait_rollback(job["job_id"]):
-                    repeat = self._capacity_wait(job["job_id"], "probe-wait:" + scheduler.verdict_signature(decision),
-                                                 {"reason": "probe-pending", **note}, expedite=False)
+                    self._capacity_wait(job["job_id"], "probe-wait:" + scheduler.verdict_signature(decision),
+                                        {"reason": "probe-pending", **note}, expedite=False)
                     with self.store.transaction("job.probe_waiting", job_id=job["job_id"], lane_id=pair[0],
                                                 data={"model": pair[1], "class": outcome.cls.value,
                                                       "next_check_at": next_check}) as tx:
@@ -7822,8 +7826,7 @@ class Daemon:
                         # the job here instead of its capacity wait (the caller finds it `task-held`).
                         # A quarantined probe's wait is a person's (`uncertain`), which a hold leaves.
                         if quarantined or self._task_held_at_write(tx, job, None) is None:
-                            if not repeat:
-                                self.store.add_decision(job["job_id"], decision)
+                            self._record_verdict(job["job_id"], decision)
                             tx.execute("UPDATE jobs SET state='waiting',wait_reason=?,next_check_at=? WHERE job_id=? "
                                        "AND state IN ('queued','waiting')",
                                        ("uncertain" if quarantined else "capacity", next_check, job["job_id"]))
@@ -7989,10 +7992,15 @@ class Daemon:
 
     def _capacity_wait(self, job_id: str, signature: str, hold: dict, *, expedite: bool = True,
                        blocked: Iterable[str] = (), lane_wait: bool = False) -> int:
-        """C-6.10: how many times in a row this job's wait has reached this verdict.
+        """C-6.10: count consecutive rechecks against this wait's signature.
 
-        The count follows the verdict; what is reported follows the latest look
-        (C-6.11). A probe's reservation can make one verdict read `fleet-full`
+        The signature carries the wait's kind (`lease-held:<keys>`, `probe-pending`,
+        `probe-wait:<verdict>`, or the bare verdict, for example). Changing it
+        restarts the count that drives backoff. Decision rows follow the verdict
+        last recorded (`_record_verdict`).
+
+        What is reported follows the latest look (C-6.11). A probe's reservation
+        can make one verdict read `fleet-full`
         on one look and `reserve:fable:unmeasured` on the next, and the hold
         carries details (`leases`, `max_active_attempts`) that the passes between
         looks must still be able to give `why`. `expedite` is whether freed
@@ -8018,15 +8026,15 @@ class Daemon:
                     state: str | None = "waiting", wait_reason: str | None = "capacity") -> None:
         """C-3.8: the event of admission's transaction for a look that left `job` waiting.
 
-        `job.capacity_waiting` (`ADMISSION_EVENT`) when the look reached a new verdict
-        (`rechecks` 0, C-6.10) or changed something besides the job's clock: its `state`,
+        `job.capacity_waiting` (`ADMISSION_EVENT`) when the look starts a new wait count
+        (`rechecks` 0, keyed on the wait's kind, C-6.10) or changes the job's `state`,
         `wait_reason` or `exclusions`, against `opened`, the (state, wait_reason, exclusions)
         the transaction first read. Its data is the hold's reason and the job's next look,
         with the lane and model the hold names; never the decision, whose row holds it.
-        Otherwise none (`audit_as(None)`): a repeated verdict that only moved the clock adds
-        no event, as it adds no decision row. `rechecks` None is a look that reached no
-        verdict (a folder absent, a ramp hold): only an exclusions change records it.
-        `_capacity_waits` is memory, so after a restart each waiting job records one."""
+        Otherwise suppress the event (`audit_as(None)`). A change of wait kind can
+        record an event even when the look reaches the verdict last recorded.
+        `rechecks` None is a look that reached no verdict (an absent folder, a ramp
+        hold): only an exclusions change records it. A restart forgets the counts."""
         if rechecks == 0 or opened != (state, wait_reason, job["exclusions"]):
             self.store.audit_as(ADMISSION_EVENT, {"reason": hold["reason"], "next_check_at": next_check,
                                                   **{key: hold[key] for key in ("lane", "model") if hold.get(key)}})
@@ -8040,6 +8048,22 @@ class Daemon:
             # A refreshed hold is a probe's or a moved route's, never a no-lane verdict (C-23.16 (a)).
             self._capacity_waits[job_id] = {**wait, "checked_at": utcnow(), "label": hold["reason"], "hold": dict(hold),
                                             "lane_wait": False}
+
+    def _record_verdict(self, job_id: str, decision) -> None:
+        """C-6.10: add a waiting look's row when its verdict differs from the last recorded.
+
+        Capacity holds and probes that ended without an answer offer their verdicts.
+        While a job waits on a lease or for a probe's turn, in-flight load can change
+        its chosen lane each time an attempt starts or ends.
+
+        Call inside the look's transaction. `_capacity_wait_rollback` restores the
+        previous verdict if the transaction fails.
+        """
+        verdict = scheduler.verdict_signature(decision)
+        if self._recorded_verdicts.get(job_id) == verdict:
+            return
+        self.store.add_decision(job_id, decision)
+        self._recorded_verdicts[job_id] = verdict
 
     def _clip_carried_clock(self, job: dict, carried: str | None, holds: dict[str, dict],
                             reason: str) -> tuple[bool, str | None]:
@@ -8296,9 +8320,8 @@ class Daemon:
             self._desktop_in_use()
             self._record_desktop_use()
         queued = self.store.query("SELECT * FROM jobs WHERE state IN ('queued','waiting') AND cancel_requested_at IS NULL ORDER BY created_at,rowid")
-        # What admission remembers of a job goes when the job is no longer queued,
-        # whichever pass notices. Each dict is walked as a copy: the other kind's
-        # pass writes its own jobs' entries meanwhile (`dict.copy` is one C call).
+        # Each dict is walked as a copy: the other kind's pass writes its
+        # jobs' entries meanwhile (`dict.copy` is one C call).
         pending = {job["job_id"] for job in queued}
         if kind == "detached":
             for job_id, future in list(self._push_workspaces.items()):
@@ -8308,16 +8331,24 @@ class Daemon:
                     self._push_workspace_store_failures.pop(job_id, None)
                     self._push_workspace_store_first_failure.pop(job_id, None)
                     self.pushes.submit(self._run_worker, self._discard_cancelled_push_workspace, job_id)
-        tables = (self._capacity_waits, self._capacity_news, self._route_deferrals, self._retry_verdicts, self._turn_check_errors,
-                  self._pin_episodes, self._probe_misses)
+        tables = (self._capacity_waits, self._recorded_verdicts, self._capacity_news, self._route_deferrals,
+                  self._retry_verdicts, self._turn_check_errors, self._pin_episodes, self._probe_misses)
         gone = {job_id for table in tables for job_id in table.copy() if job_id not in pending}
         if gone:
-            # A job submitted after the read above, whose entry the other pass has
-            # just written, is not gone: asked again, by id.
+            # Ask again by id to see jobs that entered the queue after the read above.
+            # While admission runs, each pass writes pending entries for its own kind
+            # under its pass lock (C-26.9). _withdraw_pin_notice writes on the job's
+            # own pass when it becomes admittable, and can write from another thread
+            # when the job ends. Clear the other kind's entries only once its jobs
+            # end. An attempt can send a running job back to the queue while the
+            # other pass is clearing records, and its next look can write fresh ones.
             marks = ",".join("?" * len(gone))
-            gone -= {row["job_id"] for row in self.store.query(
-                f"SELECT job_id FROM jobs WHERE job_id IN ({marks}) AND state IN ('queued','waiting') "
-                "AND cancel_requested_at IS NULL", tuple(gone))}
+            rows = {row["job_id"]: row for row in self.store.query(
+                f"SELECT job_id,kind,state,cancel_requested_at FROM jobs WHERE job_id IN ({marks})", tuple(gone))}
+            gone = {job_id for job_id in gone
+                    if (row := rows.get(job_id)) is None or row["state"] in TERMINAL
+                    or (self._in_pass(row, kind)
+                        and (row["state"] not in ("queued", "waiting") or row["cancel_requested_at"] is not None))}
         for table in tables:
             for job_id in gone:
                 table.pop(job_id, None)
@@ -9295,8 +9326,9 @@ class Daemon:
                                 for_good = unadmittable_now()[0]
                             if not for_good:
                                 wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
-                            # C-6.10: a wait that reaches the verdict it reached last time
-                            # is rechecked later each time and adds no decision row. On
+                            # C-6.10: consecutive rechecks of this wait back off. A look
+                            # adds no row when it reaches the verdict last recorded,
+                            # whichever kind of wait recorded that verdict. On
                             # 2026-09-20 three such jobs were each re-evaluated every
                             # second for hours: 2.7 rows of 22 KB a second, 681 MB of a
                             # 709 MB store, and a daemon at a full core doing it.
@@ -9352,8 +9384,7 @@ class Daemon:
                             waiting = scheduler.waiting_metadata(
                                 decision, rechecks=rechecks, ceiling_s=scheduler.capacity_recheck_ceiling(decision),
                                 capacity_steer=decision_job.get("capacity_steer"))
-                            if not rechecks:
-                                self.store.add_decision(job["job_id"], decision)
+                            self._record_verdict(job["job_id"], decision)
                             tx.execute("UPDATE jobs SET state='waiting',wait_reason=?,next_check_at=? WHERE job_id=?",
                                        (waiting["wait_reason"], waiting["next_check_at"], job["job_id"]))
                             self._audit_wait(opened, job, rechecks, hold, waiting["next_check_at"],     # C-3.8
@@ -9731,6 +9762,7 @@ class Daemon:
             tally["placed"] += 1
             tally.setdefault("placed_jobs", []).append(job["job_id"])
             self._capacity_waits.pop(job["job_id"], None)
+            self._recorded_verdicts.pop(job["job_id"], None)
             # C-6.10: taken after this pass's snapshot. If the attempt ends before
             # the next one, that is a release the next pass must still see.
             with self._admission_lock:
@@ -9931,7 +9963,7 @@ class Daemon:
 
     @contextlib.contextmanager
     def _capacity_wait_rollback(self, job_id: str):
-        """C-3.8, C-6.10: restore this job's wait record when its transaction fails.
+        """C-3.8, C-6.10: restore the job's wait and recorded verdict if its transaction fails.
 
         Enclose the transaction's exit so audit and COMMIT failures restore too.
         The writer lock keeps snapshot and restore together with task holds that
@@ -9939,6 +9971,7 @@ class Daemon:
         """
         with self.store._lock:
             previous = self._capacity_waits.get(job_id)
+            previous_verdict = self._recorded_verdicts.get(job_id)
             try:
                 yield
             except BaseException:
@@ -9946,6 +9979,10 @@ class Daemon:
                     self._capacity_waits.pop(job_id, None)
                 else:
                     self._capacity_waits[job_id] = previous
+                if previous_verdict is None:
+                    self._recorded_verdicts.pop(job_id, None)
+                else:
+                    self._recorded_verdicts[job_id] = previous_verdict
                 raise
 
     @contextlib.contextmanager
@@ -9955,8 +9992,8 @@ class Daemon:
         Entered outside the reserving transaction, so the transaction has rolled
         back before the job is settled; the caller reads `failed` after the block.
         C-3.8, C-6.10: an aborted verdict cannot consume its event or decision.
-        Keep this job's previous wait until commit, restoring it on any failure,
-        including one in the transaction's exit. The writer lock also prevents
+        Restore the previous wait and recorded verdict on any failure, including
+        one in the transaction's exit. The writer lock also prevents
         a concurrent task hold from clearing the wait before it is restored.
         """
         route = {"failed": False}
