@@ -2,14 +2,7 @@
 
 `test_admission_stateful.py` searches for violations of four properties of the
 admission pass (P1 totality, P2 non-interference, P3 bounded progress, P4 recheck
-cost). Every counterexample it or its reviewers found is pinned here as the
-smallest scenario that shows it:
-
-- fixed in this change, or already by release/217's design, as a regression test;
-- not fixed, as a strict `xfail` that states what the contract (or the property)
-  requires. Each fails today, at its last assertion (`raises=AssertionError` keeps
-  any other error from hiding behind the marker). When a fix lands it passes,
-  `strict` turns that into a failure, and the marker must come off with the fix.
+cost). Regression tests pin the scenarios the search and its reviewers found.
 
 C-6.9's hold-back and slot-keeping exist only in a pool with a count cap (C-6.4's
 default is none), so the scenarios about them set one.
@@ -18,9 +11,13 @@ Found with the stateful search and the adversarial review of 2026-09-24
 (`~/reviews/formal-verification-2026-09-24/verify-s7-subfleet.md`, M1).
 """
 
+import errno
 import json
+from pathlib import Path
+import tempfile
 
 import pytest
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 
 from subfleet import scheduler
 from subfleet.contracts import (ClockSource, Closure, ClosureReason, Credential, Lane, LaneOwner,
@@ -609,18 +606,15 @@ def test_c6_12_a_let_go_retry_s_hold_ends_when_the_job_ahead_of_it_leaves(fleet)
     assert placed_on(service, retry) == "claude-b" and placed_on(service, younger) == "claude-b"
 
 
-# --- found, not fixed: strict xfails ----------------------------------------------------------
+# --- fixed after: one verdict, one row, whatever kind of wait came between (C-6.10) ----------------
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="C-6.10: the wait is keyed on its kind as well as its verdict, so a "
-                   "job that alternates between lease-held and slot-kept records one verdict again on "
-                   "every alternation (not fixed here: the probe-pending key has no decision to key on)")
 def test_c6_10_a_wait_of_another_kind_does_not_record_the_same_verdict_again(routing_state):  # noqa: F811
     """C-6.10 (P4): "a recheck that reaches the verdict it reached last time adds no decision row". A
     terra job whose output path another job holds waits `lease-held` while the fleet has room and
     `slot-kept` while it does not: an older job waiting for its own output path keeps the last slot
     (C-6.9, which also says it holds no job back). The job is pinned to codex-1, so every look chooses
-    the same lane and reaches the same verdict (checked at each evaluation, not only in the rows); each
-    return to `slot-kept` records it again."""
+    the same lane and reaches the same verdict at every evaluation. Each change of kind restarts the
+    count and emits a C-3.8 wait event. The first slot-kept look records the only decision row."""
     service, harness = routing_state
     service.policy["caps"]["max_active_attempts"] = 3
     service.store.put_lane(lane("codex-2", "codex"))
@@ -629,32 +623,344 @@ def test_c6_10_a_wait_of_another_kind_does_not_record_the_same_verdict_again(rou
     kept_out, out = str(harness.root / "kept.md"), str(harness.root / "report.md")
     keeper = submit(service, harness, pinned_model="terra", out_path=kept_out)
     job = submit(service, harness, pinned_model="terra", pinned_lane="codex-1", out_path=out)
-    verdicts, pick = [], service._pick
-
-    def recording(row, **kwargs):
-        decision = pick(row, **kwargs)
-        if row["job_id"] == job:
-            verdicts.append(scheduler.verdict_signature(decision))
-        return decision
-    service._pick = recording
+    verdicts = recording_verdicts(service, job)
     assert service.store.acquire_lease(f"out:{kept_out}", "another-job")
     assert service.store.acquire_lease(f"out:{out}", "another-job")
     fillers = [submit(service, harness, pinned_model="terra", tier="hard") for _ in range(2)]
     service._admit()                                        # both lease-held; the two fillers start: 2 live
+    assert service._holds[job]["reason"] == "lease-held" and rows(service, job) == []
+    assert service._capacity_waits[job]["rechecks"] == 0
     for _ in range(3):
         due(service, keeper), due(service, job)
         service._admit()                                    # 2 live: the cap less the slot kept for `keeper`
         assert service._holds[job]["reason"] == "slot-kept" and service._holds[job]["kept_for"] == keeper
+        assert service._capacity_waits[job]["rechecks"] == 0
         end(service, fillers.pop())
         fillers.append(submit(service, harness, pinned_model="terra", tier="hard"))
         due(service, keeper), due(service, job)
         service._admit()                                    # 1 live at its look; the new filler starts after
         assert service._holds[job]["reason"] == "lease-held"
+        assert service._capacity_waits[job]["rechecks"] == 0
     assert len(verdicts) >= 7 and len(set(verdicts)) == 1  # one verdict at every look, on codex-1
     signatures = {scheduler.verdict_signature(json.loads(row["decision_json"])) for row in rows(service, job)}
     assert signatures == set(verdicts)
+    reasons = [json.loads(row["data_json"])["reason"] for row in service.store.list_events(job)
+               if row["kind"] == "job.capacity_waiting"]
+    assert reasons == ["lease-held", "slot-kept"] * 3 + ["lease-held"]
     assert len(rows(service, job)) == 1
 
+
+def test_c6_10_neither_a_probes_turn_nor_its_answer_records_a_verdict_again(routing_state, monkeypatch):  # noqa: F811
+    """C-6.10, C-6.9, C-11.4: a job that must probe is held for the slot an older lease
+    waiter keeps, for its probe's slot, and by an inconclusive probe of the same lane. Each kind
+    keeps its own count. The probe's answer adds a row when it reaches a different verdict."""
+    service, harness = routing_state
+    service.policy["caps"]["max_active_attempts"] = 3
+    measured(service, "codex-1")
+    kept_out = str(harness.root / "kept.md")
+    keeper = submit(service, harness, pinned_model="terra", out_path=kept_out)
+    assert service.store.acquire_lease(f"out:{kept_out}", "another-job")
+    fillers = [submit(service, harness, pinned_model="terra", tier="hard") for _ in range(2)]
+    service._admit()                                        # `keeper` waits on its path; 2 live
+    assert [placed_on(service, filler) for filler in fillers] == ["codex-1", "codex-1"]
+    probing = submit(service, harness, pinned_model="terra")
+    real = scheduler.probe_required
+    monkeypatch.setattr(scheduler, "probe_required",
+                        lambda decision, job: bool(decision.chosen_lane) if job["job_id"] == probing
+                        else real(decision, job))
+    answers = []
+    service._execute_probe = lambda job, lane_row, model, holder: Outcome(
+        answers.pop(0), "fixture", {"rc": 0, "signal": None})
+
+    def look(answer=None, held=None):
+        if answer is not None:
+            answers.append(answer)
+        if held is not None:
+            assert service.store.acquire_lease("lane:codex-1:slot:0", held)
+        due(service, keeper)
+        due(service, probing)
+        service._admit()
+        if held is not None:
+            service.store.release_leases(held)
+        return service._holds[probing], service._capacity_waits[probing]
+
+    hold, wait = look(OutcomeClass.OK)
+    assert hold["reason"] == "slot-kept" and hold["kept_for"] == keeper
+    first = rows(service, probing)
+    assert len(first) == 1
+    verdict = scheduler.verdict_signature(json.loads(first[0]["decision_json"]))
+    hold, wait = look(held="another-job/a1")
+    assert (hold["reason"], wait["signature"]) == ("probe-pending", "probe-pending") and "behind" not in hold
+    hold, wait = look(OutcomeClass.OK)
+    assert hold["reason"] == "slot-kept" and (wait["signature"], wait["rechecks"]) == (verdict, 0)
+    hold, wait = look(OutcomeClass.UNKNOWN)
+    assert (hold["reason"], wait["signature"]) == ("probe-pending", "probe-wait:" + verdict)
+    _, wait = look(OutcomeClass.UNKNOWN)
+    assert wait["rechecks"] == 1
+    hold, wait = look(OutcomeClass.OK)
+    assert hold["reason"] == "slot-kept" and (wait["signature"], wait["rechecks"]) == (verdict, 0)
+    assert rows(service, probing) == first
+
+    service.store.put_lane(lane("codex-2", "codex"))
+    measured(service, "codex-2")
+    closed(service, "codex-1")
+    hold, wait = look(OutcomeClass.UNKNOWN)
+    assert (hold["reason"], hold["lane"]) == ("probe-pending", "codex-2")
+    recorded = rows(service, probing)
+    assert len(recorded) == 2
+    new_verdict = scheduler.verdict_signature(json.loads(recorded[-1]["decision_json"]))
+    assert new_verdict != verdict and wait["signature"] == "probe-wait:" + new_verdict
+
+
+@pytest.mark.parametrize("detour", ["workspace", "route", "task-hold"])
+def test_c6_10_a_verdict_recorded_before_a_detour_is_not_recorded_again_after_it(fleet, detour, monkeypatch):
+    """C-6.10, C-6.8, C-6.12, C-11.10: the workspace, route and task-hold detours drop
+    the wait record. The first look after the detour reaches the same verdict and adds no row."""
+    from tests.task_hold_support import hold, release
+
+    service, harness = fleet
+    service.store.update_lane("claude-a", enabled=0)
+    stuck = submit(service, harness, pinned_model="opus", task="review")
+    service._admit()
+    first = rows(service, stuck)
+    assert len(first) == 1
+    reason = service._holds[stuck]["reason"]
+    due(service, stuck)
+    with monkeypatch.context() as patch:
+        if detour == "workspace":
+            def fail_workspace(job):
+                raise OSError(errno.EAGAIN, "injected: workspace temporarily unavailable")
+
+            patch.setattr(service, "_workspace", fail_workspace)
+        elif detour == "route":
+            def fail_route(job, **options):
+                raise ValueError("injected: bad reset clock")
+
+            patch.setattr(service, "_pick", fail_route)
+        else:
+            hold(service, "review", after(600), note="fixture task hold")
+            assert stuck in service._capacity_waits
+        service._admit()
+        wait_reason = "task-held" if detour == "task-hold" else detour
+        assert service.store.get_job(stuck)["wait_reason"] == wait_reason
+        assert stuck not in service._capacity_waits
+    if detour == "task-hold":
+        release(service, "review")
+    due(service, stuck)
+    service._admit()
+    assert service.store.get_job(stuck)["wait_reason"] == "capacity" and service._holds[stuck]["reason"] == reason
+    assert len(rows(service, stuck)) == 1
+
+
+def test_c6_10_placing_the_job_starts_its_record_of_verdicts_again(fleet):
+    """C-6.10, C-11.5: placement drops the last waiting verdict. The attempt records its own
+    decision, and the first look after it records a waiting verdict even if it matches the old one."""
+    service, harness = fleet
+    # A disabled lane after an attempt would open C-11.8's pin grace. Use a
+    # temporary closure with the same deadline on both looks for one verdict.
+    closure = Closure("claude-a", "account", after(3600), ClosureReason.PROVIDER_LIMIT,
+                      ClockSource.REPORTED, "fixture")
+    closure_id = service.store.put_closure(closure)
+    stuck = submit(service, harness, pinned_model="opus")
+    service._admit()
+    before = rows(service, stuck)
+    assert len(before) == 1
+    assert stuck in service._recorded_verdicts
+    with service.store.transaction("fixture.lift_closure") as tx:
+        tx.execute("UPDATE closures SET released_at=? WHERE closure_id=?", (utcnow(), closure_id))
+    due(service, stuck)
+    service._admit()
+    assert placed_on(service, stuck) == "claude-a"
+    assert stuck not in service._capacity_waits
+    assert stuck not in service._recorded_verdicts
+    attempt = service.store.list_attempts(stuck)[-1]["attempt_id"]
+    assert service.store.list_decisions(stuck)[-1]["attempt_id"] == attempt
+    with service.store.transaction("fixture.attempt_ended") as tx:
+        tx.execute("UPDATE attempts SET state='failed',outcome_class='unknown' WHERE attempt_id=?", (attempt,))
+        tx.execute("UPDATE jobs SET state='queued' WHERE job_id=?", (stuck,))
+        tx.execute("DELETE FROM leases WHERE holder IN (?,?)", (attempt, stuck))
+    service.store.add_closure(closure)
+    service._admit()
+    recorded = rows(service, stuck)
+    assert len(recorded) == 2
+    assert {scheduler.verdict_signature(json.loads(row["decision_json"])) for row in recorded} == {
+        scheduler.verdict_signature(json.loads(before[0]["decision_json"]))}
+
+
+def test_c6_10_a_pass_clears_the_other_kinds_jobs_only_once_they_end(fleet):
+    """C-6.10, C-26.9: a turn pass keeps a running detached job's wait memory, which its next
+    detached pass can still write on a retry. Either pass drops the memory of a terminal job."""
+    service, harness = fleet
+    service.store.update_lane("claude-a", enabled=0)
+    running, ended = (submit(service, harness, pinned_model="opus") for _ in range(2))
+    service._admit()
+    assert {running, ended} <= service._capacity_waits.keys()
+    service.store.update_job(running, state="running")
+    service.store.update_job(ended, state="failed")
+    service._admit_pass({}, {"placed": 0}, kind="turn")
+    assert running in service._capacity_waits
+    assert running in service._recorded_verdicts
+    assert ended not in service._capacity_waits
+    assert ended not in service._recorded_verdicts
+    service._admit_pass({}, {"placed": 0}, kind="detached")
+    assert running not in service._capacity_waits
+    assert running not in service._recorded_verdicts
+
+
+BETWEEN_LOOKS = st.lists(st.sampled_from((
+    "filler-ends", "filler-starts",
+    "lane-closes", "lane-opens",
+    "probe-slot-held", "probe-silent",
+    "workspace-fails", "route-fails",
+)), max_size=2)
+
+
+# One explicit example and 24 generated ones, each with an initial lease look.
+@settings(max_examples=24, deadline=None, database=None, suppress_health_check=[HealthCheck.too_slow])
+@example(between=[[], ["route-fails"], [], ["probe-silent"]])
+@given(between=st.lists(BETWEEN_LOOKS, min_size=2, max_size=9))
+def test_c6_10_rows_follow_the_verdict_whatever_waits_come_between(tmp_path_factory, between):
+    """C-6.10, C-11.5: a job with a held output path alternates between capacity, its lease,
+    its probe's turn or answer (C-11.4), and workspace or route detours (C-6.8, C-6.12).
+    A slot kept by an older lease waiter (C-6.9) or a probe that says nothing can offer one
+    verdict. Each such look records a row exactly when the offered verdict changes."""
+    from subfleet import daemon as daemon_module
+    from subfleet.adapters import registry
+    from subfleet.daemon import Daemon
+    from tests.claude_code import claude_code_active
+    from tests.fake.conftest import Harness
+    from tests.fake_adapter import FakeAdapter
+
+    with tempfile.TemporaryDirectory(prefix="c610-", dir=tmp_path_factory.getbasetemp()) as directory:
+        base = Path(directory)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(daemon_module.procs, "boot_id", lambda: "fixture-boot")
+            patch.setattr(daemon_module.procs, "proc_start", lambda pid: "fixture-start")
+            patch.setattr(daemon_module.capacity, "read_desktop_account", lambda: None)
+            patch.setattr(registry, "_factories", {"codex": FakeAdapter, "claude": FakeAdapter})
+            claude_code_active(patch, base / "claude")
+            root = base / "state"
+            root.mkdir()
+            harness = Harness(root)
+            service = Daemon(root)
+            try:
+                alternate(service, harness, patch, between)
+            finally:
+                service.close()
+
+
+def alternate(service, harness, patch, between):
+    service.policy["caps"].update(max_active_attempts=3, workspace_retry_max=100)
+    service.store.put_lane(lane("codex-2", "codex"))
+    for lane_id in ("codex-1", "codex-2"):
+        measured(service, lane_id)
+    kept_out, out = str(harness.root / "kept.md"), str(harness.root / "report.md")
+    keeper = submit(service, harness, pinned_model="terra", out_path=kept_out)
+    job = submit(service, harness, pinned_model="terra", out_path=out)
+    for path in (kept_out, out):
+        assert service.store.acquire_lease(f"out:{path}", "another-job")
+    fillers = [submit(service, harness, pinned_model="terra", tier="hard") for _ in range(2)]
+    real_probe_required = scheduler.probe_required
+    patch.setattr(scheduler, "probe_required",
+                  lambda decision, row: bool(decision.chosen_lane) if row["job_id"] == job
+                  else real_probe_required(decision, row))
+    answers = []
+    service._execute_probe = lambda job_row, lane_row, model, holder: Outcome(
+        answers.pop(0) if answers else OutcomeClass.OK, "fixture", {"rc": 0, "signal": None})
+    offered, unanswered, looks = [], [], set()
+    real_record, real_candidate = service._record_verdict, service._probe_candidate
+    real_workspace, real_pick = service._workspace, service._pick
+
+    def record(job_id, decision):
+        if job_id == job:
+            offered.append(decision)
+        return real_record(job_id, decision)
+
+    def candidate(row, decision, holder):
+        outcome = real_candidate(row, decision, holder)
+        bound_ok = outcome.cls == OutcomeClass.OK and service._identity_binds(outcome)
+        if row["job_id"] == job and not bound_ok and outcome.cls not in (OutcomeClass.LIMITED, OutcomeClass.AUTH_DEAD):
+            unanswered.append(decision)
+        return outcome
+
+    def seen(row):
+        looks.add(row["job_id"])
+        return real_workspace(row)
+
+    service._record_verdict, service._probe_candidate = record, candidate
+    service._workspace = seen
+    service._admit()                                        # `keeper` and `job` wait on their paths; 2 live
+    assert job in looks and service._holds[job]["reason"] == "lease-held"
+    assert not offered and not rows(service, job)
+    for changes in between:
+        workspace, pick = seen, real_pick
+        for change in changes:
+            live = [filler for filler in fillers if placed_on(service, filler)]
+            if change == "filler-ends" and live:
+                end(service, live[0])
+                fillers.remove(live[0])
+            elif change == "filler-starts":
+                fillers.append(submit(service, harness, pinned_model="terra", tier="hard"))
+            elif change == "lane-closes":
+                closed(service, "codex-2")
+            elif change == "lane-opens":
+                with service.store.transaction("fixture.lifted") as tx:
+                    tx.execute("UPDATE closures SET released_at=? WHERE lane_id='codex-2' AND released_at IS NULL",
+                               (utcnow(),))
+            elif change == "probe-slot-held":
+                for lane_id in ("codex-1", "codex-2"):
+                    assert service.store.acquire_lease(f"lane:{lane_id}:slot:0", "another-job/a1")
+            elif change == "probe-silent":
+                answers.append(OutcomeClass.UNKNOWN)
+            elif change == "workspace-fails":
+                def workspace(row):
+                    if row["job_id"] == job:
+                        looks.add(job)
+                        raise OSError(errno.EAGAIN, "injected: workspace temporarily unavailable")
+                    return seen(row)
+            elif change == "route-fails":
+                def pick(row, **options):
+                    if row["job_id"] == job:
+                        raise ValueError("injected: bad reset clock")
+                    return real_pick(row, **options)
+        service._workspace, service._pick = workspace, pick
+        before = rows(service, job)
+        offered.clear()
+        unanswered.clear()
+        looks.clear()
+        due(service, keeper)
+        due(service, job)
+        service._admit()
+        service.store.release_leases("another-job/a1")
+        answers.clear()
+        current = service.store.get_job(job)
+        assert current["state"] == "waiting", f"the job left its wait: {current['state']}"
+        after_rows, hold = rows(service, job), service._holds[job]
+        added = after_rows[len(before):]
+        assert len(offered) <= 1, f"one look offered {len(offered)} verdicts"
+        assert len(added) <= 1, f"one look added {len(added)} rows"
+        # This job never has an attempt, so it cannot take a let-go retry's wait. A FIFO
+        # hold before workspace is no look. A behind-older-job hold after a look is capacity.
+        held_for_capacity = job in looks and current["wait_reason"] == "capacity" and hold["reason"] not in (
+            "probe-pending", "lease-held", "route-moved", "attempt-live")
+        if unanswered:
+            assert len(offered) == 1, f"its probe said nothing ({hold}) and it offered no verdict"
+            assert scheduler.verdict_signature(offered[0]) == scheduler.verdict_signature(unanswered[0])
+        elif held_for_capacity:
+            assert len(offered) == 1, f"a look held for capacity ({hold}) offered no verdict"
+        else:
+            assert not offered and not added, (
+                f"a look held {hold} offered {len(offered)} verdicts and added {len(added)} rows")
+        for decision in offered:
+            verdict = scheduler.verdict_signature(decision)
+            last = scheduler.verdict_signature(json.loads(before[-1]["decision_json"])) if before else None
+            assert bool(added) == (verdict != last), (
+                f"C-6.10: a look held {hold} offered a verdict and added {len(added)} rows "
+                f"with an unchanged verdict: {verdict == last}")
+            assert scheduler.verdict_signature(json.loads(after_rows[-1]["decision_json"])) == verdict
+
+
+# --- bounded progress regressions (C-6.9) ------------------------------------------------------
 
 def test_c6_9_a_slot_is_not_kept_for_a_job_no_lane_can_admit(routing_state):  # noqa: F811
     """P3 (C-6.9, C-11.8): slot-keeping (`max_active_attempts` minus one for a job that passes an older

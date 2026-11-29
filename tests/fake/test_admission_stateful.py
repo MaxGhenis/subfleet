@@ -25,8 +25,12 @@ against the code that produced it:
   job no lane can admit holds nobody back and keeps no slot), and the fleet
   stays within its caps.
 - P4 recheck cost (C-6.10): a look that repeats its verdict adds no decision
-  row and sets a later clock, so a quiet fleet looks at a waiting job a bounded
-  number of times however long it waits.
+  row, whatever kinds of wait came between, and the job's latest row is the
+  verdict its latest look held for capacity or by a probe's answer reached
+  (C-11.5). A look held on a lease, for a probe's turn, or when a retry lets go
+  of its pin and finds an older job ahead adds no row. Every look sets a later
+  clock, so a quiet fleet looks at a waiting job a bounded number of times
+  however long it waits.
 
 Incidents: 2026-09-20 (034d3d3: the `standard` tier held behind an Opus head on
 `reserve:fable:unmeasured` beside eleven free Fable lanes for three hours;
@@ -161,6 +165,10 @@ HOLD_NOBODY = {"route", "approval", "uncertain", "workspace", "attempt-live", "l
                "machine-busy", "disk", "conversation-blocked", "message-settled", "lanes-unadmittable"}
 #: C-6.9, C-6.11: holds that exist only in a pool with a count cap (C-6.4a's count per provider included).
 CAPPED_ONLY = {"behind-older-job", "fleet-full", "slot-kept", "parent-cap", "provider-cap", "provider-slot-kept"}
+#: C-6.10: holds that can leave a looked-at job waiting on capacity without a row.
+#: Probe answers are checked separately. A capacity hold behind an older job
+#: offers a verdict, while a let-go retry held behind an older job does not.
+NOT_A_VERDICT = {"probe-pending", "behind-older-job", "lease-held", "route-moved", "attempt-live", "ramp"}
 #: One fleet: its caps, the reserve on or off, lanes whose names may collide, the capacity it starts
 #: with, a queue, what probes find, and C-6.14's pilot hold (`AdmissionMachine.fleet`).
 FLEET = dict(cap=st.none() | st.integers(1, 4), per_lane=st.none() | st.integers(1, 2), reserve=st.booleans(),
@@ -276,9 +284,10 @@ def pinned_lanes(roster, policy, job) -> frozenset[str] | None:
 
 
 def wait_kind(wait: dict | None) -> str | None:
-    """What kind of wait admission keyed a look's record by (`Daemon._capacity_wait`)."""
+    """C-6.10: what kind of wait admission keyed the look's record by."""
     signature = (wait or {}).get("signature") or ""
-    for kind in ("probe-wait:", "probe-pending", "lease-held:", "retry-let-go:"):
+    # C-6.20's unprepared wait needs a writable job. This machine submits read-only jobs.
+    for kind in ("probe-wait:", "probe-pending", "lease-held:", "retry-let-go:", "unprepared:"):
         if signature.startswith(kind):
             return kind.rstrip(":")
     return "verdict" if signature else None
@@ -297,11 +306,12 @@ class AdmissionMachine(RuleBasedStateMachine):
 
     #: C-6.4a: provider -> `providers.<provider>.max_active_attempts`; none here, drawn by the variant below.
     provider_caps: dict[str, int] = {}
+    base_temp: Path | None = None
 
     def __init__(self):
         super().__init__()
         self.patch = pytest.MonkeyPatch()
-        self.tmp = Path(tempfile.mkdtemp(prefix="sf-admit-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="sf-admit-", dir=self.base_temp))
         self.clock = Clock()
         self.service: Daemon | None = None
         self.seq: dict[str, int] = {}               # job id -> submission order (C-6.9 "older")
@@ -313,8 +323,10 @@ class AdmissionMachine(RuleBasedStateMachine):
         self.looks: set[str] = set()                # jobs whose workspace this pass prepared: a look
         self.last_look: dict[str, dict] = {}        # job id -> the hold its last look reported
         self.decided: dict[str, object] = {}        # job id -> the decision this pass's look reached
-        self.last_verdict: dict[str, str] = {}      # job id -> C-6.10's verdict at its last look
-        self.last_provider_state: dict[str, tuple] = {}  # job id -> its providers' counts and peer at that look
+        self.offered: dict[str, object] = {}        # job id -> the decision offered as a row (C-6.10)
+        self.unanswered: dict[str, object] = {}     # job id -> the decision its probe said nothing about (C-11.4)
+        self.last_verdict: dict[str, str] = {}      # job id -> the verdict C-6.10 last recorded or repeated
+        self.last_provider_state: dict[str, tuple] = {}  # job id -> the provider counts and peer at that look
         self.quarantine = False                     # probe containment cannot be verified (C-5.5)
         self.passes = 0
         # `ids` too: job ids carry a timestamp, and a derandomized run should name its jobs alike.
@@ -363,6 +375,7 @@ class AdmissionMachine(RuleBasedStateMachine):
     # --- the daemon -----------------------------------------------------------------------------
 
     def start(self) -> Daemon:
+        real_record = Daemon._record_verdict
         service = Daemon(self.root)
 
         def refuse_launch(*args):
@@ -377,11 +390,33 @@ class AdmissionMachine(RuleBasedStateMachine):
             return job.get("worktree") or job["workdir"], None, None, []
 
         real_pick = service._pick
+        real_probe_choice = service._probe_choice
+        real_probe_candidate = service._probe_candidate
 
         def pick(job, **options):
             decision = real_pick(job, **options)
             self.decided[job["job_id"]] = decision
             return decision
+
+        def probe_choice(job, *args, **kwargs):
+            # C-11.4: the last pick can be a rotation that found no lane of the model.
+            # The route goes on with the decision this call returns.
+            decision, basis, ahead = real_probe_choice(job, *args, **kwargs)
+            self.decided[job["job_id"]] = decision
+            return decision, basis, ahead
+
+        def record_verdict(job_id, decision):
+            assert job_id not in self.offered, f"C-6.10: {job_id}'s look offered two verdicts"
+            self.offered[job_id] = decision
+            return real_record(service, job_id, decision)
+
+        def probe_candidate(job, decision, holder):
+            outcome = real_probe_candidate(job, decision, holder)
+            # C-11.4: the other outcomes say nothing and leave the job held by the probe's answer.
+            bound = outcome.cls == OutcomeClass.OK and service._identity_binds(outcome)
+            if not bound and outcome.cls not in (OutcomeClass.LIMITED, OutcomeClass.AUTH_DEAD):
+                self.unanswered[job["job_id"]] = decision
+            return outcome
 
         def probe_census(record):
             return Containment(unverifiable=True) if self.quarantine else Containment()
@@ -407,6 +442,9 @@ class AdmissionMachine(RuleBasedStateMachine):
         service._workspace = workspace
         service._execute_probe = execute_probe
         service._pick = pick
+        service._probe_choice = probe_choice
+        service._record_verdict = record_verdict
+        service._probe_candidate = probe_candidate
         service._probe_census = probe_census
         service.term_grace_s = 0
         for lane_id, meta in self.metadata.items():
@@ -688,7 +726,7 @@ class AdmissionMachine(RuleBasedStateMachine):
         attempts = {row["attempt_id"] for row in self.store.list_attempts()}
         live_rows = self.live()
         live_before, provider_before = len(live_rows), self.provider_live(live_rows)
-        self.looks, self.decided = set(), {}
+        self.looks, self.decided, self.offered, self.unanswered = set(), {}, {}, {}
         try:
             self.service._admit()
         except Exception as exc:
@@ -957,10 +995,14 @@ class AdmissionMachine(RuleBasedStateMachine):
                 f"C-6.4a: {per_provider[provider]} live {provider} attempts over providers.{provider}.max_active_attempts {limit}"
 
     def check_recheck_cost(self, before, after, decisions, provider_before) -> None:
-        """P4 (C-6.10): a look repeating its verdict adds no row; every look sets a later clock. Whether a
-        count was full and which job a hold names are not the verdict, C-6.4a's count per provider included."""
+        """P4 (C-6.10, C-11.4, C-11.5): check the row and clock after a look.
+
+        A repeated verdict adds no row across waits. Provider counts and older peers
+        can change without changing the verdict (C-6.4a).
+        """
         now, waits, counts = self.clock.instant, self.service._capacity_waits, self.decision_counts()
         pending, roster = self.pending(after), self.roster()
+        assert self.offered.keys() <= self.looks & pending.keys(), "C-6.10: only a waiting look offers a verdict"
         for job_id in set(pending) - self.looks:
             assert counts[job_id] == decisions[job_id], f"C-6.10: {job_id} gained a decision row without a look"
         for job_id in self.looks & set(pending):
@@ -968,30 +1010,58 @@ class AdmissionMachine(RuleBasedStateMachine):
             assert job["state"] == "waiting" and job["next_check_at"] and parse(job["next_check_at"]) > now, \
                 f"C-6.10: {job_id} was looked at and left {job['state']} with next_check_at {job['next_check_at']!r}"
             decision, wait = self.decided.get(job_id), waits.get(job_id)
-            if decision is None or self.service._holds.get(job_id, {}).get("reason") in ("route", "workspace"):
-                # A look that ended on its route or its workspace reached no capacity verdict (C-6.12, C-6.8).
-                self.last_verdict.pop(job_id, None)
-                self.last_provider_state.pop(job_id, None)
+            hold = self.service._holds.get(job_id, {})
+            reason = hold.get("reason")
+            offered, probed = self.offered.get(job_id), self.unanswered.get(job_id)
+            checked_now = wait and parse(wait["checked_at"]) == now
+            kind = wait_kind(wait)
+            # The capacity hold writes a bare verdict. A retry that let go writes
+            # retry-let-go:, while the hold before workspace preparation is no look.
+            held_for_capacity = job["wait_reason"] == "capacity" and (
+                reason not in NOT_A_VERDICT
+                or (reason == "behind-older-job" and checked_now and kind == "verdict")
+            )
+            if held_for_capacity or probed is not None:
+                assert offered is not None, \
+                    f"C-6.10: {job_id}'s look ended at {hold} without offering its verdict as a row"
+                if probed is not None:
+                    assert scheduler.verdict_signature(offered) == scheduler.verdict_signature(probed), \
+                        f"C-6.10, C-11.4: {job_id}'s probe said nothing ({hold}) and offered another verdict"
             else:
-                verdict, kind = scheduler.verdict_signature(decision), wait_kind(wait)
+                assert offered is None, f"C-6.10: {job_id} offered a verdict on a look held {hold}"
+
+            if offered is None:
+                assert counts[job_id] == decisions[job_id], \
+                    f"C-6.10: {job_id} added a decision row on a look held {hold}"
+            else:
+                verdict = scheduler.verdict_signature(offered)
+                assert decision is not None and scheduler.verdict_signature(decision) == verdict, \
+                    f"C-6.10: {job_id} offered a verdict as a row that its look did not reach ({hold})"
+                signature = "probe-wait:" + verdict if probed is not None else verdict
+                assert wait and wait["signature"] == signature, \
+                    f"C-6.10: {job_id}'s wait is keyed on another verdict than the one it offered ({hold})"
                 last = self.last_verdict.get(job_id)
                 state = self.provider_state(job, roster, provider_before)
                 previous = self.last_provider_state.get(job_id)
-                if self.provider_caps and last and last[0] == verdict and previous and previous != state:
+                if self.provider_caps and last == verdict and previous and previous != state:
                     # The case the chain merge of 2026-10-13 settled: #194 keyed the wait on these too.
                     changed = "+".join(name for name, old, new in zip(PROVIDER_STATE, previous, state) if old != new)
                     event(f"C-6.4a: a look repeated its verdict with {changed} changed")
                 self.last_provider_state[job_id] = state
-                if counts[job_id] > decisions[job_id] and last and last[0] == verdict:
-                    if last[1] != kind:
-                        # KNOWN_WAIT_KIND_RESETS: xfailed in test_admission_properties.py.
-                        event("known C-6.10 violation: a wait of another kind re-records the verdict")
-                    else:
-                        raise AssertionError(
-                            f"C-6.10: {job_id}'s look reached the verdict its last look reached "
-                            f"({decision.reason!r}) and added a decision row (hold {self.service._holds.get(job_id)})")
-                self.last_verdict[job_id] = (verdict, kind)
-            if job["wait_reason"] != "capacity" or not wait or parse(wait["checked_at"]) != now:
+                new_rows = counts[job_id] - decisions[job_id]
+                assert new_rows == int(last != verdict), (
+                    f"C-6.10: {job_id}'s look {'repeated' if last == verdict else 'changed'} its verdict "
+                    f"({offered.reason!r}) and added {new_rows} row(s) (hold {hold})"
+                )
+                latest = self.store.one("SELECT decision_json FROM decisions WHERE job_id=? "
+                                        "ORDER BY decision_id DESC LIMIT 1", (job_id,))
+                assert latest and scheduler.verdict_signature(json.loads(latest["decision_json"])) == verdict, (
+                    f"C-6.10, C-11.5: {job_id}'s look reached {offered.reason!r} (hold {hold}) "
+                    f"and its latest decision row is {'another verdict' if latest else 'missing'}"
+                )
+                event(f"verdict offered: {kind}, {'recorded' if new_rows else 'repeated'}")
+                self.last_verdict[job_id] = verdict
+            if job["wait_reason"] != "capacity" or not checked_now:
                 continue
             if wait["rechecks"]:
                 assert counts[job_id] == decisions[job_id], \
@@ -1199,8 +1269,9 @@ def test_a_permanently_excluded_retry_does_not_hold_a_younger_provider_peer(_):
 
 
 @pytest.fixture(autouse=True)
-def explicit_stateful_seed(request, monkeypatch):
+def stateful_environment(request, monkeypatch, tmp_path_factory):
     """Hypothesis checks derandomization before its CLI seed for stateful tests."""
+    monkeypatch.setattr(AdmissionMachine, "base_temp", tmp_path_factory.getbasetemp())
     if (request.cls in (TestAdmissionPass, TestAdmissionPassProviderCaps)
             and request.config.getoption("--hypothesis-seed") is not None):
         monkeypatch.setattr(request.cls, "settings", settings(PROFILE, derandomize=False))
@@ -1229,7 +1300,7 @@ def test_adm3_cancelled_job_does_not_remain_an_older_waiter(_context):
 @settings(PROFILE, max_examples=1)
 @given(_context=st.none())
 def test_adm3_started_job_does_not_remain_an_older_waiter(provider_cap, _context):
-    """C-6.4a, C-6.9: a start ends provider FIFO's hold in this very pass."""
+    """C-6.4a, C-6.9, C-6.10: a start ends provider FIFO's hold in this very pass."""
     machine = ProviderCapMachine()
     try:
         review = {"tier": "standard", "model": "opus", "task": "review", "pin": None,
@@ -1245,7 +1316,7 @@ def test_adm3_started_job_does_not_remain_an_older_waiter(provider_cap, _context
         assert machine.store.get_job(older)["next_check_at"] == machine.clock.iso(2)
         assert machine.store.get_job(younger)["next_check_at"] == machine.clock.iso(4)
         machine.clock.advance(2)
-        machine.service._admit()
+        machine.admission_pass()
         assert machine.store.get_job(older)["state"] == "running"
         if provider_cap == 2:
             assert machine.store.get_job(younger)["state"] == "running", machine.service._holds

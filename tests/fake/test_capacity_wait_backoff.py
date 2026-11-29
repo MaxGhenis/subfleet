@@ -200,14 +200,16 @@ def test_c6_10_a_held_lease_backs_off_too(fleet):
 
 
 def test_c6_10_a_placed_or_finished_job_leaves_no_wait_record(fleet):
-    """C-6.10 the in-memory record lives exactly as long as the wait."""
+    """C-6.10 termination clears the wait and the last recorded verdict."""
     service, harness = fleet
     stuck = submit(service, harness, pinned_model="opus")
     service._admit()
     assert stuck in service._capacity_waits
+    assert stuck in service._recorded_verdicts
     service.kill(__import__("subfleet.protocol", fromlist=["KillArgs"]).KillArgs(stuck))
     service._admit()
     assert stuck not in service._capacity_waits
+    assert stuck not in service._recorded_verdicts
 
 
 # --- review of cb83e1b --------------------------------------------------------------------------
