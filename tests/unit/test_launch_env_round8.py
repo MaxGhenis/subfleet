@@ -770,6 +770,7 @@ CALL_SITES = {
         SCOPE.format("Daemon._run_worker") + "; " + CLI.format("retention survey"),
     ("subfleet/salvage.py", "_git_env"):
         SCOPE.format("Daemon._run_worker, dispatch, ConversationService._resume_start"),
+    ("subfleet/salvage.py", "_off_disk"): SCOPE.format("Daemon._run_worker"),
     ("subfleet/salvage.py", "snapshot_tree"): SCOPE.format("Daemon._run_worker"),
     ("subfleet/sessions/handoff.py", "_run_git"): CLI.format("the sessions CLI; the daemon's brief passes repository=False"),
     ("subfleet/sessions/nudge.py", "spawn"): CLI.format("the SessionStart hook process"),
@@ -783,4 +784,4 @@ def test_every_build_environment_call_site_is_classified():
     whether the daemon runs it inside a helper scope, or how else it is covered."""
     found = {(path, function) for path, function, _ in calls("build_environment")}
     assert found == set(CALL_SITES)
-    assert len(calls("build_environment")) == 31, "a function gained or lost a call: reclassify it"
+    assert len(calls("build_environment")) == 33, "a function gained or lost a call: reclassify it"
