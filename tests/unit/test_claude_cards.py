@@ -263,7 +263,7 @@ class Login:
 
 
 def sensor(wire, login, *, now=lambda: NOW):
-    return cc.Sensor(login_reader=login.read, heal=login.heal, version=lambda: "2.1.286", opener=wire, now=now)
+    return cc.Sensor(login_reader=login.read, heal=login.heal, opener=wire, now=now)
 
 
 def test_read_ok_sends_three_gets_with_subfleets_own_agent(tmp_path):
@@ -487,7 +487,7 @@ def test_refresh_binds_heals_and_holds(tmp_path):
     logins = {name: Login(expires_in_s=-60) for name in names[:3]}
     logins["fresh@example"] = Login()
     many = Many(logins)
-    sense = cc.Sensor(login_reader=many.read, heal=many.heal, version=lambda: "2.1.286", opener=Wire(healthy()), now=lambda: NOW)
+    sense = cc.Sensor(login_reader=many.read, heal=many.heal, opener=Wire(healthy()), now=lambda: NOW)
     snap = cc.refresh(sense, logins=[tmp_path / name for name in names], lanes=LANES, previous=None,
                       heal=True, heal_after_s=43200)
     rows = {row["login"]: row for row in snap["accounts"]}
@@ -514,7 +514,7 @@ def test_a_held_same_named_lane_still_holds_once_identity_is_known(tmp_path):
     previous = {"version": 1, "accounts": [{"login": "who@example", "status": "ok", "lanes": [],
                                             "identity": lanes[0]["identity"]}]}
     login = Login(expires_in_s=-60)
-    snap = cc.refresh(cc.Sensor(login_reader=login.read, heal=login.heal, version=lambda: "2", opener=Wire(healthy()),
+    snap = cc.refresh(cc.Sensor(login_reader=login.read, heal=login.heal, opener=Wire(healthy()),
                                 now=lambda: NOW),
                       logins=[tmp_path / "who@example"], lanes=lanes, previous=previous, heal=True, heal_after_s=1)
     [row] = snap["accounts"]
@@ -527,7 +527,7 @@ def test_identity_lane_login_first_seen_expired_can_heal_and_bind(tmp_path):
     lanes = [{"lane_id": "claude-30", "identity": "00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-0000000000aa",
               "label": "who@example", "account_key": "claude:x", "held": False}]
     login = Login(expires_in_s=-60)
-    snap = cc.refresh(cc.Sensor(login_reader=login.read, heal=login.heal, version=lambda: "2", opener=Wire(healthy()),
+    snap = cc.refresh(cc.Sensor(login_reader=login.read, heal=login.heal, opener=Wire(healthy()),
                                 now=lambda: NOW),
                       logins=[tmp_path / "who@example"], lanes=lanes, previous=None, heal=True, heal_after_s=1)
     [row] = snap["accounts"]
@@ -542,7 +542,7 @@ def test_a_login_that_raises_does_not_stop_the_pass(tmp_path):
                 raise RuntimeError("boom")
             return super().read(home)
     previous = {"version": 1, "accounts": [{"login": "bad", "status": "ok", "cards": {"grants": []}, "lanes": []}]}
-    snap = cc.refresh(cc.Sensor(login_reader=Bad().read, heal=None, version=lambda: "2", opener=Wire(healthy()),
+    snap = cc.refresh(cc.Sensor(login_reader=Bad().read, heal=None, opener=Wire(healthy()),
                                 now=lambda: NOW),
                       logins=[tmp_path / "bad", tmp_path / "good"], lanes=[], previous=previous, heal=False, heal_after_s=1)
     rows = {row["login"]: row for row in snap["accounts"]}
@@ -554,7 +554,7 @@ def test_settled_login_is_not_read_again_within_a_day(tmp_path):
     """C-9.10: a lapsed or dead login is read at most daily unless its stored login changes."""
     wire = Wire({cc.PROFILE_URL: [(200, fixture("profile_lapsed"), None)]})
     login = Login(expires_in_s=30 * 86400)
-    sense = lambda when: cc.Sensor(login_reader=login.read, heal=login.heal, version=lambda: "2", opener=wire, now=lambda: when)
+    sense = lambda when: cc.Sensor(login_reader=login.read, heal=login.heal, opener=wire, now=lambda: when)
     first = cc.refresh(sense(NOW), logins=[tmp_path / "a"], lanes=[], previous=None, heal=True, heal_after_s=1)
     count = len(wire.requests)
     cc.refresh(sense(NOW + timedelta(hours=6)), logins=[tmp_path / "a"], lanes=[], previous=first, heal=True, heal_after_s=1)
@@ -567,7 +567,7 @@ def test_stopped_pass_keeps_unread_logins(tmp_path):
     """C-9.10: a pass stopped part way keeps the last snapshot of every login it did not reach."""
     previous = {"version": 1, "accounts": [{"login": "b", "status": "ok", "cards": {"grants": []}}]}
     wire = Wire(healthy())
-    sense = cc.Sensor(login_reader=Login().read, heal=None, version=lambda: "2", opener=wire, now=lambda: NOW)
+    sense = cc.Sensor(login_reader=Login().read, heal=None, opener=wire, now=lambda: NOW)
     snap = cc.refresh(sense, logins=[tmp_path / "a", tmp_path / "b"], lanes=[], previous=previous,
                       heal=False, heal_after_s=1, stop=lambda: len(wire.requests) >= 3)   # after a's read
     assert [row["login"] for row in snap["accounts"]] == ["a", "b"] and snap["accounts"][1]["status"] == "ok"
@@ -577,10 +577,10 @@ def test_lapse_records_lost_cards_and_credits_once(tmp_path):
     """C-9.10: the read that first sees a lapse records what the last good read held (an unused card,
     money on a credit), one entry each, alerts once per item, and records nothing again."""
     login = Login(expires_in_s=30 * 86400)
-    good = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, version=lambda: "2", opener=Wire(healthy()), now=lambda: NOW),
+    good = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=Wire(healthy()), now=lambda: NOW),
                       logins=[tmp_path / "a"], lanes=[], previous=None, heal=False, heal_after_s=1)
     lapsed_wire = Wire({cc.PROFILE_URL: [(200, fixture("profile_lapsed"), None)]})
-    later = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, version=lambda: "2", opener=lapsed_wire,
+    later = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=lapsed_wire,
                                  now=lambda: NOW + timedelta(days=1)),
                        logins=[tmp_path / "a"], lanes=[], previous=good, heal=False, heal_after_s=1)
     lost = later["accounts"][0]["lost"]
@@ -588,7 +588,7 @@ def test_lapse_records_lost_cards_and_credits_once(tmp_path):
         (CARD, "lapse"), ("iguana_necktie", "lapse")]
     shown = cc.view(later, NOW + timedelta(days=1), warn_days=5)
     assert kinds(shown["warnings"]) == ["card-lost", "credit-lost"]
-    again = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, version=lambda: "2", opener=lapsed_wire,
+    again = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=lapsed_wire,
                                  now=lambda: NOW + timedelta(days=3)),
                        logins=[tmp_path / "a"], lanes=[], previous=later, heal=False, heal_after_s=1)
     assert again["accounts"][0]["lost"] == lost
@@ -599,16 +599,16 @@ def test_card_unused_at_its_end_is_lost_and_a_used_one_is_not(tmp_path):
     """C-9.10: an `ok` read after a card's end that still shows it unused records it lost; one that
     shows it used does not."""
     login = Login(expires_in_s=60 * 86400)
-    good = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, version=lambda: "2", opener=Wire(healthy()), now=lambda: NOW),
+    good = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=Wire(healthy()), now=lambda: NOW),
                       logins=[tmp_path / "a"], lanes=[], previous=None, heal=False, heal_after_s=1)
     after_end = NOW + timedelta(days=18)                            # the card ends 2026-10-22T16:00Z
-    expired = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, version=lambda: "2", opener=Wire(healthy()),
+    expired = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=Wire(healthy()),
                                    now=lambda: after_end),
                          logins=[tmp_path / "a"], lanes=[], previous=good, heal=False, heal_after_s=1)
     assert expired["accounts"][0]["lost"] == [{"grant": CARD, "at": cc.iso_utc(after_end), "reason": "expired"}]
     used = healthy()
     used[cc.CARDS_USAGE_URL] = [(200, fixture("usage_used_card"), None)]
-    spent = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, version=lambda: "2", opener=Wire(used), now=lambda: after_end),
+    spent = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=Wire(used), now=lambda: after_end),
                        logins=[tmp_path / "a"], lanes=[], previous=good, heal=False, heal_after_s=1)
     assert "lost" not in spent["accounts"][0]
 
@@ -618,12 +618,12 @@ def test_a_stale_snapshot_never_asserts_a_loss_or_repeats_one(tmp_path):
     a card or credit at its end, however long it stays stale; and once a loss is recorded, two
     things ending on different days are each told once, never again."""
     login = Login(expires_in_s=3600)
-    good = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, version=lambda: "2", opener=Wire(healthy()), now=lambda: NOW),
+    good = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=Wire(healthy()), now=lambda: NOW),
                       logins=[tmp_path / "a"], lanes=[], previous=None, heal=False, heal_after_s=1)
     snap, alerts = good, set()
     for step in range(0, 45 * 4):                                   # 45 days of 6-hourly passes
         when = NOW + timedelta(hours=6 * (step + 1))
-        snap = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, version=lambda: "2", opener=Wire(healthy()),
+        snap = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=Wire(healthy()),
                                     now=lambda: when),
                           logins=[tmp_path / "a"], lanes=[], previous=snap, heal=False, heal_after_s=1)
         assert snap["accounts"][0]["status"] == "login-expired"
@@ -636,7 +636,7 @@ def test_a_stale_snapshot_never_asserts_a_loss_or_repeats_one(tmp_path):
     snap, keys = good, []
     for when in (NOW + timedelta(days=18), NOW + timedelta(days=32), NOW + timedelta(days=33), NOW + timedelta(days=40)):
         opener = Wire(gone if when > NOW + timedelta(days=30) else healthy())
-        snap = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, version=lambda: "2", opener=opener, now=lambda: when),
+        snap = cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=opener, now=lambda: when),
                           logins=[tmp_path / "a"], lanes=[], previous=snap, heal=False, heal_after_s=1)
         keys += [row["key"] for row in cc.view(snap, when, warn_days=5)["warnings"] if row["kind"].endswith("-lost")]
     assert sorted(set(keys)) == ["a:credit-lost:iguana_necktie", "a:lost:" + CARD]
@@ -646,7 +646,7 @@ def test_a_stale_snapshot_never_asserts_a_loss_or_repeats_one(tmp_path):
 def test_stopped_pass_reports_no_heal(tmp_path):
     """C-9.10: a login a stopped pass did not reach is not reported as healed in that pass."""
     previous = {"version": 1, "accounts": [{"login": "a", "status": "ok", "healed": True, "lanes": []}]}
-    snap = cc.refresh(cc.Sensor(login_reader=Login().read, heal=None, version=lambda: "2", opener=Wire(healthy()),
+    snap = cc.refresh(cc.Sensor(login_reader=Login().read, heal=None, opener=Wire(healthy()),
                                 now=lambda: NOW),
                       logins=[tmp_path / "a"], lanes=[], previous=previous, heal=False, heal_after_s=1, stop=lambda: True)
     assert snap["accounts"][0]["healed"] is False
@@ -658,7 +658,7 @@ def test_heal_is_checkpointed_before_the_next_login(tmp_path):
     logins = {"a": Login(expires_in_s=-60), "b": Login()}
     many = Many(logins)
     written = []
-    cc.refresh(cc.Sensor(login_reader=many.read, heal=many.heal, version=lambda: "2", opener=Wire(healthy()), now=lambda: NOW),
+    cc.refresh(cc.Sensor(login_reader=many.read, heal=many.heal, opener=Wire(healthy()), now=lambda: NOW),
                logins=[tmp_path / "a", tmp_path / "b"],
                lanes=[{"lane_id": "claude-1", "identity": None, "label": "a", "account_key": "claude:a", "held": False}],
                previous=None, heal=True, heal_after_s=1, checkpoint=written.append)
@@ -683,7 +683,7 @@ def test_snapshot_is_private(tmp_path):
 
 def test_snapshot_round_trip_and_view(tmp_path):
     """C-9.10: what is written is what is read back; the view counts unused cards and names warnings."""
-    snap = cc.refresh(cc.Sensor(login_reader=Login().read, heal=None, version=lambda: "2", opener=Wire(healthy()),
+    snap = cc.refresh(cc.Sensor(login_reader=Login().read, heal=None, opener=Wire(healthy()),
                                 now=lambda: NOW),
                       logins=[tmp_path / "max@ax.example"], lanes=LANES, previous=None, heal=False, heal_after_s=1)
     path = tmp_path / cc.SNAPSHOT_FILE
@@ -696,13 +696,6 @@ def test_snapshot_round_trip_and_view(tmp_path):
     assert cc.read_snapshot(path) == {}
 
 
-def test_cli_version_parsed_and_fallback():
-    """C-9.10: the User-Agent carries the installed CLI's version, or a known one."""
-    done = type("Done", (), {"stdout": "2.1.284 (Claude Code)\n"})
-    assert cc.cli_version("claude", runner=lambda *a, **k: done) == "2.1.284"
-    assert cc.cli_version("claude", runner=lambda *a, **k: (_ for _ in ()).throw(OSError())) == cc.FALLBACK_CLI_VERSION
-
-
 def test_default_opener_is_the_adapters_network_seam(tmp_path, monkeypatch):
     """C-9.10: with no opener injected the sensor goes through `adapters.claude._urlopen`, the one
     seam the suite's `no_network` fixture replaces, so no test can reach Anthropic by accident."""
@@ -713,7 +706,7 @@ def test_default_opener_is_the_adapters_network_seam(tmp_path, monkeypatch):
         seen.append(request.full_url)
         return 200, json.dumps(fixture("profile_lapsed")).encode()
     monkeypatch.setattr(adapter, "_urlopen", opener)
-    row = cc.Sensor(login_reader=Login().read, heal=None, version=lambda: "2", now=lambda: NOW).read(tmp_path / "a", allow_heal=False)
+    row = cc.Sensor(login_reader=Login().read, heal=None, now=lambda: NOW).read(tmp_path / "a", allow_heal=False)
     assert seen == [cc.PROFILE_URL] and row["status"] == "lapsed"
 
 
@@ -830,7 +823,7 @@ def _usage_with(ends=None, credit_resets=None, cedar=None):
 
 
 def _pass(login, opener, when, previous, tmp_path, **kwargs):
-    return cc.refresh(cc.Sensor(login_reader=login.read, heal=None, version=lambda: "2", opener=opener, now=lambda: when),
+    return cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=opener, now=lambda: when),
                       logins=[tmp_path / "a"], lanes=[], previous=previous, heal=False, heal_after_s=1, **kwargs)
 
 
@@ -884,7 +877,7 @@ def test_holds_are_read_again_for_every_login(tmp_path):
         if logins["a"].heals:                      # the operator holds b once a has been healed
             lanes[1]["held"] = True
         return lanes
-    cc.refresh(cc.Sensor(login_reader=many.read, heal=many.heal, version=lambda: "2", opener=Wire(healthy()), now=lambda: NOW),
+    cc.refresh(cc.Sensor(login_reader=many.read, heal=many.heal, opener=Wire(healthy()), now=lambda: NOW),
                logins=[tmp_path / "a", tmp_path / "b"], lanes=current, previous=None, heal=True, heal_after_s=1)
     assert logins["a"].heals == ["a"] and logins["b"].heals == []
 

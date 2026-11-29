@@ -38,8 +38,7 @@ def install_sensor(timer, logins, wire):
         def heal(self, home):
             return logins[home.name].heal(home)
     many = Many()
-    timer._cards_sensor = cc.Sensor(login_reader=many.read, heal=many.heal, version=lambda: "2.1.286",
-                                    opener=wire, now=timer.now)
+    timer._cards_sensor = cc.Sensor(login_reader=many.read, heal=many.heal, opener=wire, now=timer.now)
 
 
 def login_dirs(root, *names):

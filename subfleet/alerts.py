@@ -199,10 +199,20 @@ def card_condition(warning: Mapping[str, Any], now: datetime) -> dict[str, Any] 
     who = f"{login} ({lanes})"
     home = f"claude-cards:{login}"
     never = "Subfleet never redeems or claims; using it is your call."
-    # A card kept through a read that listed none is as last listed, not as read now.
-    listed = (f"This is the card as last listed {warning.get('listed_at') or 'before'}; the read at "
-              f"{warning.get('unlisted_at') or 'a later time'} listed none ({warning.get('unlisted')}), so check "
-              f"Settings, Usage. " if warning.get("unlisted") else "")
+    # A card kept through a read that listed none is as last listed, not as read now. A refusal
+    # about the caller (D-CARDS-UA1) is not "listed none": the sensor cannot read cards outside
+    # Claude Code, so it cannot see whether the card was used since.
+    if warning.get("unlisted") and warning.get("cards_readable") is False:
+        listed = (f"This is the card as last listed {warning.get('listed_at') or 'before'}; the sensor cannot read "
+                  f"reset cards outside Claude Code ({warning.get('unlisted')}; read at "
+                  f"{warning.get('unlisted_at') or 'a later time'}), so whether it has been used since is unknown: "
+                  f"check Settings > Usage. ")
+    elif warning.get("unlisted"):
+        listed = (f"This is the card as last listed {warning.get('listed_at') or 'before'}; the read at "
+                  f"{warning.get('unlisted_at') or 'a later time'} listed none ({warning.get('unlisted')}), so check "
+                  f"Settings, Usage. ")
+    else:
+        listed = ""
     if kind == "card-expiring":
         subject = f"claude: unused limit reset on {login} expires soon"
         body = (f"{who} holds {warning.get('resets_left')} unused limit reset(s) ({warning.get('grant')}) "

@@ -75,6 +75,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .provider_env import ProviderEnvironment
 from .contracts import CLAUDE_CARDS_DEFAULTS
 
@@ -87,8 +88,14 @@ OAUTH_BETA = "oauth-2025-04-20"
 ANTHROPIC_VERSION = "2023-06-01"
 REQUEST_TIMEOUT_S = 15.0
 MAX_BODY_BYTES = 1 << 20
-#: Used only when the installed CLI cannot say its own version.
-FALLBACK_CLI_VERSION = "2.1.286"
+#: D-CARDS-UA1: the one User-Agent every sensor request carries. It names
+#: Subfleet's sensor and claims no other product.
+USER_AGENT = f"subfleet/{__version__} (claude-cards sensor)"
+#: `ineligible_reason` values about the caller, not the account (Claude Code
+#: 2.1.286's bundle lists them beside `tier`, `seat` and the others;
+#: docs/reports/2026-10-05-claude-reset-cards.md). A block refused for one says
+#: only that the sensor cannot read cards outside Claude Code.
+CALLER_REASONS = frozenset({"surface", "cli_version"})
 SNAPSHOT_FILE = "claude-cards.json"
 PLAN_ENDS_FILE = "claude-plan-ends.json"
 SNAPSHOT_VERSION = 1
@@ -117,8 +124,6 @@ UNAVAILABLE = "unavailable"    # network, 5xx, an unreadable body, or a heal tha
 HELD = "held"                  # an operator hold covers the account; no turn is spent on it
 STATUSES = (OK, NO_LOGIN, LOGIN_EXPIRED, LOGIN_DEAD, LAPSED, NO_SCOPE, RATE_LIMITED,
             UNAVAILABLE, HELD)
-
-_CLI_VERSION = re.compile(r"(\d+\.\d+\.\d+)")
 
 
 def settings(policy: Mapping[str, Any]) -> dict[str, Any]:
@@ -325,6 +330,37 @@ def unused_cards(account: Mapping[str, Any], now: datetime) -> list[dict[str, An
     return out
 
 
+def unreadable_reason(account: Mapping[str, Any]) -> str | None:
+    """The reason about the caller (`CALLER_REASONS`) the server gave for not listing this
+    account's cards to the sensor, or None.
+
+    It is the stored block's when that block is refused for one, else that of the read
+    recorded beside kept cards (`cards_unlisted`). It says nothing about whether the account
+    holds a card.
+    """
+    cards = account.get("cards") if isinstance(account.get("cards"), Mapping) else {}
+    if cards.get("eligible") is False and cards.get("ineligible_reason") in CALLER_REASONS:
+        return cards["ineligible_reason"]
+    unlisted = account.get("cards_unlisted") if isinstance(account.get("cards_unlisted"), Mapping) else {}
+    if not unlisted.get("missing") and unlisted.get("ineligible_reason") in CALLER_REASONS:
+        return unlisted["ineligible_reason"]
+    return None
+
+
+def cards_readable(account: Mapping[str, Any]) -> bool:
+    """D-CARDS-UA1 (`status.json`'s `cards_readable`): false when the server refused to list
+    this account's cards for a reason about the caller, true otherwise."""
+    return unreadable_reason(account) is None
+
+
+def last_listed(account: Mapping[str, Any]) -> datetime | None:
+    """When the cards shown were last listed: the listing `cards_unlisted` names when a read
+    since listed none, else the last `ok` read. A card whose end is later than this was not
+    seen at its end, so whether it was used is unknown."""
+    unlisted = account.get("cards_unlisted") if isinstance(account.get("cards_unlisted"), Mapping) else {}
+    return parse_time(unlisted.get("listed_at")) if unlisted else parse_time(account.get("read_at"))
+
+
 def load_plan_ends(path: Path) -> dict[str, datetime]:
     """`{"<login label or lane id>": "<ISO date or timestamp>"}`, read leniently.
 
@@ -393,11 +429,16 @@ def warnings(accounts: Iterable[Mapping[str, Any]], now: datetime, *, warn_days:
         status = plan.get("subscription_status")
         # Cards kept through a read that listed none say when they were last
         # listed, and which read listed none and why, so an alert can say so. A
-        # failed read since does not change which read that was.
+        # failed read since does not change which read that was. A refusal about
+        # the caller is not an ineligible account: the sensor cannot read the
+        # cards outside Claude Code (D-CARDS-UA1).
         unlisted = account.get("cards_unlisted") or {}
+        reason = unlisted.get("ineligible_reason")
+        caller = not unlisted.get("missing") and reason in CALLER_REASONS
         listing = {"listed_at": unlisted.get("listed_at"), "unlisted_at": unlisted.get("at"),
                    "unlisted": "no cards block" if unlisted.get("missing")
-                   else f"ineligible: {unlisted.get('ineligible_reason') or 'unknown'}"} if unlisted else {}
+                   else f"server: {reason}" if caller else f"ineligible: {reason or 'unknown'}",
+                   "cards_readable": not caller} if unlisted else {}
 
         def lapse_reasons(ends: datetime | None) -> list[str]:
             reasons = []
@@ -477,7 +518,10 @@ def lost_since(previous: Mapping[str, Any] | None, current: Mapping[str, Any],
     `expired`: an `ok` read now, after a card's or credit's end, still shows the
     card unused or no longer lists it, or shows the credit with money left or no
     longer lists it. A read that is not `ok` says nothing about use, so it
-    records no expiry. A thing already in the loss record is never recorded again.
+    records no expiry. Nor does a listing that no longer shows a card whose end
+    fell while the reads since its last listing listed none (`cards_unlisted`):
+    whether it was used before its end is unknown (D-CARDS-UA1). A thing already
+    in the loss record is never recorded again.
     """
     if not previous:
         return []
@@ -513,9 +557,16 @@ def lost_since(previous: Mapping[str, Any] | None, current: Mapping[str, Any],
         # says nothing about a card, so no card expiry is read from it. The cards
         # such a read keeps are the last listing read's, not this read's.
         listing = bool(cards_now) and cards_now.get("eligible") is True and not current.get("cards_unlisted")
+        # D-CARDS-UA1: a held card is unused as of its last listing, so one whose end has passed
+        # ended after it. When the reads since that listing listed none, nothing saw the card at
+        # its end; a listing that now omits it shows only that it is gone, not that it went
+        # unused, so its use is unknown and no expiry is recorded. A listing that still shows it
+        # past its end with a reset left is the server's own word, and is recorded.
+        unseen = bool(previous.get("cards_unlisted"))
         # Each thing is judged by its end as the read now gives it, when it is
         # still listed (an end can move), else by the end last seen.
         held = [grant for grant in held if listing
+                and not (unseen and grant["id"] not in grants_now)
                 and (parse_time(grants_now.get(grant["id"], grant).get("ends_at")) or now) < now
                 and grants_now.get(grant["id"], grant).get("resets_left", 0) > 0]
         money = [credit for credit in money
@@ -633,18 +684,6 @@ class ReadOnlyViolation(RuntimeError):
     """Raised before any request that is not a GET leaves this module."""
 
 
-def cli_version(claude_bin: str, runner: Callable[..., Any] = subprocess.run, *,
-                environment: ProviderEnvironment | None = None) -> str:
-    """The installed Claude Code's version, for the User-Agent the server expects."""
-    try:
-        done = runner([claude_bin, "--version"], capture_output=True, text=True, timeout=15,
-                      stdin=subprocess.DEVNULL, env=(environment or ProviderEnvironment({})).build("claude"))
-    except (OSError, subprocess.SubprocessError):
-        return FALLBACK_CLI_VERSION
-    match = _CLI_VERSION.search(getattr(done, "stdout", "") or "")
-    return match.group(1) if match else FALLBACK_CLI_VERSION
-
-
 #: Heals that never reached the login: a timeout, a CLI that could not start, a stop.
 TRANSIENT_HEAL_RC = frozenset({124, 127, 130})
 HEAL_FAILURES = {124: "timed out", 127: "the claude CLI could not start or raised", 130: "cancelled by a stop"}
@@ -665,38 +704,32 @@ class Sensor:
     Injected: `opener(request, timeout) -> (status, body, retry_after)`, the
     login reader (`home -> claudeAiOauth block`), the heal (`home -> (rc,
     stdout, stderr)`, one minimal turn so the CLI renews its own login, C-23.47),
-    and the clock. The sensor never refreshes a token itself and never writes
-    the provider's credential store.
+    and the clock. Every request carries `USER_AGENT` (D-CARDS-UA1). The sensor
+    never refreshes a token itself and never writes the provider's credential
+    store.
     """
 
     def __init__(self, *, login_reader: Callable[[Path], Mapping[str, Any] | None],
                  heal: Callable[[Path], tuple[int, str, str]] | None,
-                 version: Callable[[], str],
                  opener: Callable[[urllib.request.Request, float], tuple[int, bytes, str | None]] | None = None,
                  now: Callable[[], datetime] | None = None,
                  sleep: Callable[[float], None] = time.sleep) -> None:
         self._login_reader = login_reader
         self._heal = heal
-        self._version = version
         self._opener = opener or _urlopen
         self.now = now or (lambda: datetime.now(timezone.utc))
         self._sleep = sleep
-        self._agent: str | None = None
-
-    def _user_agent(self) -> str:
-        if self._agent is None:
-            self._agent = f"claude-cli/{self._version()} (external, cli)"
-        return self._agent
 
     def _get(self, url: str, token: str, extra: Mapping[str, str] | None = None
              ) -> tuple[int | None, Any, int | None]:
-        """One GET. Returns (status, parsed JSON or None, Retry-After seconds)."""
+        """One GET with Subfleet's own agent. Returns (status, parsed JSON or
+        None, Retry-After seconds)."""
         request = urllib.request.Request(url, method="GET", headers={
             "Authorization": f"Bearer {token}",
             "anthropic-beta": OAUTH_BETA,
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": self._user_agent(),
+            "User-Agent": USER_AGENT,
             **(extra or {}),
         })
         if request.get_method() != "GET":
@@ -850,10 +883,15 @@ class Sensor:
             # says nothing about a card (`surface` was one User-Agent away from
             # listing one). The last block that listed cards stays, and this read
             # is recorded beside it.
+            before = account.get("cards_unlisted") or {}
+            reason = cards["ineligible_reason"] if cards else None
+            # `since`: the first read of this run of reads giving the same answer, so
+            # "not readable since" names when it began, not the latest read.
+            same = bool(before) and before.get("missing") is (cards is None) and before.get("ineligible_reason") == reason
             account["cards_unlisted"] = {
-                "at": iso_utc(now), "ineligible_reason": cards["ineligible_reason"] if cards else None,
-                "missing": cards is None,
-                "listed_at": (account.get("cards_unlisted") or {}).get("listed_at") or account.get("read_at")}
+                "at": iso_utc(now), "since": (before.get("since") or before.get("at")) if same else iso_utc(now),
+                "ineligible_reason": reason, "missing": cards is None,
+                "listed_at": before.get("listed_at") or account.get("read_at")}
         else:
             account["cards"], account["cards_unlisted"] = cards, None
         account["credits"] = parse_credits(usage)
@@ -994,15 +1032,23 @@ def view(snapshot: Mapping[str, Any] | None, now: datetime, *, warn_days: float,
          plan_ends: Mapping[str, datetime] | None = None) -> dict[str, Any]:
     """What `status`, `status.json` and the alerts read: accounts and warnings.
 
-    Pure. Never says a card exists unless an `ok` read (now or before) saw it.
+    Pure. Never says a card exists unless an `ok` read (now or before) saw it,
+    and never says one ended unused unless a read at or after its end saw it so:
+    a card with a reset left whose end is later than its last listing is
+    `use_unknown` (D-CARDS-UA1). Each account says whether its cards could be
+    read (`cards_readable`) and when they were last listed (`cards_listed_at`).
     """
     accounts = [dict(row) for row in (snapshot or {}).get("accounts") or [] if isinstance(row, dict)]
     plan_ends = plan_ends or {}
     for account in accounts:
         account["unused_cards"] = sum(grant["resets_left"] for grant in unused_cards(account, now))
+        listed = last_listed(account)
+        account["cards_listed_at"] = iso_utc(listed) if listed else None
+        account["cards_readable"] = cards_readable(account)
         if isinstance(account.get("cards"), dict):
             account["cards"] = {**account["cards"], "grants": [
-                {**grant, "ended": (ends := parse_time(grant.get("ends_at"))) is not None and ends <= now}
+                {**grant, "ended": (ended := (ends := parse_time(grant.get("ends_at"))) is not None and ends <= now),
+                 "use_unknown": ended and grant.get("resets_left", 0) > 0 and (listed is None or ends > listed)}
                 for grant in account["cards"].get("grants") or []]}
         declared = plan_end_for(account, plan_ends)
         account["plan_ends_at"] = iso_utc(declared) if declared else None

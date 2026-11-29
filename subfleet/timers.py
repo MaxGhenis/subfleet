@@ -480,7 +480,6 @@ class Timers:
                 heal=lambda home: claude_cards.heal_turn(home, claude_bin=claude_bin, model=ENROLL_MODEL,
                                                          prompt=ENROLL_PROMPT, cancel=self.cancel,
                                                          environment=self._provider_environment()),
-                version=lambda: claude_cards.cli_version(claude_bin, environment=self._provider_environment()),
                 now=self.now)
         return self._cards_sensor
 

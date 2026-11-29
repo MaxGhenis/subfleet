@@ -394,10 +394,12 @@ def _alerts(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 #: C-9.10: what `status.json` says of each account's cards and credits. No
-#: identity, token or path: the menu needs what is at risk and when.
+#: identity, token or path: the menu needs what is at risk and when, and
+#: (D-CARDS-UA1) whether the cards could be read at all, so it can tell "not
+#: readable outside Claude Code" from "no card".
 CARD_ACCOUNT_FIELDS = ("login", "lanes", "lanes_by", "status", "detail", "read_at", "unused_cards", "plan",
                        "plan_ends_at", "credits", "cloud_credit_claim", "claimable", "recently_lost",
-                       "cards_unlisted")
+                       "cards_unlisted", "cards_readable")
 
 
 def _cards(snapshot: Mapping[str, Any]) -> dict[str, Any]:
@@ -408,6 +410,8 @@ def _cards(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(account, Mapping):
             continue
         row = {field: account.get(field) for field in CARD_ACCOUNT_FIELDS}
+        # Always a boolean: false only when the view says the server refused the caller.
+        row["cards_readable"] = account.get("cards_readable") is not False
         row["cards"] = list(((account.get("cards") or {}).get("grants")) or [])
         accounts.append(row)
     return {"read_at": view.get("read_at"), "disabled": bool(view.get("disabled")), "accounts": accounts,
