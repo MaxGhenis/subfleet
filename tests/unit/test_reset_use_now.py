@@ -35,7 +35,7 @@ import pytest
 
 from subfleet import cli, operations, protocol, refusals
 from subfleet.actions import USE_NOW_LAG, USE_NOW_TRIGGER, ResetCredits, credit_expiry
-from subfleet.client import DaemonError, ResponseLost
+from subfleet.client import DaemonError, RequestTimeout, ResponseLost
 from subfleet.adapters.codex import (
     CodexAdapter, WHAM_RESET_CREDITS_CONSUME_URL, WHAM_RESET_CREDITS_URL, WHAM_USAGE_URL,
 )
@@ -342,6 +342,21 @@ def test_an_attempted_credit_that_left_the_list_or_expires_later_holds_back_no_o
     assert result["status"] == "confirmed" and result["credit"]["id"] == "gift-dec1"
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_credit_that_lapses_during_the_reads_is_not_passed_over_for_a_later_one(store, tmp_path, dry_run):
+    """Live when the operator asked, so it alone was asked for; a run started after it lapsed takes the next."""
+    target = account_lane(store, tmp_path)
+    clock = Clock()
+    provider = Provider(weekly_used=90, credits=[DEC12, credit("lapsing", expires_at=at(seconds=2))])
+    provider.hooks[WHAM_RESET_CREDITS_URL] = lambda: setattr(clock, "at", NOW + timedelta(seconds=3))
+    component = resets(store, provider, clock=clock)
+    result = component.use_now(target.lane_id, now=NOW, clock=clock, dry_run=dry_run)
+    assert result["status"] == "credit-expired" and result["credit"]["id"] == "lapsing"
+    assert provider.posts() == 0 and store.query("SELECT * FROM actions") == []
+    again = component.use_now(target.lane_id, now=clock.at, clock=clock, dry_run=True)
+    assert again["status"] == "would-spend" and again["credit"]["id"] == "gift-dec12"
+
+
 def test_no_concrete_credit_spends_nothing(store, tmp_path):
     target = account_lane(store, tmp_path)
     provider = Provider(credits=[credit("lapsed", expires_at=at(minutes=-1)), {"id": "other", "status": "available"}])
@@ -565,6 +580,7 @@ def test_no_usage_read_ends_the_wait_early_and_after_it_the_fresh_read_decides(s
     component = resets(store, provider, clock=clock)
     first = component.use_now(target.lane_id, now=clock.at, clock=clock)
     assert first["status"] == "confirmed"
+    provider.credits = [DEC26]          # a redeemed credit leaves the list
     for minutes, used in ((1, 90), (2, 0), (300, 0)):
         clock.at = NOW + timedelta(minutes=minutes)
         provider.weekly_used, provider.weekly_reset = used, at(days=7)
@@ -1012,6 +1028,21 @@ def test_the_daemon_honours_the_lanes_usage_backoff(daemon, tmp_path):
     assert provider.calls == []
 
 
+@pytest.mark.parametrize("error", [ValueError("x"), TypeError("x"), KeyError("x")], ids=lambda item: type(item).__name__)
+def test_the_daemon_never_answers_an_exception_in_the_command_as_bad_input(daemon, tmp_path, monkeypatch, error):
+    """The daemon answers these three as exit 2, and the CLI then says nothing of the credit that may have gone."""
+    service, _ = daemon
+    target = account_lane(service.store, tmp_path)
+    service.timers.start()
+
+    def failing(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(service.timers.actions, "use_now", failing)
+    with pytest.raises(RuntimeError) as raised:
+        service.timers.use_now(target.lane_id)
+    assert raised.value.__cause__ is error
+
+
 @pytest.mark.parametrize("args, reason", [
     (protocol.OperationsArgs("reset-use-now", target="all"), "use-now-target"),
     (protocol.OperationsArgs("reset-use-now", target=None), "use-now-target"),
@@ -1122,6 +1153,13 @@ def test_an_outcome_nobody_knows_says_not_to_run_it_again_and_who_looks(monkeypa
     err = capsys.readouterr().err
     assert result == Exit.OPERATIONAL
     assert operations.USE_NOW_LOST in err and "Max looks" in err and "/usage" in err and "--dry-run" not in err
+    assert isinstance(answer, dict) or "the outcome is unknown: " in err
+
+
+def test_a_clients_own_fix_stays_apart_from_the_advice(monkeypatch, capsys):
+    run(monkeypatch, ["reset", "codex", "codex-3", "--use-now"], ResponseLost("lost", fix="subfleet daemon start"))
+    lines = capsys.readouterr().err.splitlines()
+    assert "  fix: subfleet daemon start" in lines and operations.USE_NOW_LOST in lines
 
 
 @pytest.mark.parametrize("answer", [
@@ -1136,10 +1174,11 @@ def test_an_interrupted_preview_is_an_interrupt(monkeypatch):
         run(monkeypatch, ["reset", "codex", "codex-3", "--use-now", "--dry-run"], KeyboardInterrupt())
 
 
-def test_a_refused_command_says_nothing_about_a_credit(monkeypatch, capsys):
-    result, _ = run(monkeypatch, ["reset", "codex", "codex-3", "--use-now"],
-                    DaemonError(int(Exit.INVALID_INPUT), "unknown lane"))
-    assert result == Exit.INVALID_INPUT and operations.USE_NOW_LOST not in capsys.readouterr().err
+@pytest.mark.parametrize("answer, code", [
+    (DaemonError(int(Exit.INVALID_INPUT), "unknown lane"), Exit.INVALID_INPUT), (RequestTimeout(), Exit.OPERATIONAL)])
+def test_a_command_refused_or_never_sent_says_nothing_about_a_credit(monkeypatch, capsys, answer, code):
+    result, _ = run(monkeypatch, ["reset", "codex", "codex-3", "--use-now"], answer)
+    assert result == code and operations.USE_NOW_LOST not in capsys.readouterr().err
 
 
 def test_the_cli_without_use_now_is_unchanged(monkeypatch):

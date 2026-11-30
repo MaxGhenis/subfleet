@@ -27,7 +27,7 @@ TERMINAL = frozenset({"confirmed", "failed", "unknown"})
 #: `failed`: the provider explicitly refused it (C-23.16's HTTP table), or nothing was sent (no
 #: credential, the marker, or the call never started). Any other answer that
 #: is not a confirmed reset, a 2xx of another shape included, is `unknown`:
-#: it blocks every spend until a usage read settles it (C-19.1).
+#: it blocks every spend of `evaluate`'s until a usage read settles it (C-19.1).
 NOT_SPENT = frozenset({"refused", "no-auth", "inhibited", "aborted-before-submission"})
 #: C-23.16 (f): a file of this name in the state root refuses every list and
 #: consume, automatic or an operator's, for as long as it exists.
@@ -1156,10 +1156,11 @@ class ResetCredits:
         account (`identity-unverified`, `identity-mismatch`), with a fresh
         weekly reading (C-6.4; `usage-unread`); the entitlements list, for the
         lane's own account (`list-failed`, `identity-mismatch`), and the marker
-        again once it returns; the listed gifted credit that expires soonest and
-        is not known to be expired (`no-concrete-credit`; with more than one and
-        any expiry unreadable, `expiry-unread`: the choice would be a guess),
-        never attempted before (`already-attempted`: no later credit goes in its
+        again once it returns; the listed gifted credit that expires soonest of
+        those not known to have expired when the command started
+        (`no-concrete-credit`; with more than one and any expiry unreadable,
+        `expiry-unread`: the choice would be a guess), not lapsed since
+        (`credit-expired`) and never attempted before (`already-attempted`: no later credit goes in its
         place); and the level gate: weekly left at or below the floor
         (`use_now_floor`), or the chosen credit expiring within
         `USE_NOW_EXPIRY_WINDOW` (`above-floor` otherwise). A dry run makes both reads and answers
@@ -1274,7 +1275,7 @@ class ResetCredits:
             # The soonest to expire first, one attempted before included: it is
             # never passed over for a later credit.
             ordered = sorted((credit for credit in gifted_credits(answer)
-                              if (expiry := credit_expiry(credit)) is None or expiry > listed_at),
+                              if (expiry := credit_expiry(credit)) is None or expiry > instant),
                              key=lambda credit: credit_expiry(credit) or listed_at)
             result["credits"] = [{"id": credit["id"], "expires_at": _iso(expiry) if (expiry := credit_expiry(credit))
                                   else None} for credit in ordered]
@@ -1290,6 +1291,10 @@ class ResetCredits:
             result["credit"] = {"id": credit["id"], "expires_at": _iso(expiry) if expiry else None,
                                 **({"granted_at": granted} if isinstance(granted, (str, int, float))
                                    and not isinstance(granted, bool) else {})}
+            if expiry is not None and expiry <= listed_at:
+                # It lapsed while the command ran. The operator asked while it
+                # could still go, so no later credit goes in its place unasked.
+                return {**result, "status": "credit-expired"}
             attempted = reset_credit_op_keys(lane.account_key, credit["id"])
             if self.store.one("SELECT 1 FROM actions WHERE op_key IN (?,?)", attempted):
                 return {**result, "status": "already-attempted",

@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from . import protocol, render
-from .client import DaemonError, DaemonUnavailable, ResponseLost
+from .client import DaemonError, DaemonUnavailable, RequestTimeout, ResponseLost
 from .contracts import Exit
 from .offline import Offline, OfflineUnavailable
 from .status_json import closure_row
@@ -263,8 +263,12 @@ def cmd(args) -> int:
         payload['start_by'] = time.time() + USE_NOW_START_S
     spends = use_now and not payload['dry_run']
 
-    def lost(exc) -> str:
-        return ' '.join(text for text in (getattr(exc, 'fix', None), USE_NOW_LOST) if text)
+    def unknown(exc) -> int:
+        """C-17.3: a spend whose outcome the CLI could not learn. The command carries no request id."""
+        cli.fail(Exit.OPERATIONAL, f"reset codex --use-now: the outcome is unknown: {str(exc) or 'interrupted'}",
+                 getattr(exc, 'fix', None))
+        cli.note(USE_NOW_LOST)
+        return int(Exit.OPERATIONAL)
     try:
         client = cli._client(args, timeout=USE_NOW_TIMEOUT_S) if use_now else cli._client(args)
         result = client.call('operations', payload)
@@ -284,8 +288,8 @@ def cmd(args) -> int:
         except (OfflineUnavailable, protocol.ProtocolError) as error:
             return cli.fail(getattr(error, 'code', Exit.OPERATIONAL), str(error))
     except (ResponseLost, KeyboardInterrupt) as exc:
-        if spends:              # the daemon may still be running the request, and may spend
-            return cli.fail(Exit.OPERATIONAL, str(exc) or 'interrupted', lost(exc))
+        if spends:              # it was sent, or may have been: the daemon may run it, and spend
+            return unknown(exc)
         if isinstance(exc, KeyboardInterrupt):
             raise
         return cli.fail(exc.code, str(exc), getattr(exc, 'fix', None))
@@ -293,9 +297,11 @@ def cmd(args) -> int:
         if use_now and isinstance(exc, DaemonError) and str(exc) == UNKNOWN_COMMAND:
             return cli.fail(Exit.OPERATIONAL, 'reset codex --use-now: the running daemon predates --use-now; '
                             'nothing was read or spent', 'Restart the daemon after installing this release.')
-        # 1 is the daemon's answer to an exception anywhere in the command, after the consume included.
-        return cli.fail(exc.code, str(exc), lost(exc) if spends and exc.code == Exit.OPERATIONAL
-                        else getattr(exc, 'fix', None))
+        # 1 is the daemon's answer to an exception anywhere in the command, after the
+        # consume included. A `RequestTimeout` is 1 too, and was never sent.
+        if spends and exc.code == Exit.OPERATIONAL and not isinstance(exc, RequestTimeout):
+            return unknown(exc)
+        return cli.fail(exc.code, str(exc), getattr(exc, 'fix', None))
     if getattr(args, 'json', False):
         cli.emit(result)
     elif command == 'cards':

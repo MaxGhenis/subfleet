@@ -348,12 +348,14 @@ class Timers:
         Never from a tick or the probe cycle. Refused while the daemon is
         stopping or before startup recovery, as `request` refuses, and after
         `start_by` (epoch seconds): a request that waited in the queue past it
-        does nothing (`request-expired`), so none spends unattended. The usage
+        does nothing (`request-expired`), so none starts after it. The usage
         read goes through this component's fenced reader (`_read_probe`), and
         the lane's C-9.9 wait and usage backoff are honoured. The transaction
         that writes the action judges the lane on its row as the daemon has it
-        then (`use_now_row`). A spend's outcome, whatever it is, is an event
-        (`reset-credit.use-now`). A dry run writes nothing.
+        then (`use_now_row`). The command's answer, a refusal included, is an
+        event (`reset-credit.use-now`). A dry run writes nothing. An exception
+        leaves as one the daemon answers with exit 1, never as bad input: a
+        credit may have gone.
         """
         from .actions import USE_NOW_TRIGGER
         base = {'trigger_reason': USE_NOW_TRIGGER, 'lane_id': lane_id, **({'dry_run': True} if dry_run else {})}
@@ -370,15 +372,17 @@ class Timers:
                     'fix': 'Run the command again.'}
         waits = [value for value in (self.metadata.get(lane_id, {}).get('retry_after_until'),
                                      self._usage_backoff.get(lane_id, {}).get('next_read_at')) if value]
-        result = self.actions.use_now(
-            lane_id, row=row, now=self.now(), dry_run=dry_run, max_left_pct=max_left_pct, cancel=self.cancel,
-            deadline=time.monotonic() + 60, clock=self.now, usage_wait_until=max(waits, key=instant, default=None),
-            read_usage=lambda lane: self._read_probe(self.adapter_factory('codex'), lane,
-                                                     resolve_credential(lane.credential)),
-            row_now=lambda: self.use_now_row(lane_id))
-        if dry_run:
-            return result
-        self.store.add_event('reset-credit.use-now', lane_id=lane_id, data=result)
+        try:
+            result = self.actions.use_now(
+                lane_id, row=row, now=self.now(), dry_run=dry_run, max_left_pct=max_left_pct, cancel=self.cancel,
+                deadline=time.monotonic() + 60, clock=self.now, usage_wait_until=max(waits, key=instant, default=None),
+                read_usage=lambda lane: self._read_probe(self.adapter_factory('codex'), lane,
+                                                         resolve_credential(lane.credential)),
+                row_now=lambda: self.use_now_row(lane_id))
+            if not dry_run:
+                self.store.add_event('reset-credit.use-now', lane_id=lane_id, data=result)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise RuntimeError('reset-use-now failed') from exc
         return result
 
     def use_now_row(self, lane_id):
