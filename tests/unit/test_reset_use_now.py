@@ -1028,7 +1028,8 @@ def test_the_daemon_honours_the_lanes_usage_backoff(daemon, tmp_path):
     assert provider.calls == []
 
 
-@pytest.mark.parametrize("error", [ValueError("x"), TypeError("x"), KeyError("x")], ids=lambda item: type(item).__name__)
+@pytest.mark.parametrize("error", [ValueError("x"), TypeError("x"), KeyError("x")],
+                         ids=lambda item: type(item).__name__)
 def test_the_daemon_never_answers_an_exception_in_the_command_as_bad_input(daemon, tmp_path, monkeypatch, error):
     """The daemon answers these three as exit 2, and the CLI then says nothing of the credit that may have gone."""
     service, _ = daemon
@@ -1041,6 +1042,23 @@ def test_the_daemon_never_answers_an_exception_in_the_command_as_bad_input(daemo
     with pytest.raises(RuntimeError) as raised:
         service.timers.use_now(target.lane_id)
     assert raised.value.__cause__ is error
+
+
+def test_the_daemon_never_answers_an_exception_after_the_consume_as_bad_input(daemon, tmp_path, monkeypatch):
+    service, provider = daemon
+    target = account_lane(service.store, tmp_path)
+    service.timers.start()
+    original = service.store.add_event
+
+    def failing(kind, *args, **kwargs):
+        if kind == "reset-credit.use-now":
+            raise TypeError("x")
+        return original(kind, *args, **kwargs)
+    monkeypatch.setattr(service.store, "add_event", failing)
+    with pytest.raises(RuntimeError):
+        service.timers.use_now(target.lane_id)
+    assert provider.posts() == 1
+    assert [row["state"] for row in service.store.query("SELECT state FROM actions")] == ["confirmed"]
 
 
 @pytest.mark.parametrize("args, reason", [
@@ -1153,7 +1171,7 @@ def test_an_outcome_nobody_knows_says_not_to_run_it_again_and_who_looks(monkeypa
     err = capsys.readouterr().err
     assert result == Exit.OPERATIONAL
     assert operations.USE_NOW_LOST in err and "Max looks" in err and "/usage" in err and "--dry-run" not in err
-    assert isinstance(answer, dict) or "the outcome is unknown: " in err
+    assert "the outcome is unknown: " in err and "failed" not in err
 
 
 def test_a_clients_own_fix_stays_apart_from_the_advice(monkeypatch, capsys):

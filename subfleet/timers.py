@@ -353,9 +353,10 @@ class Timers:
         the lane's C-9.9 wait and usage backoff are honoured. The transaction
         that writes the action judges the lane on its row as the daemon has it
         then (`use_now_row`). The command's answer, a refusal included, is an
-        event (`reset-credit.use-now`). A dry run writes nothing. An exception
-        leaves as one the daemon answers with exit 1, never as bad input: a
-        credit may have gone.
+        event (`reset-credit.use-now`), except the three given here before the
+        marker is read. A dry run writes nothing, and a run that ends in an
+        exception no event. An exception the daemon would answer as bad input
+        leaves as one it answers with exit 1: a credit may have gone.
         """
         from .actions import USE_NOW_TRIGGER
         base = {'trigger_reason': USE_NOW_TRIGGER, 'lane_id': lane_id, **({'dry_run': True} if dry_run else {})}

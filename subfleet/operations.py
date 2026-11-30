@@ -263,10 +263,9 @@ def cmd(args) -> int:
         payload['start_by'] = time.time() + USE_NOW_START_S
     spends = use_now and not payload['dry_run']
 
-    def unknown(exc) -> int:
-        """C-17.3: a spend whose outcome the CLI could not learn. The command carries no request id."""
-        cli.fail(Exit.OPERATIONAL, f"reset codex --use-now: the outcome is unknown: {str(exc) or 'interrupted'}",
-                 getattr(exc, 'fix', None))
+    def unknown(why, fix=None) -> int:
+        """C-17.3: a spend whose outcome is not known. The command carries no request id."""
+        cli.fail(Exit.OPERATIONAL, f'reset codex --use-now: the outcome is unknown: {why}', fix)
         cli.note(USE_NOW_LOST)
         return int(Exit.OPERATIONAL)
     try:
@@ -289,7 +288,7 @@ def cmd(args) -> int:
             return cli.fail(getattr(error, 'code', Exit.OPERATIONAL), str(error))
     except (ResponseLost, KeyboardInterrupt) as exc:
         if spends:              # it was sent, or may have been: the daemon may run it, and spend
-            return unknown(exc)
+            return unknown(str(exc) or 'interrupted', getattr(exc, 'fix', None))
         if isinstance(exc, KeyboardInterrupt):
             raise
         return cli.fail(exc.code, str(exc), getattr(exc, 'fix', None))
@@ -300,7 +299,8 @@ def cmd(args) -> int:
         # 1 is the daemon's answer to an exception anywhere in the command, after the
         # consume included. A `RequestTimeout` is 1 too, and was never sent.
         if spends and exc.code == Exit.OPERATIONAL and not isinstance(exc, RequestTimeout):
-            return unknown(exc)
+            return unknown('the daemon met an error; its log says more' if isinstance(exc, DaemonError) else str(exc),
+                           exc.fix)
         return cli.fail(exc.code, str(exc), getattr(exc, 'fix', None))
     if getattr(args, 'json', False):
         cli.emit(result)
@@ -331,7 +331,7 @@ def cmd(args) -> int:
     if use_now:
         status = result.get('status')
         if status in ('unknown', 'result-discarded'):
-            cli.note(USE_NOW_LOST)
+            return unknown(f'the daemon answered {status}')
         return int(Exit.OK if status in USE_NOW_DONE else Exit.OPERATIONAL if status in USE_NOW_OPERATIONAL
                    else Exit.REFUSED)
     return int(Exit.OPERATIONAL) if result.get('status') in ('stopping', 'recovering') else int(Exit.OK)
