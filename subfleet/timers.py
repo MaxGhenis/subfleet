@@ -348,10 +348,12 @@ class Timers:
         Never from a tick or the probe cycle. Refused while the daemon is
         stopping or before startup recovery, as `request` refuses. The usage
         read goes through this component's fenced reader (`_read_probe`), and
-        the lane's C-9.9 wait and usage backoff are honoured. A spend's
-        outcome, whatever it is, is an event (`reset-credit.use-now`), and a
-        confirmed one records the account's balance as the timer's does; a dry
-        run writes nothing.
+        the lane's C-9.9 wait and usage backoff are honoured. The transaction
+        that writes the action judges the lane on its row as the daemon has it
+        then (`use_now_row`). A spend's outcome, whatever it is, is an event
+        (`reset-credit.use-now`); a confirmed one's balance is recorded with
+        the confirmation, as the timer records its own. A dry run writes
+        nothing.
         """
         from .actions import USE_NOW_TRIGGER
         base = {'trigger_reason': USE_NOW_TRIGGER, 'lane_id': lane_id, **({'dry_run': True} if dry_run else {})}
@@ -368,15 +370,23 @@ class Timers:
             lane_id, row=row, now=self.now(), dry_run=dry_run, max_left_pct=max_left_pct, cancel=self.cancel,
             deadline=time.monotonic() + 60, clock=self.now, usage_wait_until=max(waits, key=instant, default=None),
             read_usage=lambda lane: self._read_probe(self.adapter_factory('codex'), lane,
-                                                     resolve_credential(lane.credential)))
+                                                     resolve_credential(lane.credential)),
+            row_now=lambda: self.use_now_row(lane_id))
         if dry_run:
             return result
-        if result.get('status') == 'confirmed' and isinstance(result.get('credits_remaining'), int):
-            balance = {'action_id': result['action_id'], 'remaining': result['credits_remaining']}
-            self.store.add_event('reset-credit.balance', lane_id=lane_id, data=balance)
-            self.balances[lane_id] = balance
+        if result.get('status') == 'confirmed' and isinstance(result.get('balance'), dict):
+            self.balances[lane_id] = result['balance']
         self.store.add_event('reset-credit.use-now', lane_id=lane_id, data=result)
         return result
+
+    def use_now_row(self, lane_id):
+        """C-23.16 (g): the lane as the daemon's view has it now (`Daemon._capacity_rows`):
+        its store row, this component's verdicts on it, and its active closures."""
+        row = next((dict(row) for row in self.store.lane_rows() if row['lane_id'] == lane_id), None)
+        if row is None:
+            return None
+        return {**row, **self.metadata.get(lane_id, {}),
+                'closures': self.store.list_closures(lane_id, active_at=iso(self.now()))}
 
     def publish_status(self, snapshot):
         """C-18.1, C-18.2, C-29.6: the one way `status.json` is written.

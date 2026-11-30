@@ -3,21 +3,24 @@
 Every provider call goes to the `Provider` opener below; nothing leaves the
 process. Account keys and credit ids are made up for the test.
 
-The kept guards (a named lane, a credential that can act for its account, one
-unsettled action per account, a usage read of the lane's own account made now,
-a concrete gifted credit never attempted before, the soonest to expire first,
-the level gate, the no-reset marker, the action recorded as the timer's are)
-each have a test, and so does each timer guard `--use-now` leaves out on
+The kept guards each have a test: a named lane, a credential that can act for
+its account, one consume in flight, a usage read of the lane's own account
+made now, no earlier reset of the account its usage does not yet show, a
+concrete gifted credit never attempted before (the soonest to expire), the
+level gate, the no-reset marker, list and consume bound to the lane's account,
+and the action recorded as the timer's are. So does each re-check in the
+transaction that writes the action. The timer guards `--use-now` leaves out on
 purpose (the switch, waiting demand, `limit_reached`, operator holds, (d), the
-minimum interval, the shadow rule). The last tests show the timer's path is
-the one it was: `evaluate` never reaches `use_now`, and a `use_now` spend
-counts against the timer as any spend does.
+minimum interval, the shadow rule) are shown not to stop it, beside the timer
+refusing on the same store at its own first gate. The last tests show the
+timer's path is the one it was: `evaluate` never reaches `use_now`, a
+`use_now` spend counts against the timer as any spend does, and the probe
+cycle settles a use-now spend only once the read shows the reset.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -26,10 +29,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from subfleet import cli, operations, protocol
+from subfleet import cli, operations, protocol, refusals
 from subfleet.actions import (
-    USE_NOW_TRIGGER, ResetCredits, credit_expiry,
+    USE_NOW_TRIGGER, ResetCredits, credit_expiry, reset_seen,
 )
+from subfleet.client import DaemonError, ResponseLost
 from subfleet.adapters.codex import (
     CodexAdapter, WHAM_RESET_CREDITS_CONSUME_URL, WHAM_RESET_CREDITS_URL, WHAM_USAGE_URL,
 )
@@ -69,8 +73,9 @@ class Provider:
     """The usage, entitlements and consume endpoints, answered in-process."""
 
     def __init__(self, *, weekly_used=90, limit_reached=False, credits=None, consume=None, consume_status=200,
-                 usage_status=200, list_status=200, available=4):
+                 usage_status=200, list_status=200, available=4, weekly_reset=None, list_body=None):
         self.weekly_used, self.limit_reached, self.available = weekly_used, limit_reached, available
+        self.weekly_reset, self.list_body = weekly_reset or at(days=1), list_body
         self.credits = [DEC26, DEC1, DEC12] if credits is None else credits
         self.consume = RESET if consume is None else consume
         self.consume_status, self.usage_status, self.list_status = consume_status, usage_status, list_status
@@ -88,12 +93,13 @@ class Provider:
                 "allowed": True, "limit_reached": self.limit_reached,
                 "primary_window": {"window_minutes": 300, "used_percent": 20, "reset_at": at(hours=3)},
                 "secondary_window": {"window_minutes": 10080, "used_percent": self.weekly_used,
-                                     "reset_at": at(days=1)}},
+                                     "reset_at": self.weekly_reset}},
                 "rate_limit_reset_credits": {"available_count": self.available,
                                              "applicable_available_count": self.available}}).encode()
         if url == WHAM_RESET_CREDITS_URL:
             assert method == "GET"
-            return self.list_status, json.dumps({"credits": self.credits}).encode()
+            body = {"credits": self.credits} if self.list_body is None else self.list_body
+            return self.list_status, json.dumps(body).encode()
         assert url == WHAM_RESET_CREDITS_CONSUME_URL and method == "POST"
         self.posted.append(json.loads(request.data))
         if isinstance(self.consume, Exception):
@@ -170,8 +176,10 @@ def kinds(store, kind) -> list[dict]:
     ("2026-12-01T17:32:00-05:00", datetime(2026, 12, 1, 22, 32, tzinfo=timezone.utc)),
     (1796164320, datetime(2026, 12, 1, 22, 32, tzinfo=timezone.utc)),
     (1796164320000, datetime(2026, 12, 1, 22, 32, tzinfo=timezone.utc)),
+    (946684800000, datetime(2000, 1, 1, tzinfo=timezone.utc)),     # milliseconds, however old
     ("2026-12-01T22:32:00", None),              # no offset: unknown, never guessed
     (True, None), (-5, None), (float("nan"), None), ("soon", None), ("", None), (None, None),
+    (10 ** 400, None), ("0001-01-01T00:00:00+01:00", None), ("9999-12-31T23:59:59-05:00", None),
 ])
 def test_credit_expiry_reads_iso_and_epoch_and_refuses_guesses(value, expected):
     assert credit_expiry({"id": "x", "expires_at": value}) == expected
@@ -192,9 +200,11 @@ def test_spend_at_the_floor_takes_the_soonest_credit_and_records_it_as_the_timer
                                 "granted_at": "2026-11-01T22:32:00Z"}
     assert [item["id"] for item in result["credits"]] == ["gift-dec1", "gift-dec12", "gift-dec26"]
     assert result["usage"]["weekly_left_pct"] == 10.0 and result["usage"]["limit_reached"] is False
-    assert result["credits_remaining"] == 3
+    assert result["balance"] == {"action_id": result["action_id"], "remaining": 3}
+    assert kinds(store, "reset-credit.balance") == [result["balance"]]
     [action] = store.query("SELECT * FROM actions")
     assert action["state"] == "confirmed" and action["kind"] == "reset-credit"
+    assert action["updated_at"] == at(seconds=1)       # the first whole second after the consume returned
     assert action["op_key"] == "codex:acct-3:gift-dec1" and action["subject"] == target.lane_id
     request = json.loads(action["request_json"])
     assert request["trigger_reason"] == USE_NOW_TRIGGER and request["credit_id"] == "gift-dec1"
@@ -337,12 +347,13 @@ def test_the_marker_refuses_before_anything_is_read(store, tmp_path, dry_run, da
     assert provider.calls == [] and store.query("SELECT * FROM actions") == []
 
 
-def test_a_marker_that_lands_during_the_listing_stops_the_spend(store, tmp_path):
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_marker_that_lands_during_the_listing_refuses_a_spend_and_a_preview_alike(store, tmp_path, dry_run):
     target = account_lane(store, tmp_path)
     marker = tmp_path / "no-reset"
     provider = Provider(weekly_used=90)
     provider.hooks[WHAM_RESET_CREDITS_URL] = lambda: marker.write_text("")
-    result = resets(store, provider, marker=marker).use_now(target.lane_id, now=NOW)
+    result = resets(store, provider, marker=marker).use_now(target.lane_id, now=NOW, dry_run=dry_run)
     assert result["status"] == "inhibited" and provider.posts() == 0
     assert store.query("SELECT * FROM actions") == []
 
@@ -397,7 +408,7 @@ def test_a_usage_wait_is_honoured(store, tmp_path):
                                            usage_wait_until=at(minutes=-3))["status"] == "confirmed"
 
 
-# --- one unsettled action per account ---------------------------------------------
+# --- one consume at a time, and no reset the usage does not yet show --------------
 
 def test_an_action_in_flight_anywhere_blocks(store, tmp_path):
     target = account_lane(store, tmp_path)
@@ -408,75 +419,261 @@ def test_an_action_in_flight_anywhere_blocks(store, tmp_path):
     assert provider.calls == []
 
 
-def test_a_young_unknown_on_this_account_blocks_and_one_elsewhere_does_not(store, tmp_path):
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_call_still_running_on_any_lane_blocks(store, tmp_path, dry_run):
+    """A consume `_bounded` gave up on keeps its slot until the provider answers: nothing starts beside it."""
     target = account_lane(store, tmp_path)
-    earlier(store, "mine", minutes=2)
     provider = Provider()
+    component = resets(store, provider)
+    straggler = component._http_slots.setdefault("codex-1", threading.Lock())
+    assert straggler.acquire(blocking=False)
+    try:
+        result = component.use_now(target.lane_id, now=NOW, dry_run=dry_run)
+    finally:
+        straggler.release()
+    assert result["status"] == "provider-call-running" and result["running_lanes"] == ["codex-1"]
+    assert provider.calls == []
+
+
+BEFORE = {"weekly_used_pct": 90.0, "weekly_resets_at": at(days=1), "limit_reached": False}
+
+
+@pytest.mark.parametrize("state", ["confirmed", "unknown"])
+def test_a_reset_this_account_has_not_yet_shown_blocks_and_one_elsewhere_does_not(store, tmp_path, state):
+    """A spend ten minutes ago whose account still reads 90% used on the same week: the read may predate it."""
+    target = account_lane(store, tmp_path)
+    earlier(store, "mine", state=state, usage_before=BEFORE)
+    provider = Provider(weekly_used=90)
     result = resets(store, provider).use_now(target.lane_id, now=NOW)
-    assert result["status"] == "unsettled-action" and result["action_ids"] == ["mine"] and provider.calls == []
+    assert result["status"] == "reset-unseen" and result["action_ids"] == ["mine"]
+    assert result["actions"][0]["state"] == state
+    assert provider.calls == [("GET", WHAM_USAGE_URL)] and len(store.query("SELECT * FROM actions")) == 1
     other = account_lane(store, tmp_path, number=4)
     assert resets(store, Provider()).use_now(other.lane_id, now=NOW)["status"] == "confirmed"
 
 
-def test_an_unknown_consume_then_the_next_run_settles_it_from_the_list(store, tmp_path):
-    """A 500 leaves the Dec 1 spend unknown; five minutes on, the list still shows it, so it was not spent."""
+@pytest.mark.parametrize("case", ["use-fell", "window-restarted", "limit-cleared", "reconciled", "older-than-a-week"])
+def test_a_reset_the_usage_shows_no_longer_blocks(store, tmp_path, case):
+    target = account_lane(store, tmp_path)
+    before = {**BEFORE, **({"limit_reached": True} if case == "limit-cleared" else {}),
+              **({"weekly_resets_at": at(days=-6)} if case == "window-restarted" else {})}
+    earlier(store, "landed", state="confirmed", usage_before=before,
+            minutes=60 * 24 * 8 if case == "older-than-a-week" else 10)
+    if case == "reconciled":
+        store.add_event("action.reconciled", lane_id=target.lane_id,
+                        data={"action_id": "landed", "outcome": "usage-open"})
+    provider = Provider(weekly_used=5 if case == "use-fell" else 90, credits=[DEC1])
+    result = resets(store, provider).use_now(target.lane_id, now=NOW)
+    # Dec 1 expires within the hour, so it goes whatever the week reads.
+    assert result["status"] == "confirmed" and result["credit"]["id"] == "gift-dec1"
+
+
+def test_a_second_spend_right_after_a_confirmed_one_waits_for_the_usage_to_show_it(store, tmp_path):
+    """The usage endpoint can lag a reset (C-23.17): 90% used again 30 s on is no reason for a second credit."""
     target = account_lane(store, tmp_path)
     clock = Clock()
-    provider = Provider(weekly_used=90, credits=[DEC1, DEC12], consume={"error": {}}, consume_status=500)
+    provider = Provider(weekly_used=90, credits=[DEC12, DEC26])
     component = resets(store, provider, clock=clock)
-    first = component.use_now(target.lane_id, now=clock.at)
-    assert first["status"] == "unknown"
-    assert component.use_now(target.lane_id, now=clock.at)["status"] == "unsettled-action"
-    clock.at = NOW + timedelta(minutes=6)
-    provider.consume, provider.consume_status = RESET, 200
-    second = component.use_now(target.lane_id, now=clock.at)
-    assert second["status"] == "confirmed" and second["credit"]["id"] == "gift-dec12"
-    assert [item["outcome"] for item in second["settled"]] == ["credit-still-available"]
-    [settled] = kinds(store, "action.reconciled")
-    assert settled["action_id"] == first["action_id"] and settled["source"] == "credit-list"
+    first = component.use_now(target.lane_id, now=clock.at, clock=clock)
+    assert first["status"] == "confirmed"
+    clock.at = NOW + timedelta(seconds=30)
+    second = component.use_now(target.lane_id, now=clock.at, clock=clock)
+    assert second["status"] == "reset-unseen" and second["action_ids"] == [first["action_id"]]
+    assert provider.posts() == 1
+    clock.at = NOW + timedelta(minutes=2)
+    provider.weekly_used, provider.weekly_reset = 0, at(days=7, minutes=2)
+    third = component.use_now(target.lane_id, now=clock.at, clock=clock)
+    assert third["status"] == "above-floor" and provider.posts() == 1
 
 
-@pytest.mark.parametrize("expires, outcome, released", [
-    (at(days=3), "credit-gone", True),          # gone before its expiry: spent, so the limit goes
-    (at(minutes=-30), "credit-expired", False),  # gone after its expiry: may have lapsed unspent
-    (None, "credit-gone", True),                # a timer action records no expiry
-])
-def test_an_older_unknown_whose_credit_is_gone_settles_by_its_expiry(store, tmp_path, expires, outcome, released):
+def test_a_read_made_before_the_spend_never_shows_it(store, tmp_path):
+    """The result is stamped at the next whole second, so a read of that same second predates it."""
+    target = account_lane(store, tmp_path)
+    resets(store, Provider(weekly_used=90, credits=[DEC12])).use_now(target.lane_id, now=NOW)
+    [action] = store.query("SELECT * FROM actions")
+    probe = {"status": "ok", "limit_reached": False, "checked_at": at(),
+             "readings": [{"scope": "account", "window": "seven_day", "utilization": 0.0,
+                           "observed_at": at(), "resets_at": at(days=7)}]}
+    assert not reset_seen(action, probe)
+    assert reset_seen(action, {**probe, "checked_at": at(seconds=1)})
+
+
+def test_the_probe_cycle_settles_a_use_now_spend_only_once_the_read_shows_it(store, tmp_path):
+    """A lane that reads open is no evidence for a spend made on a lane that already read open."""
     target = account_lane(store, tmp_path)
     limit(store, target.lane_id)
-    earlier(store, "old", credit_id="gift-old", **({"credit_expires_at": expires} if expires else {}))
-    result = resets(store, Provider(weekly_used=50, credits=[DEC12])).use_now(target.lane_id, now=NOW)
-    assert result["status"] == "above-floor"         # settled either way, though nothing is spent now
-    assert [item["outcome"] for item in result["settled"]] == [outcome]
-    assert [event["outcome"] for event in kinds(store, "action.reconciled")] == [outcome]
-    assert (closures(store, target.lane_id)["provider-limit"] is not None) is released
+    component = resets(store, Provider(weekly_used=90, credits=[DEC12], consume={"error": {}}, consume_status=500))
+    assert component.use_now(target.lane_id, now=NOW)["status"] == "unknown"
+    earlier(store, "timer", account="codex:acct-3", credit_id="gift-timer", minutes=5,
+            usage_before={"limit_reached": True})
+
+    def read(used, minutes=2):
+        return {"status": "ok", "limit_reached": False, "allowed": True, "account_key": target.account_key,
+                "checked_at": at(minutes=minutes),
+                "readings": [{"scope": "account", "window": "seven_day", "utilization": used / 100,
+                              "observed_at": at(minutes=minutes), "resets_at": at(days=1), "label": "provider"}]}
+    settled = component.settle_by_usage(target.lane_id, read(90), now=at(minutes=2))
+    # The timer's action settles as it always has; the use-now one does not.
+    assert [event["action_id"] for event in kinds(store, "action.reconciled")] == ["timer"]
+    assert settled["action_id"] == "timer"
+    component.settle_by_usage(target.lane_id, read(4, minutes=3), now=at(minutes=3))
+    assert len(kinds(store, "action.reconciled")) == 2
 
 
-def test_a_dry_run_reports_what_it_would_settle_and_writes_nothing(store, tmp_path):
+def test_a_dry_run_writes_nothing_whatever_it_reports(store, tmp_path):
     target = account_lane(store, tmp_path)
-    earlier(store, "old", credit_id="gift-dec1")
+    earlier(store, "old", credit_id="gift-dec1", state="confirmed", usage_before=BEFORE)
     before = store.list_events()
     result = resets(store, Provider(weekly_used=90)).use_now(target.lane_id, now=NOW, dry_run=True)
-    assert result["status"] == "would-spend" and result["credit"]["id"] == "gift-dec12"
-    assert [item["outcome"] for item in result["would_settle"]] == ["credit-still-available"]
-    assert store.list_events() == before
+    assert result["status"] == "reset-unseen" and result["dry_run"] is True
+    assert store.list_events() == before and len(store.query("SELECT * FROM actions")) == 1
 
 
-def test_an_unknown_that_names_no_credit_cannot_be_settled(store, tmp_path):
+# --- list and consume act for the lane's own account ---------------------------------
+
+def sign_in(home: Path, account: str) -> None:
+    (home / "auth.json").write_text(json.dumps({"tokens": {"access_token": "test-only", "account_id": account}}))
+
+
+def test_a_home_that_switches_account_after_the_usage_read_is_never_listed(store, tmp_path):
     target = account_lane(store, tmp_path)
-    earlier(store, "bare", credit_id=None)
     provider = Provider(weekly_used=90)
+    provider.hooks[WHAM_USAGE_URL] = lambda: sign_in(Path(target.home), "acct-someone-else")
     result = resets(store, provider).use_now(target.lane_id, now=NOW)
-    assert result["status"] == "unsettled-action" and result["action_ids"] == ["bare"] and provider.posts() == 0
+    assert result["status"] == "identity-mismatch"
+    assert provider.calls == [("GET", WHAM_USAGE_URL)] and store.query("SELECT * FROM actions") == []
 
 
-def test_a_running_evaluation_holds_the_component(store, tmp_path):
+def test_a_home_that_switches_account_after_the_listing_sends_no_consume(store, tmp_path):
     target = account_lane(store, tmp_path)
-    component, provider = None, Provider()
+    provider = Provider(weekly_used=90)
+    provider.hooks[WHAM_RESET_CREDITS_URL] = lambda: sign_in(Path(target.home), "acct-someone-else")
+    result = resets(store, provider).use_now(target.lane_id, now=NOW)
+    assert result["status"] == "failed" and result["consume_status"] == "identity-mismatch"
+    assert provider.posts() == 0
+    assert store.one("SELECT state FROM actions")["state"] == "failed"
+
+
+@pytest.mark.parametrize("body", [{}, {"credits": None}, {"credits": {"id": "x"}}])
+def test_an_answer_with_no_credit_list_is_a_failed_listing_not_an_empty_one(store, tmp_path, body):
+    target = account_lane(store, tmp_path)
+    provider = Provider(weekly_used=90, list_body=body)
+    result = resets(store, provider).use_now(target.lane_id, now=NOW)
+    assert result["status"] == "list-failed" and result["list_status"] == "invalid-response"
+    assert provider.posts() == 0
+    # The timer's listing is unchanged: it binds no account, and reads such an answer as no credits.
+    adapter = CodexAdapter(opener=provider, now=lambda: NOW)
+    assert adapter.list_reset_credits(target, {}, timeout=1) == {"status": "ok", "credits": []}
+
+
+# --- what the transaction that writes the action reads again -------------------------
+
+def rebind(store, lane_id, home):
+    """A binding `put_lane` will not change, changed underneath the call (the store guards it, not the test)."""
+    with store.transaction("test.rebind", lane_id=lane_id) as conn:
+        conn.execute("UPDATE lanes SET credential_ref=?,home=? WHERE lane_id=?", (str(home), str(home), lane_id))
+
+
+def racing(component, monkeypatch, effect):
+    """Run `effect` at the last look before the action is written: after the reads, before the transaction."""
+    original, calls = component._calls_running, []
+
+    def look():
+        calls.append(1)
+        if len(calls) == 2:
+            effect()
+        return original()
+    monkeypatch.setattr(component, "_calls_running", look)
+
+
+@pytest.mark.parametrize("case, status", [
+    ("op-key", "already-attempted"),
+    ("unseen", "reset-unseen"),
+    ("flight", "unsettled-action"),
+    ("expired", "credit-expired"),
+    ("rebound", "lane-changed"),
+    ("disabled", "lane-unusable"),
+    ("latched", "lane-unusable"),
+    ("marker", "inhibited"),
+])
+def test_the_transaction_reads_everything_again(store, tmp_path, monkeypatch, case, status):
+    target = account_lane(store, tmp_path)
+    clock, marker, latched = Clock(), tmp_path / "no-reset", {}
+    provider = Provider(weekly_used=90, credits=[DEC1])
+    component = resets(store, provider, clock=clock, marker=marker)
+    elsewhere = tmp_path / "elsewhere"
+    effects = {
+        "op-key": lambda: earlier(store, "racer", credit_id="gift-dec1", state="failed", minutes=0),
+        "unseen": lambda: earlier(store, "racer", credit_id="gift-other", state="confirmed", minutes=0),
+        "flight": lambda: earlier(store, "racer", account="codex:acct-1", lane_id="codex-1", state="executing"),
+        "expired": lambda: setattr(clock, "at", NOW + timedelta(minutes=43)),
+        "rebound": lambda: rebind(store, target.lane_id, elsewhere),
+        "disabled": lambda: store.put_lane(Lane(target.lane_id, "codex", target.account_key, target.credential,
+                                                target.home, LaneOwner.V2, False, False)),
+        "latched": lambda: latched.update(probe_status="revoked"),
+        "marker": lambda: marker.write_text(""),
+    }
+    racing(component, monkeypatch, effects[case])
+
+    def row_now():
+        return {"lane_id": target.lane_id, "enabled": True, "owner": "v2", "closures": [], **latched}
+    result = component.use_now(target.lane_id, now=NOW, clock=clock, row_now=row_now)
+    assert result["status"] == status
+    assert provider.posts() == 0
+    written = store.query("SELECT action_id FROM actions WHERE action_id != 'racer'")
+    assert written == []
+
+
+def test_a_call_that_starts_before_the_action_is_written_stops_it(store, tmp_path, monkeypatch):
+    target = account_lane(store, tmp_path)
+    provider = Provider(weekly_used=90)
+    component = resets(store, provider)
+    straggler = component._http_slots.setdefault("codex-1", threading.Lock())
+    racing(component, monkeypatch, straggler.acquire)
+    try:
+        assert component.use_now(target.lane_id, now=NOW)["status"] == "provider-call-running"
+    finally:
+        straggler.release()
+    assert provider.posts() == 0 and store.query("SELECT * FROM actions") == []
+
+
+@pytest.mark.parametrize("case, status", [("claim", "claim-lost"), ("publish", "result-discarded")])
+def test_a_lost_claim_or_a_discarded_result_is_reported(store, tmp_path, monkeypatch, case, status):
+    target = account_lane(store, tmp_path)
+    provider = Provider(weekly_used=90)
+    component = resets(store, provider)
+    monkeypatch.setattr(component.actions, case, lambda *args, **kwargs: False)
+    assert component.use_now(target.lane_id, now=NOW)["status"] == status
+    assert provider.posts() == (0 if case == "claim" else 1)
+
+
+def test_a_cancel_during_the_listing_spends_nothing(store, tmp_path):
+    target = account_lane(store, tmp_path)
+    cancel = threading.Event()
+    provider = Provider(weekly_used=90)
+    provider.hooks[WHAM_RESET_CREDITS_URL] = cancel.set
+    result = resets(store, provider).use_now(target.lane_id, now=NOW, cancel=cancel)
+    # `_bounded` can see the cancel before or after the listing's answer; either way nothing is spent.
+    assert result["status"] in ("cancelled", "list-failed")
+    assert provider.posts() == 0 and store.query("SELECT * FROM actions") == []
+
+
+def test_a_confirmed_spend_with_no_count_records_an_unknown_balance(store, tmp_path):
+    target = account_lane(store, tmp_path)
+    result = resets(store, Provider(weekly_used=90, available=None)).use_now(target.lane_id, now=NOW)
+    assert result["status"] == "confirmed"
+    assert kinds(store, "reset-credit.balance") == [{"action_id": result["action_id"], "remaining": None}]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_running_evaluation_holds_the_component(store, tmp_path, dry_run):
+    """A preview takes the component lock as a spend does, so it never holds a slot a spend is about to use."""
+    target = account_lane(store, tmp_path)
+    provider = Provider()
     component = resets(store, provider)
     assert component._lock.acquire(blocking=False)
     try:
-        assert component.use_now(target.lane_id, now=NOW)["status"] == "evaluation-running"
+        assert component.use_now(target.lane_id, now=NOW, dry_run=dry_run)["status"] == "evaluation-running"
     finally:
         component._lock.release()
     assert provider.calls == []
@@ -486,7 +683,8 @@ def test_a_running_evaluation_holds_the_component(store, tmp_path):
 
 def test_dropped_guards_switch_demand_limit_hold_shadow_d_and_interval(store, tmp_path):
     """Switch off, no job waiting, `limit_reached` false, an operator hold, an app-shadowed lane, another
-    lane reset a minute ago that still has room: the timer would refuse every one; `--use-now` spends."""
+    account reset a minute ago (inside the interval and (d)'s week): `--use-now` spends through all of them.
+    The timer, on the same store, refuses at its first gate; its other gates have their own suites."""
     other = account_lane(store, tmp_path, number=1)
     target = account_lane(store, tmp_path)
     hold(store, target.lane_id)
@@ -579,13 +777,26 @@ def test_the_operations_dispatch_spends_through_the_fenced_reader_and_records_it
     monkeypatch.setattr(service.timers, "_read_probe",
                         lambda adapter, lane, env: reads.append(lane.lane_id) or original(adapter, lane, env))
     before = service.store.list_events()
-    preview = operations.dispatch(service, protocol.OperationsArgs("reset", target="3", dry_run=True, use_now=True))
+    preview = operations.dispatch(service, protocol.OperationsArgs("reset-use-now", target="3", dry_run=True))
     assert preview["status"] == "would-spend" and service.store.list_events() == before
-    result = operations.dispatch(service, protocol.OperationsArgs("reset", target=target.lane_id, use_now=True))
+    result = operations.dispatch(service, protocol.OperationsArgs("reset-use-now", target=target.lane_id))
     assert result["status"] == "confirmed" and reads == [target.lane_id, target.lane_id]
     [recorded] = kinds(service.store, "reset-credit.use-now")
     assert recorded["action_id"] == result["action_id"]
     assert kinds(service.store, "reset-credit.balance") == [{"action_id": result["action_id"], "remaining": 3}]
+    assert service.timers.balances[target.lane_id] == {"action_id": result["action_id"], "remaining": 3}
+
+
+def test_the_daemon_judges_the_lane_again_on_its_row_as_it_stands(daemon, tmp_path):
+    """A verdict latched while the credits are listed (a revoked credential) stops the spend in the transaction."""
+    service, provider = daemon
+    target = account_lane(service.store, tmp_path)
+    service.timers.start()
+    provider.hooks[WHAM_RESET_CREDITS_URL] = lambda: service.timers.metadata.setdefault(
+        target.lane_id, {}).update(probe_status="revoked")
+    result = service.timers.use_now(target.lane_id)
+    assert result["status"] == "lane-unusable" and result["reason"] == "latched"
+    assert provider.posts() == 0 and service.store.query("SELECT * FROM actions") == []
 
 
 def test_the_daemon_honours_the_lanes_usage_backoff(daemon, tmp_path):
@@ -598,12 +809,14 @@ def test_the_daemon_honours_the_lanes_usage_backoff(daemon, tmp_path):
 
 
 @pytest.mark.parametrize("args, reason", [
-    (protocol.OperationsArgs("reset", target="all", use_now=True), "use-now-target"),
-    (protocol.OperationsArgs("reset", target=None, use_now=True), "use-now-target"),
-    (protocol.OperationsArgs("reset", target="codex-3", max_left=10), "use-now-max-left"),
-    (protocol.OperationsArgs("reset", target="codex-3", use_now=True, max_left=101), "operations-max-left"),
-    (protocol.OperationsArgs("reset", target="codex-3", use_now="yes"), "operations-use-now"),
-    (protocol.OperationsArgs("watch", use_now=True), "operations-use-now-command"),
+    (protocol.OperationsArgs("reset-use-now", target="all"), "use-now-target"),
+    (protocol.OperationsArgs("reset-use-now", target=None), "use-now-target"),
+    (protocol.OperationsArgs("reset", target="codex-3", max_left=10), "operations-max-left-command"),
+    (protocol.OperationsArgs("watch", max_left=5), "operations-max-left-command"),
+    (protocol.OperationsArgs("reset-use-now", target="codex-3", max_left=101), "operations-max-left"),
+    (protocol.OperationsArgs("reset-use-now", target="codex-3", max_left=10 ** 400), "operations-max-left"),
+    (protocol.OperationsArgs("reset-use-now", target="codex-3", max_left=True), "operations-max-left"),
+    (protocol.OperationsArgs("reset-use-later", target="codex-3"), "operations-command"),
 ])
 def test_operations_refuse_use_now_without_one_named_lane(daemon, tmp_path, args, reason):
     service, provider = daemon
@@ -630,6 +843,8 @@ class FakeClient:
 
     def call(self, op, payload):
         self.seen.append((op, payload))
+        if isinstance(self.answer, Exception):
+            raise self.answer
         return self.answer
 
 
@@ -655,20 +870,36 @@ def test_the_cli_refuses_use_now_without_one_lane_or_with_a_bad_floor(monkeypatc
     ({"status": "would-spend", "trigger_reason": USE_NOW_TRIGGER}, Exit.OK),
     ({"status": "above-floor", "trigger_reason": USE_NOW_TRIGGER}, Exit.REFUSED),
     ({"status": "inhibited", "trigger_reason": USE_NOW_TRIGGER}, Exit.REFUSED),
+    ({"status": "reset-unseen", "trigger_reason": USE_NOW_TRIGGER}, Exit.REFUSED),
     ({"status": "unknown", "trigger_reason": USE_NOW_TRIGGER}, Exit.OPERATIONAL),
-    ({"status": "scheduled", "timer": "reset_credits"}, Exit.OPERATIONAL),     # a daemon from before (g)
+    ({"status": "provider-call-running", "trigger_reason": USE_NOW_TRIGGER}, Exit.OPERATIONAL),
 ])
-def test_the_cli_sends_use_now_with_a_long_deadline_and_exits_by_outcome(monkeypatch, capsys, answer, code):
+def test_the_cli_sends_its_own_command_with_a_long_deadline_and_exits_by_outcome(monkeypatch, capsys, answer, code):
     result, seen = run(monkeypatch, ["reset", "codex", "codex-3", "--use-now", "--max-left", "12.5", "--json"],
                        answer)
     assert result == code
     assert seen[0] == ("timeout", operations.USE_NOW_TIMEOUT_S)
     op, payload = seen[1]
-    assert op == "operations" and payload["use_now"] is True and payload["max_left"] == 12.5
-    assert payload["target"] == "codex-3" and payload["dry_run"] is False
+    assert op == "operations" and payload == {"command": "reset-use-now", "dry_run": False, "target": "codex-3",
+                                              "max_left": 12.5}
+
+
+def test_a_daemon_from_before_use_now_refuses_the_command_having_done_nothing(monkeypatch, capsys):
+    """An older daemon refuses `reset-use-now` with `operations-command` before it reads or queues anything."""
+    assert refusals.HANDLER_MESSAGES["operations-command"][0] == operations.UNKNOWN_COMMAND
+    result, _ = run(monkeypatch, ["reset", "codex", "codex-3", "--use-now"],
+                    DaemonError(int(Exit.INVALID_INPUT), operations.UNKNOWN_COMMAND))
+    assert result == Exit.OPERATIONAL
+    assert "predates --use-now; nothing was read or spent" in capsys.readouterr().err
+
+
+def test_a_lost_answer_says_to_look_with_a_dry_run_before_trying_again(monkeypatch, capsys):
+    result, _ = run(monkeypatch, ["reset", "codex", "codex-3", "--use-now"], ResponseLost("lost"))
+    assert result == Exit.OPERATIONAL
+    assert "--dry-run" in capsys.readouterr().err
 
 
 def test_the_cli_without_use_now_is_unchanged(monkeypatch):
     result, seen = run(monkeypatch, ["reset", "codex", "codex-3", "--json"], {"status": "scheduled"})
     assert result == Exit.OK
-    assert seen[0] == ("timeout", None) and "use_now" not in seen[1][1] and "max_left" not in seen[1][1]
+    assert seen[0] == ("timeout", None) and seen[1][1]["command"] == "reset" and "max_left" not in seen[1][1]

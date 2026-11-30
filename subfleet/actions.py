@@ -19,7 +19,8 @@ from .capacity import _iso, _time, build_view, fresh_provider, identity_blocked
 from .contracts import HEADROOM_FLOOR, READING_TTL_S
 
 #: C-23.16 (f): automatic redemption is off until an operator turns it on.
-#: `headroom_floor_pct` is no longer read: no supply-side sum triggers a spend.
+#: The timer never reads `headroom_floor_pct`: no supply-side sum triggers its
+#: spend. Only (g)'s operator spend reads it, as its default floor.
 DEFAULTS = {"enabled": False, "min_interval_min": 30.0}
 TERMINAL = frozenset({"confirmed", "failed", "unknown"})
 #: C-23.16 (d): the consume answers that show no credit was spent, and so are
@@ -41,9 +42,14 @@ USE_NOW_TRIGGER = "operator-use-now"
 USE_NOW_FLOOR_PCT = 15.0
 #: C-23.16 (g): a credit this close to expiring is spent whatever is left.
 USE_NOW_EXPIRY_WINDOW = timedelta(minutes=60)
-#: C-23.16 (g): an `unknown` consume this old is settled by its account's
-#: credit list; a younger one may still be landing at the provider.
-USE_NOW_SETTLE_AFTER = timedelta(minutes=5)
+#: C-23.16 (g): `NOT_SPENT`, and a consume that sent nothing because the lane's
+#: home now signs into another account (the timer's consume binds no account).
+USE_NOW_NOT_SPENT = NOT_SPENT | {"identity-mismatch"}
+#: C-23.16 (g): a usage read shows a reset landed when the account's weekly
+#: window restarted (its reset time moved later by more than this) ...
+RESET_SEEN_SHIFT = timedelta(hours=1)
+#: ... or its weekly use fell by more than this many points.
+RESET_SEEN_DROP_PCT = 1.0
 
 CAPACITY, LIMITED, CLOSED, UNUSABLE = "capacity", "limited", "closed", "unusable"
 #: A lane's best state across a route's models: room beats a limit a credit
@@ -79,8 +85,14 @@ def _json(value: Any) -> str:
 
 
 def _number(value: Any) -> float | None:
-    return (float(value) if isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value) else None)
+    """A finite number, or None: a JSON integer too large for a float is None, never an error."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def gifted_credits(listed: dict) -> list[dict]:
@@ -100,25 +112,60 @@ def credit_expiry(credit: Mapping[str, Any]) -> datetime | None:
 
     The entitlements list carries it beside `granted_at`, as the Codex CLI
     reads it. An ISO 8601 time with an offset, or epoch seconds (milliseconds
-    above 1e12), is read; a time with no offset is unknown, never guessed.
+    above 1e11: as seconds that would be the year 5138), is read; a time with no
+    offset is unknown, never guessed, and so is one outside the dates Python
+    can hold.
     """
     value = credit.get("expires_at")
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        if not math.isfinite(value) or value <= 0:
-            return None
-        try:
-            return datetime.fromtimestamp(value / 1000 if value > 1e12 else value, timezone.utc)
-        except (OverflowError, OSError, ValueError):
-            return None
-    if isinstance(value, str) and value.strip():
-        try:
+    try:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            number = _number(value)
+            if number is None or number <= 0:
+                return None
+            return datetime.fromtimestamp(number / 1000 if number > 1e11 else number, timezone.utc)
+        if isinstance(value, str) and value.strip():
             moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        return moment.astimezone(timezone.utc) if moment.tzinfo is not None else None
+            return moment.astimezone(timezone.utc) if moment.tzinfo is not None else None
+    except (OverflowError, OSError, ValueError):
+        return None
     return None
+
+
+def _request(action: Mapping[str, Any]) -> dict:
+    try:
+        request = json.loads(action.get("request_json") or "{}")
+    except ValueError:
+        return {}
+    return request if isinstance(request, dict) else {}
+
+
+def reset_seen(action: Mapping[str, Any], probe: Mapping[str, Any]) -> bool:
+    """C-23.16 (g): a usage read made after `action` shows its reset landed.
+
+    The read's account was limited before the spend and reads open now (the
+    timer's evidence, C-19.1); or its weekly window restarted, its reset time
+    later by more than `RESET_SEEN_SHIFT` than the one recorded before the
+    spend; or its weekly use is more than `RESET_SEEN_DROP_PCT` points under the
+    use recorded then. A read made before the action shows nothing, however
+    its whole-second stamps compare.
+    """
+    observed, updated = _usage_observed(dict(probe)), _moment(action.get("updated_at"))
+    if observed is None or updated is None or observed < updated or probe.get("status") not in ("ok", "limited"):
+        return False
+    before = _request(action).get("usage_before")
+    if not isinstance(before, dict):
+        return False
+    if before.get("limit_reached") is True and probe.get("status") == "ok" and probe.get("limit_reached") is False:
+        return True
+    weekly = _seven_day(probe.get("readings"))
+    if weekly is None:
+        return False
+    was = _moment(before.get("weekly_resets_at") or before.get("weekly_reset_at"))
+    restarts = _moment(weekly.get("resets_at"))
+    if was is not None and restarts is not None and restarts - was > RESET_SEEN_SHIFT:
+        return True
+    used = _number(before.get("weekly_used_pct"))
+    return used is not None and weekly["utilization"] * 100 < used - RESET_SEEN_DROP_PCT
 
 
 def _seven_day(readings: Iterable[Any]) -> dict | None:
@@ -962,6 +1009,10 @@ class ResetCredits:
         C-23.16 (c): an `unknown` consume spent for a waiting job is a spend
         once its lane reads open; in the same transaction the job, if it still
         waits on capacity, is made due at once, exactly as a confirmation would.
+
+        C-23.16 (g): an operator's use-now spend can go on a lane that already
+        reads open, so reading open shows nothing about it: it is reconciled
+        only once the read shows the reset itself (`reset_seen`).
         """
         instant = _time(now or datetime.now(timezone.utc))
         stamp = _iso(instant)
@@ -978,6 +1029,8 @@ class ResetCredits:
             if not self._belongs_to_lane(action, lane_id) or action["action_id"] in reconciled or action["state"] not in ("unknown", "confirmed"):
                 continue
             if observed < _time(action["updated_at"]):
+                continue
+            if _request(action).get("trigger_reason") == USE_NOW_TRIGGER and not reset_seen(action, probe):
                 continue
             result = {"action_id": action["action_id"], "effective_state": "settled",
                       "outcome": "usage-open", "observed_at": _iso(observed),
@@ -1061,95 +1114,77 @@ class ResetCredits:
             return lane_hold({**row, "closures": kept}, now=instant)
         return None
 
-    def _use_now_unsettled(self, lane_id: str) -> tuple[list[dict], list[dict]]:
-        """C-23.16 (g): actions in flight on any lane, and this lane's account's unsettled `unknown` consumes.
+    def _use_now_unsettled(self, lane_id: str, probe: Mapping[str, Any] | None,
+                           instant: datetime) -> tuple[list[dict], list[dict]]:
+        """C-23.16 (g): consumes in flight on any lane, and this account's resets its usage does not yet show.
 
-        An `unknown` consume elsewhere says nothing about this account's
-        credits, so it does not block this spend (it still blocks the timer's).
+        A `confirmed` or `unknown` consume of this lane's account in the last
+        seven days blocks another spend until a usage read shows it landed: a
+        read the probe cycle reconciled (`settle_by_usage`), or `probe`, this
+        call's own fresh read (`reset_seen`). Until then the fresh read may
+        predate the reset (C-23.17), and a second credit would buy nothing. One
+        that never landed blocks until the account's weekly window restarts.
+        With `probe` None only the consumes in flight are judged. An `unknown`
+        elsewhere says nothing about this account's credits, so it does not
+        block this spend (it still blocks the timer's).
         """
         reconciled, lanes = self._reconciled(), {}
-        flight, unknown = [], []
+        flight, unseen = [], []
         for action in self._history():
             if action["action_id"] in reconciled:
                 continue
             if action["state"] in ("pending", "executing"):
                 flight.append(action)
-            elif action["state"] == "unknown" and self._belongs_to_lane(action, lane_id, lanes):
-                unknown.append(action)
-        return flight, unknown
+            elif (probe is not None and action["state"] in ("confirmed", "unknown")
+                  and ((moment := _moment(action["updated_at"])) is None or moment > instant - RESET_WINDOW)
+                  and self._belongs_to_lane(action, lane_id, lanes) and not reset_seen(action, probe)):
+                unseen.append(action)
+        return flight, unseen
 
-    def _settle_by_list(self, lane_id: str, unknown: list[dict], available: set[str], observed: datetime, *,
-                        write: bool) -> list[dict]:
-        """C-23.16 (g), C-19.1: settle this account's `unknown` consumes from its credit list.
+    def _calls_running(self) -> list[str]:
+        """C-23.16 (g): lanes whose reset-credit request still runs.
 
-        The list is the provider's own word on each credit: one no longer
-        listed `available` was spent (`credit-gone`, and the lane's limit
-        closures are released as a confirmed reset's are, C-23.17), unless its
-        recorded expiry has passed (`credit-expired`: it may have lapsed
-        unspent, so nothing is released); one still listed was not
-        (`credit-still-available`, nothing released). Either way the action is
-        settled and its credit is never tried again (its `op_key` stands).
-        `write` false (a preview) reports and writes nothing.
+        A call `_bounded` gave up on keeps its lane's slot until the provider
+        answers; while it runs no other consume starts, on any lane.
         """
-        settled, stamp = [], _iso(observed)
-        for action in unknown:
-            try:
-                request = json.loads(action.get("request_json") or "{}")
-            except ValueError:
-                request = {}
-            credit_id = request.get("credit_id") if isinstance(request, dict) else None
-            if not isinstance(credit_id, str) or not credit_id:
-                continue
-            expired = _moment(request.get("credit_expires_at"))
-            # A credit also leaves the list when it lapses: one gone after its own
-            # recorded expiry may never have been spent, so nothing is released.
-            outcome = ("credit-still-available" if credit_id in available
-                       else "credit-expired" if expired is not None and expired <= observed else "credit-gone")
-            data = {"action_id": action["action_id"], "effective_state": "settled", "outcome": outcome,
-                    "observed_at": stamp, "original_state": "unknown", "reconciled_at": stamp,
-                    "source": "credit-list"}
-            settled.append(data)
-            if not write:
-                continue
-            with self.store.transaction("action.reconciliation", lane_id=lane_id) as conn:
-                if action["action_id"] in self._reconciled():
-                    continue
-                self.store.add_event("action.reconciled", lane_id=lane_id, data=data)
-                if outcome != "credit-gone":
-                    continue
-                self._release(lane_id, stamp, action_id=action["action_id"])
-                job_id = request.get("job_id")
-                if isinstance(job_id, str) and not self.store.one(
-                        "SELECT 1 FROM attempts WHERE job_id=? AND reserved_at>=?", (job_id, action["updated_at"])):
-                    self._job_due(conn, action["action_id"], job_id, lane_id, stamp, original_state="unknown")
-        return settled
+        return sorted(lane for lane, guard in self._http_slots.items() if guard.locked())
 
     def use_now(self, lane_id: str, *, row: Mapping[str, Any] | None = None, now: str | datetime | None = None,
                 dry_run: bool = False, max_left_pct: Any = None, cancel: threading.Event | None = None,
                 deadline: float | None = None, clock: Callable[[], datetime] | None = None,
-                read_usage: Callable[[Any], dict] | None = None, usage_wait_until: Any = None) -> dict:
+                read_usage: Callable[[Any], dict] | None = None, usage_wait_until: Any = None,
+                row_now: Callable[[], Mapping[str, Any] | None] | None = None) -> dict:
         """C-23.16 (g): spend one gifted credit on the account of the lane an operator names.
 
         `reset codex <lane> --use-now`; the timer never calls it. In order:
         the no-reset marker (`inhibited`); a lane whose credential can act for
         its account (`lane-unusable`; an operator hold does not count); nothing
-        in flight and no unsettled `unknown` consume on this account younger
-        than `USE_NOW_SETTLE_AFTER` (`unsettled-action`); a usage read of the
-        lane made now, of the lane's own account, with a weekly reading
-        (`usage-unread`, `identity-mismatch`); the entitlements list
-        (`list-failed`), which settles this account's older `unknown` consumes
-        (`_settle_by_list`); a concrete gifted credit never attempted before and
-        not expired, the soonest to expire first (`no-concrete-credit`; with
+        in flight on any lane (`unsettled-action`) and no reset-credit call
+        still running (`provider-call-running`); no usage wait; a usage read of
+        the lane made now, of the lane's own account, with a weekly reading
+        (`usage-unread`, `identity-mismatch`); no reset of this account in the
+        last seven days that its usage does not yet show (`reset-unseen`,
+        `_use_now_unsettled`); the entitlements list, for the lane's own account
+        (`list-failed`, `identity-mismatch`), and the marker again once it
+        returns; a concrete gifted credit never attempted before and not known
+        to be expired, the soonest to expire first (`no-concrete-credit`; with
         more than one and any expiry unreadable, `expiry-unread`: the choice
-        would be a guess); and
-        the level gate: weekly left at or below the floor (`use_now_floor`), or
-        the chosen credit expiring within `USE_NOW_EXPIRY_WINDOW`
-        (`above-floor` otherwise). A dry run makes both reads and answers
-        `would-spend` with the credit, its expiry and the weekly reading, and
-        writes nothing. A spend writes, claims and publishes its action exactly
-        as the timer's does (C-23.13, C-23.16 (d)'s outcome table, C-23.17),
-        re-checking the marker, the lane, the unsettled actions and the
-        credit's `op_key` in the transaction that writes it.
+        would be a guess); and the level gate: weekly left at or below the floor
+        (`use_now_floor`), or the chosen credit expiring within
+        `USE_NOW_EXPIRY_WINDOW` (`above-floor` otherwise). A dry run makes
+        both reads and answers `would-spend` with the credit, its expiry and
+        the weekly reading, and writes nothing; it holds the component lock as
+        a spend does, so it never holds a slot a spend needs.
+
+        A spend checks again that no call runs, then writes, claims and
+        publishes its action exactly as the timer's does (C-23.13, C-23.16
+        (d)'s outcome table, C-23.17), re-checking in the transaction that
+        writes it the lane's binding, its usability on the row as the daemon
+        has it now (`row_now`), the marker, the actions in flight and unseen,
+        the credit's `op_key` and its expiry. The consume refuses on the marker
+        and on a home that now signs into another account. The result is
+        published at the first whole second after the consume returns, so no
+        usage read made before it can pass for one made after (C-19.1).
 
         Not applied, by design: `reset_credits.enabled`, waiting demand,
         `limit_reached`, operator holds, (d)'s seven-day reset rule, the
@@ -1160,7 +1195,8 @@ class ResetCredits:
         `read_usage(lane)` makes the usage read (the daemon passes its timers'
         fenced reader, C-18.3); `usage_wait_until`, a time before which the
         usage endpoint asked not to be read again (C-9.9), refuses as
-        `usage-wait` until it passes.
+        `usage-wait` until it passes. Codex records no such wait today, so for
+        it this guard waits on nothing.
         """
         instant = _time(now or datetime.now(timezone.utc))
         deadline = deadline if deadline is not None else time.monotonic() + 60
@@ -1187,12 +1223,13 @@ class ResetCredits:
             blocked = self._use_now_blocked(lane, row, instant)
             if blocked:
                 return {**result, "status": "lane-unusable", "reason": blocked}
-            flight, unknown = self._use_now_unsettled(lane.lane_id)
-            young = [action for action in unknown if (moment := _moment(action["updated_at"])) is None
-                     or moment > instant - USE_NOW_SETTLE_AFTER]
-            if flight or young:
+            flight, _ = self._use_now_unsettled(lane.lane_id, None, instant)
+            if flight:
                 return {**result, "status": "unsettled-action",
-                        "action_ids": sorted(action["action_id"] for action in flight + young)}
+                        "action_ids": sorted(action["action_id"] for action in flight)}
+            running = self._calls_running()
+            if running:
+                return {**result, "status": "provider-call-running", "running_lanes": running}
             wait = _moment(usage_wait_until)
             if wait is not None and wait > instant:
                 return {**result, "status": "usage-wait", "usage_wait_until": _iso(wait)}
@@ -1216,28 +1253,39 @@ class ResetCredits:
                                "weekly_left_pct": round(left, 2), "weekly_resets_at": weekly.get("resets_at"),
                                "observed_at": weekly.get("observed_at"), "limit_reached": probe.get("limit_reached"),
                                "credits_available": counts.get("available")}
+            flight, unseen = self._use_now_unsettled(lane.lane_id, probe, current())
+            if flight:
+                return {**result, "status": "unsettled-action",
+                        "action_ids": sorted(action["action_id"] for action in flight)}
+            if unseen:
+                return {**result, "status": "reset-unseen",
+                        "action_ids": sorted(action["action_id"] for action in unseen),
+                        "actions": [{"action_id": action["action_id"], "state": action["state"],
+                                     "updated_at": action["updated_at"]} for action in unseen]}
             if stopped():
                 return {**result, "status": "cancelled"}
-            hold = self.inhibited()
-            if hold:
-                return {**result, "status": "inhibited", "inhibited_by": hold}
             timeout = max(.001, min(15., deadline - time.monotonic()))
-            answer = _bounded(lambda: adapter.list_reset_credits(lane, {}, timeout=timeout), cancel,
-                              min(deadline, time.monotonic() + timeout), guard)
+
+            def listing() -> dict:
+                # The marker refuses the list too (C-23.16 (f)), checked on the worker as late as it can be.
+                hold = self.inhibited()
+                if hold:
+                    return {"status": "inhibited", "inhibited_by": hold}
+                return adapter.list_reset_credits(lane, {}, timeout=timeout, expected_account=lane.account_key)
+
+            answer = _bounded(listing, cancel, min(deadline, time.monotonic() + timeout), guard)
             if answer.get("error_type"):
                 result["error_type"] = answer["error_type"]
+            # A marker that lands during the listing refuses a preview as it refuses a spend.
+            hold = answer.get("inhibited_by") or self.inhibited()
+            if hold:
+                return {**result, "status": "inhibited", "inhibited_by": hold}
+            if answer.get("status") == "identity-mismatch":
+                return {**result, "status": "identity-mismatch"}
             if answer.get("status") != "ok":
                 return {**result, "status": "list-failed", "list_status": answer.get("status")}
             listed_at = current()
             gifts = gifted_credits(answer)
-            settled = self._settle_by_list(lane.lane_id, unknown, {credit["id"] for credit in gifts}, listed_at,
-                                           write=not dry_run)
-            if settled:
-                result["would_settle" if dry_run else "settled"] = settled
-            if len(settled) < len(unknown):
-                # An `unknown` consume that names no credit cannot be settled by the list.
-                return {**result, "status": "unsettled-action",
-                        "action_ids": sorted(action["action_id"] for action in unknown)}
             concrete = [(index, credit) for index, credit in enumerate(gifts)
                         if not self.store.one("SELECT action_id FROM actions WHERE op_key IN (?,?)",
                                               reset_credit_op_keys(lane.account_key, credit["id"]))
@@ -1272,6 +1320,11 @@ class ResetCredits:
                 return {**result, "status": "would-spend"}
             if stopped():
                 return {**result, "status": "cancelled"}
+            # Every check that can come before the action is written does: a
+            # consume refused after it fences its credit for good.
+            running = self._calls_running()
+            if running:
+                return {**result, "status": "provider-call-running", "running_lanes": running}
             action_id, holder = str(uuid.uuid4()), str(uuid.uuid4())
             request = {"credit_id": credit["id"], "credit_expires_at": result["credit"]["expires_at"],
                        "redeem_request_id": str(uuid.uuid4()), "account_key": lane.account_key,
@@ -1284,19 +1337,23 @@ class ResetCredits:
                 if (bound is None or bound.account_key != lane.account_key or bound.credential != lane.credential
                         or bound.home != lane.home):
                     return {**result, "status": "lane-changed"}
-                blocked = self._use_now_blocked(bound, None, moment)
+                # The row as the daemon has it now: a verdict latched during the
+                # reads (a revoked credential) refuses here as it would have before.
+                blocked = self._use_now_blocked(bound, row_now() if row_now is not None else None, moment)
                 if blocked:
                     return {**result, "status": "lane-unusable", "reason": blocked}
                 hold = self.inhibited()
                 if hold:
                     return {**result, "status": "inhibited", "inhibited_by": hold}
-                flight, unknown = self._use_now_unsettled(lane.lane_id)
-                if flight or unknown:
-                    return {**result, "status": "unsettled-action",
-                            "action_ids": sorted(action["action_id"] for action in flight + unknown)}
+                flight, unseen = self._use_now_unsettled(lane.lane_id, probe, moment)
+                if flight or unseen:
+                    return {**result, "status": "unsettled-action" if flight else "reset-unseen",
+                            "action_ids": sorted(action["action_id"] for action in flight + unseen)}
                 if conn.execute("SELECT 1 FROM actions WHERE op_key IN (?,?)",
                                 reset_credit_op_keys(lane.account_key, credit["id"])).fetchone():
                     return {**result, "status": "already-attempted"}
+                if expiry is not None and expiry <= moment:
+                    return {**result, "status": "credit-expired"}
                 self.store.add_action(action_id=action_id, kind="reset-credit",
                                       op_key=lane.account_key + ":" + credit["id"], subject=lane.lane_id,
                                       request_json=_json(request), created_at=_iso(moment), updated_at=_iso(moment))
@@ -1309,16 +1366,20 @@ class ResetCredits:
                 hold = self.inhibited()
                 if hold:
                     return {"status": "inhibited", "inhibited_by": hold}
-                return adapter.consume_reset_credit(lane, credit, request["redeem_request_id"], {}, timeout=timeout)
+                return adapter.consume_reset_credit(lane, credit, request["redeem_request_id"], {}, timeout=timeout,
+                                                    expected_account=lane.account_key)
 
             consumed = _bounded(consume, cancel, min(deadline, time.monotonic() + timeout), guard)
-            settled_at = _iso(current())
+            # The first whole second after the consume returned: a usage read
+            # observed before it is stamped earlier (C-19.1, `reset_seen`).
+            settled_at = _iso(current().replace(microsecond=0) + timedelta(seconds=1))
             if consumed.get("error_type"):
                 result["error_type"] = consumed["error_type"]
             windows = consumed.get("windows_reset")
             confirmed = consumed.get("status") == "ok" and consumed.get("code") == "reset" and (
                 isinstance(windows, int) and not isinstance(windows, bool) and windows > 0)
-            state = "confirmed" if confirmed else "failed" if consumed.get("status") in NOT_SPENT else "unknown"
+            state = "confirmed" if confirmed else "failed" if consumed.get("status") in USE_NOW_NOT_SPENT else "unknown"
+            available = counts.get("available")
             with self.store.transaction("reset-credit.result", lane_id=lane.lane_id, data={"action_id": action_id}):
                 if not self.actions.publish(action_id, holder, state, consumed, now=settled_at):
                     return {**result, "status": "result-discarded", "action_id": action_id}
@@ -1329,10 +1390,13 @@ class ResetCredits:
                                 "clock_source": "guessed"}
                     self.store.add_event("reset-credit.confirmed", lane_id=lane.lane_id,
                                          data={**override, "trigger_reason": USE_NOW_TRIGGER})
-                    result["override"] = override
-            available = counts.get("available")
-            if confirmed and isinstance(available, int) and not isinstance(available, bool):
-                result["credits_remaining"] = max(0, available - 1)
+                    # The account's balance, as the timer records its own, under the
+                    # same lock and in the same transaction as the confirmation.
+                    balance = {"action_id": action_id,
+                               "remaining": max(0, available - 1) if isinstance(available, int)
+                               and not isinstance(available, bool) else None}
+                    self.store.add_event("reset-credit.balance", lane_id=lane.lane_id, data=balance)
+                    result.update(override=override, balance=balance)
             return {**result, "status": state, "action_id": action_id,
                     **({"consume_status": consumed.get("status")} if state != "confirmed" else {})}
         finally:
