@@ -96,6 +96,14 @@ def _target(service, target: str | None, provider='codex'):
 def dispatch(service, args: protocol.OperationsArgs) -> dict:
     if not isinstance(args.dry_run, bool):
         raise protocol.ProtocolError('dry_run must be a boolean', reason='operations-dry-run')
+    if not isinstance(args.use_now, bool):
+        raise protocol.ProtocolError('use_now must be a boolean', reason='operations-use-now')
+    if args.max_left is not None and (isinstance(args.max_left, bool) or not isinstance(args.max_left, (int, float))
+                                      or not math.isfinite(args.max_left) or not 0 <= args.max_left <= 100):
+        raise protocol.ProtocolError('max_left must be a percentage from 0 to 100', reason='operations-max-left')
+    if (args.use_now or args.max_left is not None) and args.command != 'reset':
+        raise protocol.ProtocolError('use_now and max_left belong to reset codex',
+                                     reason='operations-use-now-command')
     if args.command == 'errors':
         return error_report(service.store.query, args.hours)
     if args.command == 'canonical-model':
@@ -155,6 +163,16 @@ def dispatch(service, args: protocol.OperationsArgs) -> dict:
     if args.command == 'reset':
         lane = _target(service, args.target)
         lane_id = lane['lane_id'] if lane else None
+        if args.use_now:
+            # C-23.16 (g): one deliberate spend on the named lane's account, now,
+            # on this request's thread; a dry run reads usage and credits, writes nothing.
+            if lane is None:
+                raise protocol.ProtocolError('reset codex --use-now: name one lane, not all',
+                                             reason='use-now-target')
+            row = next((row for row in view.get('lanes') or () if row.get('lane_id') == lane_id), None)
+            return service.timers.use_now(lane_id, row=row, dry_run=args.dry_run, max_left_pct=args.max_left)
+        if args.max_left is not None:
+            raise protocol.ProtocolError('reset codex: --max-left needs --use-now', reason='use-now-max-left')
         if args.dry_run:
             # C-23.16: a preview judges the same waiting demand the spend would,
             # for the timer and for a named lane alike, and writes nothing.
@@ -184,9 +202,27 @@ def dispatch(service, args: protocol.OperationsArgs) -> dict:
     return service.timers.request('probe' if args.command == 'watch' else 'keepalive')
 
 
+#: C-23.16 (g): `--use-now` outcomes that are not a refusal: 0 for these two,
+#: 1 (operational) for the ones below, 7 (refused) for every gate's refusal.
+USE_NOW_DONE = frozenset({'confirmed', 'would-spend'})
+USE_NOW_OPERATIONAL = frozenset({'unknown', 'failed', 'result-discarded', 'claim-lost', 'cancelled', 'stopping',
+                                 'recovering', 'usage-unread', 'list-failed', 'evaluation-running'})
+#: The daemon's answer can take a usage read, a credit list and a consume, each
+#: bounded at 15 s inside its own 60 s deadline.
+USE_NOW_TIMEOUT_S = 120.0
+
+
 def cmd(args) -> int:
     from . import cli
     command = args.operation
+    use_now = bool(getattr(args, 'use_now', False))
+    max_left = getattr(args, 'max_left', None)
+    if use_now and (args.policy or not args.target or args.target == 'all'):
+        return cli.fail(Exit.INVALID_INPUT, 'reset codex --use-now: name one lane (not all, not --policy)')
+    if max_left is not None and not use_now:
+        return cli.fail(Exit.INVALID_INPUT, 'reset codex: --max-left needs --use-now')
+    if max_left is not None and not (math.isfinite(max_left) and 0 <= max_left <= 100):
+        return cli.fail(Exit.INVALID_INPUT, 'reset codex: --max-left must be a percentage from 0 to 100')
     if command == 'reset' and bool(args.policy) == bool(args.target):
         return cli.fail(Exit.INVALID_INPUT, 'reset codex: provide a lane/all or --policy, not both')
     payload = {'command': command, 'dry_run': bool(getattr(args, 'dry_run', False))}
@@ -194,8 +230,13 @@ def cmd(args) -> int:
         payload['hours'] = args.hours
     if hasattr(args, 'target'):
         payload['target'] = args.target
+    if use_now:
+        payload['use_now'] = True
+        if max_left is not None:
+            payload['max_left'] = max_left
     try:
-        result = cli._client(args).call('operations', payload)
+        client = cli._client(args, timeout=USE_NOW_TIMEOUT_S) if use_now else cli._client(args)
+        result = client.call('operations', payload)
     except DaemonUnavailable as exc:
         if command not in ('brief', 'errors', 'cards') or command == 'cards' and payload.get('target'):
             return cli._daemon_down(exc)
@@ -213,6 +254,10 @@ def cmd(args) -> int:
             return cli.fail(getattr(error, 'code', Exit.OPERATIONAL), str(error))
     except (DaemonError, protocol.ProtocolError) as exc:
         return cli.fail(exc.code, str(exc), getattr(exc, 'fix', None))
+    if use_now and result.get('trigger_reason') != 'operator-use-now':
+        # A daemon from before C-23.16 (g) ignores `use_now` and answers the timer's request instead.
+        return cli.fail(Exit.OPERATIONAL, 'reset codex --use-now: the running daemon predates --use-now',
+                        'restart the daemon after installing this release')
     if getattr(args, 'json', False):
         cli.emit(result)
     elif command == 'cards':
@@ -239,6 +284,10 @@ def cmd(args) -> int:
             cli.out(f"No recorded errors in the last {args.hours:g}h.")
     else:
         cli.emit(result)
+    if use_now:
+        status = result.get('status')
+        return int(Exit.OK if status in USE_NOW_DONE else Exit.OPERATIONAL if status in USE_NOW_OPERATIONAL
+                   else Exit.REFUSED)
     return int(Exit.OPERATIONAL) if result.get('status') in ('stopping', 'recovering') else int(Exit.OK)
 
 
@@ -285,11 +334,23 @@ def add_verbs(sub) -> None:
     cards.add_argument('--json', action='store_true')
     reset = sub.add_parser('reset', help='request the daemon’s guarded gifted-credit evaluation')
     families = reset.add_subparsers(dest='reset_family', required=True)
-    codex = families.add_parser('codex')
+    codex = families.add_parser(
+        'codex', description='Without --use-now: queue the daemon\'s guarded evaluation (C-23.16 (a)-(f)), which '
+                             'spends only for a waiting job and only while reset_credits.enabled is true. With '
+                             '--use-now: spend one gifted credit on the named lane\'s account now (C-23.16 (g)), '
+                             'if a fresh usage read shows weekly left at or below the floor (--max-left, else '
+                             'reset_credits.headroom_floor_pct, else 15) or its soonest credit expires within 60 '
+                             'minutes. The no-reset marker refuses both. Exit 0 spent (or would, with --dry-run), '
+                             '7 refused by a gate, 1 an operational failure or an unknown outcome.')
     codex.set_defaults(handler=cmd, operation='reset')
     codex.add_argument('target', nargs='?')
     codex.add_argument('--policy', action='store_true')
-    codex.add_argument('--dry-run', action='store_true')
+    codex.add_argument('--dry-run', action='store_true',
+                       help='with --use-now: read usage and list credits, spend and write nothing')
+    codex.add_argument('--use-now', action='store_true',
+                       help='spend one gifted credit on this lane\'s account now; never runs from the timer')
+    codex.add_argument('--max-left', type=float, metavar='PCT',
+                       help='with --use-now: the weekly percent left at or below which a credit may go')
     codex.add_argument('--json', action='store_true')
     login = sub.add_parser('login', help='show manual lane authentication and native re-enrollment commands')
     login.set_defaults(handler=cmd, operation='login')

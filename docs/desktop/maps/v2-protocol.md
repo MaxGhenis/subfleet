@@ -64,7 +64,7 @@ There are 19 ops. Pool assignment comes from `daemon.py:3406`:
 | `gate.continue` | `GateContinueArgs` `protocol.py:122-135` | same | Yes, unless `dry_run` | `gate/service.py:486-490` |
 | `sessions` | `SessionsArgs{action=state\|revived\|retire\|unretire\|nudged, ...}` `protocol.py:239-270` | state: `{sessions:{id:{retired, last_nudge, last_revive, revive_holder}}, lane_sessions}`; others: `{session_id, recorded, ...}` | state: no. The others append `events` rows | `daemon.py:1474-1475,1582-1658` |
 | `pick` | `PickArgs{family, model, exclusions, min_headroom}` | `picker.rank` dict (`{generated_at, best, …}`, `picker.py:135`) | No | `daemon.py:1354-1359` |
-| `operations` | `OperationsArgs{command, dry_run, target, hours}` | per command (`operations.py:89-159`) | `errors`, `canonical-model`, `login` and `brief` are reads. `watch`, `keepalive` and `reset` queue timer runs (they add a `timer.requested` event, `timers.py:130-148`) unless `dry_run` | `daemon.py:1360-1362` |
+| `operations` | `OperationsArgs{command, dry_run, target, hours, use_now, max_left}` | per command (`operations.py:89-159`) | `errors`, `canonical-model`, `login` and `brief` are reads. `watch`, `keepalive` and `reset` queue timer runs (they add a `timer.requested` event, `timers.py:130-148`) unless `dry_run`; `reset` with `use_now` instead runs C-23.16 (g) on the request's thread and spends at most one credit (with `dry_run` it reads and writes nothing) | `daemon.py:1360-1362` |
 
 Anything else gets "unknown op" (`daemon.py:1481`); `protocol.py:293` normally rejects it earlier. Two quirks:
 - Gate errors come back as **`ok:true` with `{code, status:"error", message}`** (`gate/service.py:471-473,492-493`).

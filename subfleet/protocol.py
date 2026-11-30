@@ -436,6 +436,8 @@ class OperationsArgs:
     dry_run: bool = False
     target: str | None = None
     hours: float = 24
+    use_now: bool = False                  # C-23.16 (g): `reset codex <lane> --use-now`
+    max_left: float | None = None          # C-23.16 (g): `--max-left PCT`
 
 
 @dataclass
