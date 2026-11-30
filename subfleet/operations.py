@@ -13,10 +13,11 @@ import json
 import math
 import re
 import shlex
+import time
 from datetime import datetime, timedelta, timezone
 
 from . import protocol, render
-from .client import DaemonError, DaemonUnavailable, ResponseLost
+from .client import DaemonError, DaemonUnavailable, RequestTimeout, ResponseLost
 from .contracts import Exit
 from .offline import Offline, OfflineUnavailable
 from .status_json import closure_row
@@ -104,6 +105,10 @@ def dispatch(service, args: protocol.OperationsArgs) -> dict:
     if args.max_left is not None and args.command != 'reset-use-now':
         raise protocol.ProtocolError('max_left belongs to reset codex --use-now',
                                      reason='operations-max-left-command')
+    if args.start_by is not None and (args.command != 'reset-use-now' or isinstance(args.start_by, bool) or not
+                                      (isinstance(args.start_by, (int, float)) and 0 <= args.start_by < 1e11)):
+        raise protocol.ProtocolError("start_by is reset-use-now's start limit, in epoch seconds",
+                                     reason='operations-start-by')
     if args.command == 'errors':
         return error_report(service.store.query, args.hours)
     if args.command == 'canonical-model':
@@ -168,7 +173,8 @@ def dispatch(service, args: protocol.OperationsArgs) -> dict:
         if lane is None:
             raise protocol.ProtocolError('reset codex --use-now: name one lane, not all', reason='use-now-target')
         row = next((row for row in view.get('lanes') or () if row.get('lane_id') == lane['lane_id']), None)
-        return service.timers.use_now(lane['lane_id'], row=row, dry_run=args.dry_run, max_left_pct=args.max_left)
+        return service.timers.use_now(lane['lane_id'], row=row, dry_run=args.dry_run, max_left_pct=args.max_left,
+                                      start_by=args.start_by)
     if args.command == 'reset':
         lane = _target(service, args.target)
         lane_id = lane['lane_id'] if lane else None
@@ -217,11 +223,18 @@ def _percent(value) -> float | None:
 USE_NOW_DONE = frozenset({'confirmed', 'would-spend'})
 USE_NOW_OPERATIONAL = frozenset({'unknown', 'failed', 'result-discarded', 'claim-lost', 'cancelled', 'stopping',
                                  'recovering', 'usage-unread', 'list-failed', 'evaluation-running',
-                                 'provider-call-running'})
-#: The client's wait for the daemon's answer. The daemon's own deadline is 60 s
-#: from when the request's thread starts it (a usage read, a credit list and a
-#: consume, each at most 15 s); a request queued behind others starts later.
+                                 'provider-call-running', 'request-expired'})
+#: The client's wait for the daemon's answer. The daemon starts the command
+#: within `USE_NOW_START_S` of its being sent or not at all, and begins no
+#: provider call more than 60 s after that (a usage read, a credit list and a
+#: consume, each waited on for at most 15 s).
 USE_NOW_TIMEOUT_S = 120.0
+USE_NOW_START_S = 30.0
+#: What the operator is told when a spend's outcome is not known. No preview
+#: settles it, so none is offered.
+USE_NOW_LOST = ("Treat the credit as spent, and do not run this again for this account. Max looks, on the "
+                "provider's usage page or in the terminal app's /usage, and only Max redeems there; both can show "
+                "a reset late.")
 #: What an older daemon answers a command it does not know, having done nothing.
 UNKNOWN_COMMAND = 'unknown operator command'
 
@@ -246,6 +259,15 @@ def cmd(args) -> int:
         payload['target'] = args.target
     if max_left is not None:
         payload['max_left'] = max_left
+    if use_now:
+        payload['start_by'] = time.time() + USE_NOW_START_S
+    spends = use_now and not payload['dry_run']
+
+    def unknown(why, fix=None) -> int:
+        """C-17.3: a spend whose outcome is not known. The command carries no request id."""
+        cli.fail(Exit.OPERATIONAL, f'reset codex --use-now: the outcome is unknown: {why}', fix)
+        cli.note(USE_NOW_LOST)
+        return int(Exit.OPERATIONAL)
     try:
         client = cli._client(args, timeout=USE_NOW_TIMEOUT_S) if use_now else cli._client(args)
         result = client.call('operations', payload)
@@ -264,17 +286,21 @@ def cmd(args) -> int:
                 result['offline'] = True
         except (OfflineUnavailable, protocol.ProtocolError) as error:
             return cli.fail(getattr(error, 'code', Exit.OPERATIONAL), str(error))
-    except ResponseLost as exc:
-        if not use_now:
-            return cli.fail(exc.code, str(exc), getattr(exc, 'fix', None))
-        # The request may still be running in the daemon, and may spend.
-        return cli.fail(exc.code, str(exc), 'The spend may still be running. Before trying again, run the same '
-                        'command with --dry-run: it answers unsettled-action while the spend runs, and afterwards '
-                        'reset-unseen or no-concrete-credit if a credit was used or attempted.')
+    except (ResponseLost, KeyboardInterrupt) as exc:
+        if spends:              # it was sent, or may have been: the daemon may run it, and spend
+            return unknown(str(exc) or 'interrupted', getattr(exc, 'fix', None))
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        return cli.fail(exc.code, str(exc), getattr(exc, 'fix', None))
     except (DaemonError, protocol.ProtocolError) as exc:
         if use_now and isinstance(exc, DaemonError) and str(exc) == UNKNOWN_COMMAND:
             return cli.fail(Exit.OPERATIONAL, 'reset codex --use-now: the running daemon predates --use-now; '
                             'nothing was read or spent', 'Restart the daemon after installing this release.')
+        # 1 is the daemon's answer to an exception anywhere in the command, after the
+        # consume included. A `RequestTimeout` is 1 too, and was never sent.
+        if spends and exc.code == Exit.OPERATIONAL and not isinstance(exc, RequestTimeout):
+            return unknown('the daemon met an error; its log says more' if isinstance(exc, DaemonError) else str(exc),
+                           exc.fix)
         return cli.fail(exc.code, str(exc), getattr(exc, 'fix', None))
     if getattr(args, 'json', False):
         cli.emit(result)
@@ -304,6 +330,8 @@ def cmd(args) -> int:
         cli.emit(result)
     if use_now:
         status = result.get('status')
+        if status in ('unknown', 'result-discarded'):
+            return unknown(f'the daemon answered {status}')
         return int(Exit.OK if status in USE_NOW_DONE else Exit.OPERATIONAL if status in USE_NOW_OPERATIONAL
                    else Exit.REFUSED)
     return int(Exit.OPERATIONAL) if result.get('status') in ('stopping', 'recovering') else int(Exit.OK)
