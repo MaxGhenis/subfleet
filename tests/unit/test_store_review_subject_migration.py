@@ -7,7 +7,8 @@ import sqlite3
 
 import pytest
 
-from subfleet.store import NOTICE_WAKE_MIGRATION, REVIEW_SUBJECT_MIGRATION, SCHEMA_VERSION, Store
+from subfleet.store import (FULL_ACCESS_MIGRATION, NOTICE_WAKE_MIGRATION, REVIEW_SUBJECT_MIGRATION,
+                            SCHEMA_VERSION, Store)
 
 from test_store_migration_2 import _migration_adding, _schema_before_migration
 
@@ -42,7 +43,8 @@ def rows(path):
 
 
 def test_review_subject_metadata_is_the_next_nullable_migration():
-    assert REVIEW_SUBJECT_MIGRATION == SCHEMA_VERSION == 12
+    # C-12.12 (D-FULL-ACCESS1) took slot 13 after it.
+    assert REVIEW_SUBJECT_MIGRATION == 12 and SCHEMA_VERSION == FULL_ACCESS_MIGRATION == 13
     assert {_migration_adding(field) for field in FIELDS} == {REVIEW_SUBJECT_MIGRATION}
 
 
@@ -57,15 +59,18 @@ def test_i6_migration_preserves_every_existing_row_and_adds_only_null_job_fields
     after = rows(path)
     assert after.keys() - before.keys() == {"caller_wake_sessions"}
     assert after["caller_wake_sessions"] == []
-    assert after["jobs"] == [{**job, **dict.fromkeys(FIELDS)} for job in before["jobs"]]
+    # C-12.12: slot 13's `full_access` reads 0 on every job from before it.
+    assert after["jobs"] == [{**job, **dict.fromkeys(FIELDS), "full_access": 0} for job in before["jobs"]]
     for table in before.keys() - {"jobs", "schema_version", "events"}:
         assert after[table] == before[table], table
-    assert after["schema_version"][:-2] == before["schema_version"]
-    assert after["schema_version"][-1]["version"] == REVIEW_SUBJECT_MIGRATION
+    assert after["schema_version"][:-3] == before["schema_version"]
+    assert [row["version"] for row in after["schema_version"][-3:]] == [
+        NOTICE_WAKE_MIGRATION, REVIEW_SUBJECT_MIGRATION, FULL_ACCESS_MIGRATION]
     assert after["events"][:len(before["events"])] == before["events"]
     assert [(event["kind"], json.loads(event["data_json"])) for event in after["events"][len(before["events"]):]] == [
         ("schema.migrated", {"version": NOTICE_WAKE_MIGRATION}),
         ("schema.migrated", {"version": REVIEW_SUBJECT_MIGRATION}),
+        ("schema.migrated", {"version": FULL_ACCESS_MIGRATION}),
         ("schema.applied", {"version": SCHEMA_VERSION}),
     ]
     with Store(path):

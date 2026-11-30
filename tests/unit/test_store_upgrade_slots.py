@@ -15,7 +15,7 @@ import subprocess
 
 import pytest
 
-from subfleet.store import MIGRATIONS, NOTICE_WAKE_PREDATES, Store
+from subfleet.store import FULL_ACCESS_MIGRATION, MIGRATIONS, NOTICE_WAKE_PREDATES, SCHEMA_VERSION, Store
 
 
 FIXTURES = Path(__file__).parents[1] / "fixtures/store/review-upgrade"
@@ -47,9 +47,10 @@ def test_real_historical_store_upgrades_to_12_and_reopens_unchanged(tmp_path, re
         old_job = source.one("SELECT * FROM jobs WHERE job_id='historic-review'")
         old_notices = source.query("SELECT * FROM notices ORDER BY notice_id")
     with Store(path) as upgraded:
-        assert upgraded.one("SELECT MAX(version) AS version FROM schema_version")["version"] == 12
+        assert upgraded.one("SELECT MAX(version) AS version FROM schema_version")["version"] == SCHEMA_VERSION
         job = upgraded.one("SELECT * FROM jobs WHERE job_id='historic-review'")
-        assert job == {**dict.fromkeys(REVIEW_FIELDS), **old_job}
+        # C-12.12: slot 13 adds `full_access`, 0 for every job from before it.
+        assert job == {**dict.fromkeys(REVIEW_FIELDS), "full_access": 0, **old_job}
         expected_notices = []
         for old_notice in old_notices:
             wake = dict.fromkeys(WAKE_FIELDS)
@@ -124,7 +125,7 @@ def test_failed_schema_script_rolls_back_upgrade_and_next_open_retries(tmp_path,
         assert snapshot(failed) == before
         assert failed.query("SELECT type,name,sql FROM sqlite_master ORDER BY type,name") == before_schema
     with Store(path) as recovered:
-        assert recovered.one("SELECT MAX(version) AS version FROM schema_version")["version"] == 12
+        assert recovered.one("SELECT MAX(version) AS version FROM schema_version")["version"] == SCHEMA_VERSION
         assert REVIEW_FIELDS <= recovered.get_job("historic-review").keys()
         assert WAKE_FIELDS <= recovered.one("SELECT * FROM notices").keys()
         after = snapshot(recovered)
@@ -162,6 +163,13 @@ def test_recorded_version_12_repairs_missing_slot_columns_without_new_versions(t
         after = snapshot(repaired)
         for table, original_rows in before.items():
             assert [{key: row[key] for key in original} for row, original in zip(after[table], original_rows)] == original_rows
-            assert len(after[table]) == len(original_rows)
+            # Slots 11 and 12 add no version row; slot 13 (C-12.12) is the one new step,
+            # with its own version row and its migrated and applied events.
+            added = {"schema_version": 1, "events": 2}.get(table, 0)
+            assert len(after[table]) == len(original_rows) + added
+        assert [row["version"] for row in after["schema_version"][len(before["schema_version"]):]] == [
+            FULL_ACCESS_MIGRATION]
+        assert [(row["kind"], json.loads(row["data_json"])) for row in after["events"][len(before["events"]):]] == [
+            ("schema.migrated", {"version": FULL_ACCESS_MIGRATION}), ("schema.applied", {"version": SCHEMA_VERSION})]
     with Store(path) as reopened:
         assert snapshot(reopened) == after

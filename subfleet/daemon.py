@@ -6,8 +6,8 @@ transactions contain only SQL (C-3.3, C-16.4).
 """
 from __future__ import annotations
 
-from .contracts import launch_has_shell, launch_capability
-from .policy import job_needs_shell, resolve_sandbox
+from .contracts import FULL_ACCESS, launch_has_shell, launch_capability
+from .policy import full_access_permitted, job_needs_shell, resolve_sandbox
 
 import argparse
 import contextlib
@@ -2313,6 +2313,8 @@ class Daemon:
         values = {k: v for k, v in job.items() if k in names}
         values.update(sandbox=Sandbox(job["sandbox"]), exclusions=tuple(json.loads(job["exclusions"])))
         values.update(network=bool((self.policy.get("network") or {}).get("codex_workspace_write", False)))
+        # C-12.12: from the row; a job from before the column asked for none.
+        values.update(full_access=bool(job.get("full_access")))
         # C-12.9: every attempt of the job, its first and each retry, starts the
         # servers its row names, from the copy submit kept beside it.
         servers = tuple(json.loads(job.get("mcp_servers") or "[]"))
@@ -3201,6 +3203,11 @@ class Daemon:
             if args.review_subject is not None and args.task != "review":
                 raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
             from_policy = args.sandbox == protocol.POLICY_SANDBOX
+            # C-12.12, D-FULL-ACCESS1: `danger-full-access` is how a caller asks; the
+            # job is a writer like any other (`workspace-write`), marked full access.
+            full_access = args.sandbox == FULL_ACCESS
+            if full_access:
+                args = dataclasses.replace(args, sandbox=Sandbox.WORKSPACE_WRITE.value)
             try:
                 ids.request_id(args.request_id)
                 if not isinstance(args.exclusions, list) or any(not isinstance(name, str) for name in args.exclusions):
@@ -3358,6 +3365,8 @@ class Daemon:
                     raise ValueError(f"unknown tier {args.tier}")
                 if not model and not args.task and not args.pinned_lane:
                     raise ValueError("submit requires pinned_model, pinned_lane or task")
+                if full_access:
+                    self._refuse_full_access(args)
                 # C-12.9: the MCP servers first, so the pin and the chain below see
                 # a job that runs only where a launch starts them, on Claude.
                 mcp_servers = claude_mcp.validate_names(args.mcp_servers or ())
@@ -3407,7 +3416,7 @@ class Daemon:
                 digest_model = resolve_model(self.policy, resume["model_id"]) if resume else model
                 digest = ids.payload_digest(prompt, workdir=str(workdir), workdir_head=head,
                     task=args.task, tier=args.tier, pinned_model=digest_model, pinned_lane=digest_pin,
-                    sandbox=sandbox.value, exclusions=args.exclusions, out_path=out,
+                    sandbox=FULL_ACCESS if full_access else sandbox.value, exclusions=args.exclusions, out_path=out,
                     allow_desktop=args.allow_desktop, policy_hash=self.policy_digest,
                     isolated_review=args.isolated_review, review_root=review_root,
                     round_lease=args.round_lease, resume=resume,
@@ -3446,7 +3455,8 @@ class Daemon:
                                                  f"payload by job {existing['job_id']}", reason="different-payload",
                                                  details={"job_id": existing['job_id']})
                 return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
-                        **self._where_it_writes(existing["job_id"], existing["sandbox"])}
+                        **self._where_it_writes(existing["job_id"], existing["sandbox"],
+                                                bool(existing.get("full_access")))}
             if fence and accepted:
                 # The accepted job is gone (retention pruned it since the check
                 # above), so this request makes a new job after all.
@@ -3463,7 +3473,7 @@ class Daemon:
                           pinned_model=model, pinned_lane=pinned_lane, prompt_path=str(jobdir / "prompt.md"),
                           exclusions=json.dumps(sorted(args.exclusions)), policy_hash=self.policy_digest,
                           max_attempts=max_attempts, max_wall_s=max_wall_s, created_at=utcnow(),
-                          mcp_servers=json.dumps(list(mcp_servers)))
+                          mcp_servers=json.dumps(list(mcp_servers)), full_access=int(full_access))
             values["review_root"] = review_root
             if args.dry_run:
                 return {"dry_run": True, "decision": decision_rows(       # C-9.6 (review r2 of #263, P3-2)
@@ -3640,7 +3650,7 @@ class Daemon:
                 raise
             self._notify()
             return {"job_id": job_id, "request_id": args.request_id, "created": True,
-                    **self._where_it_writes(job_id, sandbox.value)}
+                    **self._where_it_writes(job_id, sandbox.value, full_access)}
 
     def _resolve_pin(self, args: protocol.SubmitArgs, model: str | None, reason: str | None) -> Lane:
         """C-11.2: the lane a submitted pin names, resolved once, as admission would.
@@ -3844,7 +3854,8 @@ class Daemon:
         pinned_model = _resume_pin(self.policy, evidence.get("model_short") if isinstance(evidence, dict) else None,
                                    attempt["model_requested"])
         args = dataclasses.replace(args, workdir=source["worktree"] or source["workdir"],
-            sandbox=source["sandbox"], in_place=source["sandbox"] == "workspace-write",
+            sandbox=FULL_ACCESS if source.get("full_access") else source["sandbox"],
+            in_place=source["sandbox"] == "workspace-write",
             pinned_lane=attempt["lane_id"], pinned_model=pinned_model,
             task=source["task"], tier=source["tier"], allow_desktop=bool(source["allow_desktop"]),
             review_subject=source.get("review_subject"), review_round=source.get("review_round"),
@@ -6827,11 +6838,33 @@ class Daemon:
                     self._notice(tx, current, "as the job ended, " + self._held_line(current, data), again=True)
         return artifact
 
-    def _where_it_writes(self, job_id: str, sandbox: str) -> dict:
+    def _where_it_writes(self, job_id: str, sandbox: str, full_access: bool = False) -> dict:
         """For the caller (review of d261): the sandbox the job got, and for a
-        writable job that is not in place, the worktree it will write in."""
+        writable job that is not in place, the worktree it will write in. A
+        full-access job's is `danger-full-access` (C-12.12): it starts in that
+        worktree and may write anywhere."""
         workspace = (self._read_json(self.root / "jobs" / job_id / "manifest.json") or {}).get("workspace") or {}
-        return {"sandbox": sandbox, "worktree": workspace.get("worktree")}
+        return {"sandbox": FULL_ACCESS if full_access else sandbox, "worktree": workspace.get("worktree")}
+
+    def _refuse_full_access(self, args: protocol.SubmitArgs) -> None:
+        """C-12.12, D-FULL-ACCESS1: full access only for a fresh dispatch, or a resume
+        of one, whose task the policy names in `full_access.tasks`. Never for a
+        review, whose launch must not publish (C-12.4), nor an isolated review or a
+        gate round, which read only (C-23.2), nor a conversation's turn."""
+        if args.kind not in ("dispatch", "resume"):
+            raise AdapterError(f"full access is for dispatched jobs, not a {args.kind} job", code=7,
+                               fix="submit it with -s workspace-write", reason="full-access-kind")
+        if args.isolated_review:
+            raise AdapterError("an isolated review reads only, never with full access", code=7,
+                               fix="pass -s read-only for an isolated review", reason="full-access-isolated")
+        if args.task == "review" or args.review_subject is not None:
+            raise AdapterError("a review never runs with full access: its launch must not publish", code=7,
+                               fix="pass -s workspace-write, or drop -s for the review's own worktree",
+                               reason="full-access-review")
+        if not full_access_permitted(self.policy, args.task):
+            what = f"{args.task} jobs" if args.task else "a job with no task"
+            raise AdapterError(f"the policy does not allow full access for {what}", code=7,
+                               fix=refusals.FULL_ACCESS_FIX, reason="full-access-policy", details={"task": args.task})
 
     def _launch_dir(self, job: dict, provider: str | None = None) -> str:
         """Where the provider starts: the caller's directory, or in a worktree the

@@ -150,6 +150,15 @@ class Sandbox(str, enum.Enum):
     WORKSPACE_WRITE = "workspace-write"
 
 
+#: C-12.12, D-FULL-ACCESS1: a submit's `sandbox` asking for full access. It is a
+#: request spelling only: the job is stored as `workspace-write` with
+#: `full_access` set, so every writable path (its worktree, salvage, holds,
+#: retention) treats it as any writer. Never a `Sandbox` member, so an older
+#: daemon that does not know it refuses the submit instead of running the job
+#: with less access than it asked for.
+FULL_ACCESS = "danger-full-access"
+
+
 class Capability(str, enum.Enum):
     NONE = "none"
     COMMANDS = "commands"
@@ -523,6 +532,12 @@ class JobSpec:
     # (`network.codex_workspace_write`), not the job row; Claude's writable
     # launch has it already, and read-only and isolated launches never do.
     network: bool = False
+    # C-12.12, D-FULL-ACCESS1: a writable job its caller asked to run with full
+    # access (`run -s danger-full-access`), which the policy allowed for its task
+    # (`full_access.tasks`). From the job row. A Codex launch drops its sandbox;
+    # a Claude launch is unchanged, since a writable Claude launch has no OS
+    # sandbox to drop.
+    full_access: bool = False
     # C-12.9, d714: the MCP servers a writable Claude launch starts, none unless
     # the job named them (`run --mcp`), and the daemon's copy of their entries
     # (`jobs/<job>/mcp.json`). Read-only and isolated launches start none.
