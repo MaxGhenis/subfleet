@@ -351,6 +351,10 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "operations-target": ("name a lane or all", None),
     "unknown-provider-lane": ("unknown {provider} lane {lane_id}", "subfleet lanes list"),
     "operations-dry-run": ("dry_run must be a boolean", None),
+    # C-23.16 (g): `reset codex <lane> --use-now` (the `reset-use-now` command).
+    "operations-max-left": ("max_left must be a percentage from 0 to 100", None),
+    "operations-max-left-command": ("max_left belongs to reset codex --use-now", None),
+    "use-now-target": ("reset codex --use-now: name one lane, not all", None),
     "canonical-model": ("canonical-model: name a model", None),
     "desktop-login": ("desktop login is never a Subfleet lane operation", None),
     "login-lane": ("login codex: name one existing lane", None),

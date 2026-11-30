@@ -342,6 +342,52 @@ class Timers:
         self.publish_status(self.snapshot())
         return result
 
+    def use_now(self, lane_id, *, row=None, dry_run=False, max_left_pct=None):
+        """C-23.16 (g): an operator's `reset codex <lane> --use-now`, run on the caller's thread.
+
+        Never from a tick or the probe cycle. Refused while the daemon is
+        stopping or before startup recovery, as `request` refuses. The usage
+        read goes through this component's fenced reader (`_read_probe`), and
+        the lane's C-9.9 wait and usage backoff are honoured. The transaction
+        that writes the action judges the lane on its row as the daemon has it
+        then (`use_now_row`). A spend's outcome, whatever it is, is an event
+        (`reset-credit.use-now`); a confirmed one's balance is recorded with
+        the confirmation, as the timer records its own. A dry run writes
+        nothing.
+        """
+        from .actions import USE_NOW_TRIGGER
+        base = {'trigger_reason': USE_NOW_TRIGGER, 'lane_id': lane_id, **({'dry_run': True} if dry_run else {})}
+        with self._lock:
+            if self.cancel.is_set():
+                return {**base, 'status': 'stopping'}
+            if not self.started:
+                return {**base, 'status': 'recovering',
+                        'detail': 'Daemon recovery has not finished; nothing was read or spent.',
+                        'fix': 'Retry this command after startup recovery finishes.'}
+        waits = [value for value in (self.metadata.get(lane_id, {}).get('retry_after_until'),
+                                     self._usage_backoff.get(lane_id, {}).get('next_read_at')) if value]
+        result = self.actions.use_now(
+            lane_id, row=row, now=self.now(), dry_run=dry_run, max_left_pct=max_left_pct, cancel=self.cancel,
+            deadline=time.monotonic() + 60, clock=self.now, usage_wait_until=max(waits, key=instant, default=None),
+            read_usage=lambda lane: self._read_probe(self.adapter_factory('codex'), lane,
+                                                     resolve_credential(lane.credential)),
+            row_now=lambda: self.use_now_row(lane_id))
+        if dry_run:
+            return result
+        if result.get('status') == 'confirmed' and isinstance(result.get('balance'), dict):
+            self.balances[lane_id] = result['balance']
+        self.store.add_event('reset-credit.use-now', lane_id=lane_id, data=result)
+        return result
+
+    def use_now_row(self, lane_id):
+        """C-23.16 (g): the lane as the daemon's view has it now (`Daemon._capacity_rows`):
+        its store row, this component's verdicts on it, and its active closures."""
+        row = next((dict(row) for row in self.store.lane_rows() if row['lane_id'] == lane_id), None)
+        if row is None:
+            return None
+        return {**row, **self.metadata.get(lane_id, {}),
+                'closures': self.store.list_closures(lane_id, active_at=iso(self.now()))}
+
     def publish_status(self, snapshot):
         """C-18.1, C-18.2, C-29.6: the one way `status.json` is written.
 

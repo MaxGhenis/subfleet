@@ -203,6 +203,13 @@ def _identity(raw: dict) -> dict:
     }
 
 
+def _account_key(raw: dict) -> str | None:
+    """The account a home signs into, keyed as `probe_status` reports it."""
+    identity = _identity(raw)
+    account = identity["account_id"] or identity["email"]
+    return "codex:" + str(account) if account else None
+
+
 def _events(path: Path, *, frozen: bool = False) -> Iterator[dict]:
     """Stream complete JSONL records, tolerating truncated/malformed lines. Only a
     regular file is read: a FIFO where a rollout or a stream belongs is none."""
@@ -505,13 +512,22 @@ class CodexAdapter(Adapter):
         return {"status": "ok", "payload": decoded}
 
     def list_reset_credits(self, lane: Lane, credential_env: dict[str, str] | None = None,
-                           *, timeout: float | None = None) -> dict:
-        """C-23.7: this entitlement endpoint lists gifted credits only."""
-        result = self._request(_read_auth(Path(lane.home or lane.credential.ref).expanduser()),
-                               WHAM_RESET_CREDITS_URL, timeout=timeout)
+                           *, timeout: float | None = None, expected_account: str | None = None) -> dict:
+        """C-23.7: this entitlement endpoint lists gifted credits only.
+
+        C-23.16 (g): with `expected_account`, a home that now signs into another
+        account is asked nothing (`identity-mismatch`), and an answer with no
+        `credits` list is `invalid-response`, not an empty list.
+        """
+        raw = _read_auth(Path(lane.home or lane.credential.ref).expanduser())
+        if expected_account is not None and _account_key(raw) != expected_account:
+            return {"status": "identity-mismatch"}
+        result = self._request(raw, WHAM_RESET_CREDITS_URL, timeout=timeout)
         if result["status"] != "ok":
             return result
         credits = result["payload"].get("credits", [])
+        if expected_account is not None and not isinstance(result["payload"].get("credits"), list):
+            return {"status": "invalid-response"}
         return {"status": "ok", "credits": [credit for credit in credits
                 if isinstance(credit, dict) and credit.get("reset_type") == "codex_rate_limits"
                 and credit.get("status") == "available" and isinstance(credit.get("id"), str)
@@ -520,8 +536,13 @@ class CodexAdapter(Adapter):
 
     def consume_reset_credit(self, lane: Lane, credit: dict, redeem_request_id: str,
                              credential_env: dict[str, str] | None = None,
-                             *, timeout: float | None = None) -> dict:
-        """C-23.7, C-23.16: consume one concrete gift using the durable UUID4."""
+                             *, timeout: float | None = None, expected_account: str | None = None) -> dict:
+        """C-23.7, C-23.16: consume one concrete gift using the durable UUID4.
+
+        C-23.16 (g): with `expected_account`, a home that now signs into another
+        account sends nothing (`identity-mismatch`); the token checked is the
+        token sent.
+        """
         request_id = uuid.UUID(redeem_request_id)
         if request_id.version != 4 or str(request_id) != redeem_request_id:
             raise ValueError("redeem_request_id must be a UUID4")
@@ -529,8 +550,10 @@ class CodexAdapter(Adapter):
                 or not isinstance(credit.get("id"), str) or not credit["id"]
                 or credit.get("source") in ("purchase", "purchased", "paid") or credit.get("gifted") is False):
             raise ValueError("a concrete available gifted entitlement is required")
-        result = self._request(_read_auth(Path(lane.home or lane.credential.ref).expanduser()),
-                               WHAM_RESET_CREDITS_CONSUME_URL, timeout=timeout,
+        raw = _read_auth(Path(lane.home or lane.credential.ref).expanduser())
+        if expected_account is not None and _account_key(raw) != expected_account:
+            return {"status": "identity-mismatch"}
+        result = self._request(raw, WHAM_RESET_CREDITS_CONSUME_URL, timeout=timeout,
                                payload={"credit_id": credit["id"], "redeem_request_id": redeem_request_id})
         if result["status"] != "ok":
             return result
