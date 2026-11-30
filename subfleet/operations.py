@@ -13,6 +13,7 @@ import json
 import math
 import re
 import shlex
+import time
 from datetime import datetime, timedelta, timezone
 
 from . import protocol, render
@@ -104,6 +105,10 @@ def dispatch(service, args: protocol.OperationsArgs) -> dict:
     if args.max_left is not None and args.command != 'reset-use-now':
         raise protocol.ProtocolError('max_left belongs to reset codex --use-now',
                                      reason='operations-max-left-command')
+    if args.start_by is not None and (args.command != 'reset-use-now' or isinstance(args.start_by, bool) or not
+                                      (isinstance(args.start_by, (int, float)) and 0 <= args.start_by < 1e11)):
+        raise protocol.ProtocolError("start_by is reset-use-now's start limit, in epoch seconds",
+                                     reason='operations-start-by')
     if args.command == 'errors':
         return error_report(service.store.query, args.hours)
     if args.command == 'canonical-model':
@@ -168,7 +173,8 @@ def dispatch(service, args: protocol.OperationsArgs) -> dict:
         if lane is None:
             raise protocol.ProtocolError('reset codex --use-now: name one lane, not all', reason='use-now-target')
         row = next((row for row in view.get('lanes') or () if row.get('lane_id') == lane['lane_id']), None)
-        return service.timers.use_now(lane['lane_id'], row=row, dry_run=args.dry_run, max_left_pct=args.max_left)
+        return service.timers.use_now(lane['lane_id'], row=row, dry_run=args.dry_run, max_left_pct=args.max_left,
+                                      start_by=args.start_by)
     if args.command == 'reset':
         lane = _target(service, args.target)
         lane_id = lane['lane_id'] if lane else None
@@ -217,11 +223,13 @@ def _percent(value) -> float | None:
 USE_NOW_DONE = frozenset({'confirmed', 'would-spend'})
 USE_NOW_OPERATIONAL = frozenset({'unknown', 'failed', 'result-discarded', 'claim-lost', 'cancelled', 'stopping',
                                  'recovering', 'usage-unread', 'list-failed', 'evaluation-running',
-                                 'provider-call-running'})
-#: The client's wait for the daemon's answer. The daemon's own deadline is 60 s
-#: from when the request's thread starts it (a usage read, a credit list and a
-#: consume, each at most 15 s); a request queued behind others starts later.
+                                 'provider-call-running', 'request-expired'})
+#: The client's wait for the daemon's answer. The daemon starts the command
+#: within `USE_NOW_START_S` of its being sent or not at all, and begins no
+#: provider call more than 60 s after that (a usage read, a credit list and a
+#: consume, each at most 15 s).
 USE_NOW_TIMEOUT_S = 120.0
+USE_NOW_START_S = 30.0
 #: What an older daemon answers a command it does not know, having done nothing.
 UNKNOWN_COMMAND = 'unknown operator command'
 
@@ -246,6 +254,8 @@ def cmd(args) -> int:
         payload['target'] = args.target
     if max_left is not None:
         payload['max_left'] = max_left
+    if use_now:
+        payload['start_by'] = time.time() + USE_NOW_START_S
     try:
         client = cli._client(args, timeout=USE_NOW_TIMEOUT_S) if use_now else cli._client(args)
         result = client.call('operations', payload)
@@ -267,10 +277,12 @@ def cmd(args) -> int:
     except ResponseLost as exc:
         if not use_now:
             return cli.fail(exc.code, str(exc), getattr(exc, 'fix', None))
-        # The request may still be running in the daemon, and may spend.
-        return cli.fail(exc.code, str(exc), 'The spend may still be running. Before trying again, run the same '
-                        'command with --dry-run: it answers unsettled-action while the spend runs, and afterwards '
-                        'reset-unseen or no-concrete-credit if a credit was used or attempted.')
+        # The request may still be running in the daemon, and may spend. No
+        # preview settles it, so none is offered: the advice is the same as
+        # for an `unknown` result.
+        return cli.fail(exc.code, str(exc), 'Treat the credit as spent until you have looked. Do not run this again '
+                        'for this account: wait two minutes, then check its credits on the provider\'s own usage '
+                        'page, and use that page if one still has to go.')
     except (DaemonError, protocol.ProtocolError) as exc:
         if use_now and isinstance(exc, DaemonError) and str(exc) == UNKNOWN_COMMAND:
             return cli.fail(Exit.OPERATIONAL, 'reset codex --use-now: the running daemon predates --use-now; '

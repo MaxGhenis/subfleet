@@ -437,6 +437,7 @@ class OperationsArgs:
     target: str | None = None
     hours: float = 24
     max_left: float | None = None          # C-23.16 (g): `reset-use-now`'s `--max-left PCT`
+    start_by: float | None = None          # C-23.16 (g): epoch seconds; `reset-use-now` starts by then or not at all
 
 
 @dataclass
