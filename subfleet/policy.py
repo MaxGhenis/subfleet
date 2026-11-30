@@ -765,8 +765,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
             fail(f"reset_credits.{key}", "required key is missing")
     if not isinstance(reset["enabled"], bool):
         fail("reset_credits.enabled", "must be a boolean")
-    # C-23.16: no fleet headroom sum triggers a spend any more. A policy written
-    # before that still names the floor; it is checked and otherwise ignored.
+    # C-23.16: no fleet headroom sum triggers the timer's spend any more. The
+    # floor is checked here; only (g)'s operator spend reads it, as its default.
     if "headroom_floor_pct" in reset and not _fraction(reset["headroom_floor_pct"], 100):
         fail("reset_credits.headroom_floor_pct", "must be a finite percentage between 0 and 100")
     interval = reset["min_interval_min"]
