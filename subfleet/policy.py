@@ -920,6 +920,21 @@ def load_policy(path: str | Path) -> dict[str, Any]:
              "the stop escalation must keep its order: "
              "stop_sigint_after_s < stop_close_after_s < stop_contain_after_s")
 
+    # D-READ-ROOT1 (part 2): folders no non-Claude lane may work in or list.
+    if "read_root" in value:
+        from .refused_roots import valid as valid_root
+        section = value["read_root"]
+        if not isinstance(section, dict):
+            fail("read_root", "must be an object")
+        refused = section.get("refused_roots", [])
+        if not isinstance(refused, list):
+            fail("read_root.refused_roots", "must be a list of folders")
+        for index, root in enumerate(refused):
+            if not valid_root(root):
+                fail(f"read_root.refused_roots[{index}]",
+                     "must be an absolute path or one starting ~/, naming a folder below the root or the home "
+                     "folder, with printable characters and no .. part")
+
     supplied = value.get("push", {})
     if not isinstance(supplied, dict):
         fail("push", "must be an object")

@@ -145,6 +145,25 @@ def test_canary_check_fails_without_the_isolation_flags(tmp_path):
     assert result["verdict"] == "FAIL"
 
 
+PROFILE_ARGV = ["codex", "exec", *ISOLATED_ARGV[4:-1], "-c", 'default_permissions="subfleet_job"', "-c",
+                'permissions.subfleet_job.filesystem={":minimal"="read", ":slash_tmp"="none", "/w"="read"}',
+                "-c", "allow_login_shell=false", "-"]
+
+
+@pytest.mark.parametrize("argv,passes", [
+    (PROFILE_ARGV, True),
+    ([arg.replace('"/w"="read"', '"/w"="write"') for arg in PROFILE_ARGV], False),
+    ([arg.replace('"subfleet_job"', '"other"') for arg in PROFILE_ARGV], False),
+    ([*PROFILE_ARGV[:2], "--sandbox", "workspace-write", *PROFILE_ARGV[2:]], False),
+], ids=["profile", "profile-writes", "other-profile", "writable-sandbox"])
+def test_canary_check_accepts_the_read_profile_only_when_nothing_writes(tmp_path, argv, passes):
+    """D-READ-ROOT1: the Subfleet read profile replaces `--sandbox read-only` on read-only launches."""
+    root, canary = canary_world(tmp_path, argv=argv, successes=2)
+    result = canary_check.check(root, canary, expect=2, min_success=2)
+    lacks = [v for v in result["violations"] if "read profile" in v]
+    assert (lacks == []) is passes, result["violations"]
+
+
 def test_canary_check_fails_a_batch_that_only_fails_cleanly(tmp_path):
     """C-20.4: classified failures alone exercise no success path."""
     root, canary = canary_world(tmp_path, successes=0, failures=3)

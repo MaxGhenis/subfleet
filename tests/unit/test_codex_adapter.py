@@ -47,6 +47,20 @@ def _lane(home: Path) -> Lane:
                 str(home), LaneOwner.V2, False)
 
 
+def _read_profile(argv, workdir: Path) -> None:
+    """D-READ-ROOT1: a read-only launch selects the Subfleet profile, never `--sandbox`."""
+    import os
+    assert "--sandbox" not in argv
+    overrides = [argv[i + 1] for i, value in enumerate(argv) if value == "-c"]
+    assert 'default_permissions="subfleet_job"' in overrides
+    tables = [o for o in overrides if o.startswith("permissions.subfleet_job.filesystem=")]
+    assert len(tables) == 1
+    table = tables[0]
+    for entry in ('":minimal"="read"', '":slash_tmp"="none"', '":tmpdir"="none"',
+                  json.dumps(os.path.realpath(workdir)) + '="read"'):
+        assert entry in table
+
+
 def _launch(attempt_dir: Path, home: Path | None = None) -> Launch:
     return Launch(
         argv=("codex", "exec", "--json", "-m", MODEL),
@@ -107,6 +121,7 @@ def test_classifies_fixture_corpus(case):
 def test_build_launch_preserves_contract_and_captures_sent_prompt(tmp_path, sandbox, effort):
     """C-5.1 C-6.7 C-10.5 C-12.3 C-14.3 Launch records flags, credentials and exact sent bytes."""
     home, workdir, attempt = tmp_path / "home", tmp_path / "work", tmp_path / "attempt"
+    workdir.mkdir()
     prompt = tmp_path / "prompt.md"
     prompt.write_bytes(b"Caller prompt.\r\n")
     credential_env = {"CODEX_HOME": str(home), "SUBFLEET_ATTEMPT": "job/a1", "SUBFLEET_JOB": "job"}
@@ -117,7 +132,10 @@ def test_build_launch_preserves_contract_and_captures_sent_prompt(tmp_path, sand
     outside_repo = ("--skip-git-repo-check",) if sandbox == Sandbox.READ_ONLY else ()
     assert launch.notes['capability'] == ('writable' if sandbox == Sandbox.WORKSPACE_WRITE else 'commands')
     assert launch.argv[:5 + len(outside_repo)] == ("/test/bin/codex", "exec", "--json", *outside_repo, "-m", MODEL)
-    assert launch.argv[launch.argv.index("--sandbox") + 1] == sandbox.value
+    if sandbox == Sandbox.READ_ONLY:
+        _read_profile(launch.argv, workdir)
+    else:
+        assert launch.argv[launch.argv.index("--sandbox") + 1] == sandbox.value
     overrides = [launch.argv[index + 1] for index, value in enumerate(launch.argv) if value == "-c"]
     assert GUARD_OVERRIDE in overrides
     assert (f"model_reasoning_effort={effort}" in overrides) == (effort is not None)
@@ -130,12 +148,14 @@ def test_build_launch_preserves_contract_and_captures_sent_prompt(tmp_path, sand
     assert launch.stdout_path == str(attempt / "stdout")
     assert launch.stderr_path == str(attempt / "stderr")
     assert launch.raw_stream_path == str(attempt / "stream.jsonl")
-    assert launch.env_add == credential_env
+    # D-READ-ROOT1: a read-only command's git reads no ~/.gitconfig, which the profile refuses.
+    git_env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"} if sandbox == Sandbox.READ_ONLY else {}
+    assert launch.env_add == {**credential_env, **git_env}
     assert launch.env_add is not credential_env
     assert launch.env_remove == ("CODEX_API_KEY", "OPENAI_API_KEY")
     assert launch.native_session_id is None
     assert launch.lane_id == "codex-4"
-    assert set(tmp_path.iterdir()) == {prompt, attempt}
+    assert set(tmp_path.iterdir()) == {prompt, attempt, workdir}
     assert list(attempt.iterdir()) == [Path(launch.stdin_path)]
 
 
@@ -159,7 +179,7 @@ def test_only_a_read_only_launch_runs_outside_a_repository(tmp_path):
         {"CODEX_HOME": str(tmp_path / "home")}, MODEL, None, tmp_path / "prompt", None,
     )
     assert read_only.argv.count("--skip-git-repo-check") == 1
-    assert read_only.argv[read_only.argv.index("--sandbox") + 1] == "read-only"
+    _read_profile(read_only.argv, tmp_path)
     writable = CodexAdapter().build_launch(
         _job(tmp_path, tmp_path / "prompt", Sandbox.WORKSPACE_WRITE), "job/a2", tmp_path, _lane(tmp_path / "home"),
         {"CODEX_HOME": str(tmp_path / "home")}, MODEL, None, tmp_path / "prompt", "hooks={}",
@@ -228,7 +248,10 @@ def test_resume_launch_keeps_home_sandbox_and_guard(tmp_path, sandbox):
     assert launch.argv[:2] == ("codex", "exec")
     assert launch.argv[launch.argv.index("resume") + 1] == THREAD
     assert launch.env_add["CODEX_HOME"] == str(home)
-    assert launch.argv[launch.argv.index("--sandbox") + 1] == sandbox.value
+    if sandbox == Sandbox.READ_ONLY:
+        _read_profile(launch.argv, tmp_path)
+    else:
+        assert launch.argv[launch.argv.index("--sandbox") + 1] == sandbox.value
     assert GUARD_OVERRIDE in launch.argv
     assert "--json" in launch.argv
     assert launch.stdin_path == str(tmp_path / "a2" / "prompt.sent.md")

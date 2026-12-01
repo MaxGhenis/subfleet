@@ -540,6 +540,13 @@ class CodexAdapter(Adapter):
                 credential_env: dict[str, str], prompt_path: Path, guard_override: str | None,
                 model_id: str | None, effort: str | None, session_id: str | None) -> Launch:
         sandbox = Sandbox(job.sandbox)
+        refused = tuple(getattr(self, "refused_roots", ()) or ())
+        if refused:
+            # D-READ-ROOT1 (part 2): before anything is written, no place of this
+            # attempt is at, under or holds a policy-refused root (the daemon has
+            # checked the job's submitted folder and worktree too).
+            from ..refused_roots import refuse_places
+            refuse_places((job.workdir, job.review_root), refused)
         if sandbox == Sandbox.WORKSPACE_WRITE and not guard_override:
             raise AdapterError("Writable Codex jobs require the never-rules guard", fix="Run the guard trust preflight and supply its hooks override.", reason="codex-guard-required")
         from ..guard.preflight import PUBLISH_HOOK_KEY
@@ -579,7 +586,17 @@ class CodexAdapter(Adapter):
             argv += ["-m", model_id]
         if effort:
             argv += ["-c", f"model_reasoning_effort={effort}"]
-        argv += ["--sandbox", sandbox.value]
+        if sandbox == Sandbox.READ_ONLY:
+            # D-READ-ROOT1: a read-only command reads only its job's folders, their git
+            # storage, the toolchains and `:minimal`, never the rest of the machine.
+            # `--sandbox` is left out: given both, Codex runs its own `:read-only`
+            # policy (`(allow file-read*)`) and ignores the profile.
+            from .codex_profile import profile_args, wrapper_places
+            argv += profile_args(job.workdir, review_root=job.review_root if job.isolated_review else None,
+                                 extra_read=wrapper_places(attempt_dir) if publishing_denied(job) else (),
+                                 refused=refused)
+        else:
+            argv += ["--sandbox", sandbox.value]
         network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review
         if network:
             # d260: gh, curl and git push reach the network, as in a writable
@@ -607,6 +624,9 @@ class CodexAdapter(Adapter):
         if session_id:
             argv += ["resume", session_id, "-"]
         env = dict(credential_env)
+        if sandbox == Sandbox.READ_ONLY:
+            from .codex_profile import GIT_ENV
+            env.update(GIT_ENV)
         env["CODEX_HOME"] = str(Path(home).expanduser())
         env["SUBFLEET_ATTEMPT"] = attempt_id
         env["SUBFLEET_JOB"] = attempt_id.rsplit("/", 1)[0]
@@ -615,7 +635,8 @@ class CodexAdapter(Adapter):
         atomic_publish(sent_path, read_regular(prompt_path))
         return protect_launch(job, Launch(tuple(argv), env, ("CODEX_API_KEY", "OPENAI_API_KEY"), job.workdir,
                       str(sent_path), str(attempt_dir / "stdout"), str(attempt_dir / "stderr"),
-                      str(attempt_dir / "stream.jsonl"), session_id, lane.lane_id, notes={"capability": launch_capability("codex", sandbox).value, "sandbox": sandbox.value}), attempt_dir)
+                      str(attempt_dir / "stream.jsonl"), session_id, lane.lane_id, notes={"capability": launch_capability("codex", sandbox).value, "sandbox": sandbox.value,
+                             **({"read_profile": "subfleet_job"} if sandbox == Sandbox.READ_ONLY else {})}), attempt_dir)
 
     def build_launch(self, job: JobSpec, attempt_id: str, attempt_dir: Path, lane: Lane,
                      credential_env: dict[str, str], model_id: str, effort: str | None,

@@ -155,6 +155,7 @@ def test_dry_run_does_not_submit_or_reserve(core):
 def job(tmp_path, provider="codex"):
     prompt = tmp_path / "prompt.md"
     prompt.write_text("Review this input.")
+    (tmp_path / "source").mkdir(exist_ok=True)  # an isolated review's root exists (C-12.12)
     return JobSpec("request", "gate-review", str(tmp_path), str(prompt), None, None,
                    "astra" if provider == "codex" else "fable", None, Sandbox.READ_ONLY,
                    None, "review", isolated_review=True, review_root=str(tmp_path / "source"))

@@ -423,6 +423,12 @@ is narrower than v1, and deliberately flagged: the incidents behind this row wer
 load 47 and load 57 — which a read-only sandbox does not prevent, because reading is exactly what
 a crawl does. See Open questions.
 
+*2026-12-01, D-READ-ROOT1.* For a read-only Codex launch, "relies on the sandbox" now holds for
+crawls outside the job: the launch runs under the `subfleet_job` permission profile (C-12.12),
+which refuses reads outside the job's own folders, their git storage and the listed toolchains.
+A crawl of the home folder from such a job is refused by the sandbox, whatever the crawl rules
+say. A crawl inside the job's own folder still reads, and writable launches are unchanged.
+
 #### 57 — the shared `unscoped-search` region
 
 > Keep `unscoped-search` as one shared region, byte-identical with the Claude hook; never edit the

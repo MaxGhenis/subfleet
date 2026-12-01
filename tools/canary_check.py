@@ -2,7 +2,8 @@
 """The 100-job canary release gate, asserted from the v2 store (decisions memo, "Read-only canary").
 
 Cohort: exactly the job ids `canary_submit.py` recorded in jobs.json. For every job: terminal;
-every attempt's launch.json argv carries `--sandbox read-only` and the isolated-review flags
+every attempt's launch.json argv is read-only (`--sandbox read-only`, or since D-READ-ROOT1 the
+Subfleet read profile with no `--sandbox` and nothing writable) and carries the isolated-review flags
 (`--ephemeral --ignore-user-config --ignore-rules`, hooks and plugins disabled); no attempt
 `quarantined` or `lost`; an accepted attempt has a deliverable with bytes and a notice row;
 a failed job has a classified outcome (never `unknown`). At least `--min-success` jobs must
@@ -20,6 +21,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import tomllib
 from pathlib import Path
 
 from subfleet.adapters.isolation import CODEX_CONFIG
@@ -28,6 +30,24 @@ CLASSIFIED = {"limited", "auth-dead", "cli-too-old", "content-filter", "transien
 TERMINAL = {"succeeded", "failed", "cancelled", "lost"}
 ISOLATION_FLAGS = ("--ephemeral", "--ignore-user-config", "--ignore-rules")
 ISOLATION_CONFIG = CODEX_CONFIG
+
+
+def read_only(argv: list[str], configs: dict[str, str]) -> bool:
+    """`--sandbox read-only`, or (D-READ-ROOT1) no `--sandbox` and the `subfleet_job`
+    permission profile, whose every place is "read" or "none"."""
+    if any(flag in argv for flag in ("--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto")):
+        return False
+    sandboxes = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item == "--sandbox"]
+    sandboxes += [item.split("=", 1)[1] for item in argv if item.startswith("--sandbox=")]
+    if sandboxes:
+        return sandboxes == ["read-only"]
+    if configs.get("default_permissions") != '"subfleet_job"':
+        return False
+    try:
+        table = tomllib.loads("t = " + configs.get("permissions.subfleet_job.filesystem", ""))["t"]
+    except tomllib.TOMLDecodeError:
+        return False
+    return isinstance(table, dict) and bool(table) and set(table.values()) <= {"read", "none"}
 
 
 def same_directory(value, expected: Path) -> bool:
@@ -114,11 +134,6 @@ def check(state_root: Path, canary_dir: Path, *, expect: int, min_success: int) 
                     continue
                 if not same_directory(cwd, clone):
                     violations.append(f"{a['attempt_id']} argv changes cwd outside the canary clone")
-            sandboxes = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item == "--sandbox"]
-            sandboxes += [item.split("=", 1)[1] for item in argv if item.startswith("--sandbox=")]
-            if sandboxes != ["read-only"] or any(flag in argv for flag in
-                    ("--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto")):
-                violations.append(f"{a['attempt_id']} argv lacks --sandbox read-only")
             for flag in ISOLATION_FLAGS:
                 if flag not in argv:
                     violations.append(f"{a['attempt_id']} argv lacks {flag}")
@@ -134,6 +149,8 @@ def check(state_root: Path, canary_dir: Path, *, expect: int, min_success: int) 
                 if config and "=" in config:
                     key, value = config.split("=", 1)
                     configs[key] = value
+            if not read_only(argv, configs):
+                violations.append(f"{a['attempt_id']} argv lacks --sandbox read-only or the read profile")
             for config in ISOLATION_CONFIG:
                 key, value = config.split("=", 1)
                 if configs.get(key) != value:

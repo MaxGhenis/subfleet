@@ -51,7 +51,12 @@ def test_provider_environment_isolated_in_each_sandbox(e2e, model, scenario, pro
         assert report["env"]["SUBFLEET_JOB"] == job_id
         assert report["env"]["SUBFLEET_ATTEMPT"] == attempt["attempt_id"]
         assert report["env"]["CODEX_HOME"]
-        assert report["argv"][report["argv"].index("--sandbox") + 1] == sandbox
+        if sandbox == "read-only":
+            # D-READ-ROOT1: the Subfleet read profile, never `--sandbox read-only` beside it.
+            assert "--sandbox" not in report["argv"]
+            assert 'default_permissions="subfleet_job"' in report["argv"]
+        else:
+            assert report["argv"][report["argv"].index("--sandbox") + 1] == sandbox
         if sandbox == "workspace-write":
             assert any(arg.startswith("hooks={") for arg in report["argv"])
     else:
