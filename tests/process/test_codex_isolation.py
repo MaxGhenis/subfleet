@@ -85,7 +85,12 @@ def test_fake_child_receives_sandbox_stdin_and_sanitized_environment(tmp_path, m
     completed = _spawn_fake(launch, "success", SUBFLEET_FAKE_DIAGNOSTICS_PATH=str(diagnostics_path))
     assert completed.returncode == 0
     diagnostics = json.loads(diagnostics_path.read_text())
-    assert diagnostics["argv"][diagnostics["argv"].index("--sandbox") + 1] == sandbox.value
+    if sandbox == Sandbox.READ_ONLY:
+        # D-READ-ROOT1: the Subfleet read profile replaces `--sandbox read-only`.
+        assert "--sandbox" not in diagnostics["argv"]
+        assert 'default_permissions="subfleet_job"' in diagnostics["argv"]
+    else:
+        assert diagnostics["argv"][diagnostics["argv"].index("--sandbox") + 1] == sandbox.value
     assert diagnostics["cwd"] == launch.cwd
     assert diagnostics["stdin"] == Path(launch.stdin_path).read_text()
     for key in API_KEYS:

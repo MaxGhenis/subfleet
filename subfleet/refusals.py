@@ -253,6 +253,10 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "publish-hook-self-test": ("the review publish hook did not deny a gh write when it was tested before launch",
                                "check that the hook's interpreter and the subfleet package it imports are in place "
                                "(daemon.log names the failure), then submit again"),
+    # D-READ-ROOT1: a read-only Codex attempt's permission profile.
+    "codex-read-profile": ("cannot build the read-only Codex profile",
+                           "submit the job from a project folder that exists, is not the home folder or a folder "
+                           "above it, and whose path has only printable characters"),
     "codex-home-mismatch": ("Codex credential home does not match the lane",
                             "Resolve CODEX_HOME from this lane's original home."),
     "codex-thread-id": ("Codex resume requires a thread id", "Use the original attempt's native_session_id and lane."),

@@ -155,6 +155,24 @@ def _without_shell_config(argv) -> list[str]:
     return kept
 
 
+def _without_read_profile(argv) -> list[str]:
+    """The argv before D-READ-ROOT1: `--sandbox read-only` instead of the Subfleet read
+    profile, whose refusal of the throwaway HOME would otherwise hide the `.zshrc`
+    vector this control exists to show."""
+    argv, kept = list(argv), []
+    at = 0
+    while at < len(argv):
+        if argv[at] == "-c" and at + 1 < len(argv) and argv[at + 1].startswith(
+                ("default_permissions=", "permissions.subfleet_job.", "allow_login_shell=")):
+            at += 2
+            continue
+        kept.append(argv[at])
+        at += 1
+    if "--sandbox" not in kept:
+        kept[2:2] = ["--sandbox", "read-only"]
+    return kept
+
+
 def _exec(world, model, argv, launch) -> tuple[list[str], str]:
     """Run one `codex exec` launch; the command outputs the model saw, and the thread id."""
     env = world["daemon"]._launch_environment(world["lane"], launch)
@@ -188,7 +206,7 @@ def test_codex_exec_and_resume_commands_see_neither_dummy(world, model):
                                   world["credential"], "mock-model", None, world["prompt"], None)
     env = world["daemon"]._launch_environment(world["lane"], launch)
 
-    control, _ = _exec(world, model, _without_shell_config(launch.argv), launch)
+    control, _ = _exec(world, model, _without_shell_config(_without_read_profile(launch.argv)), launch)
     assert _seen(control), "the control's command never ran"
     assert PARENT_DUMMY not in _seen(control)
     if _snapshot_default_on(env):

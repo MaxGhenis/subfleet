@@ -50,7 +50,7 @@ def _daemon(policy=POLICY):
 @pytest.mark.parametrize("provider,mode", PATHS)
 def test_parent_anthropic_key_reaches_no_codex_launch(provider, mode, tmp_path, monkeypatch):
     """The incident's shape: ANTHROPIC_API_KEY=<dummy> in the daemon's environment."""
-    parent = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "ANTHROPIC_API_KEY": DUMMY}
+    parent = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path.with_name(tmp_path.name + "-home")), "ANTHROPIC_API_KEY": DUMMY}
     monkeypatch.setattr(os, "environ", parent)
     lane, launch = launch_for(provider, mode, tmp_path, monkeypatch)
     actual = _daemon()._launch_environment(lane, launch)
@@ -62,7 +62,7 @@ def test_parent_anthropic_key_reaches_no_codex_launch(provider, mode, tmp_path, 
 def test_passed_vendor_credentials_reach_only_their_own_vendor(provider, mode, tmp_path, monkeypatch):
     """Even explicit authority cannot hand one vendor's credential to the other's lane."""
     vendor_names = (*ANTHROPIC, *OPENAI)
-    parent = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), **dict.fromkeys(vendor_names, DUMMY)}
+    parent = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path.with_name(tmp_path.name + "-home")), **dict.fromkeys(vendor_names, DUMMY)}
     monkeypatch.setattr(os, "environ", parent)
     lane, launch = launch_for(provider, mode, tmp_path, monkeypatch)
     actual = _daemon({**POLICY, "env": {"pass": list(vendor_names)}})._launch_environment(lane, launch)
@@ -183,7 +183,7 @@ def _isolated_review(tmp_path, monkeypatch, credential, *, policy=POLICY, inspec
 def test_isolated_review_inspection_carries_no_foreign_credential(name, tmp_path, monkeypatch):
     """Review r1 of #270, P2-2: the inspection's app-server (and the MCP inventory,
     which shares its environment) is a Codex process, whatever the policy passes."""
-    parent = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), name: DUMMY}
+    parent = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path.with_name(tmp_path.name + "-home")), name: DUMMY}
     monkeypatch.setattr(os, "environ", parent)
     policy = {**POLICY, "env": {"pass": [name]}}
     via_additions = ProviderEnvironment(policy).additions("codex", {}, environ=parent)
