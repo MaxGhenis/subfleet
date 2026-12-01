@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
 from . import __version__
 from . import capacity, dependencies, descriptors, disk, folders, host_push, ids, lanes_transfer, machine, procs, protocol, ramp, render, route_check, scheduler
-from . import daemon_log, refusals, resource_leases, review_subject, task_holds
+from . import daemon_log, refused_roots, refusals, resource_leases, review_subject, task_holds
 from .actions import demand_verdict
 from . import attempt_tmp, worktree_add
 from .attempt_tmp import AttemptTemp, env_value, probe_tmpdir_rows
@@ -4293,6 +4293,9 @@ class Daemon:
         environment = getattr(self, "_provider_environment", None)
         if environment is not None:
             adapter.provider_environment = environment
+        if provider != "claude":
+            # D-READ-ROOT1 (part 2): the adapter refuses a place at, under or holding one.
+            adapter.refused_roots = refused_roots.roots(getattr(self, "policy", None) or {})
         return adapter
 
     def _lane_credential_references(self) -> frozenset[str]:
@@ -10603,6 +10606,13 @@ class Daemon:
                 return
             credential_env = {**credential_env, "TMPDIR": tmpdir}
             spec = self._spec(job, workdir=self._launch_dir(job, lane.provider), prompt_path=str(prompt_path))
+            if lane.provider != "claude":
+                # D-READ-ROOT1 (part 2): no non-Claude lane works in a refused root, through the
+                # folder submit named, its worktree, its review root or the repository it shares.
+                common = ((self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json") or {})
+                          .get("workspace") or {}).get("common_dir")
+                refused_roots.refuse_places((job["workdir"], job.get("worktree"), spec.workdir, spec.review_root,
+                                             common), refused_roots.roots(self.policy))
             from .review_publish import publish_hook, publishing_denied
             guard_override = None if spec.isolated_review or job["kind"] == "turn" else self._guard_override(
                 adapter, lane, spec.workdir, self._guard_recorder(lane, spec.workdir, adir), self.root,

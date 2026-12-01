@@ -126,8 +126,12 @@ def wrapper_places(attempt_dir: Path) -> list[str]:
 
 
 def filesystem(workdir: str, *, review_root: str | None = None, extra_read: Iterable[str] = (),
-               toolchains: Iterable[str] | None = None) -> dict[str, str]:
-    """The profile's filesystem table, ordered; every value is "read" or "none"."""
+               toolchains: Iterable[str] | None = None, refused: Iterable[str] = ()) -> dict[str, str]:
+    """The profile's filesystem table, ordered; every value is "read" or "none".
+
+    `refused` (policy `read_root.refused_roots`): no listed place may be at, under or
+    hold one of them, git storage reached through a pointer included; such a table is
+    refused with reason `refused-root`."""
     from ..dependencies import git_storage
     toolchains = TOOLCHAIN_READ if toolchains is None else toolchains
     table: dict[str, str] = {":minimal": "read", ":slash_tmp": "none", ":tmpdir": "none"}
@@ -151,6 +155,11 @@ def filesystem(workdir: str, *, review_root: str | None = None, extra_read: Iter
     for place in table:
         if not place.startswith(":") and _holds_home(place, homes):
             raise _refuse("a place to list is the home folder or holds it")
+    refused = tuple(refused)
+    if refused:
+        from ..refused_roots import refusal, touches
+        if any(not place.startswith(":") and touches(place, refused) for place in table):
+            raise refusal("a place to list is at, under, or holds a refused root")
     return table
 
 
@@ -166,8 +175,9 @@ def toml_table(table: dict[str, str]) -> str:
                            for key, value in table.items()) + "}"
 
 
-def profile_args(workdir: str, *, review_root: str | None = None, extra_read: Iterable[str] = ()) -> list[str]:
+def profile_args(workdir: str, *, review_root: str | None = None, extra_read: Iterable[str] = (),
+                 refused: Iterable[str] = ()) -> list[str]:
     """The `-c` pairs that put one read-only Codex attempt under the Subfleet profile."""
-    table = filesystem(workdir, review_root=review_root, extra_read=extra_read)
+    table = filesystem(workdir, review_root=review_root, extra_read=extra_read, refused=refused)
     return ["-c", f'default_permissions="{PROFILE}"', "-c", f"permissions.{PROFILE}.filesystem={toml_table(table)}",
             "-c", LOGIN_SHELL]

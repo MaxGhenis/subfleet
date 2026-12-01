@@ -257,6 +257,10 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "codex-read-profile": ("cannot build the read-only Codex profile",
                            "submit the job from a project folder that exists, is not the home folder or a folder "
                            "above it, and whose path has only printable characters"),
+    # D-READ-ROOT1 (part 2): a job place at, under or holding a policy-refused root.
+    "refused-root": ("a non-Claude lane may not work in or list a folder the policy refuses",
+                     "submit the job from a folder outside the policy's read_root.refused_roots (and not one "
+                     "above them), or pin it to a Claude model"),
     "codex-home-mismatch": ("Codex credential home does not match the lane",
                             "Resolve CODEX_HOME from this lane's original home."),
     "codex-thread-id": ("Codex resume requires a thread id", "Use the original attempt's native_session_id and lane."),

@@ -540,6 +540,13 @@ class CodexAdapter(Adapter):
                 credential_env: dict[str, str], prompt_path: Path, guard_override: str | None,
                 model_id: str | None, effort: str | None, session_id: str | None) -> Launch:
         sandbox = Sandbox(job.sandbox)
+        refused = tuple(getattr(self, "refused_roots", ()) or ())
+        if refused:
+            # D-READ-ROOT1 (part 2): before anything is written, no place of this
+            # attempt is at, under or holds a policy-refused root (the daemon has
+            # checked the job's submitted folder and worktree too).
+            from ..refused_roots import refuse_places
+            refuse_places((job.workdir, job.review_root), refused)
         if sandbox == Sandbox.WORKSPACE_WRITE and not guard_override:
             raise AdapterError("Writable Codex jobs require the never-rules guard", fix="Run the guard trust preflight and supply its hooks override.", reason="codex-guard-required")
         from ..guard.preflight import PUBLISH_HOOK_KEY
@@ -586,7 +593,8 @@ class CodexAdapter(Adapter):
             # policy (`(allow file-read*)`) and ignores the profile.
             from .codex_profile import profile_args, wrapper_places
             argv += profile_args(job.workdir, review_root=job.review_root if job.isolated_review else None,
-                                 extra_read=wrapper_places(attempt_dir) if publishing_denied(job) else ())
+                                 extra_read=wrapper_places(attempt_dir) if publishing_denied(job) else (),
+                                 refused=refused)
         else:
             argv += ["--sandbox", sandbox.value]
         network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review
