@@ -177,3 +177,33 @@ def test_a_home_relative_root_with_no_home_known_refuses_every_place(tmp_path, m
     monkeypatch.setattr(refused_roots.pwd, "getpwuid", no_entry)
     assert refused_roots.touches(str(tmp_path), ["~/private-notes"])
     assert not refused_roots.touches(str(tmp_path / "work"), [str(tmp_path / "elsewhere")])
+
+
+def test_a_review_runs_when_its_attempt_folder_is_under_a_refused_root(tree, tmp_path, no_git):
+    """A review's wrapper folder lies inside its own attempt folder, under the state root's jobs folder,
+    which an operator may refuse for every other job's records: the daemon's own places are not checked."""
+    from subfleet.contracts import Sandbox
+    from tests.unit.test_codex_profile import _argv_table
+    jobs = tmp_path / "state" / "jobs"
+    attempt = jobs / "job-nonexistent-0001" / "a1"
+    prompt = tmp_path / "prompt.md"
+    prompt.write_bytes(b"Caller prompt.\n")
+    adapter = CodexAdapter(codex_bin="/test/bin/codex")
+    adapter.refused_roots = (str(jobs),)
+    job = _job(tree / "project", prompt, Sandbox.READ_ONLY, task="review")
+    launch = adapter.build_launch(job, "job-nonexistent-0001/a1", attempt, _lane(tmp_path / "codex-home"),
+                                  {"CODEX_HOME": str(tmp_path / "codex-home")}, MODEL, None, prompt, "hooks={}")
+    assert _argv_table(launch.argv)[os.path.realpath(attempt / "publish-bin")] == "read"
+    # A job folder under that root is still refused.
+    (jobs / "other").mkdir(parents=True)
+    with pytest.raises(AdapterError) as exc:
+        adapter.build_launch(_job(jobs / "other", prompt, Sandbox.READ_ONLY, task="review"),
+                             "job-nonexistent-0002/a1", tmp_path / "attempt2", _lane(tmp_path / "codex-home"),
+                             {"CODEX_HOME": str(tmp_path / "codex-home")}, MODEL, None, prompt, "hooks={}")
+    assert exc.value.reason == "refused-root"
+
+
+def test_tool_state_folders_and_files_are_valid_roots(tmp_path):
+    roots = ["~/.claude/projects", "~/.claude/history.jsonl", "~/.claude/file-history", "~/.subfleet/jobs",
+             "~/.subfleet/archive", "~/.codex/sessions"]
+    assert refused_roots.roots(load_policy(_policy_with(tmp_path, {"refused_roots": roots}))) == tuple(roots)

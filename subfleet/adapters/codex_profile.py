@@ -129,9 +129,13 @@ def filesystem(workdir: str, *, review_root: str | None = None, extra_read: Iter
                toolchains: Iterable[str] | None = None, refused: Iterable[str] = ()) -> dict[str, str]:
     """The profile's filesystem table, ordered; every value is "read" or "none".
 
-    `refused` (policy `read_root.refused_roots`): no listed place may be at, under or
-    hold one of them, git storage reached through a pointer included; such a table is
-    refused with reason `refused-root`."""
+    `refused` (policy `read_root.refused_roots`): no place the job's folders lead to (its
+    working folder, review root, their git storage reached through a pointer, and the
+    toolchains) may be at, under or hold one of them; such a table is refused with reason
+    `refused-root`. The places in `extra_read` are the daemon's own (a review's wrapper
+    folder inside its attempt folder, the daemon's interpreter and package), not the
+    job's, so they are not checked: a review's attempt folder lies under the state root's
+    jobs folder, which an operator may refuse for every other job's records."""
     from ..dependencies import git_storage
     toolchains = TOOLCHAIN_READ if toolchains is None else toolchains
     table: dict[str, str] = {":minimal": "read", ":slash_tmp": "none", ":tmpdir": "none"}
@@ -147,6 +151,7 @@ def filesystem(workdir: str, *, review_root: str | None = None, extra_read: Iter
     for place in toolchains:
         if os.path.isdir(place):
             table.setdefault(_real(place, need_dir=True), "read")
+    derived = [place for place in table if not place.startswith(":")]   # the job's places, before the daemon's own
     for place in extra_read:
         table.setdefault(_real(place, need_dir=False), "read")
     # Git storage and the other places come from pointers a job's folder holds
@@ -158,7 +163,7 @@ def filesystem(workdir: str, *, review_root: str | None = None, extra_read: Iter
     refused = tuple(refused)
     if refused:
         from ..refused_roots import refusal, touches
-        if any(not place.startswith(":") and touches(place, refused) for place in table):
+        if any(touches(place, refused) for place in derived):
             raise refusal("a place to list is at, under, or holds a refused root")
     return table
 
