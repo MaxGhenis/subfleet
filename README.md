@@ -1,6 +1,6 @@
 # subfleet v2
 
-Subfleet dispatches delegated agent work to Claude and Codex, keeps a durable record of every run, and can hand a Claude session to an agent on another model.
+Subfleet dispatches delegated agent work to Claude and Codex, records each run in a durable job store, and can hand a Claude session to an agent on another model.
 
 This tree is the from-scratch rebuild. Retained public commands use native v2
 implementations; obsolete private v1 worker callbacks refuse explicitly. Historical
