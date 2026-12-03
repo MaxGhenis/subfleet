@@ -1,6 +1,6 @@
 # subfleet v2
 
-One supervised daemon that dispatches delegated agent work across several Claude and Codex subscription accounts, keeps every run as a durable row it owns, and tells the truth about capacity.
+Subfleet dispatches delegated agent work to Claude and Codex, records each run in a durable job store, and can hand a Claude session to an agent on another model.
 
 This tree is the from-scratch rebuild. Retained public commands use native v2
 implementations; obsolete private v1 worker callbacks refuse explicitly. Historical
