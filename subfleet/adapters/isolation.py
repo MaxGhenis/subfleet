@@ -45,6 +45,25 @@ def validate_isolated_review(sandbox, review_root, env=None):
                                reason="isolation-env", details={"variable": name})
 
 
+def broad_review_cwd(path, home=None):
+    """D-REVIEW-CWD1: whether `path` is `/`, the home folder or a folder above it.
+
+    An isolated review starts its agent in its working folder, and a Codex
+    review is told its review root only through the brief. From such a folder
+    an agent that searches reads the whole home: job 20261208-133116-review,
+    submitted from `/`, ran six `rg --files --hidden` at once. `path` is
+    already resolved.
+    """
+    path = Path(path)
+    if path == Path(path.anchor):
+        return True
+    try:
+        home = (Path.home() if home is None else Path(home)).resolve()
+    except (KeyError, RuntimeError, OSError):
+        return False
+    return path == home or path in home.parents
+
+
 def claude_env_remove(env=None):
     """C-23.2: remove memory sources before any read-only Claude initialization."""
     names = os.environ if env is None else env

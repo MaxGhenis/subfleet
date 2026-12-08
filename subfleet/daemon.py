@@ -3214,11 +3214,16 @@ class Daemon:
                 sandbox = Sandbox(args.sandbox)
                 review_root = None
                 if args.isolated_review:
-                    from .adapters.isolation import validate_isolated_review
+                    from .adapters.isolation import broad_review_cwd, validate_isolated_review
                     validate_isolated_review(sandbox, args.review_root)
                     review_root = str(Path(args.review_root).expanduser().resolve(strict=True))
                     if not Path(review_root).is_dir():
                         raise ValueError("review_root must be a directory")
+                    if broad_review_cwd(workdir):
+                        # D-REVIEW-CWD1: an agent searching from here reads the whole home.
+                        raise AdapterError("an isolated review cannot start in /, the home folder or above it",
+                                           fix="submit with -C set to the review root or a folder inside it",
+                                           reason="isolated-review-cwd")
                 elif args.review_root:
                     raise ValueError("review_root requires isolated_review (-I)")
                 if args.kind == "gate-review":
