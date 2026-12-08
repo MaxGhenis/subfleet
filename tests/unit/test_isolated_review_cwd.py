@@ -20,15 +20,34 @@ from subfleet import cli
 from subfleet.adapters.base import AdapterError
 from subfleet.adapters.claude import ClaudeAdapter
 from subfleet.adapters.codex import CodexAdapter
+from subfleet.adapters import isolation
 from subfleet.adapters.isolation import broad_folder, review_places, validate_isolated_review
 from subfleet.contracts import Exit
-from subfleet.daemon import REVIEW_ROOT_NOTE
+from subfleet.daemon import REVIEW_PREAMBLE_READ_ONLY, REVIEW_ROOT_NOTE, note_path
 from subfleet.gate.cli import MANAGED
 from tests.unit.test_gate_admission import (  # noqa: F401 - shared admission fixture and helpers
     args as gate_args, core, job, lane, metadata,
 )
 
-REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+@pytest.fixture
+def account_home():
+    """The password database's home for this account; skipped where there is none."""
+    try:
+        folder = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (KeyError, OSError, RuntimeError):
+        pytest.skip("this account has no password-database home")
+    if not folder.is_dir() or folder == Path("/"):
+        pytest.skip("this account's home is not a folder of its own")
+    return folder
+
+
+@pytest.fixture
+def no_homes(monkeypatch):
+    """Neither $HOME nor the password database names a home."""
+    monkeypatch.setenv("HOME", "")
+    def missing(uid):
+        raise KeyError(uid)
+    monkeypatch.setattr(pwd, "getpwuid", missing)
 
 
 @pytest.fixture
@@ -82,13 +101,14 @@ def test_another_case_of_a_broad_folder_is_still_broad(tmp_path):
     assert broad_folder(Path(str(home)[:-4] + "hOME"), home)
 
 
-@pytest.mark.skipif(not Path("/System/Volumes/Data").is_dir() or REAL_HOME.parts[:2] != ("/", "Users"),
-                    reason="macOS data volume firmlinks only")
-def test_the_data_volume_spelling_of_the_home_is_broad():
+@pytest.mark.skipif(not Path("/System/Volumes/Data").is_dir(), reason="macOS data volume firmlinks only")
+def test_the_data_volume_spelling_of_the_home_is_broad(account_home):
     """`/System/Volumes/Data/Users/<u>` is the home through its firmlink."""
+    if account_home.parts[:2] != ("/", "Users"):
+        pytest.skip("the account home is not under /Users")
     data = Path("/System/Volumes/Data")
     assert broad_folder(data)
-    assert broad_folder(data / REAL_HOME.relative_to("/"))
+    assert broad_folder(data / account_home.relative_to("/"))
     assert broad_folder(data / "Users")
     # The folders above the data volume hold the home through it.
     assert broad_folder("/System/Volumes")
@@ -96,15 +116,88 @@ def test_the_data_volume_spelling_of_the_home_is_broad():
     assert not broad_folder("/System/Library")
 
 
-@pytest.mark.parametrize("value", ["", "/", "relative/home"])
-def test_an_empty_or_odd_home_variable_still_finds_the_account_home(monkeypatch, value):
+@pytest.mark.parametrize("value", ["", "/", "relative/home", "a file"])
+def test_an_empty_or_odd_home_variable_still_finds_the_account_home(monkeypatch, tmp_path, account_home, value):
+    if value == "a file":
+        value = str(tmp_path / "file")
+        Path(value).write_text("")
     monkeypatch.setenv("HOME", value)
-    assert broad_folder(REAL_HOME)
-    assert broad_folder(REAL_HOME.parent)
+    assert broad_folder(account_home)
+    assert broad_folder(account_home.parent)
+    assert not broad_folder(tmp_path)              # not even through a $HOME that is a file
 
 
 def test_a_path_that_cannot_be_read_is_left_to_the_callers_own_check(tmp_path):
     assert not broad_folder(tmp_path / "missing", tmp_path / "home")
+    assert not broad_folder(str(tmp_path) + chr(0), tmp_path)        # ValueError, not raised
+    assert not broad_folder(tmp_path, str(tmp_path) + chr(0) + "home")
+
+
+def test_a_home_that_is_a_file_is_no_home(tmp_path):
+    (tmp_path / "file").write_text("")
+    assert not broad_folder(tmp_path, tmp_path / "file")
+    assert broad_folder(tmp_path / "file", tmp_path / "file") is False
+
+
+def test_a_looping_home_is_skipped_not_raised(monkeypatch, tmp_path):
+    """Python 3.12's `Path.resolve` raises RuntimeError on a loop; CI's 3.12 job proves it."""
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    (tmp_path / "narrow").mkdir()
+    monkeypatch.setenv("HOME", str(loop))
+    assert not broad_folder(tmp_path / "narrow")
+    assert not broad_folder(tmp_path / "narrow", loop)
+    assert not broad_folder(loop, tmp_path / "narrow")
+    review_places(str(tmp_path / "narrow"), str(tmp_path / "narrow"))
+
+
+def test_root_is_broad_with_no_home_at_all(no_homes, tmp_path):
+    """The `/` anchor stands alone: with no home, `/` and a symlink to it are broad."""
+    (tmp_path / "narrow").mkdir()
+    (tmp_path / "to-root").symlink_to("/")
+    assert isolation._homes() == []
+    assert broad_folder("/") and broad_folder(tmp_path / "to-root")
+    assert not broad_folder(tmp_path / "narrow") and not broad_folder(tmp_path)
+
+
+def test_a_volume_root_is_not_slash_by_inode_alone(no_homes):
+    """Identity is device and inode: another volume's root shares `/`'s inode number."""
+    slash = os.stat("/")
+    others = []
+    for name in ("/System/Volumes/Data", "/System/Volumes/VM", "/System/Volumes/Preboot", "/boot",
+                 "/dev", "/proc", "/sys", "/run"):
+        try:
+            status = os.stat(name)
+        except OSError:
+            continue
+        if status.st_ino == slash.st_ino and status.st_dev != slash.st_dev:
+            others.append(name)
+    if not others:
+        pytest.skip("no other volume root here shares the root's inode number")
+    assert not any(broad_folder(name) for name in others)
+
+
+def test_a_symlinked_home_counts_as_the_folder_it_names(tmp_path):
+    """The home is resolved first: its real folder's parent holds it, under the real name."""
+    real = tmp_path / "real-home"
+    real.mkdir()
+    (tmp_path / "links").mkdir()
+    (tmp_path / "links" / "home").symlink_to(real)
+    assert broad_folder(tmp_path, tmp_path / "links" / "home")
+    assert broad_folder(real, tmp_path / "links" / "home")
+    assert not broad_folder(tmp_path / "links", tmp_path / "links" / "home")
+
+
+def test_a_folder_that_reaches_a_home_only_through_a_symlink_inside_it_is_not_broad(tmp_path):
+    """As `/Volumes` reaches `/` through `Macintosh HD`: `rg` and `find` do not follow it."""
+    home = tmp_path / "a" / "home"
+    home.mkdir(parents=True)
+    neutral = tmp_path / "neutral"
+    neutral.mkdir()
+    (neutral / "home").symlink_to(home)
+    (neutral / "a").symlink_to(tmp_path / "a")
+    assert not broad_folder(neutral, home)
+    assert broad_folder(neutral / "home", home)    # the symlink itself names the home
 
 
 def test_review_places_names_the_root_before_the_start(home):
@@ -120,28 +213,51 @@ def test_review_places_names_the_root_before_the_start(home):
 # --- at launch: a job stored before the check never starts there ---------------
 
 def test_launch_validation_checks_places_only_when_given_a_workdir(home):
-    validate_isolated_review("read-only", str(home / "repo"), {})
+    validate_isolated_review("read-only", "/", {})               # no workdir: no places check
+    with pytest.raises(AdapterError) as refused:
+        validate_isolated_review("read-only", "/", {}, workdir=str(home / "repo"))
+    assert refused.value.reason == "isolated-review-root"
     with pytest.raises(AdapterError) as refused:
         validate_isolated_review("read-only", str(home / "repo"), {}, workdir="/")
     assert refused.value.reason == "isolated-review-cwd"
 
 
-def test_a_codex_isolated_review_stored_with_a_broad_workdir_is_refused_at_launch(tmp_path):
-    adapter = CodexAdapter()
-    adapter.isolation_inspector = lambda *a, **k: metadata()
-    spec = replace(job(tmp_path), workdir="/")
-    with pytest.raises(AdapterError) as refused:
-        adapter.build_launch(spec, "job/a1", tmp_path / "a1", lane(tmp_path / "lane"), {},
-                             "gpt-6-astra", "high", Path(spec.prompt_path), None)
-    assert refused.value.reason == "isolated-review-cwd"
+def launch(provider, spec, tmp_path, calls):
+    if provider == "codex":
+        adapter = CodexAdapter()
+        adapter.isolation_inspector = lambda *a, **k: calls.append(k) or metadata()
+        return adapter.build_launch(spec, "job/a1", tmp_path / "a1", lane(tmp_path / "lane"), {},
+                                    "gpt-6-astra", "high", Path(spec.prompt_path), None)
+    return ClaudeAdapter().build_launch(spec, "job/a1", tmp_path / "a1", lane(tmp_path, "claude"),
+                                        {}, "claude-fable-5", None, Path(spec.prompt_path), None)
 
 
-def test_a_claude_isolated_review_stored_with_a_broad_root_is_refused_at_launch(tmp_path):
-    spec = replace(job(tmp_path, "claude"), review_root="/")
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+@pytest.mark.parametrize("place", ["root", "cwd"])
+def test_an_isolated_review_stored_with_a_broad_place_is_refused_at_launch(tmp_path, monkeypatch, provider, place):
+    """Both places, both providers; Codex refuses before its inspection spawns Codex there."""
+    for name in MANAGED:
+        monkeypatch.delenv(name, raising=False)
+    narrow = tmp_path / "narrow"
+    narrow.mkdir()
+    spec = replace(job(tmp_path, provider), workdir="/" if place == "cwd" else str(narrow),
+                   review_root="/" if place == "root" else str(narrow))
+    calls = []
     with pytest.raises(AdapterError) as refused:
-        ClaudeAdapter().build_launch(spec, "job/a1", tmp_path / "a1", lane(tmp_path, "claude"),
-                                     {}, "claude-fable-5", None, Path(spec.prompt_path), None)
-    assert refused.value.reason == "isolated-review-root"
+        launch(provider, spec, tmp_path, calls)
+    assert refused.value.reason == f"isolated-review-{place}"
+    assert calls == []
+
+
+def test_a_codex_isolated_review_in_narrow_places_reaches_its_inspection(tmp_path, monkeypatch):
+    """The control for the test above: the recording inspector does see a launch."""
+    for name in MANAGED:
+        monkeypatch.delenv(name, raising=False)
+    narrow = tmp_path / "narrow"
+    narrow.mkdir()
+    calls = []
+    launch("codex", replace(job(tmp_path), workdir=str(narrow), review_root=str(narrow)), tmp_path, calls)
+    assert len(calls) == 1 and calls[0]["workdir"] == str(narrow)
 
 
 # --- the CLI -------------------------------------------------------------------
@@ -159,7 +275,9 @@ def test_the_incident_submission_is_refused_before_connecting(home, monkeypatch,
     monkeypatch.chdir("/")
     assert cli._validate_run(isolated(home)) == (None, int(Exit.REFUSED))
     err = capsys.readouterr().err
-    assert "D-REVIEW-CWD1" in err and "pass -C with a narrower folder" in err
+    assert "D-REVIEW-CWD1" in err and "(-C /)" in err
+    assert "pass -C with a neutral folder" in err and "-C defaults to the current folder" in err
+    assert "the review root" not in err
 
 
 @pytest.mark.parametrize("where", ["/", "home", "above", "dotdot"])
@@ -172,7 +290,24 @@ def test_an_isolated_review_named_at_a_broad_folder_is_refused(home, capsys, whe
 
 def test_a_broad_review_root_is_refused_even_from_a_narrow_folder(home, capsys):
     assert cli._validate_run(isolated(home, "-C", str(home / "repo"), root=home)) == (None, int(Exit.REFUSED))
-    assert "pass -D with the folder under review" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "pass -D with the folder under review" in err and f"(-D {home})" in err
+    assert "pass -C" not in err
+
+
+def test_the_cli_names_both_broad_places_at_once(home, capsys):
+    """`-D .` from the home: one refusal names the root and the start folder."""
+    assert cli._validate_run(isolated(home, "-C", str(home), root=home)) == (None, int(Exit.REFUSED))
+    err = capsys.readouterr().err
+    assert f"(-D {home})" in err and f"(-C {home})" in err
+    assert "pass -D with the folder under review" in err and "pass -C with a neutral folder" in err
+
+
+def test_a_review_root_that_cannot_be_resolved_does_not_crash_the_cli(home, tmp_path):
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    code = cli._validate_run(isolated(home, "-C", str(home / "repo"), root=loop))
+    assert code in ((None, int(Exit.INVALID_INPUT)), (str(home / "repo"), None))   # 3.12 raises, later versions don't
 
 
 def test_an_isolated_review_from_a_narrow_folder_is_accepted(home, monkeypatch):
@@ -192,8 +327,9 @@ _ids = itertools.count()
 
 
 def review(core, workdir, root=None, **changes):  # noqa: F811 - the fixture, passed on
+    changes.setdefault("request_id", f"review-cwd-{next(_ids)}")
     return replace(gate_args(core), kind="dispatch", round_lease=None, workdir=str(workdir),
-                   review_root=str(root or workdir), request_id=f"review-cwd-{next(_ids)}", **changes)
+                   review_root=str(root or workdir), **changes)
 
 
 @pytest.mark.parametrize("where", ["/", "home", "above"])
@@ -213,25 +349,80 @@ def test_the_daemon_refuses_a_broad_review_root(core, home):  # noqa: F811
     assert core.store.list_jobs() == []
 
 
+def prepared_of(core, result):  # noqa: F811
+    manifest = json.loads((core.root / "jobs" / result["job_id"] / "manifest.json").read_text())
+    return manifest, Path(manifest["prepared_prompt_path"]).read_text()
+
+
 def test_a_narrow_isolated_review_is_admitted_and_told_its_root(core, home):  # noqa: F811
-    result = core.submit(review(core, home / "repo"))
-    jobdir = core.root / "jobs" / result["job_id"]
-    manifest = json.loads((jobdir / "manifest.json").read_text())
+    """The root and the start folder differ, so a note that swapped them would show."""
+    (home / "neutral").mkdir()
+    result = core.submit(review(core, home / "neutral", root=home / "repo"))
+    manifest, prepared = prepared_of(core, result)
     assert manifest["review_root_note"] is True
-    prepared = Path(manifest["prepared_prompt_path"]).read_text()
-    note = REVIEW_ROOT_NOTE.format(root=home / "repo", cwd=home / "repo")
-    assert prepared.startswith(note) and prepared.endswith((core.root / "prompt.md").read_text())
+    note = REVIEW_ROOT_NOTE.format(root=home / "repo", cwd=home / "neutral")
+    assert prepared == note + (core.root / "prompt.md").read_text()
+    jobdir = core.root / "jobs" / result["job_id"]
     assert (jobdir / "prompt.md").read_text() == (core.root / "prompt.md").read_text()
 
 
 def test_the_note_survives_no_preamble_and_follows_a_review_template(core, home):  # noqa: F811
-    bare = core.submit(review(core, home / "repo", no_preamble=True))
-    task = core.submit(review(core, home / "repo", task="review", tier="hard", pinned_model=None))
-    for result, template in ((bare, False), (task, True)):
-        manifest = json.loads((core.root / "jobs" / result["job_id"] / "manifest.json").read_text())
-        prepared = Path(manifest["prepared_prompt_path"]).read_text()
-        assert prepared.startswith("<!-- subfleet:review -->") is template
-        assert "Your review root is " + str(home / "repo") in prepared
+    (home / "neutral").mkdir()
+    note = REVIEW_ROOT_NOTE.format(root=home / "repo", cwd=home / "neutral")
+    bare = core.submit(review(core, home / "neutral", root=home / "repo", no_preamble=True))
+    assert prepared_of(core, bare)[1].startswith(note)
+    for no_preamble in (False, True):
+        task = core.submit(review(core, home / "neutral", root=home / "repo", task="review", tier="hard",
+                                  pinned_model=None, no_preamble=no_preamble))
+        assert prepared_of(core, task)[1].startswith(REVIEW_PREAMBLE_READ_ONLY + note)
+
+
+def test_the_note_names_a_folder_on_one_line(core, home):  # noqa: F811
+    """A control character in a folder's name is written escaped, not as itself."""
+    root = home / ("re" + chr(10) + "po")
+    root.mkdir()
+    result = core.submit(review(core, home / "repo", root=root))
+    prepared = prepared_of(core, result)[1]
+    assert chr(10) not in note_path(root) and note_path(root).endswith("re" + repr(chr(10))[1:-1] + "po")
+    assert prepared.startswith(REVIEW_ROOT_NOTE.format(root=note_path(root), cwd=home / "repo"))
+    assert prepared.split(chr(10), 1)[0].endswith("instead of searching for it.")
+
+
+def test_the_note_spells_the_root_as_the_daemon_records_folders(core, home):  # noqa: F811
+    """A root typed in another case is named in the stored case, as the start folder is."""
+    if sys.platform != "darwin" or os.pathconf(home, 11) != 0:      # _PC_CASE_SENSITIVE
+        pytest.skip("needs a case-insensitive macOS volume")
+    (home / "Mixed").mkdir()
+    result = core.submit(review(core, home / "repo", root=home / "MIXED"))
+    prepared = prepared_of(core, result)[1]
+    assert prepared.startswith(REVIEW_ROOT_NOTE.format(root=home / "Mixed", cwd=home / "repo"))
+
+
+def test_a_retry_of_a_request_accepted_before_the_check_gets_its_job(core, home, monkeypatch):  # noqa: F811
+    """C-6.2 first: the lookup answers with the stored job (its launch refuses it), and
+    only a new request, or a dry run, meets the refusal."""
+    accepted = review(core, home, root=home / "repo")
+    with monkeypatch.context() as before:
+        before.setattr(isolation, "broad_folder", lambda *a, **k: False)
+        first = core.submit(accepted)
+    assert first["created"] is True
+    again = core.submit(accepted)
+    assert again["created"] is False and again["job_id"] == first["job_id"]
+    for dry_run in (False, True):
+        with pytest.raises(AdapterError) as refused:
+            core.submit(review(core, home, root=home / "repo", dry_run=dry_run))
+        assert refused.value.reason == "isolated-review-cwd"
+    assert len(core.store.list_jobs()) == 1
+
+
+def test_a_gate_round_in_a_broad_folder_gets_the_gate_hint(core):  # noqa: F811
+    """The gate's own checks come first: `/` is not a neutral folder under the state root."""
+    with pytest.raises(AdapterError) as refused:
+        core.submit(replace(gate_args(core), workdir="/"))
+    assert refused.value.reason == "gate-review-cwd"
+    with pytest.raises(AdapterError) as refused:
+        core.submit(replace(gate_args(core), review_root="/"))
+    assert refused.value.reason == "isolated-review-root"
 
 
 def test_a_gate_round_gets_no_note(core):  # noqa: F811

@@ -647,6 +647,14 @@ REVIEW_ROOT_NOTE = (
     "a home folder or any folder above the review root. If a file the task names is not there, "
     "say so in your answer instead of searching for it.\n\n"
 )
+
+
+def note_path(path):
+    """A folder as `REVIEW_ROOT_NOTE` names it: on one line, each control character (a
+    newline would end the note's sentence) written as `repr` writes it."""
+    return "".join(repr(ch)[1:-1] if ord(ch) < 32 or ord(ch) == 127 else ch for ch in str(path))
+
+
 #: D-SH1 round 6: a policy review's worktree with the caller's uncommitted copy (`uncommitted`).
 WORKSPACE_NOTE_UNCOMMITTED = (
     "Your workspace is {worktree}: a detached checkout of {top} at commit {head}, made "
@@ -3225,12 +3233,11 @@ class Daemon:
                 sandbox = Sandbox(args.sandbox)
                 review_root = None
                 if args.isolated_review:
-                    from .adapters.isolation import review_places, validate_isolated_review
+                    from .adapters.isolation import validate_isolated_review
                     validate_isolated_review(sandbox, args.review_root)
                     review_root = str(Path(args.review_root).expanduser().resolve(strict=True))
                     if not Path(review_root).is_dir():
                         raise ValueError("review_root must be a directory")
-                    review_places(review_root, workdir)          # D-REVIEW-CWD1
                 elif args.review_root:
                     raise ValueError("review_root requires isolated_review (-I)")
                 if args.kind == "gate-review":
@@ -3459,6 +3466,13 @@ class Daemon:
                                                  details={"job_id": existing['job_id']})
                 return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
                         **self._where_it_writes(existing["job_id"], existing["sandbox"])}
+            if args.isolated_review:
+                # D-REVIEW-CWD1 (C-23.2): after the C-6.2 lookup, so a request accepted
+                # before this check is answered with its job (whose launch refuses), and
+                # after the gate checks above, so a gate round's folder gets their hint;
+                # before the dry run. `broad_folder` raises nothing of its own.
+                from .adapters.isolation import review_places
+                review_places(review_root, workdir)
             if fence and accepted:
                 # The accepted job is gone (retention pruned it since the check
                 # above), so this request makes a new job after all.
@@ -3597,7 +3611,9 @@ class Daemon:
                          "hub push.\n\n").encode()
             if args.isolated_review and args.kind != "gate-review":
                 # D-REVIEW-CWD1: before any other note, with or without --no-preamble.
-                note = REVIEW_ROOT_NOTE.format(root=review_root, cwd=recorded_workdir).encode() + note
+                # Both folders in the one spelling the daemon records (`folders.canonical`).
+                note = REVIEW_ROOT_NOTE.format(root=note_path(folders.canonical(review_root)),
+                                               cwd=note_path(recorded_workdir)).encode() + note
                 manifest["review_root_note"] = True
             # C-12.11: every `--task review` job, whatever its sandbox or
             # `--no-preamble`. Not a gate round (kind `gate-review`, no task):
