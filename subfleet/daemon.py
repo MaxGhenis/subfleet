@@ -636,6 +636,17 @@ WORKSPACE_NOTE = (
     "caller's checkout at the same relative path.{place} When the job ends, Subfleet keeps what "
     "you changed here as a git ref under refs/subfleet-salvage/ in that repository.\n\n"
 )
+#: D-REVIEW-CWD1 (C-6.7, C-23.2): what an isolated review that is not a gate round
+#: is told about where the files under review are. A Codex review gets no other
+#: pointer to its root (a Claude one also gets `--add-dir`). Job
+#: 20261208-133116-review, told nothing, hunted for its files with six
+#: `rg --files --hidden` at once over the home and other roots.
+REVIEW_ROOT_NOTE = (
+    "Your review root is {root}: the files under review are there, and you start in {cwd}. "
+    "Read and search only inside the review root and the paths the task names; never search /, "
+    "a home folder or any folder above the review root. If a file the task names is not there, "
+    "say so in your answer instead of searching for it.\n\n"
+)
 #: D-SH1 round 6: a policy review's worktree with the caller's uncommitted copy (`uncommitted`).
 WORKSPACE_NOTE_UNCOMMITTED = (
     "Your workspace is {worktree}: a detached checkout of {top} at commit {head}, made "
@@ -3214,16 +3225,12 @@ class Daemon:
                 sandbox = Sandbox(args.sandbox)
                 review_root = None
                 if args.isolated_review:
-                    from .adapters.isolation import broad_review_cwd, validate_isolated_review
+                    from .adapters.isolation import review_places, validate_isolated_review
                     validate_isolated_review(sandbox, args.review_root)
                     review_root = str(Path(args.review_root).expanduser().resolve(strict=True))
                     if not Path(review_root).is_dir():
                         raise ValueError("review_root must be a directory")
-                    if broad_review_cwd(workdir):
-                        # D-REVIEW-CWD1: an agent searching from here reads the whole home.
-                        raise AdapterError("an isolated review cannot start in /, the home folder or above it",
-                                           fix="submit with -C set to the review root or a folder inside it",
-                                           reason="isolated-review-cwd")
+                    review_places(review_root, workdir)          # D-REVIEW-CWD1
                 elif args.review_root:
                     raise ValueError("review_root requires isolated_review (-I)")
                 if args.kind == "gate-review":
@@ -3588,6 +3595,10 @@ class Daemon:
                          "refuses .github/ changes, submodules, absolute or '..' or chained symlinks, rewritten "
                          "history, and policy size/count limits; a refusal keeps the job accepted for a human or "
                          "hub push.\n\n").encode()
+            if args.isolated_review and args.kind != "gate-review":
+                # D-REVIEW-CWD1: before any other note, with or without --no-preamble.
+                note = REVIEW_ROOT_NOTE.format(root=review_root, cwd=recorded_workdir).encode() + note
+                manifest["review_root_note"] = True
             # C-12.11: every `--task review` job, whatever its sandbox or
             # `--no-preamble`. Not a gate round (kind `gate-review`, no task):
             # its peer prompt allows no text outside the verdict sentinels.

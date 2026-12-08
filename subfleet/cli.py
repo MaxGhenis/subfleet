@@ -960,24 +960,23 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
         if args.H:
             return None, fail(Exit.REFUSED, "run --mcp: only a Claude launch starts MCP servers, and -H pins "
                                             "a Codex lane (C-12.9)", "pin a Claude lane with -a, or drop --mcp")
-    isolated = getattr(args, "isolated_review", False)
-    # D-REVIEW-CWD1: an isolated review without -C starts in its review root,
-    # never in whatever folder the submitter happened to be in.
-    chosen = args.C if args.C is not None else (args.review_root if isolated else os.getcwd())
-    workdir = Path(chosen).expanduser()
+    workdir = Path(args.C).expanduser()
     try:
         resolved = workdir.resolve()
     except OSError as exc:
         return None, fail(Exit.INVALID_INPUT, f"run: -C {workdir}: {exc}")
     if not resolved.is_dir():
         return None, fail(Exit.INVALID_INPUT, f"run: -C {resolved} is not a directory")
-    if isolated:
-        from .adapters.isolation import broad_review_cwd
-        if broad_review_cwd(resolved):
-            return None, fail(Exit.REFUSED,
-                              f"run -I: an isolated review cannot start in {resolved}: it is /, the home "
-                              "folder or above it (D-REVIEW-CWD1)",
-                              "omit -C to start in the review root, or pass -C with a folder inside it")
+    if getattr(args, "isolated_review", False):
+        # D-REVIEW-CWD1: the daemon refuses these too; say so before connecting.
+        from .adapters.base import AdapterError
+        from .adapters.isolation import review_places
+        try:
+            review_places(Path(args.review_root).expanduser().resolve(), resolved)
+        except AdapterError as exc:
+            return None, fail(Exit.REFUSED, f"run -I: {exc} (D-REVIEW-CWD1)", exc.fix)
+        except OSError:
+            pass                                # the daemon's strict resolve names it
     parts = resolved.parts
     if not args.allow_tmp and (parts[:2] == ("/", "tmp") or parts[:3] == ("/", "private", "tmp")):
         return None, fail(Exit.REFUSED,
@@ -3903,8 +3902,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="authorize this job to request a same-model probe when reserve is unmeasured; "
                             "requires explicit -m and -a/-H plus operator reason/evidence "
                             "(1–2000 characters); does not override known limits")
-    p_run.add_argument("-C", dest="C", default=None, metavar="DIR",
-                       help="workdir (default: the current directory; with -I, the review root)")
+    p_run.add_argument("-C", dest="C", default=os.getcwd(), metavar="DIR",
+                       help="workdir (default: the current directory)")
     p_run.add_argument("-I", "--independent-review", dest="isolated_review", action="store_true")
     p_run.add_argument("-D", "--review-root", dest="review_root")
     p_run.add_argument("-o", dest="o", metavar="OUT", help="export the deliverable here")

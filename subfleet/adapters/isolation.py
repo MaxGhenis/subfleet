@@ -33,8 +33,10 @@ CODEX_CONFIG = tuple(dict.fromkeys((
 )))
 
 
-def validate_isolated_review(sandbox, review_root, env=None):
-    """C-6.5, C-23.3: refuse policy overrides rather than discarding them."""
+def validate_isolated_review(sandbox, review_root, env=None, workdir=None):
+    """C-6.5, C-23.3: refuse policy overrides rather than discarding them.
+
+    With `workdir` (at launch), also D-REVIEW-CWD1's `review_places`."""
     if Sandbox(sandbox) != Sandbox.READ_ONLY or not review_root:
         raise AdapterError("isolated review requires -s read-only and -D REVIEW_ROOT",
                            fix="pass -I -s read-only -D REVIEW_ROOT", reason="isolation-sandbox")
@@ -43,25 +45,91 @@ def validate_isolated_review(sandbox, review_root, env=None):
             raise AdapterError(f"isolated review inherits {name}",
                                fix=f"use an unmanaged review environment without {name}",
                                reason="isolation-env", details={"variable": name})
+    if workdir is not None:
+        review_places(review_root, workdir)
 
 
-def broad_review_cwd(path, home=None):
-    """D-REVIEW-CWD1: whether `path` is `/`, the home folder or a folder above it.
+def _identity(path):
+    status = os.stat(path)
+    return status.st_dev, status.st_ino
 
-    An isolated review starts its agent in its working folder, and a Codex
-    review is told its review root only through the brief. From such a folder
-    an agent that searches reads the whole home: job 20261208-133116-review,
-    submitted from `/`, ran six `rg --files --hidden` at once. `path` is
-    already resolved.
+
+DATA_VOLUME = Path("/System/Volumes/Data")
+
+
+def _homes(home=None):
+    """(path, identity) of each home folder: $HOME's and the password database's,
+    since $HOME may be empty, `/` or another user's; or only `home`. A home reached
+    through the macOS data volume's firmlink is listed under that spelling too, so
+    the folders that hold it there (`/System`, `/System/Volumes`) are found."""
+    candidates = [home] if home is not None else [os.environ.get("HOME")]
+    if home is None:
+        try:
+            import pwd
+            candidates.append(pwd.getpwuid(os.getuid()).pw_dir)
+        except (ImportError, KeyError, OSError):
+            pass
+    found = []
+    for candidate in candidates:
+        if not candidate or not os.path.isabs(os.fspath(candidate)):
+            continue
+        try:
+            resolved = Path(candidate).resolve()
+            target = _identity(resolved)
+        except OSError:
+            continue
+        found.append((resolved, target))
+        data = DATA_VOLUME.joinpath(*resolved.parts[1:])
+        try:
+            if data != resolved and _identity(data) == target:
+                found.append((data, target))
+        except OSError:
+            pass
+    return list(dict.fromkeys(found))
+
+
+def broad_folder(path, home=None):
+    """D-REVIEW-CWD1: whether `path` is `/`, a home folder, or a folder that holds one.
+
+    Compared by file identity (device and inode), so no spelling gets past it:
+    another case on a case-insensitive volume, the data volume's firmlinked path
+    (/System/Volumes/Data/Users/...), a symlink or `..`. A folder holds a home when
+    one of the home's trailing paths under it is the home itself. A path that
+    cannot be read is not broad here: the caller's own existence check refuses it.
     """
     path = Path(path)
-    if path == Path(path.anchor):
-        return True
     try:
-        home = (Path.home() if home is None else Path(home)).resolve()
-    except (KeyError, RuntimeError, OSError):
+        if _identity(path) == _identity(os.sep):
+            return True
+    except OSError:
         return False
-    return path == home or path in home.parents
+    for resolved, target in _homes(home):
+        parts = resolved.parts[1:]
+        for count in range(len(parts) + 1):
+            candidate = path.joinpath(*parts[len(parts) - count:]) if count else path
+            try:
+                if _identity(candidate) == target:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def review_places(review_root, workdir):
+    """D-REVIEW-CWD1 (C-23.2): an isolated review neither reviews nor starts in a broad folder.
+
+    Job 20261208-133116-review started in `/` and, looking for files its brief named,
+    ran six `rg --files --hidden` at once over the home and other roots. The daemon
+    checks at submit and each adapter at launch, so a job stored before this check
+    never starts there either.
+    """
+    if review_root and broad_folder(review_root):
+        raise AdapterError("an isolated review's root cannot be /, a home folder or a folder that holds one",
+                           fix="pass -D with the folder under review", reason="isolated-review-root")
+    if workdir and broad_folder(workdir):
+        raise AdapterError("an isolated review cannot start in /, a home folder or a folder that holds one",
+                           fix="pass -C with a narrower folder: the review root, one inside it, or a neutral folder",
+                           reason="isolated-review-cwd")
 
 
 def claude_env_remove(env=None):

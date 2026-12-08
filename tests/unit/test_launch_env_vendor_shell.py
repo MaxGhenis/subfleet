@@ -52,7 +52,7 @@ def test_parent_anthropic_key_reaches_no_codex_launch(provider, mode, tmp_path, 
     """The incident's shape: ANTHROPIC_API_KEY=<dummy> in the daemon's environment."""
     parent = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "ANTHROPIC_API_KEY": DUMMY}
     monkeypatch.setattr(os, "environ", parent)
-    lane, launch = launch_for(provider, mode, tmp_path, monkeypatch)
+    lane, launch = launch_for(provider, mode, tmp_path / "work", monkeypatch)  # not the home itself (C-23.2)
     actual = _daemon()._launch_environment(lane, launch)
     assert "ANTHROPIC_API_KEY" not in actual
     assert DUMMY not in actual.values()
@@ -64,7 +64,7 @@ def test_passed_vendor_credentials_reach_only_their_own_vendor(provider, mode, t
     vendor_names = (*ANTHROPIC, *OPENAI)
     parent = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), **dict.fromkeys(vendor_names, DUMMY)}
     monkeypatch.setattr(os, "environ", parent)
-    lane, launch = launch_for(provider, mode, tmp_path, monkeypatch)
+    lane, launch = launch_for(provider, mode, tmp_path / "work", monkeypatch)  # not the home itself (C-23.2)
     actual = _daemon({**POLICY, "env": {"pass": list(vendor_names)}})._launch_environment(lane, launch)
     assert not set(FOREIGN[provider]) & set(actual), "a foreign vendor credential reached the launch"
 
@@ -322,10 +322,14 @@ def assert_shell_pinned(argv):
 def _codex_job(tmp_path, sandbox, *, task=None, network=False, isolated=False):
     prompt = tmp_path / "prompt.md"
     prompt.write_text("Reply OK")
-    return JobSpec(request_id="shell", kind="dispatch", workdir=str(tmp_path), prompt_path=str(prompt),
+    # C-23.2: an isolated review neither starts in nor reviews a folder that holds
+    # the home, and some tests here set HOME to `tmp_path`.
+    folder = tmp_path / "review" if isolated else tmp_path
+    folder.mkdir(exist_ok=True)
+    return JobSpec(request_id="shell", kind="dispatch", workdir=str(folder), prompt_path=str(prompt),
                    task=task, tier="standard", pinned_model=None, pinned_lane=None, sandbox=sandbox,
                    out_path=None, name="shell", network=network, isolated_review=isolated,
-                   review_root=str(tmp_path) if isolated else None)
+                   review_root=str(folder) if isolated else None)
 
 
 def _codex_lane(tmp_path):

@@ -101,8 +101,10 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
                            "wait for that review to finish, then submit again"),
     # Where a job writes (C-6.5, C-11.1, C-13.2).
     "workdir-tmp": ("workdir is under /tmp", "pass --allow-tmp or use a durable workdir"),
-    "isolated-review-cwd": ("an isolated review cannot start in /, the home folder or above it",
-                            "submit with -C set to the review root or a folder inside it"),
+    "isolated-review-root": ("an isolated review's root cannot be /, a home folder or a folder that holds one",
+                             "pass -D with the folder under review"),
+    "isolated-review-cwd": ("an isolated review cannot start in /, a home folder or a folder that holds one",
+                            "pass -C with a narrower folder: the review root, one inside it, or a neutral folder"),
     "policy-workdir": ("{task} jobs write by policy, and {repository}",
                        "commit a baseline or run it from a repository, or pass -s read-only "
                        "to run it here without writing"),
