@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 
 import pytest
@@ -26,9 +26,13 @@ def review_args(harness, **changes):
 
 
 def measured(service):
+    """A current seven-day reading on each lane. Its reset is a week from now: the fixed
+    2026-12-01 reset this used first had passed by 12/09, the window counted as over and
+    neither lane was measured, so the same-family job got no attempt."""
+    resets = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(timespec="seconds").replace("+00:00", "Z")
     for lane_id in ("claude-1", "codex-1"):
         service.store.add_reading(Reading(lane_id, "account", "seven_day", .2,
-            "2026-12-01T16:00:00Z", ReadingLabel.PROVIDER, "fixture", daemon_module.utcnow()))
+            resets, ReadingLabel.PROVIDER, "fixture", daemon_module.utcnow()))
 
 
 @pytest.mark.parametrize("family,missing", [("claude", "codex"), ("codex", "claude")])
