@@ -960,13 +960,29 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
         if args.H:
             return None, fail(Exit.REFUSED, "run --mcp: only a Claude launch starts MCP servers, and -H pins "
                                             "a Codex lane (C-12.9)", "pin a Claude lane with -a, or drop --mcp")
-    workdir = Path(args.C).expanduser()
+    from .folders import one_line                     # D-REVIEW-CWD1: a path in a message stays on one line
     try:
-        resolved = workdir.resolve()
-    except OSError as exc:
-        return None, fail(Exit.INVALID_INPUT, f"run: -C {workdir}: {exc}")
+        resolved = Path(args.C).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:     # RuntimeError: `~name` with no such account; a loop, on Python 3.12
+        return None, fail(Exit.INVALID_INPUT, f"run: -C {one_line(args.C)}: {exc}")
     if not resolved.is_dir():
         return None, fail(Exit.INVALID_INPUT, f"run: -C {resolved} is not a directory")
+    if getattr(args, "isolated_review", False):
+        # D-REVIEW-CWD1: the daemon refuses these too, naming no folder; here, before
+        # connecting, each broad place is named, on one line. -D resolves as
+        # `_prepare_submit` sends it; whether it exists is the daemon's check.
+        from .adapters.isolation import broad_places
+        try:
+            root = Path(args.review_root).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            return None, fail(Exit.INVALID_INPUT, f"run: -D {one_line(args.review_root)}: {exc}")
+        found = broad_places(root, resolved)
+        if found:
+            places = {"isolated-review-root": f"-D {one_line(root)}", "isolated-review-cwd": f"-C {one_line(resolved)}"}
+            return None, fail(Exit.REFUSED, "run -I: " + "; ".join(f"{exc} ({places[exc.reason]})" for exc in found)
+                              + " (D-REVIEW-CWD1)",
+                              "; ".join(exc.fix + (" (-C defaults to the current folder)"
+                                                   if exc.reason == "isolated-review-cwd" else "") for exc in found))
     parts = resolved.parts
     if not args.allow_tmp and (parts[:2] == ("/", "tmp") or parts[:3] == ("/", "private", "tmp")):
         return None, fail(Exit.REFUSED,
@@ -3893,9 +3909,14 @@ def build_parser() -> argparse.ArgumentParser:
                             "requires explicit -m and -a/-H plus operator reason/evidence "
                             "(1–2000 characters); does not override known limits")
     p_run.add_argument("-C", dest="C", default=os.getcwd(), metavar="DIR",
-                       help="workdir (default: the current directory)")
-    p_run.add_argument("-I", "--independent-review", dest="isolated_review", action="store_true")
-    p_run.add_argument("-D", "--review-root", dest="review_root")
+                       help="workdir, where the job starts (default: the current directory); an "
+                            "isolated review (-I) may not start in /, the account's home or a folder "
+                            "that holds it")
+    p_run.add_argument("-I", "--independent-review", dest="isolated_review", action="store_true",
+                       help="isolated review: inherits no context; needs -s read-only and -D")
+    p_run.add_argument("-D", "--review-root", dest="review_root", metavar="DIR",
+                       help="the folder an isolated review (-I) reviews; not /, the account's home "
+                            "or a folder that holds it")
     p_run.add_argument("-o", dest="o", metavar="OUT", help="export the deliverable here")
     p_run.add_argument("--push-branch", metavar="BRANCH",
                        help="after acceptance, have the host push push.bundle to this branch (requires push policy)")
