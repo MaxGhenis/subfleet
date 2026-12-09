@@ -636,6 +636,25 @@ WORKSPACE_NOTE = (
     "caller's checkout at the same relative path.{place} When the job ends, Subfleet keeps what "
     "you changed here as a git ref under refs/subfleet-salvage/ in that repository.\n\n"
 )
+#: D-REVIEW-CWD1 (C-6.7, C-23.2): what an isolated review that is not a gate round
+#: is told about where the files under review are. A Codex review gets no other
+#: pointer to its root (a Claude one also gets `--add-dir`). Job
+#: 20261208-133116-review, told nothing, hunted for its files with six
+#: `rg --files --hidden` at once over the home and other roots.
+REVIEW_ROOT_NOTE = (
+    "Your review root is {root}: the files under review are there, and you start in {cwd}. "
+    "Read and search only inside the review root and the paths the task names; never search /, "
+    "a home folder or any folder above the review root. If a file the task names is not there, "
+    "say so in your answer instead of searching for it.\n\n"
+)
+
+
+def note_path(path):
+    """A folder as `REVIEW_ROOT_NOTE` names it: on one line (`folders.one_line`), so no
+    newline or other line separator in a name ends the note's sentence."""
+    return folders.one_line(path)
+
+
 #: D-SH1 round 6: a policy review's worktree with the caller's uncommitted copy (`uncommitted`).
 WORKSPACE_NOTE_UNCOMMITTED = (
     "Your workspace is {worktree}: a detached checkout of {top} at commit {head}, made "
@@ -3264,6 +3283,14 @@ class Daemon:
                     raise ValueError("round_lease is reserved for gate-review jobs")
                 if any(workdir == p or p in workdir.parents for p in (Path("/tmp"), Path("/private/tmp"))) and not args.allow_tmp:
                     raise AdapterError("workdir is under /tmp", fix="pass --allow-tmp or use a durable workdir", reason="workdir-tmp")
+                if args.isolated_review and not self._accepted_request(args.request_id):
+                    # D-REVIEW-CWD1 (C-23.2): a request the daemon has not accepted is
+                    # refused here, after the gate checks above (a gate round's folder gets
+                    # their hint) and before the prompt read, the git call and the
+                    # dependency record below, so none of them runs for a broad folder. A
+                    # retry of an accepted request goes on to the C-6.2 lookup.
+                    from .adapters.isolation import review_places
+                    review_places(review_root, workdir)
                 # Only a regular file, never waiting in open(): a FIFO (or a device, which
                 # never ends) named here held this submit, `_submit_lock` and every submit after.
                 prompt = read_regular(Path(args.prompt_path).expanduser())
@@ -3500,6 +3527,14 @@ class Daemon:
                 # An argument refusal: the wire reads its template (C-25.7); the
                 # words stay with the exception for its direct callers.
                 raise protocol.ProtocolError(str(exc), reason="invalid-args") from exc
+            if args.isolated_review:
+                # D-REVIEW-CWD1 (C-23.2): again after the C-6.2 lookup, for a request whose
+                # job was there at the first check and is gone now (retention pruned it). A
+                # request accepted before these checks was answered with its job, whose
+                # launch refuses, just above. Before the dry run. `broad_folder` raises
+                # nothing of its own.
+                from .adapters.isolation import review_places
+                review_places(review_root, workdir)
             if fence and accepted:
                 # The accepted job is gone (retention pruned it since the check
                 # above), so this request makes a new job after all.
@@ -3637,6 +3672,12 @@ class Daemon:
                          "refuses .github/ changes, submodules, absolute or '..' or chained symlinks, rewritten "
                          "history, and policy size/count limits; a refusal keeps the job accepted for a human or "
                          "hub push.\n\n").encode()
+            if args.isolated_review and args.kind != "gate-review":
+                # D-REVIEW-CWD1: before any other note, with or without --no-preamble.
+                # Both folders in the one spelling the daemon records (`folders.canonical`).
+                note = REVIEW_ROOT_NOTE.format(root=note_path(folders.canonical(review_root)),
+                                               cwd=note_path(recorded_workdir)).encode() + note
+                manifest["review_root_note"] = True
             # C-12.11: every `--task review` job, whatever its sandbox or
             # `--no-preamble`. Not a gate round (kind `gate-review`, no task):
             # its peer prompt allows no text outside the verdict sentinels.
