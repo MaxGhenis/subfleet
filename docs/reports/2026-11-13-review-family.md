@@ -407,8 +407,8 @@ The replay uses the reviewer's variant setup at every tier for a Claude caller. 
 ### PR body for the hub
 
 - The configured other-family default goes first at every tier, followed by eligible other-family models from that tier upward. The defaults are Sol 6.2 for Claude callers and Opus for Codex callers. The shipped unattributed hard route has an Opus fallback. See `subfleet/policy.py:74`, `subfleet/policy.py:136` and `subfleet/default_policy.json:26–30`, `subfleet/default_policy.json:63–65`, `subfleet/default_policy.json:115`.
-- Writer exemption follows a native Codex kind attached to the caller's session id, provided the declared family agrees or is absent. The daemon still enforces target conflicts, revive exclusion and configured caps. Both handoff commands carry the session kind. See `subfleet/daemon.py:757`, `subfleet/daemon.py:4205`, `subfleet/daemon.py:4217`, `subfleet/sessions/cli.py:460` and `subfleet/sessions/cli.py:683`.
-- Slot 13 adds the `allow_same_family` boolean after #314's slots 11 and 12. The column is presence-checked on writable open, including for a store already recorded at 13. See `subfleet/store.py:48`, `subfleet/store.py:155`, `subfleet/store.py:164–165` and `subfleet/store.py:512`, `subfleet/store.py:524`.
+- Writer exemption follows a native Codex kind attached to the caller's session id, provided the declared family agrees or is absent. The daemon still enforces target conflicts, revive exclusion and configured caps. Both handoff commands carry the session kind. See `subfleet/daemon.py:763`, `subfleet/daemon.py:4211`, `subfleet/daemon.py:4223`, `subfleet/sessions/cli.py:460` and `subfleet/sessions/cli.py:683`.
+- Slot 13 adds the `allow_same_family` boolean after #307's slot 11 and #314's slot 12. The column is presence-checked on writable open, including for a store already recorded at 13. See `subfleet/store.py:48`, `subfleet/store.py:155`, `subfleet/store.py:164–165` and `subfleet/store.py:512`, `subfleet/store.py:524`.
 
 ### Test commands and results
 
@@ -536,7 +536,7 @@ The CLI omitted `sol62`, and both daemon start and preview hard-coded the old `s
 
 The CLI accepts `--peer sol62`. For local previews and the pre-transport `sol` note, it reads the state-root policy, falling back to the shipped file when the state-root file is absent. The shipped `retired.sol` now maps to `sol62`, so policy-based handoff resolution follows it. Both policy hash tests pin the new raw SHA-256, `299189fa51b5dfc4bfbf2f1e435cc642bb55671db51ca1df0e1ffee9c748d042`. C-6.24, its change log and the gate examples describe the new peer. C-11.1 and the other clauses needed no edits.
 
-The functional rerun on the base, `gate-policy-red-isolated`, had 19 failures and five passing controls. `gate-policy-green` passed all 24. Wire cases override the parsed peer in the payload to reach the daemon on the base.
+The functional rerun on the base, `gate-policy-red-isolated`, had 19 failures and five passing controls. `gate-policy-green` passed all 24. Wire cases override the parsed peer in the payload to reach the daemon on the base. The table uses the node IDs from round 3.
 
 | Node ID, with shared module prefix where shown | Base result | Patched result |
 | --- | --- | --- |
@@ -598,12 +598,12 @@ Suggested replacements for the live draft at `2cc36dc5e`, starting with the sent
 | Live copy | Replacement and evidence |
 | --- | --- |
 | The `sol61` fallback and the preceding sentence on `routing_chain` | The code defaults are `sol62` for Claude callers and `opus` for Codex callers. An attributed review tries the other family's usable default first at every tier, then that family's models from the requested tier upward. A policy can override the defaults with `review_family_defaults`. If the key is absent, the code reads its defaults without rewriting the policy. Recorded same-family consent appends the eligible unfiltered chain. See `subfleet/policy.py:74`, `subfleet/policy.py:87–100`, `subfleet/policy.py:136–153` and `subfleet/default_policy.json:63–65`. |
-| Opening claim that a review goes to the other provider family | An attributed review goes to the other provider family by default. Without same-family consent, the job waits and names that family when it has no capacity. Recorded consent permits a same-family review. See `subfleet/policy.py:136–153` and `docs/acceptance-contract.md:564`. |
-| Existing same-family pin refusal | An attributed review with an explicit same-family model pin requires consent. A same-family lane pin also needs an explicit model from that family. See `subfleet/daemon.py:3433–3443` and `subfleet/scheduler.py:808–820`. |
-| Gate caller-family sentence | A new gate requires `review.family.v1`. It uses the detected caller family as the main author's even without `--main-model`, and requires a peer of the other family. Choose `fable`, `sol62` or `astra` directly. The retired `sol` alias follows the policy's `retired` map at start and in dry runs. The shipped map points `sol` to `sol62`, so a recorded Claude caller can use GPT-6.2 Sol. See `subfleet/gate/cli.py:41`, `subfleet/gate/cli.py:92–101`, `subfleet/gate/cli.py:116`, `subfleet/gate/service.py:54`, `subfleet/gate/service.py:118`, `subfleet/gate/service.py:204`, `subfleet/gate/service.py:229–246` and `subfleet/default_policy.json:115–122`. |
-| Codex writer exemption | A recorded native Codex session kind skips only the session writer-instance comparison when the declared caller family agrees or is absent. Target conflicts, revive exclusion and configured caps still apply. Both new and cold-continue handoffs carry the session kind. See `subfleet/daemon.py:757–763`, `subfleet/daemon.py:4197–4218`, `subfleet/daemon.py:4236–4239`, `subfleet/sessions/cli.py:460` and `subfleet/sessions/cli.py:683`. |
-| Migration 12 and slot 11's claim about runtime behavior | Slot 11 installs #307's notice-wake schema. When the upgrade adds `notices.wake_state`, it marks pending and offered notices stale. Slot 12 adds #314's review-subject fields. Slot 13 adds this PR's `allow_same_family` boolean. Writable opens reconcile all three by column presence. See `subfleet/store.py:46–48`, `subfleet/store.py:142–166`, `subfleet/store.py:524–542`, `subfleet/store_schema.sql:236–254` and `subfleet/daemon.py:6100`. |
-| Clause numbers and single changelog entry | C-6.23 and C-6.24 state the review and gate rules. C-3.9 records the storage changes. C-6.5, C-6.21 and C-17.2 cover refusals, caller identity and CLI flags. The follow-up changes also cover replay order in C-6.2, public refusal reasons in C-16.1 and capability discovery in C-25.1. The changelog records the review-family work and its fix rounds. See `docs/acceptance-contract.md:497`, `docs/acceptance-contract.md:542`, `docs/acceptance-contract.md:546`, `docs/acceptance-contract.md:562`, `docs/acceptance-contract.md:564`, `docs/acceptance-contract.md:565`, `docs/acceptance-contract.md:684`, `docs/acceptance-contract.md:688`, `docs/acceptance-contract.md:700`, `docs/acceptance-contract.md:842` and `docs/acceptance-contract.md:9–11`. |
+| Opening claim that a review goes to the other provider family | An attributed review goes to the other provider family by default. Without same-family consent, the job waits and names that family when it has no capacity. Recorded consent permits a same-family review. See `subfleet/policy.py:136–153` and `docs/acceptance-contract.md:567`. |
+| Existing same-family pin refusal | An attributed review with an explicit same-family model pin requires consent. A same-family lane pin also needs an explicit model from that family. See `subfleet/daemon.py:3439–3449` and `subfleet/scheduler.py:808–820`. |
+| Gate caller-family sentence | A new gate requires `review.family.v1`. It uses the detected caller family as the main author's even without `--main-model`, and requires a peer of the other family. Choose `fable`, `sol62` or `astra` directly. The CLI reads the local policy's `retired` map for the `sol` note and for dry runs. The daemon chooses the pin for a start, which proceeds after a local policy validation error. A dry run reports that error with exit 2. The shipped map points `sol` to `sol62`, so a recorded Claude caller can use GPT-6.2 Sol. See `subfleet/gate/cli.py:41`, `subfleet/gate/cli.py:90–109`, `subfleet/gate/cli.py:120`, `subfleet/gate/service.py:54`, `subfleet/gate/service.py:118`, `subfleet/gate/service.py:204`, `subfleet/gate/service.py:229–246` and `subfleet/default_policy.json:115–122`. |
+| Codex writer exemption | A recorded native Codex session kind skips only the session writer-instance comparison when the declared caller family agrees or is absent. Target conflicts, revive exclusion and configured caps still apply. Both new and cold-continue handoffs carry the session kind. See `subfleet/daemon.py:763–769`, `subfleet/daemon.py:4203–4224`, `subfleet/daemon.py:4242–4245`, `subfleet/sessions/cli.py:460` and `subfleet/sessions/cli.py:683`. |
+| Migration 12 and slot 11's claim about runtime behavior | Slot 11 installs #307's notice-wake schema. When the upgrade adds `notices.wake_state`, it marks pending and offered notices stale. Slot 12 adds #314's review-subject fields. Slot 13 adds this PR's `allow_same_family` boolean. Writable opens reconcile all three by column presence. The daemon runs the caller-wake engine. See `subfleet/store.py:46–48`, `subfleet/store.py:142–166`, `subfleet/store.py:524–542`, `subfleet/store_schema.sql:236–254` and `subfleet/daemon.py:6123`. |
+| Clause numbers and single changelog entry | C-6.23 and C-6.24 state the review and gate rules. C-3.9 records the storage changes. C-6.5, C-6.21 and C-17.2 cover refusals, caller identity and CLI flags. The follow-up changes also cover replay order in C-6.2, public refusal reasons in C-16.1 and capability discovery in C-25.1. The changelog records the review-family work and its fix rounds. See `docs/acceptance-contract.md:500`, `docs/acceptance-contract.md:545`, `docs/acceptance-contract.md:549`, `docs/acceptance-contract.md:565`, `docs/acceptance-contract.md:567`, `docs/acceptance-contract.md:568`, `docs/acceptance-contract.md:692`, `docs/acceptance-contract.md:704`, `docs/acceptance-contract.md:846` and `docs/acceptance-contract.md:9–12`. |
 
 ### Citation check
 
@@ -619,9 +619,9 @@ The round-2 PR copy cites the following lines. The audit used `git show HEAD:<pa
 | `subfleet/default_policy.json:64` | Claude caller default, `"claude": "sol62",` |
 | `subfleet/default_policy.json:65` | Codex caller default, `"codex": "opus"` |
 | `subfleet/default_policy.json:115` | Sol 6.2 model entry, `"sol62": {` |
-| `subfleet/daemon.py:757` | writer exemption definition, `def codex_writer_exempt(job: dict[str, Any]) -> bool:` |
-| `subfleet/daemon.py:4205` | session writer loop, `for row in mine:` |
-| `subfleet/daemon.py:4217` | exemption in the loop, `if codex_writer_exempt(job):` |
+| `subfleet/daemon.py:763` | writer exemption definition, `def codex_writer_exempt(job: dict[str, Any]) -> bool:` |
+| `subfleet/daemon.py:4211` | session writer loop, `for row in mine:` |
+| `subfleet/daemon.py:4223` | exemption in the loop, `if codex_writer_exempt(job):` |
 | `subfleet/sessions/cli.py:460` | cold-continue handoff session kind, `caller_session_kind=caller_session_kind,` |
 | `subfleet/sessions/cli.py:683` | new handoff session kind, `caller_session_kind=caller_session_kind,` |
 | `subfleet/store.py:48` | slot 13 constant, `REVIEW_FAMILY_MIGRATION = 13` |
@@ -740,7 +740,7 @@ Pytest emitted no kept-root pruning lines.
 ### Tests left to CI and scope kept for the hub
 
 - The whole suite, `tests/e2e` and process suites, host-push tests, `tests/unit/test_gate_merge.py`, and the merge cases of `tests/unit/test_gate_service.py` stayed with CI. The reviewed 19-layout store matrix was used from the review. The contract run includes the ordinary focused migration suite.
-- `run -m sol` still uses the CLI's Astra remap. See `subfleet/cli.py:92`, its help at `subfleet/cli.py:3915` and C-17.2 at `docs/acceptance-contract.md:700`. `docs/invariants.md:184`, row 109, still describes that remap and already points to C-11.1 for gates and handoff.
+- `run -m sol` still uses the CLI's Astra remap. See `subfleet/cli.py:92`, its help at `subfleet/cli.py:3915` and C-17.2 at `docs/acceptance-contract.md:704`. `docs/invariants.md:184`, row 109, still describes that remap and already points to C-11.1 for gates and handoff.
 - Review section 6 also notes that an operator policy can retain Astra in its hard review chain without a warning. The synthetic Astra-map controls exercise explicit policy compatibility. The hub owns any operator policy change and the PR body.
 - The three storage slot numbers, store code, README and the stacked branches are outside this round's changes.
 
@@ -755,27 +755,169 @@ Guarded cleanup completed at 2026-11-28T06:49:29Z.
 
 ### Git result
 
-no commit. The sandbox refused the worktree index lock in the shared repository with `Operation not permitted`. The named-path staging steps for tests, production code, contract and docs, and this report all hit that lock.
+The hub committed the 16 files as `2fc19409a` from the salvage ref `48dab4abe`, whose tree equals `eda736179`'s tree.
 
-The requested `git log --format="%H %s" 4d52eca3e4b16069d825fe0af75c5ea801c8e33e..HEAD` returned no entries.
+## Round-4 test and cleanup record
 
-Final HEAD is `4d52eca3e4b16069d825fe0af75c5ea801c8e33e`. The worktree status is below.
+The job started at 03:59:41 UTC on 2026-12-09 at `18203ee21`. The tracked status was clean and the untracked check returned no paths. Python 3.15.2 loaded `subfleet` from the assigned worktree using the lane venv read-only. The real path of `TMPDIR` passed the requested path check.
 
-```text
- M docs/acceptance-contract.md
- M docs/gates.md
- M docs/reports/2026-11-13-review-family.md
- M subfleet/default_policy.json
- M subfleet/gate/cli.py
- M subfleet/gate/service.py
- M tests/fake/test_gate_end_to_end.py
- M tests/fake/test_review_family_admission.py
- M tests/fake/test_review_family_fix_r1_daemon.py
- M tests/unit/test_gate_review_family.py
- M tests/unit/test_policy.py
- M tests/unit/test_policy_ramp.py
- M tests/unit/test_provider_active_cap.py
- M tests/unit/test_review_family_fix_r1.py
- M tests/unit/test_scheduler.py
- M tests/unit/test_sessions_cli.py
+The 15 targeted green cases passed. The cleared-marker full-module run passed 53 with one skip. The final affected batches passed 4,613 with 12 skips and eight gate-service merge cases deselected. The four contract files passed all 467 tests. The affected search returned 60 files. The gate-merge and host-push files stayed with CI, and the other 58 files were covered by the affected batches, subject to the recorded case exclusions. The whole suite and the separate E2E and process suites stayed with CI.
+
+Each run checked WRITE_STOP and used `df -k /System/Volumes/Data` before pytest. The filesystem was `/dev/disk3s5` with 3,902,614,160 total 1,024-byte blocks. The disk column records used / available / capacity / iused / ifree / %iused. Starts and ends are UTC. Uptime displays local clock time and the three load averages. Counts are passed / failed / skipped / xfailed / deselected / errors.
+
+| Run | UTC start → end | Uptime start → end | Disk | Counts | Basetemp KiB |
+| --- | --- | --- | --- | --- | ---: |
+| `red` | 04:02:51 → 04:02:54 | 23:02  3 users, load averages: 10.24 13.37 15.97 → 23:02  3 users, load averages: 10.06 13.28 15.93 | 3776000000 / 95600000 / 98% / 149001113 / 957126640 / 13% | 13 / 2 / 0 / 0 / 0 / 0 | 4384 |
+| `continue-mutant` | 04:03:37 → 04:03:40 | 23:03  3 users, load averages: 8.19 12.36 15.45 → 23:03  3 users, load averages: 8.19 12.36 15.45 | 3780000000 / 95200000 / 98% / 149034569 / 955241840 / 13% | 0 / 1 / 0 / 0 / 0 / 0 | 292 |
+| `red-serial` | 04:04:04 → 04:04:06 | 23:04  3 users, load averages: 7.75 11.92 15.20 → 23:04  3 users, load averages: 7.75 11.92 15.20 | 3780000000 / 95200000 / 98% / 149034734 / 955867840 / 13% | 0 / 2 / 0 / 0 / 0 / 0 | 496 |
+| `continue-copy-serial` | 04:04:06 → 04:04:08 | 23:04  3 users, load averages: 7.75 11.92 15.20 → 23:04  3 users, load averages: 8.17 11.93 15.19 | 3780000000 / 95200000 / 98% / 149034736 / 955864720 / 13% | 0 / 1 / 0 / 0 / 0 / 0 | 364 |
+| `continue-copy` | 04:04:08 → 04:04:11 | 23:04  3 users, load averages: 8.17 11.93 15.19 → 23:04  3 users, load averages: 8.17 11.93 15.19 | 3780000000 / 95200000 / 98% / 149034715 / 955952000 / 13% | 0 / 1 / 0 / 0 / 0 / 0 | 364 |
+| `continue-copy-confirm-serial` | 04:04:33 → 04:04:34 | 23:04  3 users, load averages: 8.84 11.79 15.04 → 23:04  3 users, load averages: 8.84 11.79 15.04 | 3780000000 / 95600000 / 98% / 149034784 / 956032720 / 13% | 0 / 1 / 0 / 0 / 0 / 0 | 364 |
+| `green` | 04:05:06 → 04:05:09 | 23:05  3 users, load averages: 9.65 11.73 14.91 → 23:05  3 users, load averages: 9.59 11.68 14.87 | 3780000000 / 95200000 / 98% / 149034947 / 955978320 / 13% | 15 / 0 / 0 / 0 / 0 / 0 | 4472 |
+| `green-modules` | 04:05:09 → 04:05:14 | 23:05  3 users, load averages: 9.59 11.68 14.87 → 23:05  3 users, load averages: 10.11 11.75 14.88 | 3780000000 / 95200000 / 98% / 149034949 / 955851680 / 13% | 48 / 5 / 1 / 0 / 0 / 0 | 21316 |
+| `green-modules-serial` | 04:05:58 → 04:06:20 | 23:05  3 users, load averages: 27.67 15.71 16.14 → 23:06  3 users, load averages: 31.04 17.20 16.66 | 3780000000 / 95200000 / 98% / 149037428 / 955361680 / 13% | 53 / 0 / 1 / 0 / 0 / 0 | 22124 |
+| `affected-fake` | 04:07:12 → 04:07:40 | 23:07  3 users, load averages: 24.54 17.85 16.95 → 23:07  3 users, load averages: 28.53 19.26 17.48 | 3780000000 / 95200000 / 98% / 149036020 / 955835120 / 13% | 53 / 0 / 1 / 0 / 0 / 0 | 26456 |
+| `affected-unit-a` | 04:07:55 → 04:11:20 | 23:07  3 users, load averages: 28.37 19.66 17.65 → 23:11  3 users, load averages: 24.69 23.60 19.88 | 3780000000 / 95200000 / 98% / 149037619 / 955000320 / 13% | 2157 / 0 / 0 / 0 / 0 / 0 | 21932 |
+| `affected-unit-b` | 04:11:22 → 04:12:13 | 23:11  3 users, load averages: 26.80 24.05 20.06 → 23:12  3 users, load averages: 28.25 24.87 20.59 | 3780000000 / 95200000 / 98% / 149049615 / 954388680 / 14% | 594 / 0 / 0 / 0 / 8 / 0 | 50944 |
+| `affected-unit-c` | 04:12:14 → 04:12:58 | 23:12  3 users, load averages: 28.25 24.87 20.59 → 23:12  3 users, load averages: 29.92 25.78 21.15 | 3780000000 / 95200000 / 98% / 149051389 / 953897840 / 14% | 722 / 0 / 6 / 0 / 0 / 0 | 103052 |
+| `affected-unit-d` | 04:13:01 → 04:23:24 | 23:13  3 users, load averages: 29.92 25.78 21.15 → 23:23  3 users, load averages: 26.72 28.27 25.18 | 3780000000 / 95200000 / 98% / 149041383 / 953896080 / 14% | 941 / 0 / 0 / 0 / 0 / 0 | 81080 |
+| `affected-importer` | 04:23:50 → 04:24:01 | 23:23  3 users, load averages: 22.64 27.20 24.88 → 23:24  3 users, load averages: 21.84 26.88 24.79 | 3780000000 / 94800000 / 98% / 149043654 / 950375560 / 14% | 140 / 6 / 5 / 0 / 0 / 0 | 89708 |
+| `affected-importer-serial` | 04:24:51 → 04:24:55 | 23:24  3 users, load averages: 18.51 25.41 24.38 → 23:24  3 users, load averages: 18.07 25.21 24.32 | 3780000000 / 94800000 / 98% / 149045287 / 949442840 / 14% | 0 / 6 / 0 / 0 / 0 / 0 | 4596 |
+| `affected-importer-contained` | 04:25:41 → 04:25:43 | 23:25  3 users, load averages: 19.82 24.65 24.16 → 23:25  3 users, load averages: 21.52 24.92 24.25 | 3780000000 / 94800000 / 98% / 149014747 / 951720480 / 14% | 0 / 0 / 0 / 0 / 0 / 1 | — |
+| `affected-importer-recovery-serial` | 04:26:25 → 04:26:28 | 23:26  3 users, load averages: 23.77 25.04 24.32 → 23:26  3 users, load averages: 23.87 25.04 24.33 | 3780000000 / 94800000 / 98% / 149017689 / 951475560 / 14% | 6 / 0 / 0 / 0 / 0 / 0 | 4196 |
+| `affected-importer-isolated` | 04:26:29 → 04:27:04 | 23:26  3 users, load averages: 23.87 25.04 24.33 → 23:27  3 users, load averages: 30.39 26.64 24.94 | 3780000000 / 94800000 / 98% / 149017746 / 951444600 / 14% | 146 / 0 / 5 / 0 / 0 / 0 | 91156 |
+| `contract` | 04:27:13 → 04:28:19 | 23:27  3 users, load averages: 31.94 27.09 25.12 → 23:28  3 users, load averages: 33.86 28.64 25.85 | 3780000000 / 94800000 / 98% / 149018195 / 950496760 / 14% | 467 / 0 / 0 / 0 / 0 / 0 | 21412 |
+
+<details>
+<summary>Exact pytest commands</summary>
+
+`R=$PWD/build/sf-a3-fix4`, `TMPDIR=$R/runtime`, `HYPOTHESIS_STORAGE_DIRECTORY=$R/hypothesis`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONPATH=$R:$PWD`, and `UV_PROJECT_ENVIRONMENT` pointed to the prebuilt lane venv. The scratch Git wrapper set `GIT_CEILING_DIRECTORIES=$TMPDIR` for helpers so synthetic repositories and neutral roots stayed independent of the job checkout. The `run_counts` hook recorded the shared xdist deselection count. `continue-mutant` ran from `$R/continue-probe`. All other runs used the job worktree as the working directory. The full-module serial rerun and affected and contract runs cleared the four Claude markers and both Codex caller markers. Importer and contract runs also cleared inherited `CODEX_HOME`.
+
+```sh
+# red
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-red" -q -rs -p run_counts tests/unit/test_gate_review_family.py::test_claude_gate_submits_sol62 tests/unit/test_gate_review_family.py::test_daemon_preview_resolves_retired_sol tests/fake/test_gate_end_to_end.py::test_sol62_gate_round_attests_the_requested_model tests/fake/test_gate_end_to_end.py::test_cli_preview_prints_one_policy_alias_note tests/fake/test_gate_end_to_end.py::test_cli_preview_prints_policy_warning_before_alias_note tests/fake/test_gate_end_to_end.py::test_cli_start_prints_one_policy_alias_note tests/fake/test_gate_end_to_end.py::test_cli_start_with_invalid_local_policy tests/fake/test_gate_end_to_end.py::test_cli_dry_run_with_invalid_local_policy
+# continue-mutant
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-continue-mutant" -q -rs -p run_counts tests/fake/test_gate_end_to_end.py::test_sol62_gate_round_attests_the_requested_model
+# red-serial
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider --timeout=540 --basetemp "$TMPDIR/pytest-red-serial" -q -rs -p run_counts 'tests/fake/test_gate_end_to_end.py::test_cli_start_with_invalid_local_policy[sol-sol62]' tests/fake/test_gate_end_to_end.py::test_cli_dry_run_with_invalid_local_policy
+# continue-copy-serial
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider --timeout=540 --basetemp "$TMPDIR/pytest-continue-copy-serial" -q -rs -p run_counts -p continue_mutant tests/fake/test_gate_end_to_end.py::test_sol62_gate_round_attests_the_requested_model
+# continue-copy
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-continue-copy" -q -rs -p run_counts -p continue_mutant tests/fake/test_gate_end_to_end.py::test_sol62_gate_round_attests_the_requested_model
+# continue-copy-confirm-serial
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider --timeout=540 --basetemp "$TMPDIR/pytest-continue-copy-confirm-serial" -q -rs -p run_counts -p continue_mutant tests/fake/test_gate_end_to_end.py::test_sol62_gate_round_attests_the_requested_model
+# green
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-green" -q -rs -p run_counts tests/unit/test_gate_review_family.py::test_claude_gate_submits_sol62 tests/unit/test_gate_review_family.py::test_daemon_preview_resolves_retired_sol tests/fake/test_gate_end_to_end.py::test_sol62_gate_round_attests_the_requested_model tests/fake/test_gate_end_to_end.py::test_cli_preview_prints_one_policy_alias_note tests/fake/test_gate_end_to_end.py::test_cli_preview_prints_policy_warning_before_alias_note tests/fake/test_gate_end_to_end.py::test_cli_start_prints_one_policy_alias_note tests/fake/test_gate_end_to_end.py::test_cli_start_with_invalid_local_policy tests/fake/test_gate_end_to_end.py::test_cli_dry_run_with_invalid_local_policy
+# green-modules
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-green-modules" -q -rs -p run_counts tests/unit/test_gate_review_family.py tests/fake/test_gate_end_to_end.py tests/fake/test_review_family_admission.py
+# green-modules-serial
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider --timeout=540 --basetemp "$TMPDIR/pytest-green-modules-serial" -q -rs -p run_counts tests/unit/test_gate_review_family.py tests/fake/test_gate_end_to_end.py tests/fake/test_review_family_admission.py
+# affected-fake
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-affected-fake" -q -rs -p run_counts --tb=short tests/fake/test_gate_end_to_end.py tests/fake/test_reset_credit_incident.py tests/fake/test_review_family_fix_r1_daemon.py
+# affected-unit-a
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-affected-unit-a" -q -rs -p run_counts --tb=short -p cutover_basetemp tests/unit/test_admission_uncapped.py tests/unit/test_app_cutover_daemon.py tests/unit/test_capacity_desktop.py tests/unit/test_claude_cards_wiring.py tests/unit/test_claude_usage.py tests/unit/test_cli.py tests/unit/test_codex_ca_bundle.py tests/unit/test_compat.py tests/unit/test_daemon_fifo_reads.py tests/unit/test_disk_admission.py tests/unit/test_doctor_ca_bundle.py tests/unit/test_gate_admission.py tests/unit/test_gate_replay.py tests/unit/test_gate_review_family.py
+# affected-unit-b
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-affected-unit-b" -q -rs -p run_counts --tb=short -k 'not test_gate_and_merge_helpers_receive_exact_policy and not test_changed_pr_after_blocked_preflight_can_receive_fresh_peer_approval and not test_landed_merge_recovers_before_gate_result_publication and not test_poll_observes_completion_of_another_gates_existing_merge_action' tests/unit/test_gate_revision.py tests/unit/test_gate_service.py tests/unit/test_gate_verdict.py tests/unit/test_guard_trust.py tests/unit/test_hold_note.py tests/unit/test_hold_note_admission.py tests/unit/test_hold_note_review_edges.py tests/unit/test_hold_note_review_r3.py tests/unit/test_launch_env_helpers.py tests/unit/test_launch_env_mutations.py tests/unit/test_launch_env_policy.py tests/unit/test_launch_env_round2.py tests/unit/test_launch_env_round3.py tests/unit/test_launch_env_round8.py
+# affected-unit-c
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-affected-unit-c" -q -rs -p run_counts --tb=short tests/unit/test_legacy_hold.py tests/unit/test_operator_hold_closures.py tests/unit/test_picker.py tests/unit/test_policy.py tests/unit/test_policy_disk.py tests/unit/test_policy_ramp.py tests/unit/test_policy_sandbox_resolution.py tests/unit/test_policy_support.py tests/unit/test_policy_tier_preferences.py tests/unit/test_pr124_fixes.py tests/unit/test_provider_active_cap.py tests/unit/test_reset_credit_properties.py tests/unit/test_review_contract_prompt.py tests/unit/test_review_family_boundary.py
+# affected-unit-d
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-affected-unit-d" -q -rs -p run_counts --tb=short tests/unit/test_review_family_routing.py tests/unit/test_scheduler.py tests/unit/test_scheduler_split.py tests/unit/test_scheduler_tier_preferences.py tests/unit/test_scheduler_weekly.py tests/unit/test_scoped_stream_capacity.py tests/unit/test_sessions_cli.py tests/unit/test_sessions_handoff_excerpts.py tests/unit/test_sessions_mirror_load_gap.py tests/unit/test_sessions_notice_wake.py tests/unit/test_store_contention_queries.py tests/unit/test_weekly_rank_vs_base.py
+# affected-importer
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-affected-importer" -q -rs -p run_counts --tb=short -p importer_synthetic tests/unit/test_importer.py
+# affected-importer-serial
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider --timeout=540 --basetemp "$TMPDIR/pytest-affected-importer-serial" -q -rs -p run_counts --tb=short -rfs -p importer_synthetic tests/unit/test_importer.py::test_a_pass_with_nothing_to_import_hold_or_fence_creates_no_store 'tests/unit/test_importer.py::test_a_first_pass_that_holds_a_session_records_it[broker]' 'tests/unit/test_importer.py::test_a_first_pass_that_holds_a_session_records_it[unreadable outbox]' tests/unit/test_importer.py::test_a_later_pass_forgets_the_sessions_an_earlier_one_held 'tests/unit/test_importer.py::test_a_first_pass_that_holds_a_session_records_it[journal entry]' 'tests/unit/test_importer.py::test_a_first_pass_that_holds_a_session_records_it[unreadable journal]'
+# affected-importer-contained
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-affected-importer-contained" -q -rs -p run_counts --tb=short -rfs -p importer_synthetic tests/unit/test_importer.py
+# affected-importer-recovery-serial
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider --timeout=540 --basetemp "$TMPDIR/pytest-affected-importer-recovery-serial" -q -rs -p run_counts --tb=short -rfs -p importer_synthetic tests/unit/test_importer.py::test_a_pass_with_nothing_to_import_hold_or_fence_creates_no_store 'tests/unit/test_importer.py::test_a_first_pass_that_holds_a_session_records_it[broker]' 'tests/unit/test_importer.py::test_a_first_pass_that_holds_a_session_records_it[unreadable outbox]' tests/unit/test_importer.py::test_a_later_pass_forgets_the_sessions_an_earlier_one_held 'tests/unit/test_importer.py::test_a_first_pass_that_holds_a_session_records_it[journal entry]' 'tests/unit/test_importer.py::test_a_first_pass_that_holds_a_session_records_it[unreadable journal]'
+# affected-importer-isolated
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-affected-importer-isolated" -q -rs -p run_counts --tb=short -rfs -p importer_synthetic tests/unit/test_importer.py
+# contract
+uv --no-cache run --no-sync python -m pytest -p no:cacheprovider -n 4 --timeout=540 --basetemp "$TMPDIR/pytest-contract" -q -rs -p run_counts --tb=short tests/fake/test_state_contract.py tests/unit/test_invariants_index.py tests/unit/test_test_module_names.py tests/unit/test_handler_refusals.py
 ```
+
+</details>
+
+- The red serial run reported exit 1 and no client calls on the invalid-policy start, and exit 1 on dry run. On green, the daemon received the start and dry run returned 2. The other red checks already passed.
+- Two initial serial launches stopped in the Bash 3 runner on an empty argument array before pytest started. The initial standalone continuation copy then hit the personal-path guard before reaching `continue`, since the required basetemp lay outside that copy's package root. The working probe imported only the scratch service module from the main checkout and kept the guard active. It failed at the resolver spy in the four-worker run and both serial checks.
+- Five full-module failures inherited `CODEX_THREAD_ID` and `CODEX_SESSION_ID`. All five reported a same-family refusal. They passed on the serial rerun with those markers cleared. The four named Claude markers were absent at entry and were also cleared for the rerun and later batches.
+- The real-daemon case at `tests/fake/test_gate_end_to_end.py:371` skipped in both full-module runs and the affected fake batch because macOS boot identity was unavailable. For the same reason, `tests/unit/test_legacy_hold.py:874` skipped two cases and `:905` skipped four.
+- The affected cutover fixture normally creates a temporary synthetic store under `/private/tmp`. The scratch fixture put it in the run's basetemp. It passed in `affected-unit-a`.
+- The importer scratch hook replaced non-reserved-domain account labels with reserved-domain values and selected the synthetic identity branch. An initial source inspection displayed existing account-shaped literals in tool output before redaction. The importer runs used the substituted labels. The first importer run and its serial rerun exposed a checked-in fixture PID that matched a host process during a signal-zero liveness check. The corrected hook stubs registry liveness. The first attempt at that stub used the wrong import location and exited before collection. All six failed cases passed on the serial recovery. The isolated importer run passed 146 and skipped five live-process cases for CI. Those were the live-worker parameter of `test_a_first_pass_that_holds_a_session_records_it`, `test_a_live_cockpit_worker_holds_its_session`, both parameters of `test_a_live_claude_process_outside_subfleet_keeps_history_out_and_fences_nothing`, and `test_v1_fixture_uses_real_process_identity_where_the_host_allows_it`.
+- Eight gate-service merge cases were deselected across `test_gate_and_merge_helpers_receive_exact_policy`, `test_changed_pr_after_blocked_preflight_can_receive_fresh_peer_approval`, `test_landed_merge_recovers_before_gate_result_publication`, and `test_poll_observes_completion_of_another_gates_existing_merge_action`.
+
+All existing basetemps in the table were measured and removed after their run, before the next one. The largest was 103,052 KiB. Basetemps totalled 548,708 KiB. Counting measured writes and deletions for those paths, the 26,576 KiB scratch archive and the final scratch tree gives approximately 1.20 GB of churn, above the 1 GB target. The before and after external listings matched at `/private/tmp/sf-failed` and `/private/tmp/sf-failed/10607`. The runs left no new external `sf-*` directories and emitted no kept-root pruning lines.
+
+The guarded workspace cleanup removed the job-created `build/sf-a3-fix4` root, `bin`, `runtime`, `hypothesis` (including `constants` and `unicode_data`), and the named basetemps. The `continue-probe` archive tree was measured and removed before the affected runs. Four remaining runtime test roots were measured inside the scratch tree.
+
+| Runtime root | KiB |
+| --- | ---: |
+| `sf-64b4175f-tgj74y50` | 2,760 |
+| `sf-f3bffcea-4zka4_xe` | 2,748 |
+| `sf-f3bffcea-_h5f2fsa` | 2,748 |
+| `sf-f3bffcea-z79e7lyr` | 2,748 |
+
+### Round-4 Git result
+
+no commit. The sandbox refused the named-path staging attempts for tests, code, contract and docs, and this report with `Operation not permitted` on the shared worktree's `index.lock`. HEAD is `18203ee21fe6f5ef39d98cefd9a725224465a3ae`. The range from that commit to HEAD is empty. The six deliverable files are left modified in the job worktree for the hub to collect.
+
+## Release/217 merge and fix round 4
+
+`5fd32db89` merged `release/217` at `3e46e8efd` into `2fc19409a`. Only `docs/acceptance-contract.md` conflicted. The hub's `merge_contract.py` resolved the change log. The merge and the round-4 contract each have 267 clauses with no duplicate IDs.
+
+`dedd4965c` replaced the expired fixture reset of `2026-12-01T16:00:00Z` with a reset seven days after each reading setup. The review at that commit approved and found a remaining boundary case. `18203ee21` computes that date once per test session so that both daemons record the same reset in their exact decision-row comparison.
+
+### Round-4 changes and evidence
+
+For the abbreviated node IDs below, the CLI and continuation tests are in `tests/fake/test_gate_end_to_end.py`. The wire tests are in `tests/unit/test_gate_review_family.py`.
+
+| Finding | Change and evidence |
+| --- | --- |
+| 1(a) Warning order | `test_cli_preview_prints_policy_warning_before_alias_note` passes before and after the change. The state-root policy has no Codex reviewer for Claude callers, and stderr contains its warning followed by the Astra alias note. The existing single-note tests now say their policies emit no warning. |
+| 1(b) Local validation | `test_cli_start_with_invalid_local_policy[sol-sol62]` returned exit 1 with an empty call list before the fix. It now prints the one-line `retired.sol` reason, contacts the daemon, and pins `sol62`. `test_cli_dry_run_with_invalid_local_policy` went from exit 1 to `Exit.INVALID_INPUT` (2) and calls no daemon. The `test_cli_start_with_invalid_local_policy[sol62-sol62]` and `[astra-astra]` controls pass before and after. |
+| 1(c) Policy drift and 2, C-6.24 | `test_cli_start_prints_one_policy_alias_note[disk-drift]` passes before and after. The CLI announces the on-disk Astra mapping before transport while the daemon pins Sol 6.2. C-6.24 and the change log describe the shipped default, policy overrides, and the local read's role. |
+| 3, Continuation and previews | `test_sol62_gate_round_attests_the_requested_model` starts with `sol`, records `sol62`, switches the daemon's alias to `astra`, and continues on the stored `sol62` pin. In the scratch service, inserting `state["peer"] = resolve_peer(self.daemon.policy, state["peer"])` after loading the state fails at `resolve_peer.assert_not_called()`. The resolver returns the current name `sol62` unchanged, so the spy detects the extra lookup. The original service passes. The duplicate `[live-alias]` start and CLI `[live]` preview cases were removed because `[astra-map]` exercises the override. The CLI start replaces its duplicate `[live]` case with `[disk-drift]`. The service preview replaces `[live]` with `test_daemon_preview_resolves_retired_sol[astra-map]`. It and its `[shipped]` control pass before and after. |
+| 4, Report | The previous Git result records `2fc19409a`, the 17 moved citations were checked, and the unrelated C-15.9 reference was removed from the PR-copy clause row. The live copy was read with `gh pr view 330 --repo MaxGhenis/subfleet-v2 --json body,headRefOid,baseRefName,isDraft`. |
+| 5, Codex attestation | `docs/gates.md:31` and `:45` now say that an unattested Astra or `sol62` round can count under C-23.43. The existing `test_c23_43_unattested_codex_round_counts_and_is_recorded` passes with outer caller markers cleared. That check exercises Astra. The Sol 6.2 continuation above verifies the requested model and attested round record. |
+
+### Citation check
+
+I read each reviewed line with `git show HEAD:<path> | sed -n '<line>p'`, including each line in the ranges. Named-path staging could not lock the index, so HEAD still holds the reviewed line numbers. I also read each cited line from the deliverable in the worktree. The new change-log line shifts the contract references by one more line. The C-6.24 entry itself has the round-4 text. The gate CLI pointers in the earlier PR-copy row now lead to the policy read and note at lines 90–109 and caller attribution at 120.
+
+| File | Old citation | Reviewed HEAD | Delivered citation | Evidence |
+| --- | ---: | ---: | ---: | --- |
+| `subfleet/daemon.py` | 757 | 763 | 763 | Writer-exemption definition |
+| `subfleet/daemon.py` | 757–763 | 763–769 | 763–769 | Recorded Codex kind and declared-family agreement |
+| `subfleet/daemon.py` | 3433–3443 | 3439–3449 | 3439–3449 | Same-family model and lane pin refusals |
+| `subfleet/daemon.py` | 4197–4218 | 4203–4224 | 4203–4224 | Session jobs, conflicts and exemption |
+| `subfleet/daemon.py` | 4205 | 4211 | 4211 | Session writer loop |
+| `subfleet/daemon.py` | 4217 | 4223 | 4223 | Exemption in the loop |
+| `subfleet/daemon.py` | 4236–4239 | 4242–4245 | 4242–4245 | Session cap |
+| `subfleet/daemon.py` | 6100 | 6123 | 6123 | Caller-wake engine pass |
+| `docs/acceptance-contract.md` | 497 | 499 | 500 | C-3.9 |
+| `docs/acceptance-contract.md` | 542 | 544 | 545 | C-6.2 |
+| `docs/acceptance-contract.md` | 546 | 548 | 549 | C-6.5 |
+| `docs/acceptance-contract.md` | 562 | 564 | 565 | C-6.21 |
+| `docs/acceptance-contract.md` | 564 | 566 | 567 | C-6.23 |
+| `docs/acceptance-contract.md` | 565 | 567 | 568 | C-6.24 |
+| `docs/acceptance-contract.md` | 688 | 691 | 692 | C-16.1 |
+| `docs/acceptance-contract.md` | 700 | 703 | 704 | C-17.2 |
+| `docs/acceptance-contract.md` | 842 | 845 | 846 | C-25.1 |
+
+### PR body for the hub
+
+The live read at `18203ee21` already says “Based on `release/217` (#314 has merged).” These replacements cover the outdated lines and add the gate and fixture details for this head.
+
+| Live copy | Replacement |
+| --- | --- |
+| A review job now goes to a provider family other than its caller's (D-REVIEW-FAMILY1, d2937's A3): a Claude caller's review routes to Codex, and a Codex caller's to Claude. | An attributed review goes to the other provider family by default (D-REVIEW-FAMILY1, d2937's A3). A Claude caller's review routes to Codex, and a Codex caller's to Claude. |
+| With no capacity in the other family, the job waits, and its reason names that family. | Without same-family consent, a review waits when the other family has no capacity and names that family in its reason. |
+| Same-family review needs explicit consent. | An attributed review can use the caller's family with explicit, recorded same-family consent. |
+| `policy.routing_chain` keeps only the other family's providers from the requested tier upward. | At every tier, an attributed review first tries the other family's usable default, then its eligible models from the requested tier upward. Recorded same-family consent appends the eligible unfiltered chain. |
+| If none remain, `REVIEW_FAMILY_DEFAULTS` supplies `sol62` for Claude callers and `opus` for Codex callers; a policy can override either with `review_family_defaults`, and a policy without the key is never rewritten. | The code defaults are `sol62` for Claude callers and `opus` for Codex callers. A policy can override either with `review_family_defaults`. The code reads its defaults when the key is absent and leaves the policy file untouched. |
+| An existing same-family pin is refused at evaluation unless the job carries `allow_same_family`. | An attributed review with an explicit same-family model pin requires recorded `allow_same_family`. A same-family lane pin also needs an explicit model from that family. |
+| The gate takes the detected caller family as the main author's and rejects a peer of the same family, even without `--main-model`. | A new gate requires `review.family.v1`, uses the detected caller family when present, and requires a peer from the other family even without `--main-model`. It accepts `fable`, `sol62`, and `astra`. The shipped `sol` alias points to `sol62`. The CLI's note and dry run read the local policy. For a start, the daemon pins its own resolution even if local validation fails. A dry run reports the local validation error with exit 2. |
+| Codex callers skip only the session writer-instance comparison, since nothing in the repository binds a Codex thread to one CLI process. | A recorded native Codex session kind skips the writer-instance comparison when the declared family agrees or is absent. Target conflicts, revive exclusion, and configured caps still apply. |
+| C-6.23 and C-6.24 state the rules; C-3.8, C-6.5, C-6.21 and C-17.2 are corrected, with one change-log entry. | C-6.23 and C-6.24 state the review and gate rules. C-3.9 records the storage changes, and C-6.5, C-6.21 and C-17.2 cover refusals, caller identity and flags. C-6.2, C-16.1 and C-25.1 cover replay order, public refusal reasons and capability discovery. The change log records the initial work and its fix rounds. |
+| The reset is now a week after the run. | The reset is set once per test session, a week after the start, so both daemons record the same value. |
+| The last review (Opus, round 4b) is running. | The last review (Opus, round 4b) approved at `dedd4965c`. `18203ee21` fixed its fixture-date P2, and round 4 addresses its five P3 findings. |

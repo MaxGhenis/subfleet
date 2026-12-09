@@ -91,10 +91,16 @@ def run(args, *, client=None, runner=subprocess.run, root: Path | None = None,
             try:
                 policy = load_policy(root / "policy.json")
             except PolicyError as exc:
-                if not isinstance(exc.__cause__, FileNotFoundError):
+                if isinstance(exc.__cause__, FileNotFoundError):
+                    policy = load_policy(DEFAULT_POLICY_PATH)
+                elif args.dry_run:
                     raise
-                policy = load_policy(DEFAULT_POLICY_PATH)
-            if peer == "sol":
+                else:
+                    policy = None
+                    reason = " ".join(str(exc).removeprefix(f"{exc.path}: ").splitlines())
+                    print("subfleet gate: sol is retired from dispatch; the daemon resolves it "
+                          f"(local policy.json: {reason})", file=sys.stderr)
+            if peer == "sol" and policy is not None:
                 resolved = resolve_peer(policy, peer)
                 print(f"subfleet gate: sol is retired from dispatch; using {resolved}", file=sys.stderr)
             if args.dry_run:
@@ -127,9 +133,9 @@ def run(args, *, client=None, runner=subprocess.run, root: Path | None = None,
             result = _poll(client, result["gate_id"])
         _emit(result, args.json)
         return int(result["code"])
-    except GateError as exc:
+    except (GateError, PolicyError) as exc:
         print(f"subfleet gate: {exc}", file=sys.stderr)
-        return exc.code
+        return int(exc.code)
     except (DaemonUnavailable, DaemonError, ProtocolError, OSError, ValueError) as exc:
         print(f"subfleet gate: {exc}", file=sys.stderr)
         if getattr(exc, "fix", None):

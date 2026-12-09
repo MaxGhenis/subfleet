@@ -46,15 +46,12 @@ def test_recorded_gate_family_is_retained_on_peer_job(core, tmp_path, family, pe
     assert core.store.get_job(result["job_id"])["caller_family"] == family
 
 
-@pytest.mark.parametrize("peer,live", [
-    pytest.param("sol62", False, id="explicit"),
-    pytest.param("sol", False, id="shipped-alias"),
-    pytest.param("sol", True, id="live-alias"),
+@pytest.mark.parametrize("peer", [
+    pytest.param("sol62", id="explicit"),
+    pytest.param("sol", id="shipped-alias"),
 ])
-def test_claude_gate_submits_sol62(core, tmp_path, peer, live):
-    """C-6.24, C-11.1: explicit Sol 6.2 and the policy alias pin the Claude author's peer."""
-    if live:
-        core.policy["retired"]["sol"] = "sol62"
+def test_claude_gate_submits_sol62(core, tmp_path, peer):
+    """C-6.24, C-11.1: explicit Sol 6.2 and the shipped alias pin the Claude author's peer."""
     plan = tmp_path / "plan.md"
     plan.write_text("Review this revision.\n")
     payload = {**wire(arguments(plan)), "peer": peer, "caller_family": "claude"}
@@ -68,16 +65,16 @@ def test_claude_gate_submits_sol62(core, tmp_path, peer, live):
     assert job["caller_family"] == "claude"
 
 
-@pytest.mark.parametrize("live", [False, True], ids=["shipped", "live"])
-def test_daemon_preview_resolves_retired_sol(core, tmp_path, live):
+@pytest.mark.parametrize("mapped_peer", [None, "astra"], ids=["shipped", "astra-map"])
+def test_daemon_preview_resolves_retired_sol(core, tmp_path, mapped_peer):
     """C-6.24, C-11.1: a daemon preview follows its policy's retired model map."""
-    if live:
-        core.policy["retired"]["sol"] = "sol62"
+    if mapped_peer is not None:
+        core.policy["retired"]["sol"] = mapped_peer
     plan = tmp_path / "plan.md"
     plan.write_text("Preview this revision.\n")
     before = core.store.list_events()
     result = dispatch(core, "gate.start", wire(arguments(plan, "--dry-run", peer="sol")))
-    assert result["code"] == 0 and result["peer"] == "sol62", result
+    assert result["code"] == 0 and result["peer"] == (mapped_peer or "sol62"), result
     assert core.store.list_jobs() == []
     assert core.store.list_events() == before
     assert not (core.root / "gates").exists()
