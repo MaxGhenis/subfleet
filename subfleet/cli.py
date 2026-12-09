@@ -2043,7 +2043,7 @@ def _format_job(job: dict[str, Any]) -> str:
                        ("cancel_requested_at", "cancel requested")):
         value = job.get(key)
         if key == "sandbox" and value and job.get("full_access"):
-            value = f"{value}, with full access ({FULL_ACCESS}; C-12.12)"
+            value = FULL_ACCESS
         if value not in (None, ""):
             lines.append(f"{label:<8} {value}")
     copy = render.uncommitted_text(job.get("uncommitted") or (job.get("job") or {}).get("uncommitted"))

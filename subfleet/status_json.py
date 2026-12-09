@@ -13,7 +13,7 @@ from .capacity import desktop_excluded, identity_blocked
 from .contracts import hold_note_of, hold_source_shown
 from .guardian import atomic_publish
 from .quota_projection import weekly_projections
-from .store import batch_submission_rows
+from .store import batch_submission_rows, public_job
 
 
 def instant(value: str | datetime | None = None) -> datetime:
@@ -335,7 +335,7 @@ def _job_row(job: Mapping[str, Any], latest: Mapping[str, Mapping[str, Any]],
     return {"job_id": job["job_id"], "kind": job.get("kind"), "name": job.get("name"), "state": job["state"],
             "wait_reason": job.get("wait_reason") if job["state"] == "waiting" else None,
             "next_check_at": job.get("next_check_at") if job["state"] == "waiting" else None,
-            "sandbox": job.get("sandbox"), "workdir": job.get("worktree") or job.get("workdir"),
+            "sandbox": public_job(job).get("sandbox"), "workdir": job.get("worktree") or job.get("workdir"),
             "model": attempt.get("model_requested") or job.get("pinned_model"),
             "lane_id": attempt.get("lane_id"), "attempts": attempt.get("seq") or 0,
             "created_at": job.get("created_at"), "started_at": job.get("started_at"),

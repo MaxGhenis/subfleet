@@ -92,7 +92,7 @@ from .sessions import registry
 from .sessions.registry import CONVERSATION_FIX
 from .sessions.transcripts import NotRegularFile, open_regular, read_regular
 from .store import (CLOSE_WAIT_S as STORE_CLOSE_WAIT_S, Store, _pin_notice_key, batch_submission_rows, cancel_info,
-                    job_flags, notice_fingerprint, notice_rows, pin_notice_jobs, shell_flags)
+                    job_flags, notice_fingerprint, notice_rows, pin_notice_jobs, public_job, shell_flags)
 from . import uncommitted
 
 
@@ -3172,6 +3172,19 @@ class Daemon:
             resume_workspace = None
             retire_fence = None
             if args.kind == "resume":
+                # C-12.12: decide access refusals before writing a retention
+                # fence. The source's access and task are immutable. This
+                # unfenced read is only for refusal; _resume_submission reads
+                # the source again under the fence before using its artifacts.
+                source = self.store.get_job(args.parent_job_id) if args.parent_job_id else None
+                if source is not None:
+                    if source.get("full_access"):
+                        self._refuse_full_access(dataclasses.replace(
+                            args, task=source["task"] or None, review_subject=source.get("review_subject")))
+                    elif args.sandbox == FULL_ACCESS:
+                        raise AdapterError("a resume keeps its source's access; its source is not a full-access job",
+                                           code=7, fix="submit a new dispatch with -s danger-full-access",
+                                           reason="full-access-resume")
                 # d635: while the resume reads its source's job directory, and
                 # until its own row pins the source (C-8.4 `parent`), retention
                 # may not start retiring the source (review Astra 9). Not
@@ -3207,6 +3220,9 @@ class Daemon:
             # job is a writer like any other (`workspace-write`), marked full access.
             full_access = args.sandbox == FULL_ACCESS
             if full_access:
+                # A resume was already checked, before fencing its source.
+                if args.kind != "resume":
+                    self._refuse_full_access(args)
                 args = dataclasses.replace(args, sandbox=Sandbox.WORKSPACE_WRITE.value)
             try:
                 ids.request_id(args.request_id)
@@ -3365,8 +3381,6 @@ class Daemon:
                     raise ValueError(f"unknown tier {args.tier}")
                 if not model and not args.task and not args.pinned_lane:
                     raise ValueError("submit requires pinned_model, pinned_lane or task")
-                if full_access:
-                    self._refuse_full_access(args)
                 # C-12.9: the MCP servers first, so the pin and the chain below see
                 # a job that runs only where a launch starts them, on Claude.
                 mcp_servers = claude_mcp.validate_names(args.mcp_servers or ())
@@ -4504,7 +4518,7 @@ class Daemon:
             for job in jobs:
                 job["review"] = stored_review_result(job, job.pop("_review_evidence_json"))
             batches = self._batches([row["job_id"] for row in jobs])
-            return {"jobs": [{**row, "batch": batches[row["job_id"]]} if row["job_id"] in batches else row
+            return {"jobs": [public_job({**row, "batch": batches[row["job_id"]]} if row["job_id"] in batches else row)
                              for row in jobs]}
         if op == "show":
             a = protocol.coerce_args(protocol.ShowArgs, args)
@@ -4523,7 +4537,7 @@ class Daemon:
                 "SELECT * FROM attempts WHERE job_id=? ORDER BY seq", (a.job_id,))]
             accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
             job["review"] = stored_review_result(job, accepted["evidence_json"] if accepted else None)
-            return {"job": job, "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
+            return {"job": public_job(job), "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
                     "uncommitted": submitted.get("uncommitted"),
                     "cancel": self._cancel_info(a.job_id),
                     "workspace": ({"at": workspace["ts"], "event": workspace["kind"],
@@ -4685,7 +4699,8 @@ class Daemon:
             # the count of jobs it keeps waiting over the whole store (C-17.4).
             view["task_holds"] = task_holds.listing(
                 self._task_holds_now(), waiting=task_holds.waiting_counts(self.store.query(task_holds.WAITING_SQL)))
-            return {**view, "status": render.status(view), "pid": os.getpid(), "version": __version__, "state_root": str(self.root),
+            return {**view, "jobs": [public_job(job) for job in view["jobs"]],
+                    "status": render.status(view), "pid": os.getpid(), "version": __version__, "state_root": str(self.root),
                     "timers": self.timers.status(), "alerts": self.timers.alerts.active(),  # C-18.4
                     "claude_cards": self.timers.cards_view(),  # C-9.10
                     "active_attempts": self.store.one("SELECT count(*) n FROM attempts WHERE state IN ('reserved','starting','running','finalizing')")["n"],
@@ -5206,7 +5221,7 @@ class Daemon:
                     "SELECT * FROM attempts WHERE job_id=? ORDER BY seq DESC LIMIT 1", (job["job_id"],))
                 job["attempt"] = shell_flags(attempt) if attempt is not None else None
                 job["notices"] = self.store.query("SELECT * FROM notices WHERE job_id=? ORDER BY notice_id", (job["job_id"],))
-        return {"jobs": jobs, "timeout": False, **_retired_field(retired)}
+        return {"jobs": [public_job(job) for job in jobs], "timeout": False, **_retired_field(retired)}
 
     def _running_s(self, job_id: str, *, finishing_attempt_id: str | None = None) -> float:
         """D-WALL1: counted provider execution, ending at a known exit.
@@ -6861,10 +6876,17 @@ class Daemon:
             raise AdapterError("a review never runs with full access: its launch must not publish", code=7,
                                fix="pass -s workspace-write, or drop -s for the review's own worktree",
                                reason="full-access-review")
-        if not full_access_permitted(self.policy, args.task):
-            what = f"{args.task} jobs" if args.task else "a job with no task"
+        self._refuse_full_access_policy(args.task, resume=args.kind == "resume")
+
+    def _refuse_full_access_policy(self, task: str | None, *, resume: bool) -> None:
+        """C-12.12: admission to full access also depends on the current policy
+        at every attempt launch, not just the policy at submission."""
+        if not full_access_permitted(self.policy, task):
+            what = f"{task} jobs" if task else "a job with no task"
             raise AdapterError(f"the policy does not allow full access for {what}", code=7,
-                               fix=refusals.FULL_ACCESS_FIX, reason="full-access-policy", details={"task": args.task})
+                               fix=refusals.FULL_ACCESS_RESUME_FIX if resume else refusals.FULL_ACCESS_FIX,
+                               reason="full-access-policy",
+                               details={"task": task, **({refusals.FULL_ACCESS_RESUME: True} if resume else {})})
 
     def _launch_dir(self, job: dict, provider: str | None = None) -> str:
         """Where the provider starts: the caller's directory, or in a worktree the
@@ -7512,7 +7534,7 @@ class Daemon:
         prompt = directory / "prompt.md"
         self._publish("probe-prompt", prompt, b"Reply with exactly OK. Do not use tools.\n")
         spec = self._spec(job, kind="probe", workdir=str(directory), prompt_path=str(prompt),
-                          sandbox=Sandbox.READ_ONLY, out_path=None, mcp_servers=(), mcp_config=None)
+                          sandbox=Sandbox.READ_ONLY, full_access=False, out_path=None, mcp_servers=(), mcp_config=None)
         launch = adapter.build_launch(spec, holder, directory, lane, credential_env,
                                       model["id"], model.get("effort"), prompt,
                                       self._guard_override(adapter, lane, str(directory),
@@ -10591,6 +10613,15 @@ class Daemon:
         if job["cancel_requested_at"]:
             self._unlaunched(a, "cancelled-before-launch")
             return
+        # C-12.12: a queued dispatch/resume, retry or recovered job may have
+        # been accepted under another policy. Refuse before any provider
+        # processes start; never turn the request into a plain writer.
+        if job.get("full_access"):
+            try:
+                self._refuse_full_access_policy(job["task"], resume=True)
+            except AdapterError as exc:
+                self._launch_failure(a, f"{exc.reason}: {self._refused_job(a['job_id'], exc)}", rc=exc.code)
+                return
         adir = attempt_dir(self.root, a["job_id"], a["seq"])
         adir.mkdir(mode=0o700, exist_ok=True)
         lane = self.store.get_lane(a["lane_id"])

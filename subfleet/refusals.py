@@ -72,6 +72,9 @@ CLAUDE_REFUSAL_CAUSES = (
 # reason -> (message, fix), the most specific form. `{name}` is a checked value.
 #: C-12.12: the fix for a full-access request the policy does not name.
 FULL_ACCESS_FIX = 'add the task to full_access.tasks in policy.json ("*" allows every job), or pass -s workspace-write'
+FULL_ACCESS_RESUME_FIX = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
+                          'or submit the work as a new dispatch with -s workspace-write')
+FULL_ACCESS_RESUME = "full_access_resume"
 
 HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     # Jobs, requests and lists.
@@ -260,6 +263,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "full-access-review": ("a review never runs with full access: its launch must not publish",
                            "pass -s workspace-write, or drop -s for the review's own worktree"),
     "full-access-policy": ("the policy does not allow full access for {task} jobs", FULL_ACCESS_FIX),
+    "full-access-resume": ("a resume keeps its source's access; its source is not a full-access job",
+                           "submit a new dispatch with -s danger-full-access"),
     "codex-publish-hook-required": ("Writable Codex reviews require the review publish hook",
                                     "Run the guard trust preflight with the publish hook and supply its hooks override."),
     # C-12.4, #221 review r2 P3-7: the installed hook is run once before launch.
@@ -645,6 +650,8 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
         fix = GUARD_REPAIRS.get(kind, HANDLER_MESSAGES["guard-preflight"][1])
     if reason == "unknown-pinned-model" and details.get(RESUME_PIN) is True:
         fix = RESUME_PIN_FIX
+    if reason == "full-access-policy" and details.get(FULL_ACCESS_RESUME) is True:
+        fix = FULL_ACCESS_RESUME_FIX
     if details.get(BY_POLICY) is True:
         # d261: a writer's refusal of a job its caller did not ask to write.
         task = details.get("task") if checked("task", details.get("task")) else "these"

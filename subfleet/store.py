@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .contracts import Closure, Credential, Decision, IdentityStatus, Lane, LaneOwner, Reading
+from .contracts import FULL_ACCESS, Closure, Credential, Decision, IdentityStatus, Lane, LaneOwner, Reading
 from .lockwatch import WatchedLock, thread_name
 
 SHELL_REQUIREMENT_MIGRATION = 8
@@ -191,6 +191,18 @@ def job_flags(row: Mapping[str, Any]) -> Row:
         value.setdefault(key, None)
     # C-12.12: a job from before `full_access` asked for none.
     value.setdefault("full_access", False)
+    return value
+
+
+def public_job(row: Mapping[str, Any]) -> Row:
+    """C-12.12: show the requested sandbox, not the internal writer flag.
+
+    Keep the domain record unchanged for admission, worktrees and retention.
+    Plain public rows retain exactly their pre-full-access fields.
+    """
+    value = dict(row)
+    if value.pop("full_access", False):
+        value["sandbox"] = FULL_ACCESS
     return value
 
 

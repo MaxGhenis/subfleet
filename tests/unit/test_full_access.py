@@ -23,6 +23,7 @@ from subfleet.contracts import FULL_ACCESS, JobSpec, Sandbox
 from subfleet.policy import DEFAULT_POLICY_PATH, PolicyError, full_access_permitted, load_policy
 from subfleet.store import FULL_ACCESS_MIGRATION, SCHEMA_VERSION, Store
 from tests.conftest import make_job
+from tests.fake.test_state_contract import state_daemon  # noqa: F401  (fixture)
 from tests.unit.test_codex_adapter import GUARD_OVERRIDE, MODEL, _job, _lane
 from tests.unit.test_policy import policy_data, write_policy  # noqa: F401  (fixture)
 from tests.unit.test_store_migration_2 import _migration_adding, _schema_before_migration
@@ -180,6 +181,38 @@ def test_a_full_access_resume_launch_keeps_full_access(tmp_path):
     assert "resume" in launch.argv and GUARD_OVERRIDE in launch.argv
 
 
+def test_a_full_access_job_has_a_read_only_capacity_probe(state_daemon, monkeypatch):
+    """C-11.4: the probe measures the requested model, not the job's access."""
+    service, harness = state_daemon
+    service.policy["full_access"] = {"tasks": ["build"]}
+    _add_job(service.store, full_access=True)
+    job = service.store.get_job("job")
+    assert service._spec(job).full_access is True
+    directory = harness.root / "probe"
+    directory.mkdir()
+    lane = _lane(harness.root / "home")
+    record = {"directory": str(directory), "tmpdir": {"path": str(directory)}}
+    monkeypatch.setattr(service, "_probe_record", lambda holder: record)
+    monkeypatch.setattr(service, "_reusable_tmpdir", lambda tmpdir: True)
+    monkeypatch.setattr(service, "_adapter", lambda provider: CodexAdapter(codex_bin="/test/bin/codex"))
+    monkeypatch.setattr(service, "_guard_override", lambda *args, **kwargs: GUARD_OVERRIDE)
+
+    class LaunchBuilt(Exception):
+        pass
+
+    def capture(lane, launch):
+        # The actual probe spec has passed through CodexAdapter.build_launch;
+        # stop here, before constructing or spawning any guardian.
+        assert launch.argv[launch.argv.index("--sandbox") + 1] == "read-only"
+        assert FULL_ACCESS not in launch.argv
+        assert "full_access" not in launch.notes
+        raise LaunchBuilt
+
+    monkeypatch.setattr(service, "_launch_environment", capture)
+    with pytest.raises(LaunchBuilt):
+        service._execute_probe(job, lane, {"id": MODEL}, "probe:job")
+
+
 def test_a_claude_launch_is_the_same_with_or_without_full_access(adapter, tmp_path):
     """A writable Claude launch (`--dangerously-skip-permissions`) has no OS sandbox
     to drop, so full access changes nothing there (C-12.12)."""
@@ -238,8 +271,87 @@ def test_fresh_and_migrated_stores_declare_full_access_alike(tmp_path):
         assert column(migrated) == column(fresh) == ("INTEGER", 1, "0")
 
 
-def test_runs_show_names_full_access():
-    base = {"job_id": "build-1", "state": "running", "workdir": "/w", "sandbox": "workspace-write"}
-    shown = cli._format_job({**base, "full_access": True})
-    assert "sandbox  workspace-write, with full access (danger-full-access; C-12.12)" in shown.splitlines()
-    assert "sandbox  workspace-write" in cli._format_job({**base, "full_access": False}).splitlines()
+def _add_job(store, *, full_access):
+    store.add_job(job_id="job", request_id="request", payload_digest="digest",
+                  kind="dispatch", task="build", workdir="/w", prompt_path="/p",
+                  sandbox="workspace-write", full_access=full_access)
+
+
+def _job_for_cli(root, daemon, request, *, online, full_access):
+    if online:
+        service, _ = request.getfixturevalue("state_daemon")
+        _add_job(service.store, full_access=full_access)
+        # Use the real daemon's view, on the short-path test socket the other
+        # CLI tests use. Only its serving thread is fake, not the job record.
+        def dispatch(req):
+            return service.dispatch(req.op, req.args)
+        daemon({"show": dispatch, "list": dispatch, "daemon.status": dispatch,
+                "capabilities": lambda _: {"capabilities": ["jobs.kind.v1"]}})
+    elif full_access:
+        with Store(root / "state.sqlite3") as store:
+            _add_job(store, full_access=True)
+    else:
+        # An offline CLI can't migrate this store, so even the column is absent.
+        with sqlite3.connect(root / "state.sqlite3") as conn:
+            _schema_before_migration(conn, FULL_ACCESS_MIGRATION)
+            conn.execute("INSERT INTO schema_version VALUES (12,'before')")
+            conn.execute("INSERT INTO jobs(job_id,request_id,payload_digest,kind,state,workdir,prompt_path,sandbox,"
+                         "created_at) VALUES ('job','request','digest','dispatch','queued','/w','/p','workspace-write',"
+                         "'before')")
+
+
+@pytest.mark.parametrize("online", [True, False], ids=["online", "offline"])
+@pytest.mark.parametrize("json_output", [False, True], ids=["bare", "json"])
+def test_runs_show_names_full_access(root, daemon, request, capsys, online, json_output):
+    _job_for_cli(root, daemon, request, online=online, full_access=True)
+    assert cli.main(["runs", "show", "job", *(["--json"] if json_output else [])]) == 0
+    output = capsys.readouterr().out
+    if not json_output:
+        output, separator, _ = output.partition("\n--- out.md ---")
+        assert separator
+    payload = json.loads(output)
+    row = payload.get("job", payload)
+    assert row["sandbox"] == FULL_ACCESS
+    assert "full_access" not in row
+
+
+@pytest.mark.parametrize("online", [True, False], ids=["online", "offline-schema12"])
+def test_runs_show_keeps_plain_job_output(root, daemon, request, capsys, online):
+    _job_for_cli(root, daemon, request, online=online, full_access=False)
+    assert cli.main(["runs", "show", "job", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    row = payload.get("job", payload)
+    assert row["sandbox"] == "workspace-write"
+    assert "full_access" not in row
+    if not online:
+        with Store(root / "state.sqlite3", read_only=True) as store:
+            assert store.one("SELECT MAX(version) AS v FROM schema_version")["v"] == 12
+
+
+@pytest.mark.parametrize("online", [True, False], ids=["online", "offline"])
+@pytest.mark.parametrize("full_access", [True, False], ids=["full-access", "plain"])
+def test_runs_lists_the_requested_sandbox(root, daemon, request, capsys, online, full_access):
+    _job_for_cli(root, daemon, request, online=online, full_access=full_access)
+    assert cli.main(["runs", "--json"]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["sandbox"] == (FULL_ACCESS if full_access else "workspace-write")
+    assert "full_access" not in row
+
+
+@pytest.mark.parametrize("online", [True, False], ids=["online", "offline"])
+def test_status_json_lists_the_requested_sandbox(root, daemon, request, capsys, online):
+    _job_for_cli(root, daemon, request, online=online, full_access=True)
+    assert cli.main(["status", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    row, = payload.get("jobs", payload.get("running"))
+    assert row["sandbox"] == FULL_ACCESS
+    assert "full_access" not in row
+
+
+def test_wait_answer_lists_the_requested_sandbox(state_daemon):
+    service, _ = state_daemon
+    _add_job(service.store, full_access=True)
+    service.store.update_job("job", state="succeeded")
+    row, = service._wait_answer(["job"])["jobs"]
+    assert row["sandbox"] == FULL_ACCESS
+    assert "full_access" not in row
