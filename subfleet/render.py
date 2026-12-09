@@ -743,8 +743,9 @@ def card_lines(view: Mapping[str, Any] | None, *, compact: bool = False) -> list
     a card whose end passed after its last listing reads "use unknown", never
     "ended unused"; and a card lost with its plan after reads that listed none
     reads as lost only if it was not used since (D-CARDS-UA1).
-    `compact` (what `status` prints) shows only the logins holding something
-    that can be lost and counts the rest by status; `subfleet cards` shows all.
+    Compact `status` shows logins with something at risk and keeps failed reads
+    on the lines for logins with unreadable or unknown-use cards. The tally
+    gives that evidence precedence over historical grant labels.
     """
     view = view or {}
     accounts = [row for row in view.get("accounts") or () if isinstance(row, Mapping)]
@@ -758,19 +759,25 @@ def card_lines(view: Mapping[str, Any] | None, *, compact: bool = False) -> list
     others: list[str] = []
     if compact:
         warned = {str(row.get("login")) for row in view.get("warnings") or ()}
-        rest = [row for row in accounts if not _holds_something(row, warned)]
-        accounts = [row for row in accounts if _holds_something(row, warned)]
-        if rest:
-            tally: dict[str, int] = {}
-            for row in rest:
-                grants = (row.get("cards") or {}).get("grants") or []
-                ok = row.get("status") == "ok"
-                key = ("card ended (use unknown)" if ok and any(g.get("use_unknown") for g in grants)
-                       else "card used" if ok and any(g.get("resets_left", 0) == 0 for g in grants)
-                       else "card ended unused" if ok and grants
-                       else "cards not readable" if ok and row.get("cards_readable") is False
-                       else "nothing held" if ok else str(row.get("status") or "unknown"))
-                tally[key] = tally.get(key, 0) + 1
+        detailed = []
+        tally: dict[str, int] = {}
+        for row in accounts:
+            status = str(row.get("status") or "unknown")
+            grants = (row.get("cards") or {}).get("grants") or []
+            unreadable = row.get("cards_readable") is False
+            use_unknown = any(grant.get("use_unknown") for grant in grants)
+            failed_with_evidence = status != "ok" and (unreadable or use_unknown)
+            if _holds_something(row, warned) or failed_with_evidence or (unreadable and use_unknown):
+                detailed.append(row)
+                continue
+            key = (status if status != "ok"
+                   else "cards not readable" if unreadable
+                   else "card ended (use unknown)" if use_unknown
+                   else "card used" if any(grant.get("resets_left", 0) == 0 for grant in grants)
+                   else "card ended unused" if grants else "nothing held")
+            tally[key] = tally.get(key, 0) + 1
+        accounts = detailed
+        if tally:
             others.append("  others: " + ", ".join(f"{count} {key}" for key, count in sorted(tally.items()))
                           + " (subfleet cards)")
     for account in accounts:

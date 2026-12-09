@@ -212,11 +212,20 @@ def parse_grant(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def _caller_refused(block: Mapping[str, Any]) -> bool:
+    return block.get("eligible") is False and _text(block.get("ineligible_reason")) in CALLER_REASONS
+
+
+def _listed_grants(block: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Grants from a cards block, including blocks stored in older snapshots."""
+    return [] if _caller_refused(block) else block.get("grants") or []
+
+
 def parse_cards(block: Any) -> dict[str, Any] | None:
     """The `cedar_ember` block, or None when the payload had none to give."""
     if not isinstance(block, dict) or not isinstance(block.get("eligible"), bool):
         return None
-    grants = [grant for grant in map(parse_grant, block.get("grants") or []) if grant]
+    grants = [grant for grant in map(parse_grant, _listed_grants(block)) if grant]
     return {
         "eligible": block["eligible"],
         "ineligible_reason": _text(block.get("ineligible_reason")),
@@ -341,7 +350,7 @@ def unused_cards(account: Mapping[str, Any], now: datetime) -> list[dict[str, An
     """Cards with a reset left whose window has not closed."""
     cards = account.get("cards") or {}
     out = []
-    for grant in cards.get("grants") or []:
+    for grant in _listed_grants(cards):
         ends = parse_time(grant.get("ends_at"))
         if grant.get("resets_left", 0) > 0 and (ends is None or ends > now):
             out.append(grant)
@@ -357,8 +366,8 @@ def unreadable_reason(account: Mapping[str, Any]) -> str | None:
     holds a card.
     """
     cards = account.get("cards") if isinstance(account.get("cards"), Mapping) else {}
-    if cards.get("eligible") is False and cards.get("ineligible_reason") in CALLER_REASONS:
-        return cards["ineligible_reason"]
+    if _caller_refused(cards):
+        return _text(cards.get("ineligible_reason"))
     unlisted = account.get("cards_unlisted") if isinstance(account.get("cards_unlisted"), Mapping) else {}
     if not unlisted.get("missing") and unlisted.get("ineligible_reason") in CALLER_REASONS:
         return unlisted["ineligible_reason"]
@@ -584,8 +593,11 @@ def lost_since(previous: Mapping[str, Any] | None, current: Mapping[str, Any],
                    for credit in money])
     if current.get("status") == OK:
         reason = "expired"
+        # Card expiry and the view use the same usage observation. The claim
+        # request can finish after a card that usage just listed has ended.
+        cards_at = parse_time(current.get("read_at")) or now
         cards_now = current.get("cards") or {}
-        grants_now = {grant["id"]: grant for grant in cards_now.get("grants") or []}
+        grants_now = {grant["id"]: grant for grant in _listed_grants(cards_now)}
         credits_now = {credit["key"]: credit for credit in current.get("credits") or []}
         # A cards block that is missing or ineligible lists nothing; its silence
         # says nothing about a card, so no card expiry is read from it. The cards
@@ -601,7 +613,7 @@ def lost_since(previous: Mapping[str, Any] | None, current: Mapping[str, Any],
         # still listed (an end can move), else by the end last seen.
         held = [grant for grant in held if listing
                 and not (unseen and grant["id"] not in grants_now)
-                and (parse_time(grants_now.get(grant["id"], grant).get("ends_at")) or now) < now
+                and (parse_time(grants_now.get(grant["id"], grant).get("ends_at")) or cards_at) < cards_at
                 and grants_now.get(grant["id"], grant).get("resets_left", 0) > 0]
         money = [credit for credit in money
                  if (ends := parse_time(credits_now.get(credit["key"], credit).get("expires_at"))) is not None
@@ -609,7 +621,7 @@ def lost_since(previous: Mapping[str, Any] | None, current: Mapping[str, Any],
                  and (credits_now.get(credit["key"], credit).get("remaining_dollars") or 0) > 0]
     else:
         return []
-    return ([{"grant": grant["id"], "at": at, "reason": reason} for grant in held]
+    return ([{"grant": grant["id"], "at": iso_utc(cards_at), "reason": reason} for grant in held]
             + [{"credit": credit["key"], "label": credit.get("label"), "at": at, "reason": reason,
                 "remaining_dollars": credit.get("remaining_dollars")} for credit in money])
 
@@ -911,6 +923,7 @@ class Sensor:
             return done(NO_SCOPE, "usage HTTP 403")
         if status != 200 or not isinstance(usage, dict):
             return done(UNAVAILABLE, f"usage HTTP {status}")
+        usage_at = iso_utc(self.now())
         cards, kept = parse_cards(usage.get("cedar_ember")), account.get("cards") or {}
         if (cards is None or not cards["eligible"]) and kept.get("eligible") is True:
             # A block that is missing or ineligible lists nothing, and its silence
@@ -924,7 +937,7 @@ class Sensor:
             # "not readable since" names when it began, not the latest read.
             same = bool(before) and before.get("missing") is (cards is None) and before.get("ineligible_reason") == reason
             account["cards_unlisted"] = {
-                "at": iso_utc(now), "since": (before.get("since") or before.get("at")) if same else iso_utc(now),
+                "at": usage_at, "since": (before.get("since") or before.get("at")) if same else usage_at,
                 "ineligible_reason": reason, "missing": cards is None,
                 "listed_at": before.get("listed_at") or account.get("read_at")}
         else:
@@ -943,7 +956,7 @@ class Sensor:
                 credit["expires_at"], credit["expires_from"] = claim_ends, "claim"
         # A claim status that could not be read keeps the last one read, with its
         # `checked_at`; past two days it no longer raises `credit-claimable`.
-        account["read_at"] = iso_utc(now)
+        account["read_at"] = usage_at
         return done(OK)
 
     def _rate_limited(self, account: dict[str, Any], now: datetime, retry: int | None) -> dict[str, Any]:
@@ -1084,7 +1097,7 @@ def view(snapshot: Mapping[str, Any] | None, now: datetime, *, warn_days: float,
             account["cards"] = {**account["cards"], "grants": [
                 {**grant, "ended": (ended := (ends := parse_time(grant.get("ends_at"))) is not None and ends <= now),
                  "use_unknown": ended and grant.get("resets_left", 0) > 0 and (listed is None or ends > listed)}
-                for grant in account["cards"].get("grants") or []]}
+                for grant in _listed_grants(account["cards"])]}
         declared = plan_end_for(account, plan_ends)
         account["plan_ends_at"] = iso_utc(declared) if declared else None
         account["claimable"] = claimable(account.get("cloud_credit_claim"), now)
