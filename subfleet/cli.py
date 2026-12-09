@@ -50,7 +50,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from . import capacity, descriptors, ids, protocol, render, task_holds
+from . import capacity, descriptors, ids, protocol, refusals, render, task_holds
 from .client import (
     LOG_NAME,
     SOCKET_NAME,
@@ -93,7 +93,7 @@ RETIRED_MODELS = {"sol": "astra"}
 LEGACY_TASK_CLASSES = {"review": "review", "build": "build", "sweep": "sweep"}
 LEGACY_MODEL_CLASSES = {"fable": "fable"}
 
-MODEL_CHOICES = ("fable", "opus", "sonnet", "haiku", "astra", "terra", "luna", "sol61", "sol")
+MODEL_CHOICES = ("fable", "opus", "sonnet", "haiku", "astra", "terra", "luna", "sol61", "sol62", "sol")
 TASK_CHOICES = ("lookup", "research", "sweep", "review", "build",
                 "authored-prose", "strategy", "adjudication")
 TIER_CHOICES = ("trivial", "easy", "standard", "hard")
@@ -169,16 +169,55 @@ def _ancestor_caller_family() -> str | None:
     return None
 
 
-def session_id(env: dict[str, str] | None = None, *, family: str | None = None) -> str | None:
+#: C-6.5: the family whose harness exports each session-id variable. A
+#: `SUBFLEET_SESSION_ID` is of no known kind.
+SESSION_ID_KINDS = {"CLAUDE_CODE_SESSION_ID": "claude", "CODEX_THREAD_ID": "codex", "CODEX_SESSION_ID": "codex"}
+
+
+def session_source(env: dict[str, str] | None = None, *,
+                   family: str | None = None) -> tuple[str | None, str | None]:
+    """The caller's session id and its kind: the family whose harness marker supplied it.
+
+    The kind never follows `--caller-family` or `SUBFLEET_CALLER_FAMILY` (C-6.5):
+    a Claude session that declares codex still carries a Claude session id.
+    With both families' markers, an id chosen by a declared family has a kind
+    only when the process ancestry names that same family.
+    """
     env = os.environ if env is None else env
     if all(_caller_markers(env)):
         family = family or caller_family(env=env)
         names = (("CLAUDE_CODE_SESSION_ID", "SUBFLEET_SESSION_ID") if family == "claude" else
                  ("SUBFLEET_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID") if family == "codex" else
                  ("SUBFLEET_SESSION_ID",))
-        return next((env[name].strip() for name in names if env.get(name, "").strip()), None)
-    return (env.get("CLAUDE_CODE_SESSION_ID") or env.get("SUBFLEET_SESSION_ID")
-            or env.get("CODEX_THREAD_ID") or env.get("CODEX_SESSION_ID") or "").strip() or None
+        name = next((name for name in names if env.get(name, "").strip()), None)
+        if name is None:
+            return None, None
+        kind = SESSION_ID_KINDS.get(name)
+        return env[name].strip(), (kind if kind and _ancestor_caller_family() == kind else None)
+    for name in ("CLAUDE_CODE_SESSION_ID", "SUBFLEET_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        if (env.get(name) or "").strip():
+            return env[name].strip(), SESSION_ID_KINDS.get(name)
+    return None, None
+
+
+def session_id(env: dict[str, str] | None = None, *, family: str | None = None) -> str | None:
+    return session_source(env, family=family)[0]
+
+
+def session_kind(env: dict[str, str] | None = None, *, family: str | None = None) -> str | None:
+    """C-6.5: `claude` or `codex` for the harness that supplied the session id."""
+    return session_source(env, family=family)[1]
+
+
+#: C-6.23: a process launched by a Subfleet job (or a conversation turn) carries
+#: these; same-family consent is refused from it.
+JOB_ENV_MARKERS = ("SUBFLEET_JOB", "SUBFLEET_ATTEMPT", "SUBFLEET_TURN_JOB")
+
+
+def inside_subfleet_job(env: dict[str, str] | None = None) -> str | None:
+    """The job marker in this environment, or None outside a Subfleet job."""
+    env = os.environ if env is None else env
+    return next((name for name in JOB_ENV_MARKERS if (env.get(name) or "").strip()), None)
 
 
 def caller_family(explicit: str | None = None,
@@ -351,8 +390,18 @@ def in_claude_session(env: dict[str, str] | None = None) -> bool:
 
 
 def caller_pid(env: dict[str, str] | None = None, *, family: str | None = None) -> int | None:
+    """Claude's established process marker; Codex's thread ids are not pids.
+
+    No Codex PID marker is established here. A fresh command's parent shell
+    also cannot identify the persistent caller process, so a submission that
+    carries a Codex thread id skips the daemon's session-instance comparison
+    while keeping worktree holds.
+    """
     env = os.environ if env is None else env
-    if family == "codex" or all(_caller_markers(env)) and (family or caller_family(env=env)) != "claude":
+    # C-6.5: a Claude session id keeps its process marker whatever family is
+    # declared, so the daemon's writer-instance check can still identify it.
+    if session_kind(env, family=family) != "claude" and (
+            family == "codex" or all(_caller_markers(env)) and (family or caller_family(env=env)) != "claude"):
         return None
     try:
         value = int((env.get("CLAUDE_PID") or "").strip())
@@ -470,6 +519,7 @@ def job_row(row: dict[str, Any]) -> dict[str, Any]:
         "notice": _first(merged, "notice", "notify", "notice_state"),
         "caller_session": merged.get("caller_session"),
         "caller_family": merged.get("caller_family"),
+        "allow_same_family": bool(merged.get("allow_same_family", False)),
         "review_subject": merged.get("review_subject"),
         "review_round": merged.get("review_round"),
         "task": merged.get("task"),
@@ -962,13 +1012,29 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
         if args.H:
             return None, fail(Exit.REFUSED, "run --mcp: only a Claude launch starts MCP servers, and -H pins "
                                             "a Codex lane (C-12.9)", "pin a Claude lane with -a, or drop --mcp")
-    workdir = Path(args.C).expanduser()
+    from .folders import one_line                     # D-REVIEW-CWD1: a path in a message stays on one line
     try:
-        resolved = workdir.resolve()
-    except OSError as exc:
-        return None, fail(Exit.INVALID_INPUT, f"run: -C {workdir}: {exc}")
+        resolved = Path(args.C).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:     # RuntimeError: `~name` with no such account; a loop, on Python 3.12
+        return None, fail(Exit.INVALID_INPUT, f"run: -C {one_line(args.C)}: {exc}")
     if not resolved.is_dir():
         return None, fail(Exit.INVALID_INPUT, f"run: -C {resolved} is not a directory")
+    if getattr(args, "isolated_review", False):
+        # D-REVIEW-CWD1: the daemon refuses these too, naming no folder; here, before
+        # connecting, each broad place is named, on one line. -D resolves as
+        # `_prepare_submit` sends it; whether it exists is the daemon's check.
+        from .adapters.isolation import broad_places
+        try:
+            root = Path(args.review_root).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            return None, fail(Exit.INVALID_INPUT, f"run: -D {one_line(args.review_root)}: {exc}")
+        found = broad_places(root, resolved)
+        if found:
+            places = {"isolated-review-root": f"-D {one_line(root)}", "isolated-review-cwd": f"-C {one_line(resolved)}"}
+            return None, fail(Exit.REFUSED, "run -I: " + "; ".join(f"{exc} ({places[exc.reason]})" for exc in found)
+                              + " (D-REVIEW-CWD1)",
+                              "; ".join(exc.fix + (" (-C defaults to the current folder)"
+                                                   if exc.reason == "isolated-review-cwd" else "") for exc in found))
     parts = resolved.parts
     if not args.allow_tmp and (parts[:2] == ("/", "tmp") or parts[:3] == ("/", "private", "tmp")):
         return None, fail(Exit.REFUSED,
@@ -1012,6 +1078,11 @@ def _prepare_submit(args: argparse.Namespace,
         return None, fail(Exit.INVALID_INPUT, f"run: {exc}")
     except ProtocolError as exc:
         return None, _protocol_failure(exc)
+    marker = inside_subfleet_job() if getattr(args, "allow_same_family", False) else None
+    if marker or getattr(args, "allow_same_family", False) and getattr(args, "parent", None):
+        # Check the marker or explicit parent before any submission goes out (C-6.23).
+        message, fix = refusals.HANDLER_MESSAGES["same-family-consent"]
+        return None, fail(Exit.REFUSED, f"same-family-consent: {message} ({marker or '--parent'} is set)", fix)
     workdir, error = _validate_run(args)
     if error is not None:
         return None, error
@@ -1047,7 +1118,9 @@ def _prepare_submit(args: argparse.Namespace,
         independent=bool(args.independent),
         parent_job_id=args.parent or os.environ.get("SUBFLEET_TURN_JOB"),
         caller_session=session_id(family=family),
+        caller_session_kind=session_kind(family=family),
         caller_family=family,
+        allow_same_family=bool(getattr(args, "allow_same_family", False)),
         review_subject=getattr(args, "subject", None),
         review_round=getattr(args, "round", None),
         caller_pid=caller_pid(family=family),
@@ -1371,8 +1444,7 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
 
     client, root = _client(args), _root(args)
     try:
-        for _, submit in prepared:
-            _require_review_capability(client, submit)
+        _require_review_capability(client, *(submit for _, submit in prepared))
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
     except DaemonError as exc:
@@ -1853,15 +1925,36 @@ def _push_unsupported(client: Client, verb: str) -> int | None:
                 f"would drop the branch and never push; it is older than this CLI", RESTART_DAEMON)
 
 
-def _require_review_capability(client: Client, submit: protocol.SubmitArgs) -> None:
-    """C-25.1: an older daemon must never silently discard review metadata."""
-    if all(value is None for value in (submit.review_subject, submit.review_round, submit.caller_family)):
+def _require_review_capabilities(client: Client, *, subject: bool = False, family: bool = False,
+                                 known: frozenset[str] | None = None) -> None:
+    """C-25.1: check that the daemon supports the review semantics the request uses."""
+    if not (subject or family):
         return
-    if protocol.REVIEW_SUBJECT_CAPABILITY not in _daemon_capabilities(client):
+    capabilities = _daemon_capabilities(client) if known is None else known
+    missing_subject = subject and protocol.REVIEW_SUBJECT_CAPABILITY not in capabilities
+    if family and protocol.REVIEW_FAMILY_CAPABILITY not in capabilities:
+        missing = f"`{protocol.REVIEW_FAMILY_CAPABILITY}`"
+        if missing_subject:
+            missing += f" or `{protocol.REVIEW_SUBJECT_CAPABILITY}`"
+        raise ProtocolError(
+            f"this daemon does not advertise {missing}. "
+            "Restart it to use family-aware review routing and caller session identity",
+            Exit.DAEMON_UNAVAILABLE, RESTART_DAEMON, reason="refused-args")
+    if missing_subject:
         raise ProtocolError(
             f"this daemon does not advertise `{protocol.REVIEW_SUBJECT_CAPABILITY}`; "
             "it is older than this CLI and would discard the review subject, round or caller family",
             Exit.DAEMON_UNAVAILABLE, RESTART_DAEMON, reason="refused-args")
+
+
+def _require_review_capability(client: Client, *submits: protocol.SubmitArgs,
+                                known: frozenset[str] | None = None) -> None:
+    subject = any(submit.review_subject is not None or submit.review_round is not None
+                  or submit.caller_family is not None for submit in submits)
+    family = any(submit.allow_same_family or submit.caller_session_kind is not None
+                 or (submit.caller_family is not None and (submit.task == "review" or submit.kind == "resume"))
+                 for submit in submits)
+    _require_review_capabilities(client, subject=subject, family=family, known=known)
 
 
 def _listed(row: dict[str, Any], *, kind: str | None, include_turns: bool) -> bool:
@@ -2440,8 +2533,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
         family = caller_family(getattr(args, "caller_family", None))
     except ValueError as exc:
         return fail(Exit.INVALID_INPUT, f"resume: {exc}")
+    caller_session, caller_session_kind = session_source(family=family)
+    family_aware = family is not None or caller_session_kind is not None
     try:
         client = _client(args)
+        _require_review_capabilities(client, subject=family_aware, family=family_aware)
         source = client.call("show", _asdict(protocol.ShowArgs(job_id=args.id)))
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
@@ -2489,7 +2585,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         name=source.get("name"),
         parent_job_id=args.id,
         independent=True,  # a continuation may follow an explicitly cancelled job
-        caller_session=session_id(family=family),
+        caller_session=caller_session,
+        caller_session_kind=caller_session_kind,
         caller_family=family,
         caller_pid=caller_pid(family=family),
         review_subject=source.get("review_subject"),
@@ -2497,7 +2594,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
     )
     minted = not args.request_id
     try:
-        _require_review_capability(client, submit)
+        if not family_aware:
+            _require_review_capability(client, submit)
         result = client.call_settled("submit", _asdict(submit), request_id=request_id,
                                      minted=minted, on_lost=_resubmitting("resume", request_id))
     except OutcomeUnknown as exc:
@@ -2508,6 +2606,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
     except DaemonError as exc:
+        if exc.reason == "review-same-family":
+            return fail(exc.code, str(exc), refusals.RESUME_SAME_FAMILY_FIX)
         return _daemon_error(exc)
     except ProtocolError as exc:
         return _protocol_failure(exc)
@@ -2788,11 +2888,21 @@ def cmd_why(args: argparse.Namespace) -> int:
         return fail(Exit.INVALID_INPUT, "why: name a job id, or --task T --tier X")
     if args.task and not args.tier:
         return fail(Exit.INVALID_INPUT, "why: --tier is required with --task")
+    try:
+        family = _review_caller_family(args.task, getattr(args, "caller_family", None)) if not args.id else None
+    except ValueError as exc:
+        return fail(Exit.INVALID_INPUT, f"why: {exc}")
+    except ProtocolError as exc:
+        return _protocol_failure(exc)
     why = protocol.WhyArgs(job_id=args.id, task=args.task, tier=args.tier,
                            pinned_model=args.m, exclusions=list(args.exclude or []),
-                           allow_desktop=bool(args.allow_desktop))
+                           allow_desktop=bool(args.allow_desktop), caller_family=family,
+                           allow_same_family=bool(getattr(args, "allow_same_family", False)))
     try:
-        result = _client(args).call("why", _asdict(why))
+        client = _client(args)
+        _require_review_capabilities(
+            client, family=not args.id and (why.allow_same_family or (args.task == "review" and family is not None)))
+        result = client.call("why", _asdict(why))
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
     except DaemonError as exc:
@@ -3882,6 +3992,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="minimum capability for --task")
     p_run.add_argument("--caller-family", choices=("claude", "codex"),
                        help="submitting model family (overrides SUBFLEET_CALLER_FAMILY and detection)")
+    p_run.add_argument("--allow-same-family", action="store_true",
+                       help="authorize a same-family model pin (-m) or fallback for reviews; "
+                            "refused inside a Subfleet job")
     p_run.add_argument("--subject", metavar="TEXT",
                        help="review subject: a GitHub PR URL or caller key (requires --task review)")
     p_run.add_argument("--round", type=int, metavar="N",
@@ -3897,9 +4010,14 @@ def build_parser() -> argparse.ArgumentParser:
                             "requires explicit -m and -a/-H plus operator reason/evidence "
                             "(1–2000 characters); does not override known limits")
     p_run.add_argument("-C", dest="C", default=os.getcwd(), metavar="DIR",
-                       help="workdir (default: the current directory)")
-    p_run.add_argument("-I", "--independent-review", dest="isolated_review", action="store_true")
-    p_run.add_argument("-D", "--review-root", dest="review_root")
+                       help="workdir, where the job starts (default: the current directory); an "
+                            "isolated review (-I) may not start in /, the account's home or a folder "
+                            "that holds it")
+    p_run.add_argument("-I", "--independent-review", dest="isolated_review", action="store_true",
+                       help="isolated review: inherits no context; needs -s read-only and -D")
+    p_run.add_argument("-D", "--review-root", dest="review_root", metavar="DIR",
+                       help="the folder an isolated review (-I) reviews; not /, the account's home "
+                            "or a folder that holds it")
     p_run.add_argument("-o", dest="o", metavar="OUT", help="export the deliverable here")
     p_run.add_argument("--push-branch", metavar="BRANCH",
                        help="after acceptance, have the host push push.bundle to this branch (requires push policy)")
@@ -4139,6 +4257,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_why.add_argument("id", nargs="?")
     p_why.add_argument("--task", choices=TASK_CHOICES)
     p_why.add_argument("--tier", choices=TIER_CHOICES)
+    p_why.add_argument("--caller-family", choices=("claude", "codex"),
+                       help="review caller family (default: detect as run does)")
+    p_why.add_argument("--allow-same-family", action="store_true",
+                       help="show the review chain with authorized same-family fallback")
     p_why.add_argument("-m", dest="m", metavar="MODEL")
     p_why.add_argument("-x", "--exclude", action="append", default=[], metavar="EMAIL")
     p_why.add_argument("--allow-desktop", action="store_true")

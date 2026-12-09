@@ -238,20 +238,21 @@ def _claude_lane():
 # --- the store ---------------------------------------------------------------
 
 
-def test_full_access_is_slot_13_and_an_older_job_asked_for_none(tmp_path):
-    assert _migration_adding("full_access") == FULL_ACCESS_MIGRATION == SCHEMA_VERSION == 13
+def test_full_access_is_slot_14_and_an_older_job_asked_for_none(tmp_path):
+    # Slot 14: #330 merged first and took slot 13.
+    assert _migration_adding("full_access") == FULL_ACCESS_MIGRATION == SCHEMA_VERSION == 14
     path = tmp_path / "old.sqlite3"
     with sqlite3.connect(path) as conn:
         _schema_before_migration(conn, FULL_ACCESS_MIGRATION)
-        conn.execute("INSERT INTO schema_version VALUES (12,'before')")
+        conn.execute("INSERT INTO schema_version VALUES (13,'before')")
         conn.execute("INSERT INTO jobs(job_id,request_id,payload_digest,kind,state,workdir,prompt_path,sandbox,"
                      "created_at) VALUES ('old','old','digest','dispatch','succeeded','/w','/p','workspace-write',"
                      "'before')")
     with Store(path, read_only=True) as old:
-        # A read-only handle on a schema-12 store it may not migrate.
+        # A read-only handle on a schema-13 store it may not migrate.
         assert old.get_job("old")["full_access"] is False
     with Store(path) as store:
-        assert store.one("SELECT MAX(version) AS v FROM schema_version")["v"] == 13
+        assert store.one("SELECT MAX(version) AS v FROM schema_version")["v"] == 14
         assert store.one("SELECT full_access FROM jobs WHERE job_id='old'") == {"full_access": 0}
         assert store.get_job("old")["full_access"] is False
         with pytest.raises(sqlite3.IntegrityError):

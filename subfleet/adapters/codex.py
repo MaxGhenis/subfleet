@@ -569,7 +569,8 @@ class CodexAdapter(Adapter):
             # D-ENV3 (review r1 of #270, P2-2): the inspection is a Codex process too.
             for name in foreign_credentials("codex", tuple(env)):
                 del env[name]
-            validate_isolated_review(sandbox, job.review_root, os.environ.keys() | credential_env.keys())
+            validate_isolated_review(sandbox, job.review_root, os.environ.keys() | credential_env.keys(),
+                                     workdir=job.workdir)
             argv += ["--skip-git-repo-check"]  # The gate's required neutral cwd is not a repository.
             argv += codex_args(self.codex_bin, home=home, workdir=job.workdir, env=env,
                                inspector=getattr(self, "isolation_inspector", None), pass_names=tuple(credential_env))
