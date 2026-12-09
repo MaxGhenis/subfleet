@@ -650,9 +650,9 @@ REVIEW_ROOT_NOTE = (
 
 
 def note_path(path):
-    """A folder as `REVIEW_ROOT_NOTE` names it: on one line, each control character (a
-    newline would end the note's sentence) written as `repr` writes it."""
-    return "".join(repr(ch)[1:-1] if ord(ch) < 32 or ord(ch) == 127 else ch for ch in str(path))
+    """A folder as `REVIEW_ROOT_NOTE` names it: on one line (`folders.one_line`), so no
+    newline or other line separator in a name ends the note's sentence."""
+    return folders.one_line(path)
 
 
 #: D-SH1 round 6: a policy review's worktree with the caller's uncommitted copy (`uncommitted`).
@@ -3254,6 +3254,14 @@ class Daemon:
                     raise ValueError("round_lease is reserved for gate-review jobs")
                 if any(workdir == p or p in workdir.parents for p in (Path("/tmp"), Path("/private/tmp"))) and not args.allow_tmp:
                     raise AdapterError("workdir is under /tmp", fix="pass --allow-tmp or use a durable workdir", reason="workdir-tmp")
+                if args.isolated_review and not self._accepted_request(args.request_id):
+                    # D-REVIEW-CWD1 (C-23.2): a request the daemon has not accepted is
+                    # refused here, after the gate checks above (a gate round's folder gets
+                    # their hint) and before the prompt read, the git call and the
+                    # dependency record below, so none of them runs for a broad folder. A
+                    # retry of an accepted request goes on to the C-6.2 lookup.
+                    from .adapters.isolation import review_places
+                    review_places(review_root, workdir)
                 # Only a regular file, never waiting in open(): a FIFO (or a device, which
                 # never ends) named here held this submit, `_submit_lock` and every submit after.
                 prompt = read_regular(Path(args.prompt_path).expanduser())
@@ -3467,10 +3475,11 @@ class Daemon:
                 return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
                         **self._where_it_writes(existing["job_id"], existing["sandbox"])}
             if args.isolated_review:
-                # D-REVIEW-CWD1 (C-23.2): after the C-6.2 lookup, so a request accepted
-                # before this check is answered with its job (whose launch refuses), and
-                # after the gate checks above, so a gate round's folder gets their hint;
-                # before the dry run. `broad_folder` raises nothing of its own.
+                # D-REVIEW-CWD1 (C-23.2): again after the C-6.2 lookup, for a request whose
+                # job was there at the first check and is gone now (retention pruned it). A
+                # request accepted before these checks was answered with its job, whose
+                # launch refuses, just above. Before the dry run. `broad_folder` raises
+                # nothing of its own.
                 from .adapters.isolation import review_places
                 review_places(review_root, workdir)
             if fence and accepted:

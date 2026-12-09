@@ -119,7 +119,8 @@ def broad_folder(path, home=None):
     folder, is the home itself. A folder that reaches it only through a symlink inside
     it (`/Volumes`, whose `Macintosh HD` links to `/`) does not, as `rg` and `find`
     follow no symlink unless asked. A path that cannot be read (`UNREADABLE`) is not
-    broad here: the caller's own existence check refuses it.
+    broad here: the daemon's submit resolves both folders strictly and refuses a missing
+    one. (The CLI checks only that -C is a folder; a launch checks neither.)
     """
     try:
         path = Path(path)

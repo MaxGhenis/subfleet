@@ -16,7 +16,8 @@ import sys
 
 import pytest
 
-from subfleet import cli
+from subfleet import cli, folders
+from subfleet import daemon as daemon_module
 from subfleet.adapters.base import AdapterError
 from subfleet.adapters.claude import ClaudeAdapter
 from subfleet.adapters.codex import CodexAdapter
@@ -310,6 +311,27 @@ def test_a_review_root_that_cannot_be_resolved_does_not_crash_the_cli(home, tmp_
     assert code in ((None, int(Exit.INVALID_INPUT)), (str(home / "repo"), None))   # 3.12 raises, later versions don't
 
 
+@pytest.mark.parametrize("extra", [(), ("-I", "-s", "read-only", "-D", "repo")])
+def test_a_start_folder_that_cannot_be_expanded_does_not_crash_the_cli(home, capsys, extra):
+    """`-C ~name` for no such account: `expanduser` raises, for an isolated run or any other."""
+    code = cli._validate_run(run_args(*extra, "-C", "~no-such-account-sf-rcwd/repo"))
+    assert code == (None, int(Exit.INVALID_INPUT))
+    assert "run: -C ~no-such-account-sf-rcwd/repo" in capsys.readouterr().err
+
+
+def test_the_cli_names_a_broad_folder_on_one_line(tmp_path, monkeypatch, capsys):
+    """A home whose name holds a newline is named escaped, so the refusal stays one line."""
+    odd = tmp_path / ("ho" + chr(10) + "me")
+    (odd / "repo").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(odd))
+    odd = odd.resolve()
+    assert cli._validate_run(isolated(odd, "-C", str(odd), root=odd)) == (None, int(Exit.REFUSED))
+    err = capsys.readouterr().err
+    assert "ho" + chr(10) + "me" not in err
+    shown = folders.one_line(odd)
+    assert shown.endswith("ho" + chr(92) + "nme") and f"(-D {shown})" in err and f"(-C {shown})" in err
+
+
 def test_an_isolated_review_from_a_narrow_folder_is_accepted(home, monkeypatch):
     assert cli._validate_run(isolated(home, "-C", str(home / "repo"))) == (str(home / "repo"), None)
     monkeypatch.chdir(home / "repo")
@@ -388,6 +410,23 @@ def test_the_note_names_a_folder_on_one_line(core, home):  # noqa: F811
     assert prepared.split(chr(10), 1)[0].endswith("instead of searching for it.")
 
 
+def test_the_note_escapes_every_line_separator_in_both_folders(core, home):  # noqa: F811
+    """U+2028 and U+0085 end a line for `str.splitlines` as a newline does; the root and
+    the start folder are each escaped, and a backslash is doubled so the name reads back."""
+    root = home / ("ro" + chr(0x2028) + "ot")
+    start = home / ("st" + chr(0x85) + "a" + chr(10) + "rt")
+    root.mkdir()
+    start.mkdir()
+    result = core.submit(review(core, start, root=root))
+    prepared = prepared_of(core, result)[1]
+    assert note_path(root).endswith("ro" + chr(92) + "u2028ot")
+    assert note_path(start).endswith("st" + chr(92) + "x85a" + chr(92) + "nrt")
+    note = REVIEW_ROOT_NOTE.format(root=note_path(root), cwd=note_path(start))
+    assert prepared.startswith(note)
+    assert len(note.splitlines()) == len(REVIEW_ROOT_NOTE.format(root="r", cwd="c").splitlines())
+    assert note_path("a" + chr(92) + "nb") == "a" + chr(92) * 2 + "nb"
+
+
 def test_the_note_spells_the_root_as_the_daemon_records_folders(core, home):  # noqa: F811
     """A root typed in another case is named in the stored case, as the start folder is."""
     if sys.platform != "darwin" or os.pathconf(home, 11) != 0:      # _PC_CASE_SENSITIVE
@@ -413,6 +452,38 @@ def test_a_retry_of_a_request_accepted_before_the_check_gets_its_job(core, home,
             core.submit(review(core, home, root=home / "repo", dry_run=dry_run))
         assert refused.value.reason == "isolated-review-cwd"
     assert len(core.store.list_jobs()) == 1
+
+
+def test_a_new_broad_request_is_refused_before_the_folder_is_inspected(core, home, monkeypatch):  # noqa: F811
+    """Neither the prompt read nor a git call runs for a request the daemon has not
+    accepted: a slow `git` in the home would otherwise hold every submit behind it."""
+    calls = []
+    def spy(name, real):
+        def wrapped(*a, **k):
+            calls.append(name)
+            return real(*a, **k)
+        return wrapped
+    for name in ("read_regular", "git_head"):
+        monkeypatch.setattr(daemon_module, name, spy(name, getattr(daemon_module, name)))
+    monkeypatch.setattr(daemon_module.dependencies, "record", spy("record", daemon_module.dependencies.record))
+    for dry_run in (False, True):
+        with pytest.raises(AdapterError) as refused:
+            core.submit(review(core, home, root=home / "repo", dry_run=dry_run))
+        assert refused.value.reason == "isolated-review-cwd"
+    assert calls == [] and core.store.list_jobs() == []
+    (home / "neutral").mkdir()
+    core.submit(review(core, home / "neutral", root=home / "repo"))
+    assert "read_regular" in calls and "git_head" in calls       # the spies do see a narrow request
+
+
+def test_a_request_whose_job_is_gone_by_the_lookup_is_still_refused(core, home, monkeypatch):  # noqa: F811
+    """The second check: the job was there at the first check (a retry) and retention
+    pruned it before the C-6.2 lookup, so the request is a new one after all."""
+    monkeypatch.setattr(core, "_accepted_request", lambda request_id: True)
+    with pytest.raises(AdapterError) as refused:
+        core.submit(review(core, home, root=home / "repo"))
+    assert refused.value.reason == "isolated-review-cwd"
+    assert core.store.list_jobs() == []
 
 
 def test_a_gate_round_in_a_broad_folder_gets_the_gate_hint(core):  # noqa: F811

@@ -960,16 +960,16 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
         if args.H:
             return None, fail(Exit.REFUSED, "run --mcp: only a Claude launch starts MCP servers, and -H pins "
                                             "a Codex lane (C-12.9)", "pin a Claude lane with -a, or drop --mcp")
-    workdir = Path(args.C).expanduser()
     try:
-        resolved = workdir.resolve()
-    except (OSError, RuntimeError, ValueError) as exc:     # RuntimeError: a loop, on Python 3.12
-        return None, fail(Exit.INVALID_INPUT, f"run: -C {workdir}: {exc}")
+        resolved = Path(args.C).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:     # RuntimeError: `~name` with no such account; a loop, on Python 3.12
+        return None, fail(Exit.INVALID_INPUT, f"run: -C {args.C}: {exc}")
     if not resolved.is_dir():
         return None, fail(Exit.INVALID_INPUT, f"run: -C {resolved} is not a directory")
     if getattr(args, "isolated_review", False):
         # D-REVIEW-CWD1: the daemon refuses these too, naming no folder; here, before
-        # connecting, each broad place is named. -D resolves as `_prepare_submit` sends it.
+        # connecting, each broad place is named, on one line. -D resolves as
+        # `_prepare_submit` sends it; whether it exists is the daemon's check.
         from .adapters.isolation import broad_places
         try:
             root = Path(args.review_root).expanduser().resolve()
@@ -977,7 +977,8 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
             return None, fail(Exit.INVALID_INPUT, f"run: -D {args.review_root}: {exc}")
         found = broad_places(root, resolved)
         if found:
-            places = {"isolated-review-root": f"-D {root}", "isolated-review-cwd": f"-C {resolved}"}
+            from .folders import one_line
+            places = {"isolated-review-root": f"-D {one_line(root)}", "isolated-review-cwd": f"-C {one_line(resolved)}"}
             return None, fail(Exit.REFUSED, "run -I: " + "; ".join(f"{exc} ({places[exc.reason]})" for exc in found)
                               + " (D-REVIEW-CWD1)",
                               "; ".join(exc.fix + (" (-C defaults to the current folder)"
