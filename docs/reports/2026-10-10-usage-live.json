@@ -1,0 +1,302 @@
+{
+ "lane": {
+  "since": "2026-10-09T21:49:00.000Z",
+  "until": "2026-10-10T21:49:00.000Z",
+  "backfill_unread": 0,
+  "rows": [
+   {
+    "group": "claude-1",
+    "attempts": 57,
+    "attempts_with_usage": 57,
+    "attempts_without_usage": 0,
+    "cumulative_thread_attempts": 0,
+    "backfilled": true,
+    "backfilled_attempts": 57,
+    "prompt": 277456875,
+    "cache_read": 270534463,
+    "cache_write": 6918172,
+    "output": 1932016,
+    "cache_hit_share": 0.9750504938830584,
+    "share_attempts": 54,
+    "field_attempts": {
+     "prompt": 54,
+     "cache_read": 54,
+     "cache_write": 54,
+     "output": 54
+    }
+   },
+   {
+    "group": "claude-18",
+    "attempts": 17,
+    "attempts_with_usage": 17,
+    "attempts_without_usage": 0,
+    "cumulative_thread_attempts": 0,
+    "backfilled": true,
+    "backfilled_attempts": 17,
+    "prompt": 256471787,
+    "cache_read": 251939138,
+    "cache_write": 4530121,
+    "output": 1245127,
+    "cache_hit_share": 0.9823269098990604,
+    "share_attempts": 16,
+    "field_attempts": {
+     "prompt": 16,
+     "cache_read": 16,
+     "cache_write": 16,
+     "output": 16
+    }
+   },
+   {
+    "group": "claude-19",
+    "attempts": 25,
+    "attempts_with_usage": 25,
+    "attempts_without_usage": 0,
+    "cumulative_thread_attempts": 0,
+    "backfilled": true,
+    "backfilled_attempts": 25,
+    "prompt": 83231540,
+    "cache_read": 81135282,
+    "cache_write": 2094988,
+    "output": 554477,
+    "cache_hit_share": 0.9748141389670311,
+    "share_attempts": 22,
+    "field_attempts": {
+     "prompt": 22,
+     "cache_read": 22,
+     "cache_write": 22,
+     "output": 22
+    }
+   },
+   {
+    "group": "claude-4",
+    "attempts": 20,
+    "attempts_with_usage": 20,
+    "attempts_without_usage": 0,
+    "cumulative_thread_attempts": 0,
+    "backfilled": true,
+    "backfilled_attempts": 20,
+    "prompt": 95730896,
+    "cache_read": 94048645,
+    "cache_write": 1681051,
+    "output": 510197,
+    "cache_hit_share": 0.9824272928564254,
+    "share_attempts": 19,
+    "field_attempts": {
+     "prompt": 19,
+     "cache_read": 19,
+     "cache_write": 19,
+     "output": 19
+    }
+   },
+   {
+    "group": "claude-7",
+    "attempts": 23,
+    "attempts_with_usage": 23,
+    "attempts_without_usage": 0,
+    "cumulative_thread_attempts": 0,
+    "backfilled": true,
+    "backfilled_attempts": 23,
+    "prompt": 117800473,
+    "cache_read": 115598053,
+    "cache_write": 2200856,
+    "output": 519154,
+    "cache_hit_share": 0.9813038102147519,
+    "share_attempts": 22,
+    "field_attempts": {
+     "prompt": 22,
+     "cache_read": 22,
+     "cache_write": 22,
+     "output": 22
+    }
+   },
+   {
+    "group": "claude-8",
+    "attempts": 56,
+    "attempts_with_usage": 56,
+    "attempts_without_usage": 0,
+    "cumulative_thread_attempts": 0,
+    "backfilled": true,
+    "backfilled_attempts": 56,
+    "prompt": 291422531,
+    "cache_read": 284628882,
+    "cache_write": 6789689,
+    "output": 2167686,
+    "cache_hit_share": 0.9766879761263209,
+    "share_attempts": 55,
+    "field_attempts": {
+     "prompt": 55,
+     "cache_read": 55,
+     "cache_write": 55,
+     "output": 55
+    }
+   },
+   {
+    "group": "claude-9",
+    "attempts": 23,
+    "attempts_with_usage": 23,
+    "attempts_without_usage": 0,
+    "cumulative_thread_attempts": 0,
+    "backfilled": true,
+    "backfilled_attempts": 23,
+    "prompt": 95672618,
+    "cache_read": 93586739,
+    "cache_write": 2084561,
+    "output": 604415,
+    "cache_hit_share": 0.9781977430574754,
+    "share_attempts": 20,
+    "field_attempts": {
+     "prompt": 20,
+     "cache_read": 20,
+     "cache_write": 20,
+     "output": 20
+    }
+   },
+   {
+    "group": "codex-1",
+    "attempts": 124,
+    "attempts_with_usage": 116,
+    "attempts_without_usage": 8,
+    "cumulative_thread_attempts": 2,
+    "backfilled": true,
+    "backfilled_attempts": 116,
+    "prompt": 715207017,
+    "cache_read": 698321408,
+    "cache_write": 0,
+    "output": 4161953,
+    "cache_hit_share": 0.9763905993668404,
+    "share_attempts": 114,
+    "field_attempts": {
+     "prompt": 114,
+     "cache_read": 114,
+     "cache_write": 114,
+     "output": 114
+    }
+   },
+   {
+    "group": "codex-2",
+    "attempts": 103,
+    "attempts_with_usage": 96,
+    "attempts_without_usage": 7,
+    "cumulative_thread_attempts": 1,
+    "backfilled": true,
+    "backfilled_attempts": 96,
+    "prompt": 608916632,
+    "cache_read": 594581376,
+    "cache_write": 0,
+    "output": 3339553,
+    "cache_hit_share": 0.9764577690168923,
+    "share_attempts": 95,
+    "field_attempts": {
+     "prompt": 95,
+     "cache_read": 95,
+     "cache_write": 95,
+     "output": 95
+    }
+   },
+   {
+    "group": "codex-3",
+    "attempts": 141,
+    "attempts_with_usage": 134,
+    "attempts_without_usage": 7,
+    "cumulative_thread_attempts": 1,
+    "backfilled": true,
+    "backfilled_attempts": 134,
+    "prompt": 575626509,
+    "cache_read": 559402368,
+    "cache_write": 0,
+    "output": 3166245,
+    "cache_hit_share": 0.9718148126496378,
+    "share_attempts": 133,
+    "field_attempts": {
+     "prompt": 133,
+     "cache_read": 133,
+     "cache_write": 133,
+     "output": 133
+    }
+   },
+   {
+    "group": "codex-4",
+    "attempts": 83,
+    "attempts_with_usage": 75,
+    "attempts_without_usage": 8,
+    "cumulative_thread_attempts": 0,
+    "backfilled": true,
+    "backfilled_attempts": 75,
+    "prompt": 427273400,
+    "cache_read": 416622208,
+    "cache_write": 0,
+    "output": 2352420,
+    "cache_hit_share": 0.9750717175466574,
+    "share_attempts": 75,
+    "field_attempts": {
+     "prompt": 75,
+     "cache_read": 75,
+     "cache_write": 75,
+     "output": 75
+    }
+   },
+   {
+    "group": "codex-5",
+    "attempts": 106,
+    "attempts_with_usage": 100,
+    "attempts_without_usage": 6,
+    "cumulative_thread_attempts": 0,
+    "backfilled": true,
+    "backfilled_attempts": 100,
+    "prompt": 456047001,
+    "cache_read": 443449856,
+    "cache_write": 0,
+    "output": 2601647,
+    "cache_hit_share": 0.9723775291310379,
+    "share_attempts": 100,
+    "field_attempts": {
+     "prompt": 100,
+     "cache_read": 100,
+     "cache_write": 100,
+     "output": 100
+    }
+   },
+   {
+    "group": "codex-6",
+    "attempts": 109,
+    "attempts_with_usage": 98,
+    "attempts_without_usage": 11,
+    "cumulative_thread_attempts": 0,
+    "backfilled": true,
+    "backfilled_attempts": 98,
+    "prompt": 585306423,
+    "cache_read": 571450752,
+    "cache_write": 0,
+    "output": 3222351,
+    "cache_hit_share": 0.9763274919673998,
+    "share_attempts": 98,
+    "field_attempts": {
+     "prompt": 98,
+     "cache_read": 98,
+     "cache_write": 98,
+     "output": 98
+    }
+   }
+  ],
+  "totals": {
+   "attempts": 887,
+   "attempts_with_usage": 840,
+   "attempts_without_usage": 47,
+   "cumulative_thread_attempts": 4,
+   "backfilled": true,
+   "backfilled_attempts": 840,
+   "prompt": 4586163702,
+   "cache_read": 4475299170,
+   "cache_write": 26299438,
+   "output": 26377241,
+   "cache_hit_share": 0.9758263029399381,
+   "share_attempts": 823,
+   "field_attempts": {
+    "prompt": 823,
+    "cache_read": 823,
+    "cache_write": 823,
+    "output": 823
+   }
+  }
+ }
+}
