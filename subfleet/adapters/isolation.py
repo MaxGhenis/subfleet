@@ -146,9 +146,9 @@ def broad_places(review_root, workdir):
     Job 20261208-133116-review started in `/` and, looking for files its brief named,
     ran six `rg --files --hidden` at once over the home and other roots. The CLI names
     every broad place; the daemon at submit (before the prompt read for a request it has
-    not accepted, and again after its C-6.2 lookup) and each adapter at launch raise the
-    first (`review_places`), so a stored job's launch refuses it too, with the limits
-    C-23.2 lists.
+    not accepted, and again when its C-6.2 lookup finds no job) and each adapter at launch
+    raise the first (`review_places`), so a stored job's launch refuses it too, with the
+    limits D-REVIEW-CWD1's change-log entry lists.
     """
     found = []
     if review_root and broad_folder(review_root):

@@ -472,9 +472,18 @@ def test_a_retry_of_a_request_accepted_before_the_check_gets_its_job(core, home,
     assert len(core.store.list_jobs()) == 1
 
 
-def test_a_new_broad_request_is_refused_before_the_folder_is_inspected(core, home, monkeypatch):  # noqa: F811
+def broad_request(core, home, broad, **changes):  # noqa: F811
+    """A review whose start folder (`cwd`) or review root (`root`) alone is the home."""
+    if broad == "cwd":
+        return review(core, home, root=home / "repo", **changes), "isolated-review-cwd"
+    return review(core, home / "repo", root=home, **changes), "isolated-review-root"
+
+
+@pytest.mark.parametrize("broad", ["cwd", "root"])
+def test_a_new_broad_request_is_refused_before_the_folder_is_inspected(core, home, monkeypatch, broad):  # noqa: F811
     """Neither the prompt read nor a git call runs for a request the daemon has not
-    accepted: a slow `git` in the home would otherwise hold every submit behind it."""
+    accepted: a slow `git` in the home would otherwise hold every submit behind it.
+    Either folder alone is enough (review r4)."""
     calls = []
     def spy(name, real):
         def wrapped(*a, **k):
@@ -485,24 +494,27 @@ def test_a_new_broad_request_is_refused_before_the_folder_is_inspected(core, hom
         monkeypatch.setattr(daemon_module, name, spy(name, getattr(daemon_module, name)))
     monkeypatch.setattr(daemon_module.dependencies, "record", spy("record", daemon_module.dependencies.record))
     for dry_run in (False, True):
+        request, reason = broad_request(core, home, broad, dry_run=dry_run)
         with pytest.raises(AdapterError) as refused:
-            core.submit(review(core, home, root=home / "repo", dry_run=dry_run))
-        assert refused.value.reason == "isolated-review-cwd"
+            core.submit(request)
+        assert refused.value.reason == reason
     assert calls == [] and core.store.list_jobs() == []
     (home / "neutral").mkdir()
     core.submit(review(core, home / "neutral", root=home / "repo"))
     assert {"read_regular", "git_head", "record"} <= set(calls)   # the spies do see a narrow request
 
 
+@pytest.mark.parametrize("broad", ["cwd", "root"])
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_a_request_whose_job_is_gone_by_the_lookup_is_still_refused(core, home, monkeypatch, dry_run):  # noqa: F811
+def test_a_request_whose_job_is_gone_by_the_lookup_is_still_refused(core, home, monkeypatch, dry_run, broad):  # noqa: F811
     """The second check: the job was there at the first check (a retry) and retention
     pruned it before the C-6.2 lookup, so the request is a new one after all. It comes
-    before the dry run's answer too."""
+    before the dry run's answer too, for either folder alone (review r4)."""
     monkeypatch.setattr(core, "_accepted_request", lambda request_id: True)
+    request, reason = broad_request(core, home, broad, dry_run=dry_run)
     with pytest.raises(AdapterError) as refused:
-        core.submit(review(core, home, root=home / "repo", dry_run=dry_run))
-    assert refused.value.reason == "isolated-review-cwd"
+        core.submit(request)
+    assert refused.value.reason == reason
     assert core.store.list_jobs() == []
 
 
