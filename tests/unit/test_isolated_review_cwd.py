@@ -319,11 +319,29 @@ def test_a_start_folder_that_cannot_be_expanded_does_not_crash_the_cli(home, cap
     assert "run: -C ~no-such-account-sf-rcwd/repo" in capsys.readouterr().err
 
 
+def test_a_review_root_error_names_the_folder_on_one_line(home, capsys):
+    """A -D that cannot be resolved (a NUL makes `resolve` raise) is named escaped."""
+    code = cli._validate_run(isolated(home, "-C", str(home / "repo"), root="re" + chr(10) + "po" + chr(0)))
+    assert code == (None, int(Exit.INVALID_INPUT))
+    err = capsys.readouterr().err
+    assert "run: -D re" + chr(92) + "npo" + chr(92) + "x00" in err and "re" + chr(10) + "po" not in err
+
+
+def test_a_start_folder_error_names_the_folder_on_one_line(home, capsys):
+    """`-C ~no-such-account<newline>x`: the expansion error names the typed folder escaped."""
+    code = cli._validate_run(run_args("-C", "~no-such-account-sf-rcwd" + chr(10) + "x/repo"))
+    assert code == (None, int(Exit.INVALID_INPUT))
+    err = capsys.readouterr().err
+    assert "run: -C ~no-such-account-sf-rcwd" + chr(92) + "nx/repo" in err
+
+
 def test_the_cli_names_a_broad_folder_on_one_line(tmp_path, monkeypatch, capsys):
     """A home whose name holds a newline is named escaped, so the refusal stays one line."""
     odd = tmp_path / ("ho" + chr(10) + "me")
     (odd / "repo").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(odd))
+    for name in MANAGED:
+        monkeypatch.delenv(name, raising=False)
     odd = odd.resolve()
     assert cli._validate_run(isolated(odd, "-C", str(odd), root=odd)) == (None, int(Exit.REFUSED))
     err = capsys.readouterr().err
@@ -473,15 +491,17 @@ def test_a_new_broad_request_is_refused_before_the_folder_is_inspected(core, hom
     assert calls == [] and core.store.list_jobs() == []
     (home / "neutral").mkdir()
     core.submit(review(core, home / "neutral", root=home / "repo"))
-    assert "read_regular" in calls and "git_head" in calls       # the spies do see a narrow request
+    assert {"read_regular", "git_head", "record"} <= set(calls)   # the spies do see a narrow request
 
 
-def test_a_request_whose_job_is_gone_by_the_lookup_is_still_refused(core, home, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_request_whose_job_is_gone_by_the_lookup_is_still_refused(core, home, monkeypatch, dry_run):  # noqa: F811
     """The second check: the job was there at the first check (a retry) and retention
-    pruned it before the C-6.2 lookup, so the request is a new one after all."""
+    pruned it before the C-6.2 lookup, so the request is a new one after all. It comes
+    before the dry run's answer too."""
     monkeypatch.setattr(core, "_accepted_request", lambda request_id: True)
     with pytest.raises(AdapterError) as refused:
-        core.submit(review(core, home, root=home / "repo"))
+        core.submit(review(core, home, root=home / "repo", dry_run=dry_run))
     assert refused.value.reason == "isolated-review-cwd"
     assert core.store.list_jobs() == []
 

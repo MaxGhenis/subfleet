@@ -58,8 +58,8 @@ def _identity(path):
 DATA_VOLUME = Path("/System/Volumes/Data")
 #: What a broad-folder look treats as a path it cannot read: a missing or unreadable
 #: one (OSError), a symlink loop (RuntimeError from `Path.resolve` on Python 3.12) and
-#: a NUL in a path (ValueError). None escapes `broad_folder`, so the daemon's check,
-#: which runs after its argument refusals, needs no wrapper of its own.
+#: a NUL in a path (ValueError). None escapes `broad_folder`, so neither of the daemon's
+#: checks needs a wrapper of its own.
 UNREADABLE = (OSError, RuntimeError, ValueError)
 
 
@@ -145,9 +145,10 @@ def broad_places(review_root, workdir):
 
     Job 20261208-133116-review started in `/` and, looking for files its brief named,
     ran six `rg --files --hidden` at once over the home and other roots. The CLI names
-    every broad place; the daemon (after its C-6.2 lookup) and each adapter at launch
-    raise the first (`review_places`), so a job stored before this check never starts
-    there either.
+    every broad place; the daemon at submit (before the prompt read for a request it has
+    not accepted, and again after its C-6.2 lookup) and each adapter at launch raise the
+    first (`review_places`), so a stored job's launch refuses it too, with the limits
+    C-23.2 lists.
     """
     found = []
     if review_root and broad_folder(review_root):
