@@ -755,7 +755,7 @@ Guarded cleanup completed at 2026-11-28T06:49:29Z.
 
 ### Git result
 
-The hub committed the 16 files as `2fc19409a` from the salvage ref `48dab4abe`, whose tree equals `eda736179`'s tree.
+The hub committed the 16 files as `2fc19409a` on `4d52eca3e`. Its tree equals that of the round's salvage ref `0f8572e1f` (`refs/subfleet-salvage/detached-20261128T054554Z-a1`). The earlier pair, `48dab4abe` and the salvage ref `eda736179`, is the original build of 2026-11-15.
 
 ## Round-4 test and cleanup record
 
@@ -859,13 +859,15 @@ The guarded workspace cleanup removed the job-created `build/sf-a3-fix4` root, `
 
 ### Round-4 Git result
 
-no commit. The sandbox refused the named-path staging attempts for tests, code, contract and docs, and this report with `Operation not permitted` on the shared worktree's `index.lock`. HEAD is `18203ee21fe6f5ef39d98cefd9a725224465a3ae`. The range from that commit to HEAD is empty. The six deliverable files are left modified in the job worktree for the hub to collect.
+The lane could not commit. The sandbox refused the named-path staging attempts for tests, code, contract and docs, and this report, with `Operation not permitted` on the shared worktree's `index.lock`, and left the six files modified on `18203ee21`. The hub collected them and committed them as `d6347934a` on `18203ee21`.
 
 ## Release/217 merge and fix round 4
 
 `5fd32db89` merged `release/217` at `3e46e8efd` into `2fc19409a`. Only `docs/acceptance-contract.md` conflicted. The hub's `merge_contract.py` resolved the change log. The merge and the round-4 contract each have 267 clauses with no duplicate IDs.
 
 `dedd4965c` replaced the expired fixture reset of `2026-12-01T16:00:00Z` with a reset seven days after each reading setup. The review at that commit approved and found a remaining boundary case. `18203ee21` computes that date once per test session so that both daemons record the same reset in their exact decision-row comparison.
+
+`5f6e08311` merged `release/217` at `df3991cab` (#399, D-REVIEW-CWD1) into `d6347934a`. `subfleet/daemon.py` conflicted where this branch had moved the request-id lookup ahead of the family rules and #399 had added a second isolated-review folder check after the old lookup; the merge keeps both, in that order. The hub's `merge_contract.py` merged the contract, at 267 clauses. Line numbers this report cites in `subfleet/daemon.py` and the contract are at `d6347934a`; the merge moved several of them.
 
 ### Round-4 changes and evidence
 
