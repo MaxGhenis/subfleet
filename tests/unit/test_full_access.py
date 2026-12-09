@@ -295,7 +295,7 @@ def _job_for_cli(root, daemon, request, *, online, full_access):
         # An offline CLI can't migrate this store, so even the column is absent.
         with sqlite3.connect(root / "state.sqlite3") as conn:
             _schema_before_migration(conn, FULL_ACCESS_MIGRATION)
-            conn.execute("INSERT INTO schema_version VALUES (12,'before')")
+            conn.execute("INSERT INTO schema_version VALUES (?,'before')", (FULL_ACCESS_MIGRATION - 1,))
             conn.execute("INSERT INTO jobs(job_id,request_id,payload_digest,kind,state,workdir,prompt_path,sandbox,"
                          "created_at) VALUES ('job','request','digest','dispatch','queued','/w','/p','workspace-write',"
                          "'before')")
@@ -316,7 +316,7 @@ def test_runs_show_names_full_access(root, daemon, request, capsys, online, json
     assert "full_access" not in row
 
 
-@pytest.mark.parametrize("online", [True, False], ids=["online", "offline-schema12"])
+@pytest.mark.parametrize("online", [True, False], ids=["online", "offline-before-full-access"])
 def test_runs_show_keeps_plain_job_output(root, daemon, request, capsys, online):
     _job_for_cli(root, daemon, request, online=online, full_access=False)
     assert cli.main(["runs", "show", "job", "--json"]) == 0
@@ -326,7 +326,7 @@ def test_runs_show_keeps_plain_job_output(root, daemon, request, capsys, online)
     assert "full_access" not in row
     if not online:
         with Store(root / "state.sqlite3", read_only=True) as store:
-            assert store.one("SELECT MAX(version) AS v FROM schema_version")["v"] == 12
+            assert store.one("SELECT MAX(version) AS v FROM schema_version")["v"] == FULL_ACCESS_MIGRATION - 1
 
 
 @pytest.mark.parametrize("online", [True, False], ids=["online", "offline"])

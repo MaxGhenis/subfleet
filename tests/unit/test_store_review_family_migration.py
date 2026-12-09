@@ -62,7 +62,8 @@ def test_i6_schema_10_and_actual_pr307_11_reach_identical_schema_and_keep_existi
     before = rows(direct)
     apply_pr307_migration_11(through_11)
     after_307 = rows(through_11)
-    assert (NOTICE_WAKE_MIGRATION, REVIEW_SUBJECT_MIGRATION, REVIEW_FAMILY_MIGRATION, SCHEMA_VERSION) == (11, 12, 13, 13)
+    # C-12.12's full access took slot 14 after this PR's slot 13.
+    assert (NOTICE_WAKE_MIGRATION, REVIEW_SUBJECT_MIGRATION, REVIEW_FAMILY_MIGRATION, SCHEMA_VERSION) == (11, 12, 13, 14)
     assert MIGRATIONS[11] == PR307_MIGRATION_11
     migrated_rows = []
     for path in (direct, through_11):
@@ -75,7 +76,7 @@ def test_i6_schema_10_and_actual_pr307_11_reach_identical_schema_and_keep_existi
         after = rows(path)
         assert after.keys() == before.keys() | {"caller_wake_sessions"}
         assert after["caller_wake_sessions"] == []
-        assert after["jobs"] == [{**job, **dict.fromkeys(FIELDS), "allow_same_family": 0}
+        assert after["jobs"] == [{**job, **dict.fromkeys(FIELDS), "allow_same_family": 0, "full_access": 0}
                                  for job in before["jobs"]]
         # Notice history is kept exactly. On the direct path, slot 11 adds the
         # wake columns and marks the notices still unread then stale (C-15.9);
@@ -93,7 +94,7 @@ def test_i6_schema_10_and_actual_pr307_11_reach_identical_schema_and_keep_existi
             assert after[table] == before[table], table
         assert after["events"][:len(before["events"])] == before["events"]
         assert [json.loads(row["data_json"])["version"] for row in after["events"]
-                if row["kind"] == "schema.migrated"] == [11, 12, 13]
+                if row["kind"] == "schema.migrated"] == [11, 12, 13, 14]
         with Store(path):
             pass
         assert rows(path) == after
