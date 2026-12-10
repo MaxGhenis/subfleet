@@ -355,19 +355,25 @@ def test_dec12_offline_probe_still_runs_expiry_only(december, monkeypatch):
                          ids=["absent", "still-available"])
 def test_dec12_unknown_spend_is_settled_only_from_listing(december, removed, outcome):
     december.provider.unknown[account(3)] = removed
-    december.drive(START + timedelta(minutes=55))
-    # All six attempts happened promptly, even before the next periodic
-    # listing is due to settle codex-3. No unchanged open read proves a reset.
-    december.assert_spent(LANES)
+    december.drive(START + timedelta(minutes=29))
     unknown = december.store.one("SELECT * FROM actions WHERE subject='codex-3'")
     assert unknown["state"] == "unknown"
+    updated = datetime.fromisoformat(unknown["updated_at"])
+    assert any(at > updated for at, *_ in december.provider.requests(WHAM_USAGE_URL, acct=account(3)))
     assert not december.store.query("SELECT * FROM events WHERE kind='action.reconciled' AND lane_id='codex-3'")
-    december.drive(START + timedelta(hours=2))
+
+    # The unsettled lane is due on the next listing tick, while the other
+    # lanes still spend promptly.
+    december.drive(START + timedelta(minutes=55))
+    december.assert_spent(LANES)
     [data] = [data for event in december.store.query(
         "SELECT data_json FROM events WHERE kind='action.reconciled' AND lane_id='codex-3'")
         if (data := json.loads(event["data_json"])).get("action_id")]
     assert data["action_id"] == unknown["action_id"] and data["outcome"] == outcome
-    assert datetime.fromisoformat(data["observed_at"]) >= datetime.fromisoformat(unknown["updated_at"]) + timedelta(seconds=120)
+    [first_check, *_] = [at for at, source, *_ in december.provider.requests(
+        WHAM_RESET_CREDITS_URL, acct=account(3))
+        if source == "reset_credit_listing" and at >= updated + timedelta(seconds=120)]
+    assert datetime.fromisoformat(data["observed_at"]) == first_check
     if not removed:
         assert december.status(3).get("reset_credit_expiry_skip") == "fenced-not-spent"
     else:
