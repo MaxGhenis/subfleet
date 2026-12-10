@@ -27,7 +27,8 @@ TERMINAL = frozenset({"confirmed", "failed", "unknown"})
 #: credential, the marker, or the call never started). Any other answer that
 #: is not a confirmed reset, a 2xx of another shape included, is `unknown`:
 #: it blocks demand fleet-wide and expiry on its own lane until settled by
-#: usage (demand) or an account-bound listing (expiry).
+#: usage (demand), an account-bound listing (expiry), or an expiry's terminal
+#: grace passing without such a listing.
 NOT_SPENT = frozenset({"refused", "no-auth", "inhibited", "aborted-before-submission"})
 #: C-23.16 (f): a file of this name in the state root refuses every list and
 #: consume, automatic or an operator's, for as long as it exists.
@@ -39,6 +40,7 @@ EXPIRY_LIST_RETRY_S = 300
 EXPIRY_VERIFY_RETRY_S = 300
 EXPIRY_MARGIN = timedelta(minutes=2)
 EXPIRY_SETTLE_DELAY_S = 120
+EXPIRY_TERMINAL_GRACE_S = 3600
 
 CAPACITY, LIMITED, CLOSED, UNUSABLE = "capacity", "limited", "closed", "unusable"
 #: A lane's best state across a route's models: room beats a limit a credit
@@ -196,6 +198,14 @@ def _moment(value: Any) -> datetime | None:
         return _time(value) if value else None
     except (TypeError, ValueError, AttributeError):
         return None
+
+
+def _fresh_zero_credits(probe: dict, now: datetime) -> bool:
+    """Only a recent successful probe can establish that no credit is banked."""
+    count = (probe.get("reset_credits") or {}).get("available")
+    observed = _moment(probe.get("checked_at") or probe.get("probed_at"))
+    return (probe.get("status") in ("ok", "limited") and count == 0 and not isinstance(count, bool)
+            and observed is not None and 0 <= (now - observed).total_seconds() <= EXPIRY_LIST_REFRESH_S)
 
 
 def _event_hold_ends(store, *, now: str | datetime) -> dict[str, datetime | None]:
@@ -467,7 +477,11 @@ class ResetCredits:
         self.expiry_listings: dict[str, ExpiryListing] = {}
         self._expiry_skips: dict[str, str] = {}
         self._expiry_diagnostics: dict[str, str] = {}
-        self._last_logged_expiry_skips: dict[str, tuple[str, str]] = {}
+        self._last_logged_expiry_skips: dict[str, tuple[str, str | None]] = {}
+        # Known skipped expiries outlive the safety margin. Keep their credit
+        # IDs in memory only, so spend evidence can clear, rather than miss,
+        # even a skip left pending when a second expiry became the soonest.
+        self._expiry_skip_deadlines: dict[tuple[str, str], set[str]] = {}
         # Failed verification defers just this lane, not the whole fleet.
         self._expiry_retry_after: dict[str, datetime] = {}
         self._expiry_verify_skips: dict[str, str] = {}
@@ -491,14 +505,46 @@ class ResetCredits:
                 result.setdefault(lane_id, {})["reset_credit_expiry_skip"] = reason
         return result
 
-    def _record_expiry_skips(self, in_window_expiries: dict[str, datetime], now: datetime) -> None:
-        """Persist changes for skipped lanes with a known in-window expiry."""
-        skips = {lane_id: (self._expiry_skips[lane_id], _expiry_iso(expiry))
-                 for lane_id, expiry in in_window_expiries.items() if lane_id in self._expiry_skips}
+    def _record_expiry_skips(self, in_window_expiries: dict[str, tuple[datetime, str]], now: datetime,
+                             *, keep_deadlines: bool = True) -> None:
+        """Persist changed skips, including unknown expiries and missed deadlines."""
         previous = self._last_logged_expiry_skips
-        changes = {lane_id: pair for lane_id, pair in skips.items() if previous.get(lane_id) != pair}
-        changes.update({lane_id: ("cleared", expires_at) for lane_id, (_, expires_at) in previous.items()
-                        if lane_id not in skips})
+        skips = {}
+        for lane_id, reason in self._expiry_skips.items():
+            if lane_id in in_window_expiries:
+                expiry, credit_id = in_window_expiries[lane_id]
+                expires_at = _expiry_iso(expiry)
+                skips[lane_id] = (reason, expires_at)
+                if expiry > now and reason != "spent-still-listed":
+                    ids = self._expiry_skip_deadlines.setdefault((lane_id, expires_at), set())
+                    ids.add(credit_id)
+                    listing = self.expiry_listings.get(lane_id)
+                    if listing is not None:
+                        ids.update(cid for cid, end in listing.credits if end == expiry)
+                elif previous.get(lane_id) != (reason, expires_at):
+                    # A verified spent gift, or an already-expired action
+                    # first observed after restart, has no future deadline
+                    # to miss, but its skip can still clear.
+                    self._expiry_skip_deadlines.setdefault((lane_id, expires_at), set())
+            elif reason in ("identity-mismatch", "not-listed", "unparsed-expiry"):
+                skips[lane_id] = (reason, None)
+        changes = [(lane_id, *pair) for lane_id, pair in skips.items() if previous.get(lane_id) != pair]
+        changes.extend((lane_id, "cleared", None) for lane_id, (_, expires_at) in previous.items()
+                       if expires_at is None and lane_id not in skips)
+        for (lane_id, expires_at), ids in list(self._expiry_skip_deadlines.items()):
+            expiry = _time(expires_at)
+            current = lane_id in skips and skips[lane_id][1] == expires_at
+            if ids and expiry <= now:
+                changes.append((lane_id, "missed", expires_at))
+            elif current:
+                continue
+            elif ids and keep_deadlines and expiry <= now + EXPIRY_MARGIN:
+                # No longer eligible to spend, but not yet expired: don't
+                # describe leaving the safety margin as successful clearance.
+                continue
+            elif not current and (lane_id not in skips or not ids):
+                changes.append((lane_id, "cleared", expires_at))
+            del self._expiry_skip_deadlines[lane_id, expires_at]
         if changes:
             stamp = _iso(now)
             # Insert just the payload event, without an additional transaction audit row.
@@ -506,22 +552,74 @@ class ResetCredits:
                 conn.executemany("INSERT INTO events(ts,kind,lane_id,data_json) VALUES (?,?,?,?)", [
                     (stamp, "reset-credit.expiry-skip", lane_id,
                      _json({"lane_id": lane_id, "reason": reason, "expires_at": expires_at}))
-                    for lane_id, (reason, expires_at) in changes.items()
+                    for lane_id, reason, expires_at in changes
                 ])
         self._last_logged_expiry_skips = skips
 
     def _forget_expiry_credit(self, lane_id: str, credit_id: str) -> None:
         """Remove one confirmed credit, not the lane's other listing evidence."""
+        for (skip_lane, _), ids in self._expiry_skip_deadlines.items():
+            if skip_lane == lane_id:
+                ids.discard(credit_id)
         entry = self.expiry_listings.get(lane_id)
         if entry is not None:
             self.expiry_listings[lane_id] = replace(
                 entry, credits=tuple(pair for pair in entry.credits if pair[0] != credit_id))
+
+    def _settle_terminal_expiry_actions(self, now: datetime) -> None:
+        """Retire unobservable expiry actions after their expiry and grace.
+
+        This closes only the unsettled-action gate. The durable action and
+        op-key fence stay unchanged, with no evidence of a spend or release.
+        """
+        stamp = _iso(now)
+        with self.store.transaction("action.reconciliation"):
+            reconciled = self._reconciled()
+            for action in self._history():
+                action_id, state = action["action_id"], action["state"]
+                if state not in ("pending", "executing", "unknown") or action_id in reconciled:
+                    continue
+                try:
+                    request = json.loads(action.get("request_json") or "{}")
+                except ValueError:
+                    continue
+                if not isinstance(request, dict) or request.get("trigger_reason") != "expiry":
+                    continue
+                expiry = _moment(request.get("expires_at"))
+                if expiry is None or (now - expiry).total_seconds() < EXPIRY_TERMINAL_GRACE_S:
+                    continue
+                self.store.add_event("action.reconciled", lane_id=request.get("lane_id"), data={
+                    "action_id": action_id, "effective_state": "settled", "outcome": "expired-unobserved",
+                    "observed_at": stamp, "original_state": state, "reconciled_at": stamp,
+                })
+
+    def _newer_closure_recorded(self, lane_id: str, action: dict) -> bool:
+        """Keep every closure when its lane has newer evidence than the consume.
+
+        Event order distinguishes reports in the same second as publication.
+        Take the first unknown publication (or holder-lost recovery), rather
+        than letting a later discarded publication move the watermark.
+        Older actions without that audit evidence use their stored timestamp.
+        """
+        publication = self.store.one(
+            "SELECT event_id FROM events WHERE kind IN ('action.result','action.holder-lost') AND "
+            "CASE WHEN json_valid(data_json) THEN json_extract(data_json,'$.action_id') END=? AND "
+            "CASE WHEN json_valid(data_json) THEN COALESCE(json_extract(data_json,'$.state'),"
+            "json_extract(data_json,'$.effective_state')) END='unknown' ORDER BY event_id LIMIT 1",
+            (action["action_id"],))
+        if publication is not None:
+            return bool(self.store.one("SELECT 1 FROM events WHERE kind='closure.recorded' AND lane_id=? "
+                                       "AND event_id>? LIMIT 1", (lane_id, publication["event_id"])))
+        return bool(self.store.one("SELECT 1 FROM events WHERE kind='closure.recorded' AND lane_id=? "
+                                   "AND ts>? LIMIT 1", (lane_id, action["updated_at"])))
 
     def _settle_expiry_listing(self, lane_id: str, answer: dict, now: datetime) -> None:
         """C-23.16 (h): successful account-bound listing reconciles delayed expiry actions.
 
         Absence before expiry is evidence of a spend; absent after expiry or
         still available settles the gate, but does not release closures.
+        Absence before expiry releases only in the absence of newer closure
+        evidence.
         Keep the action's original state, result and op key in every case.
         Check the provider's listing against confirmed spends too.
         """
@@ -558,7 +656,7 @@ class ResetCredits:
                         "action_id": action_id, "effective_state": "settled", "outcome": outcome,
                         "observed_at": stamp, "original_state": state, "reconciled_at": stamp,
                     })
-                    if outcome == "listing-absent":
+                    if outcome == "listing-absent" and not self._newer_closure_recorded(lane_id, action):
                         self._release(lane_id, stamp, action_id=action_id)
                     settled = True
                 if state == "confirmed" or outcome == "listing-absent":
@@ -566,7 +664,8 @@ class ResetCredits:
                     if credit_id in available:
                         diagnostic = "spent-still-listed"
                 elif credit_id in available and (state == "failed" or outcome in
-                                                  ("listing-still-available", "listing-absent-expired")):
+                                                  ("listing-still-available", "listing-absent-expired",
+                                                   "expired-unobserved")):
                     diagnostic = diagnostic or "fenced-not-spent"
         for credit_id in forget:
             self._forget_expiry_credit(lane_id, credit_id)
@@ -583,7 +682,7 @@ class ResetCredits:
                       cancel: threading.Event, clock: Callable[[], datetime] | None = None) -> bool:
         """C-23.16 (h): refresh bound Codex lanes, oldest attempt first.
 
-        Unknown counts qualify. A successful zero-count usage probe with no
+        Unknown counts qualify. A fresh successful zero-count usage probe with no
         cached credit excludes a lane unless it has its own unsettled expiry
         action. Latched probes always exclude a lane. Refresh hourly after a
         success, or after five minutes for failures or unsettled expiry actions.
@@ -607,8 +706,6 @@ class ResetCredits:
                     break
                 lane_id = row["lane_id"]
                 probe = row.get("probe") or {}
-                credits = probe.get("reset_credits") or {}
-                count = credits.get("available")
                 listing = self.expiry_listings.get(lane_id)
                 unsettled = self._unsettled_on_lane(lane_id, expiry_actions, reconciled)
                 interval = EXPIRY_LIST_REFRESH_S
@@ -616,8 +713,7 @@ class ResetCredits:
                     interval = EXPIRY_LIST_RETRY_S
                 if (listing and now <= listing.listed_at + timedelta(seconds=interval)) or _probe_latched(row):
                     continue
-                if (probe.get("status") in ("ok", "limited") and count == 0 and not isinstance(count, bool)
-                        and not (listing and listing.credits) and not unsettled):
+                if _fresh_zero_credits(probe, now) and not (listing and listing.credits) and not unsettled:
                     continue
                 lane = self.store.get_lane(lane_id)
                 if lane is None or not lane.enabled or lane.owner != "v2":
@@ -791,6 +887,24 @@ class ResetCredits:
                    and self._belongs_to_lane(row, lane_id)
                    for row in history)
 
+    def _unsettled_expiry_credit(self, lane_id: str, history: list[dict],
+                                 reconciled: set[str]) -> tuple[datetime, str] | None:
+        """The unresolved expiry's durable deadline, even with a cold cache."""
+        credits = []
+        for action in history:
+            if action["state"] not in ("pending", "executing", "unknown") or action["action_id"] in reconciled:
+                continue
+            try:
+                request = json.loads(action.get("request_json") or "{}")
+            except ValueError:
+                continue
+            if (isinstance(request, dict) and request.get("trigger_reason") == "expiry"
+                    and (expiry := _moment(request.get("expires_at"))) is not None
+                    and isinstance(credit_id := request.get("credit_id"), str)
+                    and self._belongs_to_lane(action, lane_id)):
+                credits.append((expiry, credit_id))
+        return min(credits, default=None)
+
     def _recent_resets(self, instant: datetime) -> list[dict]:
         """C-23.16 (d): resets that landed inside the last seven days.
 
@@ -803,7 +917,8 @@ class ResetCredits:
                 if (action["state"] == "confirmed"
                     or outcomes.get(action["action_id"]) == "listing-absent"
                     or action["state"] == "unknown" and action["action_id"] in outcomes
-                    and outcomes[action["action_id"]] not in ("listing-absent-expired", "listing-still-available"))
+                    and outcomes[action["action_id"]] not in ("listing-absent-expired", "listing-still-available",
+                                                               "expired-unobserved"))
                 and (moment := _moment(action["updated_at"])) is not None and moment > instant - RESET_WINDOW]
 
     def reset_lanes_open(self, rows: Iterable[dict], *, now: str | datetime,
@@ -901,7 +1016,7 @@ class ResetCredits:
     def _evaluate_expiry(self, rows: list[dict], result: dict, settings: dict, instant: datetime,
                          current: Callable[[], datetime], cancel: threading.Event | None,
                          deadline: float, target_lane_id: str | None, dry_run: bool,
-                         in_window_expiries: dict[str, datetime]) -> dict | None:
+                         in_window_expiries: dict[str, tuple[datetime, str]]) -> dict | None:
         window = timedelta(hours=settings["expiry_window_h"])
         candidates, skips = [], {}
         history, reconciled = self._history(), self._reconciled()
@@ -912,8 +1027,12 @@ class ResetCredits:
             listing = self.expiry_listings.get(lane_id)
             in_window = [(expiry, credit_id) for credit_id, expiry in listing.credits
                          if self._inside_expiry_window(expiry, instant, window)] if listing is not None else []
+            if unsettled := self._unsettled_expiry_credit(lane_id, history, reconciled):
+                skips[lane_id] = "unsettled-on-lane"
+                in_window_expiries[lane_id] = unsettled
+                continue
             if in_window:
-                in_window_expiries[lane_id] = min(expiry for expiry, _ in in_window)
+                in_window_expiries[lane_id] = min(in_window)
             elif listing is not None and listing.unparsed_expiries:
                 skips[lane_id] = "unparsed-expiry"
                 continue
@@ -925,8 +1044,7 @@ class ResetCredits:
                     skips[lane_id] = "identity-mismatch"
                 elif _redeemable([row]) and not _probe_latched(row):
                     probe = row.get("probe") or {}
-                    count = (probe.get("reset_credits") or {}).get("available")
-                    if probe.get("status") not in ("ok", "limited") or count != 0:
+                    if not _fresh_zero_credits(probe, instant):
                         skips[lane_id] = "not-listed"
                 continue
             if not in_window:
@@ -993,7 +1111,7 @@ class ResetCredits:
             return {**result, "status": "cancelled"}
         status = answer.get("status", "unknown")
         refreshed = self.expiry_listings[lane_id]
-        fresh_expiry = min((expiry for _, expiry in refreshed.credits
+        fresh_expiry = min(((expiry, credit_id) for credit_id, expiry in refreshed.credits
                             if self._inside_expiry_window(expiry, checked_at, window)), default=None)
         if status == "ok" and fresh_expiry is not None:
             in_window_expiries[lane_id] = fresh_expiry
@@ -1073,6 +1191,8 @@ class ResetCredits:
         if not self._lock.acquire(blocking=False):
             return {"status": "evaluation-running"}
         try:
+            if not dry_run:
+                self._settle_terminal_expiry_actions(instant)
             all_rows = [dict(row) for row in snapshot.get("lanes", ())]
             rows = _redeemable(all_rows)
             manual = target_lane_id is not None
@@ -1085,7 +1205,7 @@ class ResetCredits:
             hold = self.inhibited()
             if automatic and (hold or not settings["enabled"] or not settings["expiry_window_h"]):
                 self._expiry_skips.clear()
-                self._record_expiry_skips({}, instant)
+                self._record_expiry_skips({}, instant, keep_deadlines=False)
             if hold:
                 return {**result, "status": "inhibited", "inhibited_by": hold}
             if not settings["enabled"]:
@@ -1093,7 +1213,7 @@ class ResetCredits:
                 return result
             gate = self._gate(self._history(), self._reconciled(), instant, settings)
             if settings["expiry_window_h"]:
-                in_window_expiries: dict[str, datetime] = {}
+                in_window_expiries: dict[str, tuple[datetime, str]] = {}
                 expiry_result = self._evaluate_expiry(all_rows, result, settings, instant, current,
                                                       cancel, deadline, target_lane_id, dry_run, in_window_expiries)
                 if automatic:
@@ -1436,8 +1556,10 @@ class ResetCredits:
         once its lane reads open; in the same transaction the job, if it still
         waits on capacity, is made due at once, exactly as a confirmation would.
         C-23.16 (h): a lane can already be open before an expiry spend, so only
-        a listing settles an unknown expiry action. An open usage read settles
-        a confirmed expiry action and retires its C-23.17 override.
+        a listing can establish what happened to an unknown expiry action.
+        Its lifetime and grace passing retires it without claiming a spend.
+        An open usage read settles a confirmed expiry action and retires its
+        C-23.17 override.
         """
         instant = _time(now or datetime.now(timezone.utc))
         stamp = _iso(instant)

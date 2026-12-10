@@ -300,6 +300,12 @@ def test_dec12_failed_verification_does_not_starve_other_lanes(december):
     attempts = [at for at, source, _, _ in december.provider.requests(
         WHAM_RESET_CREDITS_URL, acct=account(2)) if source == "probe"]
     assert attempts and all(b - a >= timedelta(seconds=300) for a, b in zip(attempts, attempts[1:]))
+    skips = [data for row in december.store.query(
+        "SELECT data_json FROM events WHERE kind='reset-credit.expiry-skip' AND lane_id='codex-2' ORDER BY event_id")
+        if (data := json.loads(row["data_json"])).get("expires_at") == iso(EXPIRIES[2])]
+    assert skips[-1] == {"lane_id": "codex-2", "reason": "missed", "expires_at": iso(EXPIRIES[2])}
+    assert sum(event["reason"] == "missed" for event in skips) == 1
+    assert all(event["reason"] != "cleared" for event in skips)
 
 
 def test_dec12_all_account_held(december):
@@ -326,6 +332,28 @@ def test_dec12_held_lane_with_countless_last_probe(december):
     december.assert_spent(LANES)
     assert december.provider.requests(WHAM_USAGE_URL) == probes
     assert december.provider.requests(WHAM_RESET_CREDITS_URL, acct=account(5))
+
+
+def test_dec12_held_lane_with_stale_zero_gets_new_gift(december):
+    december.provider.entries[account(2)] = []
+    december.seed_usage()
+    probe = december.timer.metadata["codex-2"]
+    assert probe["probe_status"] == "ok" and probe["reset_credits"]["available"] == 0
+    december.hold({2})
+    probes = december.provider.requests(WHAM_USAGE_URL, acct=account(2))
+    december.provider.entries[account(2)] = [gift(near(2), EXPIRIES[2])]
+
+    december.drive()
+
+    # No probe refreshed the held lane's stale zero. Once that verdict aged
+    # out it nevertheless qualified for a listing and spent before expiry.
+    assert december.provider.requests(WHAM_USAGE_URL, acct=account(2)) == probes
+    listed = december.provider.requests(WHAM_RESET_CREDITS_URL, acct=account(2))
+    assert listed and listed[0][0] > START + timedelta(hours=1)
+    [spend] = [item for item in december.provider.spends if item[2] == account(2)]
+    assert spend[0] < EXPIRIES[2] and spend[3] == near(2)
+    assert sorted(item[3] for item in december.provider.spends) == sorted(near(n) for n in LANES)
+    december.assert_admission_refuses({2})
 
 
 def test_dec12_offline_probe_still_runs_expiry_only(december, monkeypatch):
@@ -392,6 +420,10 @@ def test_dec12_held_home_changes_account(december):
     assert not december.provider.requests(WHAM_RESET_CREDITS_URL, acct=account(1))
     december.assert_spent(LANES - {1})
     assert december.status(1).get("reset_credit_expiry_skip") == "identity-mismatch"
+    skips = [json.loads(row["data_json"]) for row in december.store.query(
+        "SELECT data_json FROM events WHERE kind='reset-credit.expiry-skip' AND lane_id='codex-1' ORDER BY event_id")]
+    mismatches = [event for event in skips if event["reason"] == "identity-mismatch"]
+    assert mismatches == [{"lane_id": "codex-1", "reason": "identity-mismatch", "expires_at": None}]
 
 
 # r3's safety invariants, applied to the same fake fleet. These are preservation

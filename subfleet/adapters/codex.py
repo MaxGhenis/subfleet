@@ -525,6 +525,10 @@ class CodexAdapter(Adapter):
         credits = result["payload"].get("credits")
         if not isinstance(credits, list):
             return {"status": "invalid-response"}
+        if any(not isinstance(credit, dict) or
+               (credit.get("reset_type") == "codex_rate_limits"
+                and (not isinstance(credit.get("id"), str) or not credit["id"])) for credit in credits):
+            return {"status": "invalid-response"}
         keys = sorted({key for credit in credits if isinstance(credit, dict) for key in credit})
         return {"status": "ok", "keys": keys, "credits": [credit for credit in credits
                 if isinstance(credit, dict) and credit.get("reset_type") == "codex_rate_limits"
