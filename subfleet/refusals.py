@@ -73,6 +73,12 @@ CLAUDE_REFUSAL_CAUSES = (
 )
 
 # reason -> (message, fix), the most specific form. `{name}` is a checked value.
+#: C-12.12: the fix for a full-access request the policy does not name.
+FULL_ACCESS_FIX = 'add the task to full_access.tasks in policy.json ("*" allows every job), or pass -s workspace-write'
+FULL_ACCESS_RESUME_FIX = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
+                          'or submit the work as a new dispatch with -s workspace-write')
+FULL_ACCESS_RESUME = "full_access_resume"
+
 HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     # Jobs, requests and lists.
     "unknown-job": ("unknown job {job_id}", None),
@@ -260,6 +266,18 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
                                 "model (for example -m opus)."),
     "codex-guard-required": ("Writable Codex jobs require the never-rules guard",
                              "Run the guard trust preflight and supply its hooks override."),
+    # C-12.12, D-FULL-ACCESS1: a full-access request the daemon or the Codex launch refuses.
+    "codex-full-access-refused": ("full access is only for a writable job that is not a review",
+                                  "submit it with -s workspace-write"),
+    "full-access-kind": ("full access is for a dispatched job or its resume only",
+                         "submit it with -s workspace-write"),
+    "full-access-isolated": ("an isolated review reads only, never with full access",
+                             "pass -s read-only for an isolated review"),
+    "full-access-review": ("a review never runs with full access: its launch must not publish",
+                           "pass -s workspace-write, or drop -s for the review's own worktree"),
+    "full-access-policy": ("the policy does not allow full access for {task} jobs", FULL_ACCESS_FIX),
+    "full-access-resume": ("a resume keeps its source's access; its source is not a full-access job",
+                           "submit a new dispatch with -s danger-full-access"),
     "codex-publish-hook-required": ("Writable Codex reviews require the review publish hook",
                                     "Run the guard trust preflight with the publish hook and supply its hooks override."),
     # C-12.4, #221 review r2 P3-7: the installed hook is run once before launch.
@@ -430,6 +448,7 @@ LESS_SPECIFIC: dict[str, tuple[tuple[str, str | None], ...]] = {
     "different-payload": (("request id already used with a different payload", None),),
     "unknown-pinned-model": (("unknown pinned model", HANDLER_MESSAGES["unknown-pinned-model"][1]),),
     "needs-shell": (("needs a shell: the pinned launch runs without one", HANDLER_MESSAGES["needs-shell"][1]),),
+    "full-access-policy": (("the policy does not allow full access for this job", FULL_ACCESS_FIX),),
     "policy-workdir": (("these jobs write by policy, and {repository}", HANDLER_MESSAGES["policy-workdir"][1]),
                        ("these jobs write by policy, outside a committed repository",
                         HANDLER_MESSAGES["policy-workdir"][1])),
@@ -644,6 +663,8 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
         fix = GUARD_REPAIRS.get(kind, HANDLER_MESSAGES["guard-preflight"][1])
     if reason == "unknown-pinned-model" and details.get(RESUME_PIN) is True:
         fix = RESUME_PIN_FIX
+    if reason == "full-access-policy" and details.get(FULL_ACCESS_RESUME) is True:
+        fix = FULL_ACCESS_RESUME_FIX
     if details.get(BY_POLICY) is True:
         # d261: a writer's refusal of a job its caller did not ask to write.
         task = details.get("task") if checked("task", details.get("task")) else "these"

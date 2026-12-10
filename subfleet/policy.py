@@ -52,6 +52,14 @@ def resolve_sandbox(policy: Mapping[str, Any], source: str, *, task: str | None,
     return chosen if chosen in ("workspace-write", "read-only") else "read-only"
 
 
+def full_access_permitted(policy: Mapping[str, Any], task: str | None) -> bool:
+    """C-11.1, C-12.12 (D-FULL-ACCESS1): whether a job of this task may ask for full
+    access. Only the tasks `full_access.tasks` names may, and `*` names every job,
+    one with no task included. An omitted section names none."""
+    tasks = (policy.get("full_access") or {}).get("tasks") or ()
+    return "*" in tasks or (task is not None and task in tasks)
+
+
 def job_needs_shell(policy: Mapping[str, Any], job: Mapping[str, Any]) -> bool:
     """C-11.1–2: an explicit job choice overrides the task's requirements."""
     value = job.get("needs_shell")
@@ -960,6 +968,24 @@ def load_policy(path: str | Path) -> dict[str, Any]:
                                or "\0" in bundle or not Path(bundle).is_absolute()):
         fail("providers.codex.ca_bundle", "must be an absolute PEM bundle path or null")
     value["providers"] = {**providers, "codex": {**codex, "ca_bundle": bundle}}
+
+    # `full_access` (C-12.12, D-FULL-ACCESS1): the tasks whose jobs may ask for full
+    # access with `run -s danger-full-access`. Omitted, or an empty list, is none.
+    full_access = value.get("full_access", {})
+    if not isinstance(full_access, dict):
+        fail("full_access", "must be an object")
+    for key in full_access:
+        if key != "tasks":
+            fail(f"full_access.{key}", "is not a full access setting (tasks)")
+    full_access_tasks = full_access.get("tasks", [])
+    if not isinstance(full_access_tasks, list):
+        fail("full_access.tasks", "must be a list of task names or *")
+    for index, task in enumerate(full_access_tasks):
+        key = f"full_access.tasks[{index}]"
+        if not isinstance(task, str) or (task != "*" and task not in chains):
+            fail(key, "unknown task; expected a chains key or *")
+        if task in full_access_tasks[:index]:
+            fail(key, f"duplicate task {task!r}")
 
     # `network` (d260): whether a writable Codex job's shell reaches the network.
     network = value.get("network", {})

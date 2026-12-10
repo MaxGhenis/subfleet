@@ -28,7 +28,7 @@ from .quota_projection import weekly_projections
 from .review_record import stored_review_result
 from .status_json import closure_row, decision_rows
 from .store import SCHEMA_VERSION as KNOWN_SCHEMA_VERSION
-from .store import WEEKLY_HISTORY_SQL, cancel_info, job_flags, notice_rows, shell_flags, weekly_history_params
+from .store import WEEKLY_HISTORY_SQL, cancel_info, job_flags, notice_rows, public_job, shell_flags, weekly_history_params
 
 STORE_NAME = "state.sqlite3"
 RECEIPTS = ("start", "exit")            # C-5.2 receipts beside the store (C-17.5)
@@ -340,7 +340,7 @@ class Offline:
             job["exclusions"] = json.loads(job.get("exclusions") or "[]")
         except (json.JSONDecodeError, TypeError):
             job["exclusions"] = []
-        return job
+        return public_job(job)
 
     # --- status (C-17.1) -----------------------------------------------------
 

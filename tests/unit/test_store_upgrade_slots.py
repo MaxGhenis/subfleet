@@ -15,13 +15,15 @@ import subprocess
 
 import pytest
 
-from subfleet.store import MIGRATIONS, NOTICE_WAKE_PREDATES, SCHEMA_VERSION, Store
+from subfleet.store import FULL_ACCESS_MIGRATION, MIGRATIONS, NOTICE_WAKE_PREDATES, SCHEMA_VERSION, Store
 
 
 FIXTURES = Path(__file__).parents[1] / "fixtures/store/review-upgrade"
 REVIEW_FIELDS = {"caller_family", "review_subject", "review_round"}
 #: Slot 13 (#330): everything this PR adds beyond #314's slots.
 FAMILY_FIELDS = {"allow_same_family"}
+#: Slot 14 (#390, C-12.12): full access.
+ACCESS_FIELDS = {"full_access"}
 WAKE_FIELDS = {"wake_state", "wake_attempts", "wake_next_at", "wake_at", "wake_reason"}
 
 
@@ -60,8 +62,9 @@ def test_real_historical_store_upgrades_to_current_and_reopens_unchanged(tmp_pat
     with Store(path) as upgraded:
         assert upgraded.one("SELECT MAX(version) AS version FROM schema_version")["version"] == SCHEMA_VERSION
         job = upgraded.one("SELECT * FROM jobs WHERE job_id='historic-review'")
-        # Slot 13's one column is NOT NULL DEFAULT 0; a layout that already has it keeps its value.
-        assert job == {**dict.fromkeys(REVIEW_FIELDS), **dict.fromkeys(FAMILY_FIELDS, 0), **old_job}
+        # Slots 13 and 14 each add one NOT NULL DEFAULT 0 column; a layout that already
+        # has one keeps its value.
+        assert job == {**dict.fromkeys(REVIEW_FIELDS), **dict.fromkeys(FAMILY_FIELDS | ACCESS_FIELDS, 0), **old_job}
         expected_notices = []
         for old_notice in old_notices:
             wake = dict.fromkeys(WAKE_FIELDS)
@@ -137,14 +140,14 @@ def test_failed_schema_script_rolls_back_upgrade_and_next_open_retries(tmp_path,
         assert failed.query("SELECT type,name,sql FROM sqlite_master ORDER BY type,name") == before_schema
     with Store(path) as recovered:
         assert recovered.one("SELECT MAX(version) AS version FROM schema_version")["version"] == SCHEMA_VERSION
-        assert REVIEW_FIELDS | FAMILY_FIELDS <= recovered.get_job("historic-review").keys()
+        assert REVIEW_FIELDS | FAMILY_FIELDS | ACCESS_FIELDS <= recovered.get_job("historic-review").keys()
         assert WAKE_FIELDS <= recovered.one("SELECT * FROM notices").keys()
         after = snapshot(recovered)
     with Store(path) as reopened:
         assert snapshot(reopened) == after
 
 
-@pytest.mark.parametrize("recorded", [12, 13])
+@pytest.mark.parametrize("recorded", [12, 13, 14])
 @pytest.mark.parametrize("revision,partial_wake", [
     pytest.param("review-subject-old-v11", False, id="old-314"),
     pytest.param("review-subject-old-v11", True, id="old-314-with-wake-state"),
@@ -161,7 +164,7 @@ def test_recorded_version_repairs_missing_slot_columns(tmp_path, revision, parti
     with Store(path, read_only=True) as source:
         before = snapshot(source)
     with Store(path) as repaired:
-        assert REVIEW_FIELDS | FAMILY_FIELDS <= repaired.get_job("historic-review").keys()
+        assert REVIEW_FIELDS | FAMILY_FIELDS | ACCESS_FIELDS <= repaired.get_job("historic-review").keys()
         notice = repaired.one("SELECT * FROM notices WHERE job_id='historic-review'")
         assert WAKE_FIELDS <= notice.keys()
         if "wake_state" in before["notices"][0]:
@@ -176,13 +179,16 @@ def test_recorded_version_repairs_missing_slot_columns(tmp_path, revision, parti
         for table, original_rows in before.items():
             assert [{key: row[key] for key in original} for row, original in zip(after[table], original_rows)] == original_rows
             added = after[table][len(original_rows):]
-            if recorded == SCHEMA_VERSION or table not in ("schema_version", "events"):
-                # Repairing a current-version store adds no version or audit record.
+            # Each step past the recorded version adds its version row and migrated
+            # event (slots 13 and 14 after a recorded 12); a current-version repair adds none.
+            steps = list(range(recorded + 1, SCHEMA_VERSION + 1))
+            if not steps or table not in ("schema_version", "events"):
                 assert added == [], table
             elif table == "schema_version":
-                assert [row["version"] for row in added] == [SCHEMA_VERSION]
+                assert [row["version"] for row in added] == steps
             else:
                 assert [(row["kind"], json.loads(row["data_json"])) for row in added] == [
-                    ("schema.migrated", {"version": SCHEMA_VERSION}), ("schema.applied", {"version": SCHEMA_VERSION})]
+                    *(("schema.migrated", {"version": step}) for step in steps),
+                    ("schema.applied", {"version": SCHEMA_VERSION})]
     with Store(path) as reopened:
         assert snapshot(reopened) == after

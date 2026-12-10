@@ -68,7 +68,7 @@ from .client import (
     same_process,
     state_root,
 )
-from .contracts import (GIT_LOCATION_ENV, GIT_PATHSPEC_ENV, HOLD_NOTE_MAX, JOB_KINDS,
+from .contracts import (FULL_ACCESS, GIT_LOCATION_ENV, GIT_PATHSPEC_ENV, HOLD_NOTE_MAX, JOB_KINDS,
                         REQUEST_ID_MAX, STOP_BACKSTOP_S, STOP_GRACE_S, JobState, Sandbox, WAIT_POLL_MAX_S, Exit,
                         hold_note, hold_note_of)
 from .offline import (KNOWN_SCHEMA_VERSION, Offline, OfflineUnavailable,
@@ -97,7 +97,9 @@ MODEL_CHOICES = ("fable", "opus", "sonnet", "haiku", "astra", "terra", "luna", "
 TASK_CHOICES = ("lookup", "research", "sweep", "review", "build",
                 "authored-prose", "strategy", "adjudication")
 TIER_CHOICES = ("trivial", "easy", "standard", "hard")
-SANDBOX_CHOICES = tuple(item.value for item in Sandbox)
+#: C-12.12: `run -s` (and a batch entry's `sandbox`) also takes `danger-full-access`,
+#: a writable job without Codex's sandbox where the policy allows it for the task.
+SANDBOX_CHOICES = (*(item.value for item in Sandbox), FULL_ACCESS)
 LANE_ACTIONS = ("list", "probe", "enroll", "hold", "release", "transfer")
 TASK_ACTIONS = ("list", "hold", "release")
 
@@ -2133,6 +2135,8 @@ def _format_job(job: dict[str, Any]) -> str:
                        ("unmeasured_reserve_reason", "unmeasured reserve"),
                        ("cancel_requested_at", "cancel requested")):
         value = job.get(key)
+        if key == "sandbox" and value and job.get("full_access"):
+            value = FULL_ACCESS
         if value not in (None, ""):
             lines.append(f"{label:<8} {value}")
     copy = render.uncommitted_text(job.get("uncommitted") or (job.get("job") or {}).get("uncommitted"))
@@ -4020,7 +4024,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("-n", "--name", dest="name", metavar="NAME",
                        help="short label for the job id")
     p_run.add_argument("-s", dest="s", choices=SANDBOX_CHOICES,
-                       help="sandbox (default: policy permissions for --task; reviews write in their own git worktree)")
+                       help="sandbox (default: policy permissions for --task; reviews write in their own git worktree); "
+                            "danger-full-access writes in its own worktree but may write anywhere and reach any "
+                            "socket, with the never-rules guard as the only check, for tasks the policy's "
+                            "full_access.tasks names")
     shell = p_run.add_mutually_exclusive_group()
     shell.add_argument("--needs-shell", dest="needs_shell", action="store_true", default=None,
                        help="commands only, no writes; for tests use -s workspace-write (default: policy requires for --task)")

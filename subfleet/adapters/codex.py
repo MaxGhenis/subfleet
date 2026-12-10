@@ -540,6 +540,11 @@ class CodexAdapter(Adapter):
                 credential_env: dict[str, str], prompt_path: Path, guard_override: str | None,
                 model_id: str | None, effort: str | None, session_id: str | None) -> Launch:
         sandbox = Sandbox(job.sandbox)
+        if job.full_access and (sandbox != Sandbox.WORKSPACE_WRITE or job.isolated_review or publishing_denied(job)):
+            # C-12.12: submit refuses these; a launch never widens one that got past it.
+            raise AdapterError("full access is only for a writable job that is not a review",
+                               fix="submit it with -s workspace-write", reason="codex-full-access-refused")
+        full_access = job.full_access
         if sandbox == Sandbox.WORKSPACE_WRITE and not guard_override:
             raise AdapterError("Writable Codex jobs require the never-rules guard", fix="Run the guard trust preflight and supply its hooks override.", reason="codex-guard-required")
         from ..guard.preflight import PUBLISH_HOOK_KEY
@@ -580,19 +585,22 @@ class CodexAdapter(Adapter):
             argv += ["-m", model_id]
         if effort:
             argv += ["-c", f"model_reasoning_effort={effort}"]
-        argv += ["--sandbox", sandbox.value]
-        network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review
+        # C-12.12, D-FULL-ACCESS1: no sandbox, so the shell writes anywhere this
+        # user can and reaches the network and every local socket; the never-rules
+        # guard (required above, as for any writer) is the one layer left.
+        argv += ["--sandbox", "danger-full-access" if full_access else sandbox.value]
+        network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review and not full_access
         if network:
             # d260: gh, curl and git push reach the network, as in a writable
             # Claude job (verified live 2026-09-25: HTTP 200 with this key, "Could
             # not resolve host" without). The never-rules guard still judges
             # every command; its preflight refuses a launch without jq.
             argv += ["-c", "sandbox_workspace_write.network_access=true"]
-        if network or os.environ.get("SUBFLEET_CODEX_UNIFIED_EXEC") == "off":
+        if network or full_access or os.environ.get("SUBFLEET_CODEX_UNIFIED_EXEC") == "off":
             # C-23.6: unified exec's write_stdin feeds a running shell text the
-            # never-rules guard never sees; with the network open that hole
-            # matters, so `shell_command` is the only shell tool (network still
-            # verified live with this switch: HTTP 200).
+            # never-rules guard never sees; with the network open (always, under
+            # full access) that hole matters, so `shell_command` is the only shell
+            # tool (network still verified live with this switch: HTTP 200).
             argv += ["-c", "features.unified_exec=false"]
         if guard_override and not job.isolated_review:
             argv += ["-c", guard_override if guard_override.startswith("hooks=") else f"hooks={guard_override}"]
@@ -616,7 +624,8 @@ class CodexAdapter(Adapter):
         atomic_publish(sent_path, read_regular(prompt_path))
         return protect_launch(job, Launch(tuple(argv), env, ("CODEX_API_KEY", "OPENAI_API_KEY"), job.workdir,
                       str(sent_path), str(attempt_dir / "stdout"), str(attempt_dir / "stderr"),
-                      str(attempt_dir / "stream.jsonl"), session_id, lane.lane_id, notes={"capability": launch_capability("codex", sandbox).value, "sandbox": sandbox.value}), attempt_dir)
+                      str(attempt_dir / "stream.jsonl"), session_id, lane.lane_id, notes={"capability": launch_capability("codex", sandbox).value, "sandbox": sandbox.value,
+                             **({"full_access": True} if full_access else {})}), attempt_dir)
 
     def build_launch(self, job: JobSpec, attempt_id: str, attempt_dir: Path, lane: Lane,
                      credential_env: dict[str, str], model_id: str, effort: str | None,
