@@ -8,7 +8,7 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
@@ -20,7 +20,7 @@ from .contracts import HEADROOM_FLOOR, READING_TTL_S
 
 #: C-23.16 (f): automatic redemption is off until an operator turns it on.
 #: `headroom_floor_pct` is no longer read: no supply-side sum triggers a spend.
-DEFAULTS = {"enabled": False, "min_interval_min": 30.0}
+DEFAULTS = {"enabled": False, "min_interval_min": 30.0, "expiry_window_h": 6}
 TERMINAL = frozenset({"confirmed", "failed", "unknown"})
 #: C-23.16 (d): the consume answers that show no credit was spent, and so are
 #: `failed`: the provider explicitly refused it (C-23.16's HTTP table), or nothing was sent (no
@@ -33,6 +33,8 @@ NOT_SPENT = frozenset({"refused", "no-auth", "inhibited", "aborted-before-submis
 INHIBIT_MARKER = "no-reset"
 #: C-23.16 (d): a lane reset this recently is room until it is shown limited.
 RESET_WINDOW = timedelta(days=7)
+EXPIRY_LIST_REFRESH_S = 3600
+EXPIRY_MARGIN = timedelta(minutes=2)
 
 CAPACITY, LIMITED, CLOSED, UNUSABLE = "capacity", "limited", "closed", "unusable"
 #: A lane's best state across a route's models: room beats a limit a credit
@@ -82,6 +84,36 @@ def gifted_credits(listed: dict) -> list[dict]:
             and credit.get("status") == "available" and isinstance(credit.get("id"), str)
             and credit["id"] and credit.get("source") not in ("paid", "purchase", "purchased")
             and credit.get("gifted") is not False]
+
+
+def credit_expiry(credit: Mapping[str, Any]) -> datetime | None:
+    """C-23.16 (h): the first supplied expiry, normalized to UTC."""
+    value = next((credit[key] for key in (
+        "expires_at", "expire_at", "expiration", "expiration_time", "expiry",
+        "expiry_time", "expires", "valid_until", "expires_on",
+    ) if credit.get(key) is not None), None)
+    try:
+        if isinstance(value, str):
+            parsed = datetime.fromisoformat(value)
+            return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+        number = _number(value)
+        if number is not None:
+            return datetime.fromtimestamp(number / 1000 if number > 1e12 else number, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        pass
+    return None
+
+
+def _expiry_iso(value: datetime) -> str:
+    return value.isoformat().replace("+00:00", "Z")
+
+
+@dataclass(frozen=True)
+class ExpiryListing:
+    listed_at: datetime
+    status: str
+    credits: tuple[tuple[str, datetime | None], ...] = ()
+    keys: tuple[str, ...] = ()
 
 
 def fleet_credits_remaining(rows: list[dict], *, spent_lane: str | None = None) -> int | None:
@@ -190,8 +222,14 @@ def store_holds(store, *, now: str | datetime) -> dict[str, str]:
     return found
 
 
+def _probe_latched(row: Mapping[str, Any]) -> bool:
+    return (row.get("probe_status") in LATCHED_PROBES
+            or (row.get("probe") or {}).get("status") in LATCHED_PROBES
+            or row.get("revoked_epoch") is not None)
+
+
 def lane_hold(row: Mapping[str, Any], *, now: str | datetime, held: Mapping[str, str] | None = None) -> str | None:
-    """C-23.16 (e): why no credit may go on this lane whatever waits, or None.
+    """C-23.16 (e): the lane's hold, or None.
 
     A disabled lane or one another owner holds; an `operator-hold` or
     `auth-dead` hold in force (2026-09-30: a credit was redeemed on a lane under
@@ -213,9 +251,7 @@ def lane_hold(row: Mapping[str, Any], *, now: str | datetime, held: Mapping[str,
         until = _moment(closure.get("until_at"))
         if reason in HOLD_CLOSURES and not closure.get("released_at") and (until is None or until > instant):
             return reason
-    probe = row.get("probe") or {}
-    if row.get("probe_status") in LATCHED_PROBES or probe.get("status") in LATCHED_PROBES \
-            or row.get("revoked_epoch") is not None:
+    if _probe_latched(row):
         return "latched"
     if identity_blocked(row):
         return "identity-mismatch"
@@ -392,7 +428,7 @@ class Actions:
 
 
 class ResetCredits:
-    """C-23.16: spend a gifted reset only for a job waiting on exactly that lane, one at a time."""
+    """C-23.16: spend gifts for waiting jobs or approaching expiry, one at a time."""
 
     def __init__(self, store, policy: dict, adapter_factory: Callable | None = None, *,
                  inhibit: str | os.PathLike | None = None):
@@ -402,6 +438,80 @@ class ResetCredits:
         self.inhibit = Path(inhibit) if inhibit is not None else None
         self._lock = threading.Lock()
         self._http_slots: dict[str, threading.Lock] = {}
+        self.expiry_listings: dict[str, ExpiryListing] = {}
+        self._expiry_skips: dict[str, str] = {}
+
+    def expiry_status(self) -> dict[str, dict]:
+        """The status.json fields, with provider entry values limited to expiry timestamps."""
+        skips = self._expiry_skips.copy()
+        return {
+            lane_id: {
+                "reset_credit_expiries": [_expiry_iso(expiry) for expiry in sorted(
+                    expiry for _, expiry in entry.credits if expiry is not None)],
+                "reset_credit_listing": {"listed_at": _iso(entry.listed_at),
+                                         "status": entry.status, "keys": list(entry.keys)},
+                **({"reset_credit_expiry_skip": skips[lane_id]} if lane_id in skips else {}),
+            }
+            for lane_id, entry in self.expiry_listings.copy().items()
+        }
+
+    def list_expiries(self, snapshot: dict, *, now: datetime, deadline_mono: float,
+                      cancel: threading.Event, clock: Callable[[], datetime] | None = None) -> bool:
+        """C-23.16 (h): refresh positive-balance Codex lanes, oldest attempt first."""
+        if self.inhibited() or not self._settings()["enabled"] or not self._lock.acquire(blocking=False):
+            return False
+        try:
+            last = {lane_id: entry.listed_at for lane_id, entry in self.expiry_listings.items()}
+            never = datetime.min.replace(tzinfo=timezone.utc)
+            cutoff = now - timedelta(seconds=EXPIRY_LIST_REFRESH_S)
+            rows = sorted(_redeemable(snapshot.get("lanes", ())),
+                          key=lambda row: last.get(row["lane_id"], never))
+            changed = False
+            for row in rows:
+                if cancel.is_set() or time.monotonic() >= deadline_mono or self.inhibited():
+                    break
+                lane_id = row["lane_id"]
+                credits = (row.get("probe") or {}).get("reset_credits") or {}
+                count = credits.get("available")
+                if (last.get(lane_id, never) >= cutoff or _probe_latched(row)
+                        or not isinstance(count, (int, float)) or isinstance(count, bool)
+                        or not 0 < count < math.inf):
+                    continue
+                lane = self.store.get_lane(lane_id)
+                if lane is None or not lane.enabled or lane.owner != "v2":
+                    continue
+                answer = self._list(self.adapter_factory(lane), lane, cancel, deadline_mono)
+                listed_at = max(now, clock()) if clock is not None else now
+                self._remember_listing(lane_id, answer, listed_at)
+                changed = True
+            return changed
+        finally:
+            self._lock.release()
+
+    def _remember_listing(self, lane_id: str, answer: dict, now: datetime) -> None:
+        status = answer.get("status", "unknown")
+        if status != "ok":
+            prior = self.expiry_listings.get(lane_id, ExpiryListing(now, status))
+            self.expiry_listings[lane_id] = replace(prior, listed_at=now, status=status)
+            return
+        entries = answer.get("credits")
+        keys = {key for entry in entries if isinstance(entry, dict) for key in entry} if isinstance(entries, list) else set()
+        keys.update(answer.get("keys", ()))
+        self.expiry_listings[lane_id] = ExpiryListing(
+            now, status, tuple((credit["id"], credit_expiry(credit)) for credit in gifted_credits(answer)),
+            tuple(sorted(keys)),
+        )
+
+    def _list(self, adapter, lane, cancel: threading.Event | None, deadline: float) -> dict:
+        timeout = max(.001, min(15., deadline - time.monotonic()))
+        guard = self._http_slots.setdefault(lane.lane_id, threading.Lock())
+
+        def list_credits() -> dict:
+            if self.inhibited():
+                return {"status": "inhibited"}
+            return adapter.list_reset_credits(lane, {}, timeout=timeout)
+
+        return _bounded(list_credits, cancel, min(deadline, time.monotonic() + timeout), guard)
 
     def describe(self) -> dict:
         """C-23.16 (f): what an operator needs to know before trusting the timer."""
@@ -448,6 +558,9 @@ class ResetCredits:
         value = _number(values.get("min_interval_min"))
         if value is not None and value >= 0:
             result["min_interval_min"] = value
+        window = _number(values.get("expiry_window_h"))
+        if window is not None and 0 <= window <= 24:
+            result["expiry_window_h"] = window
         return result
 
     def _history(self) -> list[dict]:
@@ -527,10 +640,9 @@ class ResetCredits:
                          held: Mapping[str, str] | None = None) -> list[str]:
         """C-23.16 (d): lanes reset in the last seven days that still have room.
 
-        While one exists no credit is spent, automatic or an operator's,
-        whatever the minimum interval says: the lane already reset is where
-        waiting work goes next. Busy, unmeasured and freshly reset all read as
-        room (`lane_condition`).
+        While one exists, waiting work goes to that lane and demand-driven
+        redemption waits. Busy, unmeasured and freshly reset all read as room
+        (`lane_condition`). C-23.16 (h) still allows an expiring credit.
         """
         instant = _time(now)
         recent = self._recent_resets(instant)
@@ -571,6 +683,102 @@ class ResetCredits:
                        and self.confirmed_override(row["lane_id"], now=instant, context=context) is None],
                       key=_order)
 
+    @staticmethod
+    def _inside_expiry_window(expiry: datetime | None, now: datetime, window: timedelta) -> bool:
+        return expiry is not None and now + EXPIRY_MARGIN < expiry <= now + window
+
+    def _expiry_hold(self, row: dict, now: datetime) -> tuple[str | None, str | None]:
+        """Return the hold and the reason it blocks an expiry spend, if any."""
+        lane_id = row["lane_id"]
+        live = self.store.one("SELECT * FROM lanes WHERE lane_id=?", (lane_id,))
+        if live is None or live["account_key"] != row["account_key"]:
+            return None, "lane-changed"
+        closures = self.store.list_closures(lane_id, active_at=_iso(now))
+        bound = {**row, **live, "closures": closures}
+        hold = lane_hold(bound, now=now, held=store_holds(self.store, now=now))
+        if hold and hold != "operator-hold":
+            return hold, hold
+        if hold == "operator-hold":
+            if not any(closure["reason"] == "operator-hold" for closure in closures):
+                return hold, "legacy-hold"
+            # lane_hold reports the operator hold first. A coincident auth or
+            # identity fence still blocks this spend.
+            if any(closure["reason"] == "auth-dead" for closure in closures):
+                return hold, "auth-dead"
+            if _probe_latched(bound):
+                return hold, "latched"
+        if identity_blocked(row) or identity_blocked(bound):
+            return hold, "identity-mismatch"
+        return hold, None
+
+    def _evaluate_expiry(self, rows: list[dict], result: dict, settings: dict, instant: datetime,
+                         current: Callable[[], datetime], cancel: threading.Event | None,
+                         deadline: float, target_lane_id: str | None, dry_run: bool) -> dict | None:
+        window = timedelta(hours=settings["expiry_window_h"])
+        candidates, skips = [], {}
+        for row in rows:
+            lane_id = row["lane_id"]
+            if row.get("provider") != "codex" or (target_lane_id is not None and lane_id != target_lane_id):
+                continue
+            listing = self.expiry_listings.get(lane_id)
+            if listing is None:
+                continue
+            gifts = [(expiry, credit_id) for credit_id, expiry in listing.credits
+                     if self._inside_expiry_window(expiry, instant, window)
+                     and not self.store.one("SELECT 1 FROM actions WHERE op_key IN (?,?)",
+                                            reset_credit_op_keys(row["account_key"], credit_id))]
+            if not gifts:
+                continue
+            hold, skip = self._expiry_hold(row, instant)
+            if skip:
+                skips[lane_id] = skip
+            elif _redeemable([row]):
+                expiry, credit_id = min(gifts)
+                candidates.append((expiry, lane_id, credit_id, row, hold))
+        if not dry_run:
+            if target_lane_id is None:
+                self._expiry_skips = skips
+            else:
+                self._expiry_skips.pop(target_lane_id, None)
+                self._expiry_skips.update(skips)
+        if skips:
+            result["expiry_skips"] = [{"lane_id": lane_id, "reason": reason}
+                                      for lane_id, reason in sorted(skips.items())]
+        if not candidates:
+            return None
+
+        expiry, lane_id, credit_id, row, hold = min(candidates, key=lambda item: item[:3])
+        result.update(trigger_reason="expiry", lane_id=lane_id)
+        if (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
+            return {**result, "status": "cancelled"}
+        if dry_run:
+            return {**result, "status": "would-spend-expiring", "expires_at": _expiry_iso(expiry)}
+        lane = self.store.get_lane(lane_id)
+        if lane is None or lane.account_key != row["account_key"] or not lane.enabled or lane.owner != "v2":
+            return {**result, "status": "lane-changed"}
+        adapter = self.adapter_factory(lane)
+        answer = self._list(adapter, lane, cancel, deadline)
+        checked_at = current()
+        self._remember_listing(lane_id, answer, checked_at)
+        if (marker := self.inhibited()) is not None:
+            return {**result, "status": "inhibited", "inhibited_by": marker}
+        if (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
+            return {**result, "status": "cancelled"}
+        for credit in gifted_credits(answer):
+            expiry = credit_expiry(credit)
+            if credit["id"] == credit_id and self._inside_expiry_window(expiry, checked_at, window):
+                break
+        else:
+            return {**result, "status": "expiry-credit-unverified",
+                    **({"error_type": answer["error_type"]} if answer.get("error_type") else {})}
+
+        request = {"trigger_reason": "expiry", "expires_at": _expiry_iso(expiry), "job_id": None,
+                   "usage_before": {"limit_reached": (row.get("probe") or {}).get("limit_reached"),
+                                    "weekly_reset_at": _weekly(row).get("resets_at")},
+                   **({"hold": hold} if hold else {})}
+        return self._spend(rows, lane, adapter, credit, request, result, settings, instant,
+                           current, cancel, deadline, expiry=expiry, expiry_row=row)
+
     def evaluate(self, snapshot: dict, *, now: str | datetime | None = None,
                  cancel: threading.Event | None = None, deadline: float | None = None,
                  target_lane_id: str | None = None, dry_run: bool = False,
@@ -578,24 +786,20 @@ class ResetCredits:
                  clock: Callable[[], datetime] | None = None) -> dict:
         """C-18.1, C-23.16, C-23.38, C-23.46: at most one credit, on one lane, per pass.
 
-        A credit is spent only for a job in `demand`, the admission view of jobs
-        waiting on capacity (`Daemon._reset_demand`), whose own route has no
-        lane with room, and only on a limited lane of that route. `demand=None`
-        means that view is unknown, and nothing is spent; a callable is asked
-        only once every cheaper gate has passed, so a disabled policy never
-        evaluates the queue. A confirmed reset makes its job due at once.
+        Demand-driven spends require a job waiting on capacity
+        (`Daemon._reset_demand`) whose route has no room and a limited lane
+        that a credit can reopen. They keep the minimum interval, the
+        reset-lanes-open rule (d), the hold rule (e), the fresh
+        `limit_reached` read, and C-23.46's shadow ordering. The automatic
+        demand path also refuses a lane whose fresh weekly reading has room.
+        A confirmed spend for a job makes that job due at once.
 
-        Nothing is spent while `reset_credits.enabled` is false. Automatic: no
-        `target_lane_id`. Operator (`target_lane_id`, the `reset codex <lane>`
-        verb): the same rule, but only that lane is a candidate; if no waiting
-        job could use it, or it is not eligible, nothing is spent and no other
-        lane is tried. Both paths keep every guard: the switch, the no-reset
-        marker, one unsettled action at a time, the minimum interval, no spend
-        while a lane reset in the last seven days still has room (d), no hold on
-        the lane (e), a fresh `limit_reached` read of the lane's own account, a
-        concrete gifted credit never attempted before, and C-23.46's shadow
-        rule. Only the timer refuses a lane whose fresh weekly reading has room
-        (only its five-hour window is full).
+        C-23.16 (h) can redeem a freshly verified expiring gift without demand
+        or a limit read, through the interval and reset-lanes-open gates and
+        on an operator-held lane whose closure still fences admission. A
+        legacy event-only hold and other holds still block. Every spend keeps
+        the switch, marker, unsettled-action and never-attempted fences, and
+        `target_lane_id` limits either spend to the named lane.
 
         Listing takes seconds per lane, so what the pass opened with is judged
         again just before the spend and once more in the transaction that
@@ -634,6 +838,13 @@ class ResetCredits:
                 # Off is off, for the timer and an operator's lane alike, as before.
                 return result
             gate = self._gate(self._history(), self._reconciled(), instant, settings)
+            if gate == "unsettled-action":
+                return {**result, "status": gate}
+            if settings["expiry_window_h"] and self.expiry_listings:
+                expiry_result = self._evaluate_expiry(all_rows, result, settings, instant, current,
+                                                      cancel, deadline, target_lane_id, dry_run)
+                if expiry_result is not None:
+                    return expiry_result
             if gate:
                 return {**result, "status": gate}
             holds = store_holds(self.store, now=instant)
@@ -709,92 +920,111 @@ class ResetCredits:
                         or lane.lane_id not in (again.get("limited_lanes") or ())):
                     return {**result, "status": "demand-changed", "job_id": job_id,
                             **({"verdict": again.get("verdict")} if again else {})}
-            action_id, holder = str(uuid.uuid4()), str(uuid.uuid4())
-            request = {"credit_id": credit["id"], "redeem_request_id": str(uuid.uuid4()),
-                       "account_key": lane.account_key, "lane_id": lane.lane_id,
-                       "trigger_reason": trigger, "usage_before": {"limit_reached": True,
-                       "weekly_reset_at": _weekly(row).get("resets_at")},
+            request = {"trigger_reason": trigger,
+                       "usage_before": {"limit_reached": True, "weekly_reset_at": _weekly(row).get("resets_at")},
                        "job_id": job_id, "demand": {key: job.get(key) for key in
                                                     ("verdict", "capacity_lanes", "limited_lanes")}}
-            with self.store.transaction("action.pending", lane_id=lane.lane_id,
-                                        data={"action_id": action_id}) as conn:
-                bound = self.store.get_lane(lane.lane_id)
-                if (bound is None or bound.owner != 'v2' or not bound.enabled
-                        or bound.account_key != lane.account_key
-                        or bound.credential != lane.credential):
-                    return {**result, 'status': 'lane-changed', "lane_id": lane.lane_id}
-                hold = self.inhibited()
+            return self._spend(all_rows, lane, adapter, credit, request, result, settings, instant,
+                               current, cancel, deadline, manual=manual)
+        finally:
+            self._lock.release()
+
+    def _spend(self, rows: list[dict], lane, adapter, credit: dict, request: dict, result: dict,
+               settings: dict, instant: datetime, current: Callable[[], datetime],
+               cancel: threading.Event | None, deadline: float, *, manual: bool = False,
+               expiry: datetime | None = None, expiry_row: dict | None = None) -> dict:
+        """Claim, consume and publish one concrete gift for either trigger."""
+        action_id, holder = str(uuid.uuid4()), str(uuid.uuid4())
+        job_id = request["job_id"]
+        request.update(credit_id=credit["id"], redeem_request_id=str(uuid.uuid4()),
+                       account_key=lane.account_key, lane_id=lane.lane_id)
+        with self.store.transaction("action.pending", lane_id=lane.lane_id,
+                                    data={"action_id": action_id}) as conn:
+            bound = self.store.get_lane(lane.lane_id)
+            if (bound is None or bound.owner != 'v2' or not bound.enabled
+                    or bound.account_key != lane.account_key
+                    or bound.credential != lane.credential):
+                return {**result, 'status': 'lane-changed', "lane_id": lane.lane_id}
+            hold = self.inhibited()
+            if hold:
+                return {**result, "status": "inhibited", "inhibited_by": hold}
+            # A second ResetCredits component cannot cross the persisted fleet gate.
+            gate = self._gate(self._history(), self._reconciled(), instant, settings)
+            if gate and (expiry_row is None or gate == "unsettled-action"):
+                return {**result, "status": gate}
+            moment = current()
+            if expiry_row is not None:
+                hold, skip = self._expiry_hold(expiry_row, moment)
+                if skip:
+                    self._expiry_skips[lane.lane_id] = skip
+                    return {**result, "status": "lane-changed", "hold": skip}
                 if hold:
-                    return {**result, "status": "inhibited", "inhibited_by": hold}
-                # A second ResetCredits component cannot cross the persisted fleet gate.
-                gate = self._gate(self._history(), self._reconciled(), instant, settings)
-                if gate:
-                    return {**result, "status": gate}
-                # C-23.16 (c)-(e): once more where the action is written, so a lane
-                # that opened, or a hold that landed, after the last look still
-                # stops it and fences nothing.
-                moment = current()
-                refused = self._refused(all_rows, moment, lane.lane_id, manual=manual)
+                    request["hold"] = hold
+                else:
+                    request.pop("hold", None)
+                if not self._inside_expiry_window(expiry, moment, timedelta(hours=settings["expiry_window_h"])):
+                    return {**result, "status": "expiry-credit-unverified"}
+            else:
+                # C-23.16 (c)-(e): judge the lane once more where the action is written.
+                refused = self._refused(rows, moment, lane.lane_id, manual=manual)
                 if refused:
                     return {**result, **refused, "job_id": job_id}
                 waiting_row = conn.execute("SELECT state,wait_reason,cancel_requested_at FROM jobs WHERE job_id=?",
                                            (job_id,)).fetchone()
                 if waiting_row is None or waiting_row[0] != "waiting" or waiting_row[1] != "capacity" or waiting_row[2]:
                     return {**result, "status": "demand-gone", "job_id": job_id}
-                # C-11.10: a task hold committed since demand was read keeps the job, and a
-                # held job is no demand, though admission has not looked at it again yet.
+                # C-11.10: a hold committed since demand was read keeps the job.
                 held = task_holds.job_held(conn, job_id, moment)
                 if held is not None:
                     return {**result, "status": "demand-gone", "job_id": job_id,
                             **({"sandbox_held": held["sandbox"]} if "sandbox" in held else
                                {"task_held": held["task"]})}
-                if conn.execute("SELECT 1 FROM actions WHERE op_key IN (?,?)",
-                                reset_credit_op_keys(lane.account_key, credit["id"])).fetchone():
-                    return {**result, "status": "already-attempted"}
-                self.store.add_action(action_id=action_id, kind="reset-credit", op_key=lane.account_key + ":" + credit["id"],
-                                      subject=lane.lane_id, request_json=_json(request), created_at=_iso(moment),
-                                      updated_at=_iso(moment))
-            if not self.actions.claim(action_id, holder, now=_iso(current())):
-                return {**result, "status": "claim-lost"}
-            timeout = max(.001, min(15., deadline - time.monotonic()))
+            if conn.execute("SELECT 1 FROM actions WHERE op_key IN (?,?)",
+                            reset_credit_op_keys(lane.account_key, credit["id"])).fetchone():
+                return {**result, "status": "already-attempted"}
+            self.store.add_action(action_id=action_id, kind="reset-credit", op_key=lane.account_key + ":" + credit["id"],
+                                  subject=lane.lane_id, request_json=_json(request), created_at=_iso(moment),
+                                  updated_at=_iso(moment))
+        if not self.actions.claim(action_id, holder, now=_iso(current())):
+            return {**result, "status": "claim-lost"}
+        timeout = max(.001, min(15., deadline - time.monotonic()))
 
-            def consume() -> dict:
-                # The consume boundary itself refuses while the marker exists (C-23.16 (f)).
-                hold = self.inhibited()
-                if hold:
-                    return {"status": "inhibited", "inhibited_by": hold}
-                return adapter.consume_reset_credit(lane, credit, request["redeem_request_id"], {}, timeout=timeout)
+        def consume() -> dict:
+            # The consume boundary itself refuses while the marker exists (C-23.16 (f)).
+            hold = self.inhibited()
+            if hold:
+                return {"status": "inhibited", "inhibited_by": hold}
+            return adapter.consume_reset_credit(lane, credit, request["redeem_request_id"], {}, timeout=timeout)
 
-            consumed = _bounded(consume, cancel, min(deadline, time.monotonic() + timeout),
-                                self._http_slots[lane.lane_id])
-            # C-23.16 (d): the interval runs from this publication, read once the
-            # consume has returned, so the next spend is `min_interval_min` after
-            # this consume (to the store's whole second), however long the
-            # listing before it took; not from the pass's start.
-            settled_at = _iso(current())
-            if consumed.get("error_type"):
-                result["error_type"] = consumed["error_type"]
-            windows = consumed.get("windows_reset")
-            confirmed = consumed.get("status") == "ok" and consumed.get("code") == "reset" and (
-                isinstance(windows, int) and not isinstance(windows, bool) and windows > 0)
-            # C-23.16 (d): `failed` only where no credit was spent (NOT_SPENT);
-            # any other answer, a 2xx of another shape included, is `unknown`.
-            state = "confirmed" if confirmed else "failed" if consumed.get("status") in NOT_SPENT else "unknown"
-            with self.store.transaction("reset-credit.result", lane_id=lane.lane_id, data={"action_id": action_id}) as conn:
-                if not self.actions.publish(action_id, holder, state, consumed, now=settled_at):
-                    return {**result, "status": "result-discarded", "action_id": action_id}
-                if confirmed:
-                    self._release(lane.lane_id, settled_at, action_id=action_id)
-                    override = {"action_id": action_id, "confirmed_at": settled_at,
-                                "weekly_reset_at": _iso(_time(settled_at) + timedelta(days=7)),
-                                "clock_source": "guessed"}
-                    self.store.add_event("reset-credit.confirmed", lane_id=lane.lane_id, data=override)
-                    result.update(override=override, fleet_credits_remaining=fleet_credits_remaining(all_rows, spent_lane=lane.lane_id))
-                    # C-23.16 (c): the reset is for this job; it is looked at again at once.
+        consumed = _bounded(consume, cancel, min(deadline, time.monotonic() + timeout),
+                            self._http_slots[lane.lane_id])
+        # C-23.16 (d): the interval runs from this publication, read once the
+        # consume has returned, so the next spend is `min_interval_min` after
+        # this consume (to the store's whole second), however long the
+        # listing before it took; not from the pass's start.
+        settled_at = _iso(current())
+        if consumed.get("error_type"):
+            result["error_type"] = consumed["error_type"]
+        windows = consumed.get("windows_reset")
+        confirmed = consumed.get("status") == "ok" and consumed.get("code") == "reset" and (
+            isinstance(windows, int) and not isinstance(windows, bool) and windows > 0)
+        # C-23.16 (d): `failed` only where no credit was spent (NOT_SPENT);
+        # any other answer, a 2xx of another shape included, is `unknown`.
+        state = "confirmed" if confirmed else "failed" if consumed.get("status") in NOT_SPENT else "unknown"
+        with self.store.transaction("reset-credit.result", lane_id=lane.lane_id, data={"action_id": action_id}) as conn:
+            if not self.actions.publish(action_id, holder, state, consumed, now=settled_at):
+                return {**result, "status": "result-discarded", "action_id": action_id}
+            if confirmed:
+                self._release(lane.lane_id, settled_at, action_id=action_id)
+                override = {"action_id": action_id, "confirmed_at": settled_at,
+                            "weekly_reset_at": _iso(_time(settled_at) + timedelta(days=7)),
+                            "clock_source": "guessed"}
+                self.store.add_event("reset-credit.confirmed", lane_id=lane.lane_id, data=override)
+                result.update(override=override, fleet_credits_remaining=fleet_credits_remaining(rows, spent_lane=lane.lane_id))
+                # C-23.16 (c): the reset is for this job; it is looked at again at once.
+                if job_id is not None:
                     self._job_due(conn, action_id, job_id, lane.lane_id, settled_at)
-            return {**result, "status": state, "action_id": action_id, "lane_id": lane.lane_id, "job_id": job_id}
-        finally:
-            self._lock.release()
+        return {**result, "status": state, "action_id": action_id, "lane_id": lane.lane_id, "job_id": job_id}
 
     def _job_due(self, conn, action_id: str, job_id: str, lane_id: str, stamp: str, *,
                  original_state: str | None = None) -> None:
@@ -831,9 +1061,9 @@ class ResetCredits:
     def _refused(self, rows: list[dict], instant: datetime, lane_id: str, *, manual: bool) -> dict | None:
         """C-23.16 (c)-(e): what, as the lanes stand at `instant`, now forbids a spend on `lane_id`.
 
-        (d) for either path; for either, the lane's own eligibility: no hold, a
-        fresh `limit_reached` read of its account, no override standing and,
-        for the timer, no fresh weekly reading with headroom.
+        Demand spends keep (d) and the lane's own eligibility: no hold, a
+        fresh `limit_reached` read of its account, and no override standing.
+        The automatic demand path also refuses fresh weekly headroom.
         """
         rows = self._lanes_now(rows, instant)
         holds = store_holds(self.store, now=instant)
@@ -855,9 +1085,9 @@ class ResetCredits:
         Unshadowed candidates come first, furthest weekly reset first. A
         shadowed candidate is tried only after every unshadowed lane a credit
         may go on, candidate or not, has been listed without a gift: a gift on
-        any such lane excludes it. A held lane (C-23.16 (e)) can take no credit,
-        so it is no such lane and is never listed; holds are read again before
-        each listing, so one that lands during the pass counts too. `listed`
+        any such lane excludes it. Demand-driven redemption skips held lanes
+        (C-23.16 (e)); holds are read again before each listing so one that
+        lands during the pass counts too. `listed`
         caches each lane's entitlements for the pass, so no lane is asked twice
         however many waiting jobs name it. The marker refuses listing too
         (C-23.16 (f)).
@@ -885,11 +1115,7 @@ class ResetCredits:
                 if lane_hold(row, now=instant, held=store_holds(self.store, now=instant)) is not None:
                     continue
                 adapter = self.adapter_factory(lane)
-                timeout = max(.001, min(15., deadline - time.monotonic()))
-                guard = self._http_slots.setdefault(lane.lane_id, threading.Lock())
-                answer = _bounded(lambda adapter=adapter, lane=lane, timeout=timeout:
-                                  adapter.list_reset_credits(lane, {}, timeout=timeout), cancel,
-                                  min(deadline, time.monotonic() + timeout), guard)
+                answer = self._list(adapter, lane, cancel, deadline)
                 if answer.get("error_type"):
                     result["error_type"] = answer["error_type"]
                 listed[lane.lane_id] = (adapter, gifted_credits(answer))

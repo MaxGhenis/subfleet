@@ -512,11 +512,14 @@ class CodexAdapter(Adapter):
         if result["status"] != "ok":
             return result
         credits = result["payload"].get("credits", [])
-        return {"status": "ok", "credits": [credit for credit in credits
+        if not isinstance(credits, list):
+            credits = []
+        keys = sorted({key for credit in credits if isinstance(credit, dict) for key in credit})
+        return {"status": "ok", "keys": keys, "credits": [credit for credit in credits
                 if isinstance(credit, dict) and credit.get("reset_type") == "codex_rate_limits"
                 and credit.get("status") == "available" and isinstance(credit.get("id"), str)
                 and credit["id"] and credit.get("source") not in ("purchase", "purchased", "paid")
-                and credit.get("gifted") is not False] if isinstance(credits, list) else []}
+                and credit.get("gifted") is not False]}
 
     def consume_reset_credit(self, lane: Lane, credit: dict, redeem_request_id: str,
                              credential_env: dict[str, str] | None = None,
