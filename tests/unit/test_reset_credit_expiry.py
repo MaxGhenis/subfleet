@@ -46,6 +46,14 @@ def expiry_fleet(tmp_path, patched):
     instant = datetime.now(timezone.utc).replace(microsecond=0)
     service.timers.now = lambda: instant
     service.timers.adapter_factory = lambda provider: CodexAdapter(opener=http)
+    # Unbanked accounts in this fixture have a successful zero-credit probe.
+    # Tests modelling an unknown count explicitly replace/remove that verdict.
+    for number in range(1, 7):
+        service.timers.metadata[f"codex-{number}"] = {
+            "probe_status": "ok", "verdict": "ok", "limit_reached": False,
+            "checked_at": iso(instant), "account_key": f"codex:fake-{number}",
+            "reset_credits": {"available": 0, "applicable": 0},
+        }
     try:
         yield service, http
     finally:
@@ -683,3 +691,590 @@ def test_status_only_publishes_expiries_and_listing_key_names(expiry_fleet, list
     assert "reset_credit_expiries" not in lanes["codex-3"]
     assert "reset_credit_listing" not in lanes["codex-3"]
     assert "-withheld" not in raw
+
+
+# Round 4: fresh account binding and expiry-specific hold/listing guards.
+
+@pytest.fixture
+def expiry_home_identity(monkeypatch):
+    """Return only synthetic home identities; switching a lane needs no file I/O."""
+    from subfleet.adapters import codex
+    changed = {}
+
+    def auth(home):
+        lane_id = home.name
+        if lane_id not in {f"codex-{number}" for number in range(1, 7)}:
+            return {}
+        account = changed.get(lane_id, "fake-" + lane_id.rsplit("-", 1)[1])
+        return {} if account is None else {"tokens": {"account_id": account, "access_token": "FAKE-ONLY"}}
+
+    monkeypatch.setattr(codex, "_read_auth", auth)
+    return changed
+
+
+@pytest.mark.parametrize("account", ["fake-99", None], ids=["different-account", "unreadable"])
+def test_r4_expiry_timer_identity_mismatch_preserves_cached_listing(expiry_fleet, listing_clock,
+                                                            expiry_home_identity, account):
+    service, http = expiry_fleet
+    expires = _bank(service, http, 180)
+    _hold(service, hold_row=True)
+    service.timers.reset_credit_listing_cycle()
+    listing_clock[0] += timedelta(hours=1, seconds=1)
+    expiry_home_identity["codex-1"] = account
+
+    service.timers.reset_credit_listing_cycle()
+
+    assert http.listed().count("fake-1") == 1
+    assert "fake-99" not in http.listed()
+    lane = _published_lane(service, "codex-1")
+    assert lane["reset_credit_listing"]["status"] == "identity-mismatch"
+    assert [datetime.fromisoformat(value) for value in lane["reset_credit_expiries"]] == [expires]
+
+
+def test_r4_expiry_relist_checks_identity_before_request(expiry_fleet, expiry_home_identity):
+    service, http = expiry_fleet
+    expires = _bank(service, http, 60)
+    _hold(service, hold_row=True)
+    service.timers.reset_credit_listing_cycle()
+    expiry_home_identity["codex-1"] = "fake-99"
+    http.entries["fake-99"] = [_gift("fake-1", expires)]
+
+    service.timers.reset_credits_cycle()
+
+    assert http.listed().count("fake-1") == 1
+    assert "fake-99" not in http.listed()
+    assert not http.consumed() and not _actions(service)
+    assert _published_lane(service, "codex-1")["reset_credit_expiry_skip"] == "identity-mismatch"
+
+
+def test_r4_expiry_consume_checks_identity_before_action_row(expiry_fleet, expiry_home_identity, monkeypatch):
+    service, http = expiry_fleet
+    _bank(service, http, 60)
+    _hold(service, hold_row=True)
+    service.timers.reset_credit_listing_cycle()
+    original = CodexAdapter.list_reset_credits
+
+    def relist_then_switch(self, lane, *args, **kwargs):
+        answer = original(self, lane, *args, **kwargs)
+        if lane.lane_id == "codex-1":
+            expiry_home_identity[lane.lane_id] = "fake-99"
+        return answer
+
+    monkeypatch.setattr(CodexAdapter, "list_reset_credits", relist_then_switch)
+    service.timers.reset_credits_cycle()
+
+    assert http.listed().count("fake-1") == 2
+    assert not http.consumed() and not _actions(service)
+    assert _published_lane(service, "codex-1")["reset_credit_expiry_skip"] == "identity-mismatch"
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["model-only", "legacy-and-model"])
+def test_r4_expiry_model_hold_is_not_account_fence(expiry_fleet, legacy):
+    service, http = expiry_fleet
+    _bank(service, http, 60)
+    if legacy:
+        _hold(service, hold_row=False)
+    end = iso(service.timers.now() + timedelta(hours=48))
+    service.store.add_closure(Closure("codex-1", "gpt-6.2-sol", end,
+                                      ClosureReason.OPERATOR_HOLD, ClockSource.REPORTED, "operator"))
+    before = service.store.list_closures("codex-1")
+    service.timers.reset_credit_listing_cycle()
+    # The provider-limit row initially fences every Codex model; the reservation
+    # check, not just the reset evaluator, must still refuse every one afterwards.
+    decisions = []
+    for model, entry in service.policy["models"].items():
+        if entry["provider"] != "codex":
+            continue
+        job = {"job_id": "model-hold-" + model, "tier": "hard", "kind": "dispatch",
+               "sandbox": "read-only", "pinned_model": model, "pinned_lane": "codex-1"}
+        basis = {}
+        decision = service._pick(job, basis=basis)
+        assert decision.chosen_lane is None
+        decisions.append((basis, decision))
+
+    service.timers.reset_credits_cycle()
+
+    for basis, decision in decisions:
+        with service.store.transaction("test.reservation"):
+            why, _, standing = service._route_stands(basis, decision)
+        assert why is None and standing.chosen_lane is None
+    assert not http.consumed() and not _actions(service)
+    assert service.store.list_closures("codex-1") == before
+    skip = _published_lane(service, "codex-1")["reset_credit_expiry_skip"]
+    assert skip in ({"legacy-hold", "model-scope-hold"} if legacy else {"model-scope-hold"})
+
+
+@pytest.mark.parametrize("indefinite", [False, True], ids=["longer", "no-end"])
+def test_r4_expiry_legacy_hold_outlasts_account_row(expiry_fleet, indefinite):
+    service, http = expiry_fleet
+    _bank(service, http, 60)
+    if indefinite:
+        with service.store.transaction("lane.held", lane_id="codex-1", data={"until": None}) as conn:
+            conn.execute("UPDATE closures SET until_at=until_at WHERE lane_id=? AND released_at IS NULL",
+                         ("codex-1",))
+    else:
+        _hold(service, hold_row=False)  # event until now + 23 h
+    end = iso(service.timers.now() + timedelta(hours=12))
+    service.store.add_closure(Closure("codex-1", "account", end, ClosureReason.OPERATOR_HOLD,
+                                      ClockSource.REPORTED, "operator"))
+    before = service.store.list_closures("codex-1")
+    service.timers.reset_credit_listing_cycle()
+
+    service.timers.reset_credits_cycle()
+
+    assert not http.consumed() and not _actions(service)
+    assert service.store.list_closures("codex-1") == before
+    assert _published_lane(service, "codex-1")["reset_credit_expiry_skip"] == "legacy-hold"
+
+
+def test_r4_expiry_null_end_account_hold_covers_legacy_event(expiry_fleet, monkeypatch):
+    service, http = expiry_fleet
+    _bank(service, http, 60)
+    _hold(service, hold_row=False)
+    end = iso(service.timers.now() + timedelta(hours=12))
+    service.store.add_closure(Closure("codex-1", "account", end, ClosureReason.OPERATOR_HOLD,
+                                      ClockSource.REPORTED, "operator"))
+    service.timers.reset_credit_listing_cycle()
+    snapshot = service.timers.snapshot()
+    # The production schema currently prohibits NULL ends. Simulate a NULL in
+    # the query's source rows without changing that schema, so SQL filtering
+    # retains its real semantics (notably NULL > now is not true).
+    query, one = service.store.query, service.store.one
+    source = (
+        " FROM (SELECT closure_id,lane_id,scope,CASE WHEN reason='operator-hold' "
+        "THEN NULL ELSE until_at END AS until_at,reason,clock_source,source_event,"
+        "created_at,released_at FROM closures) AS closures "
+    )
+
+    def nullable(sql):
+        return sql.replace(" FROM closures ", source)
+
+    monkeypatch.setattr(service.store, "query", lambda sql, params=(): query(nullable(sql), params))
+    monkeypatch.setattr(service.store, "one", lambda sql, params=(): one(nullable(sql), params))
+
+    result = service.timers.actions.evaluate(snapshot, now=service.timers.now(), demand=[])
+
+    assert result["status"] == "confirmed"
+    [action] = _actions(service)
+    assert json.loads(action["request_json"])["hold"] == "operator-hold"
+    assert http.consumed() == ["fake-1"]
+
+
+@pytest.mark.parametrize("probe", ["network-error", "unprobed"])
+def test_r4_expiry_listing_unknown_count_qualifies(expiry_fleet, probe):
+    service, http = expiry_fleet
+    expires = _bank(service, http, 60)
+    _hold(service, hold_row=True)
+    if probe == "unprobed":
+        service.timers.metadata.pop("codex-1")
+    else:
+        service.timers.metadata["codex-1"] = {"probe_status": "network-error", "verdict": "network-error"}
+
+    service.timers.reset_credit_listing_cycle()
+
+    assert http.listed().count("fake-1") == 1
+    assert not http.consumed() and not _actions(service)
+    lane = _published_lane(service, "codex-1")
+    assert [datetime.fromisoformat(value) for value in lane["reset_credit_expiries"]] == [expires]
+
+
+def test_r4_expiry_timer_refreshes_cached_gift_even_when_usage_reads_zero(expiry_fleet, listing_clock):
+    service, http = expiry_fleet
+    _bank(service, http, 180, limited=False)
+    service.timers.reset_credit_listing_cycle()
+    service.timers.metadata["codex-1"]["reset_credits"]["available"] = 0
+    listing_clock[0] += timedelta(hours=1, seconds=1)
+    http.entries["fake-1"].clear()
+
+    service.timers.reset_credit_listing_cycle()
+
+    assert http.listed().count("fake-1") == 2
+    assert _published_lane(service, "codex-1")["reset_credit_expiries"] == []
+
+
+def test_r4_expiry_timer_retries_failure_after_five_minutes(expiry_fleet, listing_clock):
+    service, http = expiry_fleet
+    _bank(service, http, 60)
+    http.list_status["fake-1"] = 503
+    service.timers.reset_credit_listing_cycle()
+    assert http.listed().count("fake-1") == 1
+    listing_clock[0] += timedelta(seconds=299)
+    service.timers.reset_credit_listing_cycle()
+    assert http.listed().count("fake-1") == 1
+    listing_clock[0] += timedelta(seconds=2)
+    http.list_status["fake-1"] = 200
+
+    service.timers.reset_credit_listing_cycle()
+
+    assert http.listed().count("fake-1") == 2
+    assert _published_lane(service, "codex-1")["reset_credit_listing"]["status"] == "ok"
+
+
+def test_r4_expiry_listing_starts_with_first_probe_cycle(expiry_fleet):
+    service, _ = expiry_fleet
+    service.timers.start()
+    status = service.timers.status()
+    listing = datetime.fromisoformat(status["reset_credit_listing"]["next_due"])
+    probe = datetime.fromisoformat(status["probe"]["next_due"])
+    assert listing <= probe
+
+
+def test_r4_expiry_failed_initial_listing_names_not_listed(expiry_fleet):
+    service, http = expiry_fleet
+    _bank(service, http, 180)
+    http.list_status["fake-1"] = 503
+    service.timers.reset_credit_listing_cycle()
+    service.timers.reset_credits_cycle()
+
+    lane = _published_lane(service, "codex-1")
+    assert lane["reset_credit_listing"]["status"] == "network-error"
+    assert lane["reset_credit_expiry_skip"] == "not-listed"
+
+
+@pytest.mark.parametrize("payload", [{}, {"credits": None}, {"credits": {"id": "bad"}}],
+                         ids=["missing", "null", "object"])
+def test_r4_expiry_invalid_listing_response_preserves_cached_gift(expiry_fleet, listing_clock, monkeypatch, payload):
+    service, http = expiry_fleet
+    expires = _bank(service, http, 180)
+    service.timers.reset_credit_listing_cycle()
+    listing_clock[0] += timedelta(hours=1, seconds=1)
+    original = ExpiryWham.__call__
+
+    def malformed(self, request, timeout):
+        status, body = original(self, request, timeout)
+        if request.full_url == WHAM_RESET_CREDITS_URL and request.get_header("Chatgpt-account-id") == "fake-1":
+            return 200, json.dumps(payload).encode()
+        return status, body
+
+    monkeypatch.setattr(ExpiryWham, "__call__", malformed)
+    service.timers.reset_credit_listing_cycle()
+
+    lane = _published_lane(service, "codex-1")
+    assert lane["reset_credit_listing"]["status"] == "invalid-response"
+    assert [datetime.fromisoformat(value) for value in lane["reset_credit_expiries"]] == [expires]
+
+
+# Round 4: cooldowns, account-local action gating, and listing reconciliation.
+
+
+@pytest.mark.parametrize("failure", ["network-error", "missing", "outside-window"])
+def test_expiry_verify_failure_defers_one_lane_for_five_minutes(expiry_fleet, listing_clock, failure):
+    service, http = expiry_fleet
+    timer = service.timers
+    start = listing_clock[0]
+    _bank(service, http, 60, number=1)
+    _bank(service, http, 180, number=2)
+    # A second valid gift remains on the first lane even when verification
+    # returns OK but removes (or revises the expiry of) the chosen gift.
+    http.entries["fake-1"].append(_listed_gift("second-fake-1", iso(start + timedelta(minutes=90))))
+    timer.reset_credit_listing_cycle()
+    if failure == "network-error":
+        http.list_status["fake-1"] = 503
+    elif failure == "missing":
+        http.entries["fake-1"].pop(0)
+    else:
+        http.entries["fake-1"][0]["expires_at"] = iso(start + timedelta(days=1))
+
+    timer.reset_credits_cycle()
+    assert http.listed()[-1:] == ["fake-1"] and http.consumed() == []
+    listing_clock[0] = start + timedelta(minutes=1)
+    assert timer.reset_credits_cycle()["lane_id"] == "codex-2"
+    assert http.listed()[-2:] == ["fake-1", "fake-2"]
+    assert http.consumed() == ["fake-2"]
+    reason = _published_lane(service, "codex-1")["reset_credit_expiry_skip"]
+    assert reason.startswith("verify-failed:")
+    if failure == "network-error":
+        assert reason == "verify-failed:network-error"
+
+    # At most one fresh list per pass; no extra attempt at the blocked lane.
+    before = http.listed()
+    listing_clock[0] = start + timedelta(seconds=299)
+    timer.reset_credits_cycle()
+    assert http.listed() == before
+    assert http.consumed() == ["fake-2"]
+    listing_clock[0] = start + timedelta(seconds=300)
+    timer.reset_credits_cycle()
+    assert http.listed() == before + ["fake-1"]
+
+
+@pytest.mark.parametrize("state", ["pending", "executing", "unknown"])
+def test_unsettled_action_only_blocks_its_expiry_lane(expiry_fleet, state):
+    service, http = expiry_fleet
+    _bank(service, http, 60, number=1)
+    _bank(service, http, 90, number=2)
+    timer = service.timers
+    timer.reset_credit_listing_cycle()
+    _existing_action(service, state, lane_id="codex-1")
+
+    assert timer.reset_credits_cycle()["status"] == "confirmed"
+    assert http.consumed() == ["fake-2"]
+    assert _published_lane(service, "codex-1")["reset_credit_expiry_skip"] == "unsettled-on-lane"
+    # Demand redemption still has a fleet-wide gate.
+    service.policy["reset_credits"]["expiry_window_h"] = 0
+    assert _evaluate(service)["status"] == "unsettled-action"
+
+
+def test_unsettled_action_on_other_lane_arriving_during_relist_does_not_block(expiry_fleet, monkeypatch):
+    service, http = expiry_fleet
+    _bank(service, http, 60)
+    timer = service.timers
+    timer.reset_credit_listing_cycle()
+    original = CodexAdapter.list_reset_credits
+
+    def inject_action(*args, **kwargs):
+        answer = original(*args, **kwargs)
+        _existing_action(service, "pending", lane_id="codex-2")
+        return answer
+
+    monkeypatch.setattr(CodexAdapter, "list_reset_credits", inject_action)
+    assert timer.reset_credits_cycle()["status"] == "confirmed"
+    assert http.consumed() == ["fake-1"]
+    assert len(_actions(service)) == 2
+
+
+def _expiry_reconciliations(service):
+    # Store.add_event also emits a kind-only audit row; only the payload
+    # carrying an action id is reconciliation evidence.
+    return [data for event in service.store.list_events()
+            if event["kind"] == "action.reconciled"
+            and (data := json.loads(event["data_json"])).get("action_id")]
+
+
+@pytest.mark.parametrize("state", ["unknown", "confirmed"])
+def test_expiry_action_is_not_reconciled_by_usage(expiry_fleet, listing_clock, state):
+    service, http = expiry_fleet
+    _bank(service, http, 60, limited=False)
+    timer = service.timers
+    timer.reset_credit_listing_cycle()
+    if state == "unknown":
+        http.consume_response = (502, b"{}")
+    assert _evaluate(service)["status"] == state
+    listing_clock[0] += timedelta(minutes=3)
+    result = timer.actions.settle_by_usage(
+        "codex-1", {"status": "ok", "limit_reached": False, "checked_at": iso(listing_clock[0])},
+        now=listing_clock[0],
+    )
+    assert result is None
+    assert _expiry_reconciliations(service) == []
+    assert _actions(service)[0]["state"] == state
+
+
+@pytest.mark.parametrize("outcome", ["listing-absent", "listing-absent-expired", "listing-still-available"])
+def test_expiry_unknown_settles_only_from_a_delayed_successful_listing(expiry_fleet, listing_clock, outcome):
+    service, http = expiry_fleet
+    timer = service.timers
+    start = listing_clock[0]
+    _bank(service, http, 3 if outcome == "listing-absent-expired" else 60)
+    _hold(service, hold_row=True)
+    timer.reset_credit_listing_cycle()
+    http.consume_response = (502, b"{}")
+    assert _evaluate(service)["status"] == "unknown"
+    [original] = _actions(service)
+    if outcome != "listing-still-available":
+        http.entries["fake-1"].clear()
+    far = start + timedelta(days=14)
+    http.entries["fake-1"].append(_listed_gift("far-away", iso(far)))
+
+    # A restart discards listing memory; even a new successful listing
+    # must not settle before updated_at + 120 seconds.
+    timer.actions.expiry_listings.clear()
+    listing_clock[0] = start + timedelta(seconds=119)
+    timer.reset_credit_listing_cycle()
+    assert _expiry_reconciliations(service) == []
+    assert all(not row["released_at"] for row in service.store.list_closures("codex-1"))
+
+    timer.actions.expiry_listings.clear()
+    listing_clock[0] = start + timedelta(seconds=181 if outcome == "listing-absent-expired" else 120)
+    timer.reset_credit_listing_cycle()
+    [reconciliation] = _expiry_reconciliations(service)
+    assert reconciliation == {
+        "action_id": original["action_id"], "effective_state": "settled", "original_state": "unknown",
+        "outcome": outcome, "observed_at": iso(listing_clock[0]), "reconciled_at": iso(listing_clock[0]),
+    }
+    assert _actions(service) == [original]
+    closures = service.store.list_closures("codex-1")
+    assert all(not row["released_at"] for row in closures if row["reason"] == "operator-hold")
+    assert bool(next(row["released_at"] for row in closures if row["reason"] == "provider-limit")) == (
+        outcome == "listing-absent"
+    )
+    if outcome != "listing-still-available":
+        assert _published_lane(service, "codex-1")["reset_credit_expiries"] == [iso(far)]
+    else:
+        timer.reset_credits_cycle()
+        assert _published_lane(service, "codex-1")["reset_credit_expiry_skip"] == "fenced-not-spent"
+    assert http.consumed() == ["fake-1"]
+
+
+def test_expiry_relist_can_settle_an_older_unsettled_action(expiry_fleet, listing_clock, monkeypatch):
+    service, http = expiry_fleet
+    timer = service.timers
+    _bank(service, http, 60)
+    timer.reset_credit_listing_cycle()
+    original = CodexAdapter.list_reset_credits
+
+    def inject_old_action(*args, **kwargs):
+        answer = original(*args, **kwargs)
+        lane = service.store.get_lane("codex-1")
+        older = iso(listing_clock[0] - timedelta(seconds=120))
+        service.store.add_action(
+            action_id="older-expiry", kind="reset-credit", subject=lane.lane_id, state="unknown",
+            op_key=reset_credit_op_keys(lane.account_key, "older-gift")[0], created_at=older, updated_at=older,
+            request_json=json.dumps({"trigger_reason": "expiry", "job_id": None, "account_key": lane.account_key,
+                                     "lane_id": lane.lane_id, "credit_id": "older-gift",
+                                     "expires_at": iso(listing_clock[0] + timedelta(minutes=30))}),
+        )
+        return answer
+
+    monkeypatch.setattr(CodexAdapter, "list_reset_credits", inject_old_action)
+    assert _evaluate(service)["status"] == "confirmed"
+    [reconciliation] = _expiry_reconciliations(service)
+    assert reconciliation["outcome"] == "listing-absent"
+    assert reconciliation["action_id"] == "older-expiry"
+    assert http.consumed() == ["fake-1"]
+
+
+def test_confirmed_expiry_spend_removes_only_spent_pair_from_status(expiry_fleet, listing_clock):
+    service, http = expiry_fleet
+    timer = service.timers
+    _bank(service, http, 180)
+    far = listing_clock[0] + timedelta(days=14)
+    http.entries["fake-1"].insert(0, _listed_gift("far-withheld", iso(far)))
+    timer.reset_credit_listing_cycle()
+
+    assert timer.reset_credits_cycle()["status"] == "confirmed"
+    raw, lanes = _listing_status(service)
+    assert lanes["codex-1"]["reset_credit_expiries"] == [iso(far)]
+    assert lanes["codex-1"]["reset_credit_listing"]["status"] == "ok"
+    assert "far-withheld" not in raw and "gift-fake-1" not in raw
+    [action] = _actions(service)
+    assert json.loads(action["request_json"])["credit_id"] == "gift-fake-1"
+
+
+def test_next_successful_listing_checks_confirmed_credit_is_gone(expiry_fleet, listing_clock):
+    service, http = expiry_fleet
+    timer = service.timers
+    _bank(service, http, 180)
+    timer.reset_credit_listing_cycle()
+    assert timer.reset_credits_cycle()["status"] == "confirmed"
+
+    # ExpiryWham intentionally leaves entries untouched after consume, so
+    # this simulates the provider still listing a confirmed credit.
+    listing_clock[0] += timedelta(hours=1, seconds=1)
+    timer.reset_credit_listing_cycle()
+    assert _published_lane(service, "codex-1")["reset_credit_expiry_skip"] == "spent-still-listed"
+    timer.reset_credits_cycle()
+    assert _published_lane(service, "codex-1")["reset_credit_expiry_skip"] == "spent-still-listed"
+    assert http.consumed() == ["fake-1"] and len(_actions(service)) == 1
+
+
+@pytest.mark.parametrize("refusal", ["429", "marker", "cancel"])
+def test_not_spent_expiry_action_stays_fenced_and_names_the_forfeit(expiry_fleet, refusal, monkeypatch):
+    service, http = expiry_fleet
+    timer = service.timers
+    _bank(service, http, 60)
+    timer.reset_credit_listing_cycle()
+    if refusal == "429":
+        http.consume_response = (429, b'{"error":{"code":"rate_limited"}}')
+    else:
+        original = timer.actions.actions.claim
+        def claim_then_refuse(*args, **kwargs):
+            claimed = original(*args, **kwargs)
+            assert claimed
+            if refusal == "marker":
+                (service.root / "no-reset").touch()
+            else:
+                timer.cancel.set()
+            return claimed
+        monkeypatch.setattr(timer.actions.actions, "claim", claim_then_refuse)
+    assert timer.reset_credits_cycle()["status"] == "failed"
+    (service.root / "no-reset").unlink(missing_ok=True)
+    timer.cancel.clear()
+    http.consume_response = None
+    before = http.calls[:]
+
+    timer.reset_credits_cycle()
+    assert http.calls == before
+    assert len(_actions(service)) == 1
+    assert _published_lane(service, "codex-1")["reset_credit_expiry_skip"] == "fenced-not-spent"
+
+
+def test_waiting_demand_spends_lanes_soonest_credit_not_provider_first(expiry_fleet, monkeypatch):
+    from tests.fake.test_reset_credit_incident import submit, state_of
+
+    service, http = expiry_fleet
+    timer = service.timers
+    # All six are limited; the furthest reset is lane 6.
+    for number in range(1, 7):
+        limit(service, number)
+    now = timer.now()
+    http.entries["fake-6"] = [
+        _listed_gift("never", None),
+        _listed_gift("far-away", iso(now + timedelta(days=14))),
+        _listed_gift("first-to-expire", iso(now + timedelta(hours=7))),
+    ]
+    sent = []
+    original = CodexAdapter.consume_reset_credit
+
+    def capture(self, lane, credit, *args, **kwargs):
+        sent.append(credit["id"])
+        return original(self, lane, credit, *args, **kwargs)
+
+    monkeypatch.setattr(CodexAdapter, "consume_reset_credit", capture)
+    job = submit(service, "demand-expiry-order")
+    service._admit()
+    assert state_of(service, job) == ("waiting", "capacity")
+
+    result = timer.reset_credits_cycle()
+    assert result["status"] == "confirmed" and result["trigger_reason"] == "waiting-demand"
+    assert sent == ["first-to-expire"]
+    [action] = _actions(service)
+    assert json.loads(action["request_json"])["credit_id"] == "first-to-expire"
+
+
+def test_expiry_status_does_not_call_a_confirmed_demand_credit_unspent(expiry_fleet, listing_clock):
+    from tests.fake.test_reset_credit_incident import submit, state_of
+
+    service, http = expiry_fleet
+    timer = service.timers
+    for number in range(1, 7):
+        limit(service, number)
+    listing_clock[0] = datetime.now(timezone.utc).replace(microsecond=0)
+    near = listing_clock[0] + timedelta(hours=7)
+    far = listing_clock[0] + timedelta(days=14)
+    http.entries["fake-6"] = [_listed_gift("near-demand", iso(near)),
+                             _listed_gift("far-demand", iso(far))]
+    timer.reset_credit_listing_cycle()
+    job = submit(service, "demand-expiry-status")
+    service._admit()
+    assert state_of(service, job) == ("waiting", "capacity")
+    result = timer.reset_credits_cycle()
+    assert result["status"] == "confirmed" and result["trigger_reason"] == "waiting-demand"
+    assert _published_lane(service, "codex-6")["reset_credit_expiries"] == [iso(far)]
+
+    # This fake still lists confirmed gifts. When the now in-window credit
+    # reappears, it is a confirmation/listing discrepancy, not an unspent
+    # refusal. The existing op-key fence still prevents a retry.
+    listing_clock[0] += timedelta(hours=2)
+    timer.reset_credit_listing_cycle()
+    timer.reset_credits_cycle()
+    assert _published_lane(service, "codex-6")["reset_credit_expiry_skip"] == "spent-still-listed"
+    assert http.consumed() == ["fake-6"]
+
+
+def test_expiry_op_key_fence_covers_every_action_kind(expiry_fleet):
+    service, http = expiry_fleet
+    _bank(service, http, 30, number=1)
+    _bank(service, http, 60, number=2)
+    service.timers.reset_credit_listing_cycle()
+    lane = service.store.get_lane("codex-1")
+    now = iso(service.timers.now())
+    service.store.add_action(action_id="fixture-other-kind", kind="fixture-other",
+                             subject=lane.lane_id, state="failed",
+                             op_key=reset_credit_op_keys(lane.account_key, "gift-fake-1")[0],
+                             created_at=now, updated_at=now)
+
+    # C-19.1's op keys are globally unique, not just within reset-credit.
+    # The earliest fenced credit must not prevent the next lane's selection.
+    result = _evaluate(service)
+    assert result["status"] == "confirmed" and result["lane_id"] == "codex-2"
+    assert http.consumed() == ["fake-2"]

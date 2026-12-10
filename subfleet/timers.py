@@ -158,7 +158,13 @@ class Timers:
             for name, interval in self.intervals.items():
                 # C-9.10: the first card read comes a minute after start, not a
                 # whole interval later; a restart must not hide a card for hours.
-                interval = min(interval, 60) if name == 'claude_cards' else interval
+                if name == 'claude_cards':
+                    interval = min(interval, 60)
+                elif name == 'reset_credit_listing':
+                    # C-23.16 (h): due at the first probe tick, not ten
+                    # minutes after startup. The reset-cycle guard runs it
+                    # beside neither that probe nor a reset.
+                    interval = min(interval, self.intervals['probe'])
                 self._status[name]['next_due'] = iso(self.now() + timedelta(seconds=interval))
                 self._due[name] = time.monotonic() + interval
             self._status['retention']['next_due'] = iso(self.now() + timedelta(hours=1))
@@ -316,7 +322,7 @@ class Timers:
                                                           'error_type': type(exc).__name__})
             return None
 
-    def evaluate_resets(self, snapshot, *, target=None):
+    def evaluate_resets(self, snapshot, *, target=None, expiry_only=False):
         """C-23.16: one reset-credit evaluation, demand read only if it is needed.
 
         The timer and an operator's `reset codex <lane>` (`target`) use the
@@ -325,11 +331,15 @@ class Timers:
         with its `error_type`. The error travels with this call, so a preview
         on another thread cannot relabel it. The daemon's clock goes with it:
         the lanes are judged again at the spend (C-23.16 (c), (d), (h)).
+
+        An offline probe cycle runs only expiry verification; usage on held
+        lanes was not read, so it says nothing about their entitlement endpoint.
         """
         errors = []
         result = self.actions.evaluate(snapshot, now=self.now(), cancel=self.cancel,
                                        deadline=time.monotonic() + 60, target_lane_id=target,
-                                       demand=lambda: self.current_demand(errors=errors), clock=self.now)
+                                       demand=lambda: self.current_demand(errors=errors), clock=self.now,
+                                       expiry_only=expiry_only)
         if errors and result.get('status') in ('no-demand', 'demand-changed'):
             result = {**result, 'status': 'demand-error', 'error_type': errors[-1]}
         return result
@@ -343,7 +353,7 @@ class Timers:
             return
         deadline = time.monotonic() + 60
         if self.actions.list_expiries(self.snapshot(), now=self.now(), deadline_mono=deadline,
-                                      cancel=self.cancel, clock=self.now):
+                                      cancel=self.cancel, clock=self.now) and not self.cancel.is_set():
             self.publish_status(self.snapshot())
 
     def reset_credits_cycle(self, *, target=None):
@@ -1101,8 +1111,10 @@ class Timers:
         codex = [p for lane, p, _ in results if lane.provider == 'codex']
         offline = bool(codex) and all(p.get('status') == 'network-error' for p in codex)
         snapshot = self.snapshot()
-        if not offline:
-            result = self.evaluate_resets(snapshot)
+        # Offline still refuses every demand-driven spend, but not an enabled
+        # expiry check: the unprobed held lanes may have healthy listings.
+        if not offline or self.actions.describe()['automatic']:
+            result = self.evaluate_resets(snapshot, expiry_only=offline)
             self.mark('reset_credits', error=result.get('error_type'), next_due=self.status()['probe']['next_due'])
             if result.get('status') == 'confirmed':
                 row = next(row for row in snapshot['lanes'] if row['lane_id'] == result['lane_id'])
