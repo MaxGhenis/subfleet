@@ -527,7 +527,9 @@ class CodexAdapter(Adapter):
             return {"status": "invalid-response"}
         if any(not isinstance(credit, dict) or
                (credit.get("reset_type") == "codex_rate_limits"
-                and (not isinstance(credit.get("id"), str) or not credit["id"])) for credit in credits):
+                and (not isinstance(credit.get("id"), str) or not credit["id"])
+                and ((status := credit.get("status")) in (None, "available")
+                     or (isinstance(status, str) and not status.strip()))) for credit in credits):
             return {"status": "invalid-response"}
         ambiguous = sum(not isinstance(credit.get("reset_type"), str) or not credit["reset_type"].strip()
                         or (credit["reset_type"] == "codex_rate_limits"

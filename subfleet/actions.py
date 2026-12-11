@@ -528,7 +528,7 @@ class ResetCredits:
                     # first observed after restart, has no future deadline
                     # to miss, but its skip can still clear.
                     self._expiry_skip_deadlines.setdefault((lane_id, expires_at), set())
-            elif reason in ("identity-mismatch", "not-listed", "unparsed-expiry"):
+            elif reason in ("identity-mismatch", "latched", "not-listed", "unparsed-expiry"):
                 skips[lane_id] = (reason, None)
         changes = [(lane_id, *pair) for lane_id, pair in skips.items() if previous.get(lane_id) != pair]
         changes.extend((lane_id, "cleared", None) for lane_id, (_, expires_at) in previous.items()
@@ -1067,7 +1067,9 @@ class ResetCredits:
             if listing is None or listing.last_success_at is None:
                 if listing is not None and listing.status == "identity-mismatch":
                     skips[lane_id] = "identity-mismatch"
-                elif _redeemable([row]) and not _probe_latched(row):
+                elif _probe_latched(row):
+                    skips[lane_id] = "latched"
+                elif _redeemable([row]):
                     probe = row.get("probe") or {}
                     if not _fresh_zero_credits(probe, instant):
                         skips[lane_id] = "not-listed"
