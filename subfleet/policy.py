@@ -878,6 +878,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     if (not isinstance(interval, (int, float)) or isinstance(interval, bool)
             or not math.isfinite(interval) or interval <= 0):
         fail("reset_credits.min_interval_min", "must be a positive number of minutes")
+    if not _fraction(reset.setdefault("expiry_window_h", 6), 24):
+        fail("reset_credits.expiry_window_h", "must be a finite number between 0 and 24")
 
     for section, defaults in (("timers", {"probe_interval_s": 60, "keepalive_interval_s": 18300}),
                               ("alerts", {"realert_hours": 6, "expiring_capacity_daily": True})):
@@ -894,6 +896,10 @@ def load_policy(path: str | Path) -> dict[str, Any]:
                   or not math.isfinite(item) or item <= 0):
                 fail(f"{section}.{key}", "must be a positive finite number")
         value[section] = settings
+    listing_interval = value["timers"].setdefault("reset_credit_listing_interval_s", 600)
+    if (not isinstance(listing_interval, (int, float)) or isinstance(listing_interval, bool)
+            or not 0 <= listing_interval < math.inf):
+        fail("timers.reset_credit_listing_interval_s", "must be a non-negative finite number")
 
     # C-9.10: on as shipped; a policy without the section reads with the defaults.
     supplied = value.get("claude_cards", {})
