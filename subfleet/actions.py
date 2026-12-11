@@ -223,7 +223,9 @@ def _event_hold_ends(store, *, now: str | datetime) -> dict[str, datetime | None
             data = json.loads(row["data_json"] or "{}")
         except ValueError:
             continue
-        if not isinstance(data, dict):
+        # Store.add_event also writes a payload-free audit row. Only an
+        # explicit null end, not an absent key, denotes an indefinite hold.
+        if not isinstance(data, dict) or "until" not in data:
             continue
         value = data.get("until")
         if value is None:
@@ -594,29 +596,30 @@ class ResetCredits:
                 })
 
     def _newer_closure_recorded(self, lane_id: str, action: dict) -> bool:
-        """Keep every closure when its lane has newer evidence than the consume.
+        """Keep every closure when its lane has newer evidence than the claim.
 
-        Event order distinguishes reports in the same second as publication.
-        Take the first unknown publication (or holder-lost recovery), rather
-        than letting a later discarded publication move the watermark.
-        Older actions without that audit evidence use their stored timestamp.
+        The first event naming the action anchors even same-second reports.
+        Publication and orphan recovery cannot move that watermark forward.
+        Older actions without claim evidence use their creation timestamp.
         """
-        publication = self.store.one(
-            "SELECT event_id FROM events WHERE kind IN ('action.result','action.holder-lost') AND "
-            "CASE WHEN json_valid(data_json) THEN json_extract(data_json,'$.action_id') END=? AND "
-            "CASE WHEN json_valid(data_json) THEN COALESCE(json_extract(data_json,'$.state'),"
-            "json_extract(data_json,'$.effective_state')) END='unknown' ORDER BY event_id LIMIT 1",
+        claim = self.store.one(
+            "SELECT event_id,kind FROM events WHERE "
+            "CASE WHEN json_valid(data_json) THEN json_extract(data_json,'$.action_id') END=? "
+            "ORDER BY event_id LIMIT 1",
             (action["action_id"],))
-        if publication is not None:
+        if claim is not None and claim["kind"] not in ("action.result", "action.result-discarded",
+                                                       "action.holder-lost", "reset-credit.result",
+                                                       "reset-credit.confirmed", "action.reconciled"):
             return bool(self.store.one("SELECT 1 FROM events WHERE kind='closure.recorded' AND lane_id=? "
-                                       "AND event_id>? LIMIT 1", (lane_id, publication["event_id"])))
+                                       "AND event_id>? LIMIT 1", (lane_id, claim["event_id"])))
         return bool(self.store.one("SELECT 1 FROM events WHERE kind='closure.recorded' AND lane_id=? "
-                                   "AND ts>? LIMIT 1", (lane_id, action["updated_at"])))
+                                   "AND ts>? LIMIT 1", (lane_id, action["created_at"])))
 
     def _settle_expiry_listing(self, lane_id: str, answer: dict, now: datetime) -> None:
         """C-23.16 (h): successful account-bound listing reconciles delayed expiry actions.
 
-        Absence before expiry is evidence of a spend; absent after expiry or
+        Only unambiguous listings settle an action. Absence before expiry is
+        evidence of a spend; absent after expiry or
         still available settles the gate, but does not release closures.
         Absence before expiry releases only in the absence of newer closure
         evidence.
@@ -648,15 +651,18 @@ class ResetCredits:
                     continue
                 action_id, state = action["action_id"], action["state"]
                 outcome = outcomes.get(action_id)
-                if (state in ("pending", "executing", "unknown") and action_id not in outcomes
+                if (not answer.get("ambiguous_entries") and
+                        state in ("pending", "executing", "unknown") and action_id not in outcomes
                         and (now - updated).total_seconds() >= EXPIRY_SETTLE_DELAY_S):
                     outcome = ("listing-still-available" if credit_id in available
                                else "listing-absent" if expiry > now else "listing-absent-expired")
+                    # Find the claim before adding a new event that names the action.
+                    release = outcome == "listing-absent" and not self._newer_closure_recorded(lane_id, action)
                     self.store.add_event("action.reconciled", lane_id=lane_id, data={
                         "action_id": action_id, "effective_state": "settled", "outcome": outcome,
                         "observed_at": stamp, "original_state": state, "reconciled_at": stamp,
                     })
-                    if outcome == "listing-absent" and not self._newer_closure_recorded(lane_id, action):
+                    if release:
                         self._release(lane_id, stamp, action_id=action_id)
                     settled = True
                 if state == "confirmed" or outcome == "listing-absent":
@@ -873,8 +879,11 @@ class ResetCredits:
         if any(row["state"] in ("pending", "executing", "unknown") and row["action_id"] not in reconciled
                for row in history):
             return "unsettled-action"
+        outcomes = self._reconciliation_outcomes() if reconciled else {}
         last = max((moment for row in history
                     if (row["state"] == "confirmed" or row["action_id"] in reconciled)
+                    and outcomes.get(row["action_id"]) not in ("expired-unobserved", "listing-absent-expired",
+                                                               "listing-still-available")
                     and (moment := _moment(row["updated_at"])) is not None), default=None)
         if last is not None and (instant - last).total_seconds() < settings["min_interval_min"] * 60:
             return "interval-blocked"

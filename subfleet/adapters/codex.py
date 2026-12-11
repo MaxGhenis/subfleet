@@ -529,8 +529,12 @@ class CodexAdapter(Adapter):
                (credit.get("reset_type") == "codex_rate_limits"
                 and (not isinstance(credit.get("id"), str) or not credit["id"])) for credit in credits):
             return {"status": "invalid-response"}
+        ambiguous = sum(not isinstance(credit.get("reset_type"), str) or not credit["reset_type"]
+                        or (credit["reset_type"] == "codex_rate_limits"
+                            and (not isinstance(credit.get("status"), str) or not credit["status"]))
+                        for credit in credits if isinstance(credit, dict))
         keys = sorted({key for credit in credits if isinstance(credit, dict) for key in credit})
-        return {"status": "ok", "keys": keys, "credits": [credit for credit in credits
+        return {"status": "ok", "keys": keys, "ambiguous_entries": ambiguous, "credits": [credit for credit in credits
                 if isinstance(credit, dict) and credit.get("reset_type") == "codex_rate_limits"
                 and credit.get("status") == "available" and isinstance(credit.get("id"), str)
                 and credit["id"] and credit.get("source") not in ("purchase", "purchased", "paid")

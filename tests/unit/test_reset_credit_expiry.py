@@ -1871,3 +1871,194 @@ def test_listing_settlement_preserves_newer_limit(expiry_fleet, listing_clock, m
     [after] = service.store.list_closures(lane_id)
     assert after["closure_id"] == closure["closure_id"]
     assert after["released_at"] == (iso(listing_clock[0]) if new_evidence == "none" else None)
+
+
+# Round 7: ambiguous listings, claim ordering, hold audits, and non-spend intervals.
+
+
+@pytest.mark.parametrize(("ambiguous", "outcome"), [
+    ({}, "listing-absent"),
+    ({"reset_type": "codex_rate_limits", "id": "gift-fake-1"}, "listing-absent"),
+    ({"reset_type": "", "id": "other", "status": "available"}, "listing-still-available"),
+    ({"reset_type": 5}, "listing-absent-expired"),
+    ({"reset_type": "codex_rate_limits", "id": "gift-fake-1", "status": ""}, "listing-absent"),
+    ({"reset_type": "codex_rate_limits", "id": "gift-fake-1", "status": 5}, "listing-absent"),
+], ids=["empty-dict", "missing-status", "empty-reset-type", "numeric-reset-type",
+        "empty-status", "numeric-status"])
+def test_r7_ambiguous_listing_cannot_settle_unknown(expiry_fleet, listing_clock, ambiguous, outcome):
+    service, http = expiry_fleet
+    timer = service.timers
+    expires = _bank(service, http, 3 if outcome == "listing-absent-expired" else 60)
+    timer.reset_credit_listing_cycle()
+    http.consume_response = (502, b"{}")
+    assert _evaluate(service)["status"] == "unknown"
+    [original] = _actions(service)
+    closures = service.store.list_closures("codex-1")
+    assert closures and all(row["released_at"] is None for row in closures)
+    if outcome != "listing-still-available":
+        http.entries["fake-1"].clear()
+    http.entries["fake-1"].append(ambiguous)
+    listing_clock[0] += timedelta(minutes=6)
+
+    timer.reset_credit_listing_cycle()
+
+    assert _expiry_reconciliations(service) == []
+    assert _actions(service) == [original]
+    assert service.store.list_closures("codex-1") == closures
+    listing = timer.actions.expiry_listings["codex-1"]
+    assert listing.status == "ok"
+    assert listing.last_success_at == listing_clock[0]
+    assert listing.credits == ((("gift-fake-1", expires),)
+                               if outcome == "listing-still-available" else ())
+
+    # Remove the ambiguous entry; the next authoritative listing can settle.
+    http.entries["fake-1"].remove(ambiguous)
+    listing_clock[0] += timedelta(minutes=6)
+    timer.reset_credit_listing_cycle()
+    [reconciliation] = _expiry_reconciliations(service)
+    assert reconciliation["outcome"] == outcome
+
+
+def test_r7_ambiguous_listing_still_offers_well_formed_gift(expiry_fleet):
+    service, http = expiry_fleet
+    timer = service.timers
+    expires = _bank(service, http, 60)
+    [gift] = http.entries["fake-1"]
+    http.entries["fake-1"] = [
+        {"id": "no-type", "status": "available", "expires_at": iso(expires)},
+        {"reset_type": "codex_rate_limits", "id": "no-status", "expires_at": iso(expires)},
+        {"reset_type": "unfamiliar"},  # well formed, but not a rate-limit entry
+        gift,
+    ]
+    lane = service.store.get_lane("codex-1")
+
+    answer = CodexAdapter(opener=http).list_reset_credits(lane, {}, require_identity=True)
+
+    assert answer["status"] == "ok"
+    assert answer["credits"] == [gift]
+    assert answer["ambiguous_entries"] == 2
+    timer.reset_credit_listing_cycle()
+    assert timer.actions.expiry_listings["codex-1"].credits == (("gift-fake-1", expires),)
+    assert _evaluate(service)["status"] == "confirmed"
+    [action] = _actions(service)
+    assert json.loads(action["request_json"])["credit_id"] == gift["id"]
+    assert http.consumed() == ["fake-1"]
+
+
+@pytest.mark.parametrize("publication", ["orphan", "unknown", "no-claim-event", "pending-first", "orphan-no-claim-event"])
+def test_r7_listing_watermark_starts_at_claim(expiry_fleet, listing_clock, monkeypatch, publication):
+    from subfleet import store as store_module
+
+    service, http = expiry_fleet
+    timer = service.timers
+    lane_id = "codex-1"
+    lane = service.store.get_lane(lane_id)
+    monkeypatch.setattr(store_module, "utc_now", lambda: iso(listing_clock[0]))
+    expires = _bank(service, http, 60, limited=False)
+    stamp = iso(listing_clock[0])
+    service.store.add_action(
+        action_id="attempt", kind="reset-credit", subject=lane_id,
+        state={"no-claim-event": "unknown", "orphan-no-claim-event": "executing"}.get(publication, "pending"),
+        created_at=stamp, updated_at=stamp,
+        op_key=reset_credit_op_keys(lane.account_key, "gift-fake-1")[0],
+        request_json=json.dumps({"trigger_reason": "expiry", "account_key": lane.account_key,
+                                 "lane_id": lane_id, "credit_id": "gift-fake-1",
+                                 "expires_at": iso(expires)}),
+    )
+    if publication == "pending-first":
+        service.store.add_event("action.pending", lane_id=lane_id, data={"action_id": "attempt"})
+    elif publication in ("orphan", "unknown"):
+        assert timer.actions.actions.claim("attempt", "fixture-holder", now=stamp)
+    # Model a spend followed by a fresh provider report, before publication or recovery.
+    http.entries["fake-1"].clear()
+    listing_clock[0] += timedelta(minutes=1)
+    service.store.put_closure(Closure(lane_id, "account", iso(listing_clock[0] + timedelta(days=2)),
+                                      ClosureReason.PROVIDER_LIMIT, ClockSource.REPORTED, "attempt"))
+    [closure] = service.store.list_closures(lane_id)
+    listing_clock[0] += timedelta(minutes=1)
+    if publication == "pending-first":
+        assert timer.actions.actions.claim("attempt", "fixture-holder", now=iso(listing_clock[0]))
+    if publication in ("unknown", "pending-first"):
+        assert timer.actions.actions.publish("attempt", "fixture-holder", "unknown",
+                                             {"status": "timeout"}, now=iso(listing_clock[0]))
+    elif publication in ("orphan", "orphan-no-claim-event"):
+        timer.actions = ResetCredits(service.store, timer.policy,
+                                     adapter_factory=lambda lane: timer.adapter_factory(lane.provider),
+                                     inhibit=timer.actions.inhibit)
+        assert timer.actions.recover(now=listing_clock[0]) == {"recovered": ["attempt"]}
+    else:
+        # An older imported action has no naming event. Its updated_at is
+        # later than the closure report, but created_at still predates it.
+        service.store.update_action("attempt", state="unknown")
+    [original] = _actions(service)
+    listing_clock[0] += timedelta(minutes=6)
+
+    timer.reset_credit_listing_cycle()
+
+    [reconciliation] = _expiry_reconciliations(service)
+    assert reconciliation["outcome"] == "listing-absent"
+    assert _actions(service) == [original]
+    assert service.store.list_closures(lane_id) == [closure]
+
+
+def test_r7_finite_hold_audit_expires(expiry_fleet, listing_clock):
+    service, http = expiry_fleet
+    timer = service.timers
+    lane_id = "codex-1"
+    _bank(service, http, 60)
+    end = listing_clock[0] + timedelta(hours=2)
+    service.store.put_closure(Closure(lane_id, "account", iso(end), ClosureReason.OPERATOR_HOLD,
+                                      ClockSource.REPORTED, "operator"))
+    service.store.add_event("lane.held", lane_id=lane_id, data={"until": iso(end)})
+    timer.reset_credit_listing_cycle()
+
+    assert _evaluate(service)["status"] == "confirmed"
+    closures = service.store.list_closures(lane_id)
+    [hold] = [row for row in closures if row["reason"] == "operator-hold"]
+    assert hold["released_at"] is None
+    assert reset_actions.store_holds(service.store, now=end - timedelta(seconds=1))[lane_id] == "operator-hold"
+    assert lane_id not in reset_actions.store_holds(service.store, now=end + timedelta(seconds=1))
+
+
+def test_r7_payload_free_hold_audit_does_not_make_finite_hold_indefinite(expiry_fleet, listing_clock):
+    service, _ = expiry_fleet
+    lane_id = "codex-1"
+    end = listing_clock[0] + timedelta(hours=2)
+    service.store.put_closure(Closure(lane_id, "account", iso(end), ClosureReason.OPERATOR_HOLD,
+                                      ClockSource.REPORTED, "operator"))
+    service.store.add_event("lane.held", lane_id=lane_id, data={"until": iso(end)})
+    assert reset_actions.store_holds(service.store, now=end - timedelta(seconds=1))[lane_id] == "operator-hold"
+    assert lane_id not in reset_actions.store_holds(service.store, now=end + timedelta(seconds=1))
+
+    # Explicit null is different from a missing key, even alongside an audit row.
+    service.store.add_event("lane.held", lane_id=lane_id, data={"until": None})
+    assert reset_actions.store_holds(service.store, now=end + timedelta(days=365))[lane_id] == "operator-hold"
+
+
+@pytest.mark.parametrize("outcome", ["expired-unobserved", "listing-absent-expired", "listing-still-available"])
+def test_r7_non_spend_reconciliation_does_not_start_minimum_interval(expiry_fleet, listing_clock, outcome):
+    service, http = expiry_fleet
+    timer = service.timers
+    service.policy["reset_credits"]["min_interval_min"] = 120
+    expires = _bank(service, http, 3 if outcome != "listing-still-available" else 60)
+    timer.reset_credit_listing_cycle()
+    http.consume_response = (502, b"{}")
+    assert _evaluate(service)["status"] == "unknown"
+    closures = service.store.list_closures("codex-1")
+    if outcome == "expired-unobserved":
+        service.store.update_lane("codex-1", enabled=False)
+        listing_clock[0] = expires + timedelta(seconds=3601)
+    else:
+        if outcome == "listing-absent-expired":
+            http.entries["fake-1"].clear()
+        listing_clock[0] += timedelta(minutes=6)
+        timer.reset_credit_listing_cycle()
+
+    result = _evaluate(service)
+
+    [reconciliation] = _expiry_reconciliations(service)
+    assert reconciliation["outcome"] == outcome
+    assert timer.actions._recent_resets(listing_clock[0]) == []
+    assert service.store.list_closures("codex-1") == closures
+    assert result["status"] not in ("interval-blocked", "unsettled-action")
+    assert http.consumed() == ["fake-1"]
