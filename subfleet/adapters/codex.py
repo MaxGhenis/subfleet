@@ -525,29 +525,34 @@ class CodexAdapter(Adapter):
         credits = result["payload"].get("credits")
         if not isinstance(credits, list):
             return {"status": "invalid-response"}
-        if any(not isinstance(credit, dict) or
-               (credit.get("reset_type") == "codex_rate_limits"
-                and (not isinstance(credit.get("id"), str) or not credit["id"])
-                and ((status := credit.get("status")) in (None, "available")
-                     or (isinstance(status, str) and not status.strip()))) for credit in credits):
-            return {"status": "invalid-response"}
-        ambiguous = sum(not isinstance(credit.get("reset_type"), str) or not credit["reset_type"].strip()
-                        or (credit["reset_type"] == "codex_rate_limits"
-                            and (not isinstance(credit.get("status"), str) or not credit["status"].strip()))
-                        for credit in credits)
-        keys = sorted({key for credit in credits for key in credit})
+        keys: set[str] = set()
+        ambiguous = 0
         gifts, credit_observations = [], []
         for credit in credits:
+            if not isinstance(credit, dict):
+                return {"status": "invalid-response"}
+            reset_type = credit.get("reset_type")
+            status = credit.get("status")
             credit_id = credit.get("id")
-            if not isinstance(credit_id, str) or not credit_id:
+            is_codex = reset_type == "codex_rate_limits"
+            valid_id = isinstance(credit_id, str) and bool(credit_id.strip())
+            blank_status = isinstance(status, str) and not status.strip()
+            if is_codex and not valid_id and (status in (None, "available") or blank_status):
+                return {"status": "invalid-response"}
+            if (not isinstance(reset_type, str) or not reset_type.strip()
+                    or (is_codex and (not isinstance(status, str) or blank_status))
+                    or (credit_id is not None and not valid_id)):
+                ambiguous += 1
+            keys.update(credit)
+            if not valid_id:
                 continue
-            is_gift = (credit.get("reset_type") == "codex_rate_limits" and credit.get("status") == "available"
+            is_gift = (is_codex and status == "available"
                        and credit.get("source") not in ("purchase", "purchased", "paid")
                        and credit.get("gifted") is not False)
             if is_gift:
                 gifts.append(credit)
             credit_observations.append((credit_id, "available-gift" if is_gift else "other"))
-        return {"status": "ok", "keys": keys, "ambiguous_entries": ambiguous,
+        return {"status": "ok", "keys": sorted(keys), "ambiguous_entries": ambiguous,
                 "credits": gifts, "credit_observations": credit_observations}
 
     def consume_reset_credit(self, lane: Lane, credit: dict, redeem_request_id: str,

@@ -1067,7 +1067,7 @@ class ResetCredits:
             if listing is None or listing.last_success_at is None:
                 if listing is not None and listing.status == "identity-mismatch":
                     skips[lane_id] = "identity-mismatch"
-                elif _probe_latched(row):
+                elif _probe_latched(row) and _redeemable([row]):
                     skips[lane_id] = "latched"
                 elif _redeemable([row]):
                     probe = row.get("probe") or {}
