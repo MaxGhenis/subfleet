@@ -551,11 +551,10 @@ class ResetCredits:
             stamp = _iso(now)
             # Insert just the payload event, without an additional transaction audit row.
             with self.store.transaction(None) as conn:
-                conn.executemany("INSERT INTO events(ts,kind,lane_id,data_json) VALUES (?,?,?,?)", [
-                    (stamp, "reset-credit.expiry-skip", lane_id,
-                     _json({"lane_id": lane_id, "reason": reason, "expires_at": expires_at}))
-                    for lane_id, reason, expires_at in changes
-                ])
+                for lane_id, reason, expires_at in changes:
+                    conn.execute("INSERT INTO events(ts,kind,lane_id,data_json) VALUES (?,?,?,?)",
+                                 (stamp, "reset-credit.expiry-skip", lane_id,
+                                  _json({"lane_id": lane_id, "reason": reason, "expires_at": expires_at})))
         self._last_logged_expiry_skips = skips
 
     def _forget_expiry_credit(self, lane_id: str, credit_id: str) -> None:
@@ -603,7 +602,7 @@ class ResetCredits:
         Older actions without claim evidence use their creation timestamp.
         """
         claim = self.store.one(
-            "SELECT event_id,kind FROM events WHERE "
+            "SELECT event_id,kind FROM events WHERE kind!='reset-credit.listing-inconclusive' AND "
             "CASE WHEN json_valid(data_json) THEN json_extract(data_json,'$.action_id') END=? "
             "ORDER BY event_id LIMIT 1",
             (action["action_id"],))
@@ -618,9 +617,9 @@ class ResetCredits:
     def _settle_expiry_listing(self, lane_id: str, answer: dict, now: datetime) -> None:
         """C-23.16 (h): successful account-bound listing reconciles delayed expiry actions.
 
-        Only unambiguous listings settle an action. Absence before expiry is
-        evidence of a spend; absent after expiry or
-        still available settles the gate, but does not release closures.
+        An unambiguous listing can settle an action if its credit ID is absent
+        or appears only as an available gift. Any other shape for that ID
+        leaves the action unsettled. Absence before expiry is evidence of a spend.
         Absence before expiry releases only in the absence of newer closure
         evidence.
         Keep the action's original state, result and op key in every case.
@@ -629,11 +628,14 @@ class ResetCredits:
         if answer.get("status") != "ok":
             return
         available = {credit["id"] for credit in gifted_credits(answer)}
+        observations = answer.get("credit_observations")
+        observed_gifts = {credit_id for credit_id, shape in observations or () if shape == "available-gift"}
+        other_entries = {credit_id for credit_id, shape in observations or () if shape != "available-gift"}
         diagnostic = None
         forget = set()
         stamp = _iso(now)
         settled = False
-        with self.store.transaction("action.reconciliation", lane_id=lane_id):
+        with self.store.transaction(None) as conn:
             outcomes = self._reconciliation_outcomes()
             lanes = {}
             for action in self._history():
@@ -651,10 +653,22 @@ class ResetCredits:
                     continue
                 action_id, state = action["action_id"], action["state"]
                 outcome = outcomes.get(action_id)
-                if (not answer.get("ambiguous_entries") and
-                        state in ("pending", "executing", "unknown") and action_id not in outcomes
-                        and (now - updated).total_seconds() >= EXPIRY_SETTLE_DELAY_S):
-                    outcome = ("listing-still-available" if credit_id in available
+                eligible = (observations is not None and state in ("pending", "executing", "unknown")
+                            and action_id not in outcomes and (now - updated).total_seconds() >= EXPIRY_SETTLE_DELAY_S)
+                if eligible and credit_id in other_entries:
+                    # An inconclusive observation leaves the action eligible for later reconciliation.
+                    recorded = conn.execute(
+                        "SELECT 1 FROM events WHERE kind='reset-credit.listing-inconclusive' AND "
+                        "CASE WHEN json_valid(data_json) THEN json_extract(data_json,'$.action_id') END=? LIMIT 1",
+                        (action_id,)).fetchone()
+                    if recorded is None:
+                        conn.execute("INSERT INTO events(ts,kind,lane_id,data_json) VALUES (?,?,?,?)",
+                                     (stamp, "reset-credit.listing-inconclusive", lane_id, _json({
+                                         "action_id": action_id, "outcome": "listing-inconclusive",
+                                         "reason": "attempted-entry-other",
+                                     })))
+                elif eligible and not answer.get("ambiguous_entries"):
+                    outcome = ("listing-still-available" if credit_id in observed_gifts
                                else "listing-absent" if expiry > now else "listing-absent-expired")
                     # Find the claim before adding a new event that names the action.
                     release = outcome == "listing-absent" and not self._newer_closure_recorded(lane_id, action)
@@ -673,6 +687,8 @@ class ResetCredits:
                                                   ("listing-still-available", "listing-absent-expired",
                                                    "expired-unobserved")):
                     diagnostic = diagnostic or "fenced-not-spent"
+            if settled:
+                self.store.audit_as("action.reconciliation", lane_id=lane_id)
         for credit_id in forget:
             self._forget_expiry_credit(lane_id, credit_id)
         if diagnostic is not None:

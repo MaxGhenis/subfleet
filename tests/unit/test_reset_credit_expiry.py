@@ -560,6 +560,7 @@ def test_listing_timer_skips_ineligible_probes_and_lanes(expiry_fleet):
     service, http = expiry_fleet
     for number in range(1, 6):
         limit(service, number)
+        service.timers.metadata[f"codex-{number}"]["checked_at"] = iso(service.timers.now())
     service.timers.metadata["codex-2"]["reset_credits"]["available"] = 0
     service.timers.metadata["codex-3"]["probe_status"] = "auth-revoked"
     service.timers.metadata["codex-4"]["probe_status"] = "no-auth"
@@ -808,6 +809,39 @@ def test_r4_expiry_consume_checks_identity_before_action_row(expiry_fleet, expir
     assert http.listed().count("fake-1") == 2
     assert not http.consumed() and not _actions(service)
     assert _published_lane(service, "codex-1")["reset_credit_expiry_skip"] == "identity-mismatch"
+
+
+def test_expiry_consume_refuses_account_switch_after_claim(expiry_fleet, expiry_home_identity, monkeypatch):
+    service, http = expiry_fleet
+    timer = service.timers
+    _bank(service, http, 60)
+    timer.reset_credit_listing_cycle()
+    closures = service.store.list_closures("codex-1")
+    claim = timer.actions.actions.claim
+
+    def claim_then_switch(action_id, holder, *, now):
+        assert claim(action_id, holder, now=now)
+        assert service.store.get_action(action_id)["state"] == "executing"
+        expiry_home_identity["codex-1"] = "fake-99"
+        return True
+
+    monkeypatch.setattr(timer.actions.actions, "claim", claim_then_switch)
+
+    result = _evaluate(service)
+
+    [action] = _actions(service)
+    assert result["status"] == action["state"] == "failed"
+    assert json.loads(action["result_json"])["status"] == "identity-mismatch"
+    assert action["op_key"] in reset_credit_op_keys("codex:fake-1", "gift-fake-1")
+    assert service.store.list_closures("codex-1") == closures
+    assert http.listed() == ["fake-1", "fake-1"]
+    assert not http.consumed()
+
+    expiry_home_identity.clear()
+    calls = http.calls[:]
+    _evaluate(service)
+    assert _actions(service) == [action]
+    assert http.calls == calls
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["model-only", "legacy-and-model"])
@@ -1398,10 +1432,11 @@ def test_waiting_demand_spends_lanes_soonest_credit_not_provider_first(expiry_fl
 
     service, http = expiry_fleet
     timer = service.timers
+    now = timer.now()
     # All six are limited; the furthest reset is lane 6.
     for number in range(1, 7):
         limit(service, number)
-    now = timer.now()
+        timer.metadata[f"codex-{number}"]["checked_at"] = iso(now)
     http.entries["fake-6"] = [
         _listed_gift("never", None),
         _listed_gift("far-away", iso(now + timedelta(days=14))),
@@ -1883,8 +1918,9 @@ def test_listing_settlement_preserves_newer_limit(expiry_fleet, listing_clock, m
     ({"reset_type": 5}, "listing-absent-expired"),
     ({"reset_type": "codex_rate_limits", "id": "gift-fake-1", "status": ""}, "listing-absent"),
     ({"reset_type": "codex_rate_limits", "id": "gift-fake-1", "status": 5}, "listing-absent"),
+    ({"reset_type": " ", "id": "other", "status": "available"}, "listing-absent"),
 ], ids=["empty-dict", "missing-status", "empty-reset-type", "numeric-reset-type",
-        "empty-status", "numeric-status"])
+        "empty-status", "numeric-status", "blank-reset-type"])
 def test_r7_ambiguous_listing_cannot_settle_unknown(expiry_fleet, listing_clock, ambiguous, outcome):
     service, http = expiry_fleet
     timer = service.timers
@@ -1942,6 +1978,52 @@ def test_r7_ambiguous_listing_still_offers_well_formed_gift(expiry_fleet):
     assert _evaluate(service)["status"] == "confirmed"
     [action] = _actions(service)
     assert json.loads(action["request_json"])["credit_id"] == gift["id"]
+    assert http.consumed() == ["fake-1"]
+
+
+@pytest.mark.parametrize(("classification", "ambiguous_count"), [
+    ({"status": " "}, 1),
+    ({"status": "unrecognized-value"}, 0),
+    ({"status": "available", "gifted": False}, 0),
+    ({"status": "available", "source": "paid"}, 0),
+], ids=["blank-status", "unrecognized-status", "not-gifted", "paid-source"])
+def test_expiry_attempted_entry_makes_listing_inconclusive(expiry_fleet, listing_clock,
+                                                            classification, ambiguous_count):
+    service, http = expiry_fleet
+    timer = service.timers
+    lane_id = "codex-1"
+    _bank(service, http, 60)
+    [gift] = http.entries["fake-1"]
+    timer.reset_credit_listing_cycle()
+    http.consume_response = (502, b"{}")
+    assert _evaluate(service)["status"] == "unknown"
+    [action] = _actions(service)
+    closures = service.store.list_closures(lane_id)
+    assert closures and all(row["released_at"] is None for row in closures)
+    far = listing_clock[0] + timedelta(days=14)
+    http.entries["fake-1"] = [{**gift, **classification}, _listed_gift("far-away", iso(far))]
+
+    for _ in range(2):
+        listing_clock[0] += timedelta(minutes=6)
+        timer.reset_credit_listing_cycle()
+
+        assert _expiry_reconciliations(service) == []
+        assert _actions(service) == [action]
+        assert service.store.list_closures(lane_id) == closures
+        listing = timer.actions.expiry_listings[lane_id]
+        assert listing.last_success_at == listing_clock[0]
+        assert listing.credits == (("far-away", far),)
+        [event] = [row for row in service.store.list_events()
+                   if row["kind"] == "reset-credit.listing-inconclusive"]
+        assert event["lane_id"] == lane_id
+        assert gift["id"] not in event["data_json"]
+        assert json.loads(event["data_json"]) == {
+            "action_id": action["action_id"], "outcome": "listing-inconclusive", "reason": "attempted-entry-other",
+        }
+
+    lane = service.store.get_lane(lane_id)
+    answer = CodexAdapter(opener=http).list_reset_credits(lane, {}, require_identity=True)
+    assert answer["ambiguous_entries"] == ambiguous_count
     assert http.consumed() == ["fake-1"]
 
 

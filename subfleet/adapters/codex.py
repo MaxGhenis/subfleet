@@ -529,16 +529,24 @@ class CodexAdapter(Adapter):
                (credit.get("reset_type") == "codex_rate_limits"
                 and (not isinstance(credit.get("id"), str) or not credit["id"])) for credit in credits):
             return {"status": "invalid-response"}
-        ambiguous = sum(not isinstance(credit.get("reset_type"), str) or not credit["reset_type"]
+        ambiguous = sum(not isinstance(credit.get("reset_type"), str) or not credit["reset_type"].strip()
                         or (credit["reset_type"] == "codex_rate_limits"
-                            and (not isinstance(credit.get("status"), str) or not credit["status"]))
-                        for credit in credits if isinstance(credit, dict))
-        keys = sorted({key for credit in credits if isinstance(credit, dict) for key in credit})
-        return {"status": "ok", "keys": keys, "ambiguous_entries": ambiguous, "credits": [credit for credit in credits
-                if isinstance(credit, dict) and credit.get("reset_type") == "codex_rate_limits"
-                and credit.get("status") == "available" and isinstance(credit.get("id"), str)
-                and credit["id"] and credit.get("source") not in ("purchase", "purchased", "paid")
-                and credit.get("gifted") is not False]}
+                            and (not isinstance(credit.get("status"), str) or not credit["status"].strip()))
+                        for credit in credits)
+        keys = sorted({key for credit in credits for key in credit})
+        gifts, credit_observations = [], []
+        for credit in credits:
+            credit_id = credit.get("id")
+            if not isinstance(credit_id, str) or not credit_id:
+                continue
+            is_gift = (credit.get("reset_type") == "codex_rate_limits" and credit.get("status") == "available"
+                       and credit.get("source") not in ("purchase", "purchased", "paid")
+                       and credit.get("gifted") is not False)
+            if is_gift:
+                gifts.append(credit)
+            credit_observations.append((credit_id, "available-gift" if is_gift else "other"))
+        return {"status": "ok", "keys": keys, "ambiguous_entries": ambiguous,
+                "credits": gifts, "credit_observations": credit_observations}
 
     def consume_reset_credit(self, lane: Lane, credit: dict, redeem_request_id: str,
                              credential_env: dict[str, str] | None = None,
