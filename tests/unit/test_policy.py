@@ -239,6 +239,22 @@ def test_probe_cadence_defaults_below_ttl_without_overriding_config(tmp_path, po
     assert policy["caps"]["reading_ttl_s"] == 120
 
 
+def test_reset_credit_listing_interval_defaults_and_validates(tmp_path, policy_data):
+    key = "reset_credit_listing_interval_s"
+    timers = policy_data["timers"]
+    timers.pop(key, None)
+    assert load_policy(write_policy(tmp_path, policy_data))["timers"][key] == 600
+
+    timers[key] = 0
+    assert load_policy(write_policy(tmp_path, policy_data))["timers"][key] == 0
+
+    for value in (True, float("nan"), -1):
+        timers[key] = value
+        with pytest.raises(PolicyError) as caught:
+            load_policy(write_policy(tmp_path, policy_data))
+        assert caught.value.key == f"timers.{key}"
+
+
 def test_serialized_metadata_cannot_override_file_hash(tmp_path, policy_data):
     """C-11.1: policy provenance always describes the bytes actually loaded."""
     policy_data.update(_policy_hash="spoofed", _policy_path="wrong.json")

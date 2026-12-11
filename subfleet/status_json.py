@@ -427,6 +427,7 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
     """
     at = instant(now or snapshot.get("now"))
     model_names = snapshot.get("model_names") or {}
+    expiry_status = snapshot.get("credit_expiry_status") or {}
     codex, claude = [], []
     for lane in snapshot.get("lanes", ()):
         if lane.get("superseded_by"):
@@ -442,6 +443,7 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
             common["identity_status"] = lane["identity_status"]
         email = lane.get("email") or str(lane.get("account_key", "unknown")).partition(":")[2] or lane.get("account_key", "unknown")
         if lane["provider"] == "codex":
+            common.update(expiry_status.get(lane["lane_id"], {}))
             if verdict == "auth-dead":
                 # Swift's existing auth warning recognizes auth-revoked; keep
                 # the daemon's stronger outcome alongside that display alias.

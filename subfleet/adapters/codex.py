@@ -203,6 +203,11 @@ def _identity(raw: dict) -> dict:
     }
 
 
+def _identity_key(identity: dict) -> str | None:
+    account = identity["account_id"] or identity["email"]
+    return "codex:" + str(account) if account else None
+
+
 def _events(path: Path, *, frozen: bool = False) -> Iterator[dict]:
     """Stream complete JSONL records, tolerating truncated/malformed lines. Only a
     regular file is read: a FIFO where a rollout or a stream belongs is none."""
@@ -410,7 +415,7 @@ class CodexAdapter(Adapter):
         identity = _identity(raw)
         base = {"readings": (), "checked_at": _iso(self._now()),
                 "credential_epoch": raw.get("last_refresh"),
-                "account_key": "codex:" + str(identity["account_id"] or identity["email"]) if identity["account_id"] or identity["email"] else None,
+                "account_key": _identity_key(identity),
                 "email": identity["email"], "plan_type": identity["plan"]}
         if _api_key(raw) or not identity["token"]:
             return {**base, "status": "no-auth"}
@@ -504,23 +509,55 @@ class CodexAdapter(Adapter):
                     "detail": error.get("message", f"HTTP {status}")}
         return {"status": "ok", "payload": decoded}
 
+    def reset_credit_account_key(self, lane: Lane) -> str | None:
+        """Read the subscription home's current account key, never its credential."""
+        return _identity_key(_identity(_read_auth(Path(lane.home or lane.credential.ref).expanduser())))
+
     def list_reset_credits(self, lane: Lane, credential_env: dict[str, str] | None = None,
-                           *, timeout: float | None = None) -> dict:
+                           *, timeout: float | None = None, require_identity: bool = False) -> dict:
         """C-23.7: this entitlement endpoint lists gifted credits only."""
-        result = self._request(_read_auth(Path(lane.home or lane.credential.ref).expanduser()),
-                               WHAM_RESET_CREDITS_URL, timeout=timeout)
+        raw = _read_auth(Path(lane.home or lane.credential.ref).expanduser())
+        if require_identity and _identity_key(_identity(raw)) != lane.account_key:
+            return {"status": "identity-mismatch"}
+        result = self._request(raw, WHAM_RESET_CREDITS_URL, timeout=timeout)
         if result["status"] != "ok":
             return result
-        credits = result["payload"].get("credits", [])
-        return {"status": "ok", "credits": [credit for credit in credits
-                if isinstance(credit, dict) and credit.get("reset_type") == "codex_rate_limits"
-                and credit.get("status") == "available" and isinstance(credit.get("id"), str)
-                and credit["id"] and credit.get("source") not in ("purchase", "purchased", "paid")
-                and credit.get("gifted") is not False] if isinstance(credits, list) else []}
+        credits = result["payload"].get("credits")
+        if not isinstance(credits, list):
+            return {"status": "invalid-response"}
+        keys: set[str] = set()
+        ambiguous = 0
+        gifts, credit_observations = [], []
+        for credit in credits:
+            if not isinstance(credit, dict):
+                return {"status": "invalid-response"}
+            reset_type = credit.get("reset_type")
+            status = credit.get("status")
+            credit_id = credit.get("id")
+            is_codex = reset_type == "codex_rate_limits"
+            valid_id = isinstance(credit_id, str) and bool(credit_id.strip())
+            blank_status = isinstance(status, str) and not status.strip()
+            if is_codex and not valid_id and (status in (None, "available") or blank_status):
+                return {"status": "invalid-response"}
+            if (not isinstance(reset_type, str) or not reset_type.strip()
+                    or (is_codex and (not isinstance(status, str) or blank_status))
+                    or (credit_id is not None and not valid_id)):
+                ambiguous += 1
+            keys.update(credit)
+            if not valid_id:
+                continue
+            is_gift = (is_codex and status == "available"
+                       and credit.get("source") not in ("purchase", "purchased", "paid")
+                       and credit.get("gifted") is not False)
+            if is_gift:
+                gifts.append(credit)
+            credit_observations.append((credit_id, "available-gift" if is_gift else "other"))
+        return {"status": "ok", "keys": sorted(keys), "ambiguous_entries": ambiguous,
+                "credits": gifts, "credit_observations": credit_observations}
 
     def consume_reset_credit(self, lane: Lane, credit: dict, redeem_request_id: str,
                              credential_env: dict[str, str] | None = None,
-                             *, timeout: float | None = None) -> dict:
+                             *, timeout: float | None = None, require_identity: bool = False) -> dict:
         """C-23.7, C-23.16: consume one concrete gift using the durable UUID4."""
         request_id = uuid.UUID(redeem_request_id)
         if request_id.version != 4 or str(request_id) != redeem_request_id:
@@ -529,8 +566,10 @@ class CodexAdapter(Adapter):
                 or not isinstance(credit.get("id"), str) or not credit["id"]
                 or credit.get("source") in ("purchase", "purchased", "paid") or credit.get("gifted") is False):
             raise ValueError("a concrete available gifted entitlement is required")
-        result = self._request(_read_auth(Path(lane.home or lane.credential.ref).expanduser()),
-                               WHAM_RESET_CREDITS_CONSUME_URL, timeout=timeout,
+        raw = _read_auth(Path(lane.home or lane.credential.ref).expanduser())
+        if require_identity and _identity_key(_identity(raw)) != lane.account_key:
+            return {"status": "identity-mismatch"}
+        result = self._request(raw, WHAM_RESET_CREDITS_CONSUME_URL, timeout=timeout,
                                payload={"credit_id": credit["id"], "redeem_request_id": redeem_request_id})
         if result["status"] != "ok":
             return result
