@@ -12,9 +12,10 @@ other method), and no code in Subfleet calls the claim endpoints Claude Code use
 (`POST /api/organizations/{org}/reset_rate_limits`, the promo claim). The one
 thing it may start is a heal (`heal_turn`): an ordinary one-turn Claude Code run
 under a login's folder, which posts one message and lets the CLI renew its own
-login. Max's rule for Codex reset credits (one at a time, only for a job that is
-waiting) applies with more force: a card is worth more held for a model launch,
-so using one is always the operator's act, in the Claude app.
+login. Max's rule for Codex reset credits (one at a time, only for a waiting
+job, except as (h) allows for an expiring credit) applies with more force: a
+card is worth more held for a model launch, so using one is always the
+operator's act, in the Claude app.
 
 What the endpoints return (Claude Code 2.1.286's bundle, the claude.ai frontend
 in the desktop app's HTTP cache, and live reads, 2026-10-05):

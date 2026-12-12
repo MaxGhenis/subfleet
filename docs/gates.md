@@ -3,13 +3,13 @@
 `subfleet gate plan|pr|continue` and `subfleet-gate plan|pr|continue` use the same native implementation. Main approval always names the exact reviewed plan SHA-256 or the full PR head and base OIDs. Selecting the complementary peer is the caller's family attestation, as in v1; optional `--main-model` checks an explicit model against the peer's family.
 
 ```sh
-subfleet gate plan plan.md --peer astra --dry-run
-subfleet gate plan plan.md --peer astra --main-approve --expect-sha256 <sha256>
-subfleet gate pr 42 --peer astra --main-approve --expect-head <head> --expect-base <base> --on-agreement merge --merge-method squash
+subfleet gate plan plan.md --peer sol62 --dry-run
+subfleet gate plan plan.md --peer sol62 --main-approve --expect-sha256 <sha256>
+subfleet gate pr 42 --peer sol62 --main-approve --expect-head <head> --expect-base <base> --on-agreement merge --merge-method squash
 subfleet gate continue <gate-id> --main-approve --expect-sha256 <new-sha256> --response response.md
 ```
 
-`--peer sol` maps to Astra. Fable accepts per-dispatch `--peer-account` and repeated `--exclude-account`; repeat these on continuation when needed. PR methods are `merge` and `squash`. `--dry-run` reads the artifact and prints the revision and its canonical fingerprint, without opening a writable store, changing state, or submitting a job/action.
+`--peer sol` resolves through the policy's `retired` map (C-11.1), which ships with `sol` set to `sol62`. With that map, select `--peer astra` explicitly to use Astra. Fable accepts per-dispatch `--peer-account` and repeated `--exclude-account`; repeat these on continuation when needed. PR methods are `merge` and `squash`. `--dry-run` reads the artifact and prints the revision and its canonical fingerprint, without opening a writable store, changing state, or submitting a job/action.
 
 | Exit | Meaning preserved from v1 |
 |---|---|
@@ -28,7 +28,7 @@ A peer round is an ordinary `gate-review` job, pinned to the selected model with
 
 Schema 3 adds `isolated_review`, `review_root`, and `round_lease` to jobs. The ordinary attempt admission transaction reserves `gate:<id>:round:<n>` with holder `gate-round:<job-id>`. The distinct holder survives normal terminal export. Gate consumption checks the accepted attempt's model attestation and artifact hash, re-captures the artifact revision, then checks and releases the round lease in the same transaction that records the verdict. A missing or replaced lease discards the output. A client disconnect does not cancel its durable peer job.
 
-Unattested or mismatched rounds, and any downgrade record, are discarded and re-run. These physical rounds consume the policy budget. `caps.gate_max_rounds` defaults to 4; a CLI `--max-rounds` can reduce that limit, and the v1 spelling `0` uses the policy limit. A stopped gate names the last verdict or explains why output was not a verdict.
+Under C-23.43, a round can count when its peer is attested for the requested model or when a Codex peer (Astra or `sol62`) is unattested. The round record preserves the attestation status. Unattested Claude rounds, mismatches on either provider and rounds carrying downgrade records are discarded and re-run. Each physical round consumes the policy budget. `caps.gate_max_rounds` defaults to 4. A CLI `--max-rounds` can reduce that limit, and the v1 spelling `0` uses the policy limit. A stopped gate names the last verdict or explains why output was not a verdict.
 
 ## Merge actions
 
@@ -42,4 +42,4 @@ A timeout leaves the action row `unknown`. Read-only reconciliation appends `act
 
 The current local v1 source defaults to unlimited rounds and allows explicit retries of some failed merges. C-23.53 and C-23.13 require the stronger behavior above. No acceptance clause was changed. Because the merge key excludes the base, a base-only update or CI recovery cannot retry a terminal failed action for the same head. This is a contract consequence to resolve before changing that behavior.
 
-C-23.2 requires isolated Codex `--ephemeral`; the installed CLI suppresses the persisted rollouts that the current adapter uses for served-model attestation. Local authentic exec fixtures contain no alternative served-model event. Request argv and startup headers are not attestations. Consequently real isolated Astra rounds stay unattested and stop at the cap until an authentic provenance transport is available. Fable and test peers use their established attestation paths. The tests do not claim live provider or GitHub verification.
+C-23.2 requires isolated Codex `--ephemeral`. The installed CLI suppresses the persisted rollouts that the current adapter uses for served-model attestation. Local authentic exec fixtures contain no alternative served-model event. Request argv and startup headers are not attestations. An isolated Astra or `sol62` round without a persisted rollout is normally recorded as unattested and can count toward a verdict under C-23.43. Fable and test peers use their established attestation paths. The tests do not claim live provider or GitHub verification.
