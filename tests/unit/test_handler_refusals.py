@@ -139,6 +139,7 @@ details_strategy = st.fixed_dictionaries({}, optional={
     **{name: _values(name) for name in sorted(refusals.value_names())},
     refusals.BY_POLICY: st.sampled_from((True, False, 1, "yes", None)),
     "resume_pin": st.sampled_from((True, False, 1, "yes", None)),
+    "full_access_resume": st.sampled_from((True, False, 1, "yes", None)),
     "other": st.text(max_size=10),
 })
 reasons = st.one_of(st.sampled_from(sorted(refusals.HANDLER_MESSAGES)), st.text(max_size=30),
@@ -167,6 +168,9 @@ def expected(reason, details) -> tuple[str, str | None]:
         }[kind]
     if reason == "unknown-pinned-model" and details.get("resume_pin") is True:
         fix = RESUME_MODEL_FIX
+    if reason == "full-access-policy" and details.get("full_access_resume") is True:
+        fix = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
+               'or submit the work as a new dispatch with -s workspace-write')
     if details.get(refusals.BY_POLICY) is True:
         task = details.get("task") if refusals.checked("task", details.get("task")) else "these"
         message, fix = f"{message} ({task} jobs write by policy)", (fix + "; or " if fix else "") + "pass -s read-only"
@@ -181,6 +185,8 @@ def expected(reason, details) -> tuple[str, str | None]:
 @example(reason="other-writer", details={"job_id": "20261013-014534-astra", refusals.BY_POLICY: True, "task": None},
          prose="", kind=AdapterError)
 @example(reason="unknown-pinned-model", details={"model": "claude-haiku-4-5-20251001", "resume_pin": True},
+         prose="", kind=AdapterError)
+@example(reason="full-access-policy", details={"task": "build", "full_access_resume": True},
          prose="", kind=AdapterError)
 @settings(max_examples=400, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_a_refusal_reads_its_most_specific_checked_form_and_never_its_exception(reason, details, prose, kind):
