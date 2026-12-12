@@ -470,10 +470,11 @@ def test_each_outcome_says_what_ended_the_turn():
     assert cut.eof(50).outcome.ended_by == "eof"
 
 
-def test_c23_6_a_turn_whose_shell_reaches_the_network_has_unified_exec_off():
+def test_c23_6_a_turn_whose_shell_reaches_the_network_asks_for_unified_exec_off():
     """d260, review of 14f818c: `write_stdin` runs input the never-rules guard never
-    sees, so a turn granted the network always has unified exec off; so does any
-    turn when the operator switched it off; otherwise it stays on."""
+    sees, so a turn granted the network always passes the key that asks Codex to turn
+    unified exec off; so does any turn when the operator switched it off; otherwise
+    the key is absent. Codex does not honor the key (C-23.6)."""
     from subfleet.conversations import codex_turn
     assert codex_turn.unified_exec_off("bypass", True, environ={}) is True
     assert codex_turn.unified_exec_off("ask", True, environ={}) is False           # no network under ask
