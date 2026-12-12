@@ -696,6 +696,77 @@ def worker_retry_delay(failures: int) -> float:
     return min(WORKER_RETRY_CEILING_S, WORKER_RETRY_BASE_S * 2 ** min(max(failures, 1) - 1, 16))
 
 
+#: C-5.10: the first failure of a paced streak, then the 33rd, 65th, ...
+WORKER_CAUSE_EVERY = 32
+#: C-5.10: distinct causes remembered before starting again.
+TRACED_CAUSES_MAX = 256
+
+
+#: `type`'s own `__qualname__`, read past any metaclass's attribute hooks.
+_TYPE_QUALNAME = type.__dict__["__qualname__"]
+
+
+def _plain(value: object) -> str | int | None:
+    """`value` as an exact str or int (None for anything else), so a signature
+    hashes and compares without running a subclass's methods."""
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__index__(value)
+    return None
+
+
+def _frame_location(tb) -> tuple:
+    code = tb.tb_frame.f_code
+    return (_plain(code.co_filename), _plain(tb.tb_lineno), _plain(code.co_name))
+
+
+def raise_signature(exc: BaseException) -> tuple:
+    """C-5.10: exception types and raise locations, independent of their words.
+
+    Each link of the chain is its type's qualified name and two frames of its
+    traceback: the innermost, where it was first raised, and the outermost, where
+    the handler caught it. Raising the same object again adds frames between them
+    and keeps both, so a stored failure re-raised each tick keeps one signature.
+    Read no source files or exception messages, and no attribute a metaclass or an
+    exception subclass can hook; every part is an exact str, int or None, so the
+    signature hashes without running a subclass's code. Cyclic chains terminate
+    and unreadable exception metadata has a fixed fallback: this runs inside the
+    control loop's exception handler, which another raise would leave.
+    """
+    try:
+        links, seen, link = [], set(), exc
+        while link is not None and id(link) not in seen:
+            seen.add(id(link))
+            # Read stored metadata, bypassing exception subclasses' hooks: a
+            # hostile __traceback__ must not merge distinct raise locations.
+            tb = BaseException.__traceback__.__get__(link)
+            outer = inner = None
+            if tb is not None:
+                outer = _frame_location(tb)
+                while tb.tb_next is not None:
+                    tb = tb.tb_next
+                inner = _frame_location(tb)
+            links.append((_plain(_TYPE_QUALNAME.__get__(type(link))), inner, outer))
+            cause = BaseException.__cause__.__get__(link)
+            link = (cause if cause is not None else None
+                    if BaseException.__suppress_context__.__get__(link)
+                    else BaseException.__context__.__get__(link))
+        return tuple(links)
+    except Exception:                       # noqa: BLE001 - never render a failed signature
+        return (("exception", None, None),)
+
+
+def failure_class(exc: BaseException) -> str:
+    """C-5.10: an exception's class name for a failure's summary line, read past any
+    metaclass hook, as an exact str; `Exception` where it cannot be read."""
+    try:
+        name = type.__dict__["__name__"].__get__(type(exc))
+        return str.__str__(name) if isinstance(name, str) else "Exception"
+    except Exception:                       # noqa: BLE001 - the summary line never raises
+        return "Exception"
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -1042,6 +1113,11 @@ class Daemon:
         # C-5.10: worker key -> consecutive failures, and the earliest next try.
         self._worker_failures: dict[str, int] = {}
         self._worker_retry_at: dict[str, float] = {}
+        # C-5.10: control causes since the last completed iteration, and request
+        # causes per operation for this daemon's lifetime. Requests run in pools.
+        self._control_traced: set[tuple] = set()
+        self._request_traced: set[tuple] = set()
+        self._request_traced_lock = threading.Lock()
         self._last_maintenance = time.monotonic()
         self._retention_dormant_logged = False
         # d635: deferrals and measured sizes carried between retention passes.
@@ -5865,10 +5941,12 @@ class Daemon:
             except Exception as exc:
                 if key == "admission":
                     self._wake_admission()          # C-5.10 alone paces failures
-                # Provider/keychain errors can contain secrets; log the error
-                # type only. Safe details belong in structured outcome rows.
+                # C-5.10: the existing handler scrubs and bounds the whole record,
+                # including the cause's traceback, message, notes and chain.
                 if not paced:
-                    self.log.error("worker %s failed: %s", key, type(exc).__name__)
+                    # True uses the active exception without Logger._log reading
+                    # an exception subclass's overridden __traceback__ attribute.
+                    self.log.error("worker %s failed: %s", key, failure_class(exc), exc_info=True)
                     return
                 # C-5.10: the control loop offers every live key again each tick,
                 # so a worker that raises at once would otherwise be retried, and
@@ -5878,10 +5956,11 @@ class Daemon:
                     delay = worker_retry_delay(count)
                     self._worker_retry_at[key] = time.monotonic() + delay
                 if key == "retention":
-                    self.timers.mark("retention", error=type(exc).__name__, next_due=after(delay))
-                if count & (count - 1) == 0:     # 1, 2, 4, 8, ...: the log stays bounded
+                    self.timers.mark("retention", error=failure_class(exc), next_due=after(delay))
+                cause = count % WORKER_CAUSE_EVERY == 1          # 1, 33, 65, ...
+                if cause or count & (count - 1) == 0:     # powers of two and each cause
                     self.log.error("worker %s failed: %s (%d in a row, next try in %g s)",
-                                   key, type(exc).__name__, count, delay)
+                                   key, failure_class(exc), count, delay, exc_info=cause)
             finally:
                 # Waiters read only the store, so a pass during which nothing
                 # was committed (a running attempt's tick, an idle admission
@@ -6174,9 +6253,27 @@ class Daemon:
                     self._schedule("timer-recovery", self._recover_then_start_timers, paced=True)
                 if self._retention_due():
                     self._schedule("retention", self._retention, paced=True)
+                self._control_traced.clear()
             except Exception as exc:
-                self.log.error("control iteration failed: %s", type(exc).__name__)
+                first = self._first_trace(self._control_traced, raise_signature(exc))
+                self.log.error("control iteration failed: %s", failure_class(exc),
+                               exc_info=first)
             self.stopping.wait(self.tick_s)
+
+    @staticmethod
+    def _first_trace(traced: set[tuple], signature: tuple) -> bool:
+        """C-5.10: remember a new signature, starting again when the set is full.
+        A signature that cannot be compared is new: the cause is logged, and the
+        handler that asked never raises."""
+        try:
+            if signature in traced:
+                return False
+            if len(traced) >= TRACED_CAUSES_MAX:
+                traced.clear()
+            traced.add(signature)
+        except Exception:                   # noqa: BLE001 - never raise into the failure handler
+            pass
+        return True
 
     def _wake_callers(self) -> None:
         """C-15.9: startup and periodic scans share durable delivery state."""
@@ -13429,7 +13526,10 @@ class Daemon:
         except (ValueError, TypeError, KeyError) as exc:
             response = protocol.refuse(req.id, exc)
         except Exception as exc:
-            self.log.error("request %s failed: %s", req.op, type(exc).__name__)
+            with self._request_traced_lock:
+                first = self._first_trace(self._request_traced, (req.op, raise_signature(exc)))
+            self.log.error("request %s failed: %s", req.op, failure_class(exc),
+                           exc_info=first)
             response = protocol.fail(req.id, 1, "operation failed; inspect daemon status")
         send_reply(conn, write_lock, response, end_stream=self._end_stream)
 
