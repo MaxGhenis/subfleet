@@ -647,9 +647,10 @@ class CodexAdapter(Adapter):
             argv += ["-c", "sandbox_workspace_write.network_access=true"]
         if network or full_access or os.environ.get("SUBFLEET_CODEX_UNIFIED_EXEC") == "off":
             # C-23.6: unified exec's write_stdin feeds a running shell text the
-            # never-rules guard never sees; with the network open (always, under
-            # full access) that hole matters, so `shell_command` is the only shell
-            # tool (network still verified live with this switch: HTTP 200).
+            # never-rules guard never sees, and that matters most with the network
+            # open (always, under full access). This asks Codex to turn it off, but
+            # 0.169.1 and 0.177.3 both turn it back on, so write_stdin stays offered
+            # and the gap is open (docs/reports/2026-12-11-codex-0177-pin.md).
             argv += ["-c", "features.unified_exec=false"]
         if guard_override and not job.isolated_review:
             argv += ["-c", guard_override if guard_override.startswith("hooks=") else f"hooks={guard_override}"]
