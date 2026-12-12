@@ -35,7 +35,7 @@ from ..contracts import (
 from ..sessions import transcripts
 from ..state_files import open_state
 from .codex_turn import SPEND_LIMIT_ERRORS
-from .turn import limit_reported
+from .turn import FAILED, limit_reported
 
 GUESSED_S = 3600
 CODEX_WINDOWS = {300: "five_hour", 10080: "seven_day"}
@@ -104,7 +104,8 @@ class TurnAdapter:
             return outcome(OutcomeClass.UNKNOWN, "turn ended with no recorded outcome")
         if state == "complete":
             return outcome(OutcomeClass.OK, "turn complete" + ("; stop requested too late" if turn.get("stop_too_late") else ""))
-        if limit_reported(turn):
+        # Older Codex records could retain a quota flag after interruption.
+        if limit_reported(turn) and (self.provider == "claude" or state == FAILED):
             if self.provider == "claude":
                 closure = base_closure if base_cls == OutcomeClass.LIMITED and base_closure else _guessed(
                     lane_id, "account", "limit reported on the turn")

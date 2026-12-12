@@ -3,6 +3,8 @@
 import dataclasses
 import json
 from datetime import UTC, datetime, timedelta
+from io import StringIO
+from pathlib import Path
 
 import pytest
 
@@ -17,38 +19,57 @@ NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
 
 
 @pytest.fixture
-def classify_recorded_turn(tmp_path, monkeypatch):
+def classify_recorded_turn(monkeypatch):
     monkeypatch.setattr(classify, "_now", lambda: NOW)
+    path = Path("/nonexistent-subfleet-recorded-turn")
     launch = Launch(
         argv=("codex", "app-server", "--listen", "stdio://"),
-        env_add={}, env_remove=(), cwd=str(tmp_path), stdin_path=None,
-        stdout_path=str(tmp_path / "stdout"), stderr_path=str(tmp_path / "stderr"),
-        raw_stream_path=str(tmp_path / "stream.jsonl"), native_session_id=None, lane_id="codex-4",
+        env_add={}, env_remove=(), cwd=str(path), stdin_path=None,
+        stdout_path=str(path / "stdout"), stderr_path=str(path / "stderr"),
+        raw_stream_path=str(path / "stream.jsonl"), native_session_id=None, lane_id="codex-4",
         notes={"lane_id": "codex-4", "attempt_id": "job-1/a1"},
     )
     exit_info = ExitInfo(0, None, 0.1, 1234, None)
 
-    def classify_turn(kind, message, stdout="", *, legacy=False, prior_error=None):
+    def classify_turn(kind, message, stdout="", *, legacy=False, prior_error=None, recorded_state=None):
         turn = CodexTurn(spec())
         complete_failed_turn(turn, {"message": message, "codexErrorInfo": kind}, prior_error=prior_error)
         record = {**dataclasses.asdict(turn.outcome), "native_session_id": "thr-1", "turn_id": "turn-1"}
         if legacy:
             record.pop("limited")
             record.pop("limit_kind", None)
-        (tmp_path / "turn.json").write_text(json.dumps(record))
-        (tmp_path / "stdout").write_text(stdout)
-        return TurnAdapter("codex").classify(tmp_path, launch, exit_info), record
+        if recorded_state is not None:
+            record["state"] = recorded_state
+        files = {"turn.json": json.dumps(record), "stdout": stdout}
+        monkeypatch.setattr(classify, "open_state", lambda file: StringIO(files[file.name]))
+        return TurnAdapter("codex").classify(path, launch, exit_info), record
 
     return classify_turn
 
 
-@pytest.mark.parametrize("kind", ["limited", "unlisted_projectSpendLimitExceeded_v2"])
-def test_an_unknown_codex_kind_leaves_the_account_open(classify_recorded_turn, kind):
-    outcome, record = classify_recorded_turn(kind, "A synthetic provider failure.")
+@pytest.mark.parametrize("state, expected", [("complete", OutcomeClass.OK), ("interrupted", OutcomeClass.UNKNOWN)])
+def test_persisted_codex_terminal_state_takes_precedence_over_quota(classify_recorded_turn, state, expected):
+    kind = "projectSpendLimitExceeded"
+    outcome, record = classify_recorded_turn(kind, SPEND[kind], recorded_state=state)
+    assert record["limited"]
+    assert outcome.cls is expected
+    assert outcome.closure is None
+
+
+@pytest.mark.parametrize("prior_spend", [False, True])
+@pytest.mark.parametrize("kind", ["someFutureKind", "limited", "bioPolicy", "unlisted_projectSpendLimitExceeded_v2"])
+def test_an_explicit_nonquota_kind_leaves_the_account_open(classify_recorded_turn, kind, prior_spend):
+    prior_kind = "projectSpendLimitExceeded"
+    earlier = {"willRetry": False, "error": {"message": SPEND[prior_kind], "codexErrorInfo": prior_kind}}
+    outcome, record = classify_recorded_turn(kind, "A synthetic provider failure.",
+                                             prior_error=earlier if prior_spend else None)
 
     assert record["reason"] == kind
+    assert record["detail"] == "A synthetic provider failure."
     assert record["limited"] is False
+    assert "limit_kind" not in record
     assert outcome.cls is OutcomeClass.UNKNOWN
+    assert outcome.detail == f"turn failed: {kind}"
     assert outcome.closure is None
 
     settlement = reconcile.settle(record, provider="codex", turn_seq=1,
@@ -144,23 +165,27 @@ def test_spend_refusal_uses_only_a_valid_reached_window(classify_recorded_turn, 
     pytest.param({}, ClosureReason.PROVIDER_LIMIT, id="usage"),
     pytest.param({"hasCredits": False}, ClosureReason.CREDITS, id="credits"),
 ])
-def test_ordinary_usage_or_credit_limit_keeps_the_partial_window_reset(classify_recorded_turn, credits, reason):
+@pytest.mark.parametrize("kind", ["usageLimitExceeded", "rateLimitExceeded"])
+def test_ordinary_usage_or_credit_limit_keeps_the_partial_window_reset(classify_recorded_turn, credits, reason, kind):
     stdout = _rate_snapshot({"primary": _rate_window(25, 6), "credits": credits})
-    outcome, record = classify_recorded_turn("usageLimitExceeded", "You've hit your usage limit", stdout)
+    outcome, record = classify_recorded_turn(kind, "You've hit your usage limit", stdout)
 
-    assert "limit_kind" not in record
+    assert record["limit_kind"] == kind
     assert outcome.cls is OutcomeClass.LIMITED
     assert outcome.closure.clock_source is ClockSource.REPORTED
     assert outcome.closure.until_at == (NOW + timedelta(hours=6)).isoformat().replace("+00:00", "Z")
     assert outcome.closure.reason is reason
 
 
-def test_a_nonretrying_spend_refusal_supplies_the_limit_for_classification_and_settlement(classify_recorded_turn):
+@pytest.mark.parametrize("terminal_kind", [None, "organizationSpendLimitExceeded"], ids=["absent", "spend"])
+def test_spend_refusal_uses_the_terminal_kind_when_supplied(classify_recorded_turn, terminal_kind):
     kind = "organizationSpendLimitExceeded"
     stdout = _rate_snapshot({"primary": _rate_window(25, 6, 10080)})
-    outcome, record = classify_recorded_turn("someFutureKind", "The turn failed", stdout, prior_error={
-        "willRetry": False, "error": {"message": SPEND[kind], "codexErrorInfo": kind},
-    })
+    prior_kind = "someFutureKind" if terminal_kind else kind
+    outcome, record = classify_recorded_turn(
+        terminal_kind, "The turn failed", stdout,
+        prior_error={"willRetry": False, "error": {"message": "Earlier error", "codexErrorInfo": prior_kind}},
+    )
 
     assert record["limit_kind"] == kind
     assert outcome.cls is OutcomeClass.LIMITED

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -37,7 +38,7 @@ SPEND = {
     "projectSpendLimitExceeded": "Your API project has reached its spend limit.",
     "organizationSpendLimitExceeded": "Your API organization has reached its spend limit.",
 }
-ERROR_PATHS = ("completed", "error-then-idle", "turn-start")
+ERROR_PATHS = ("completed", "error-then-idle", "turn-start", "turn-start-data")
 
 
 def spec(**kw):
@@ -122,10 +123,13 @@ def _fail_turn(kind, message, path):
     error = {"message": message, "codexErrorInfo": kind}
     if path == "completed":
         return complete_failed_turn(turn, error).outcome, []
-    if path == "turn-start":
+    if path.startswith("turn-start"):
         to_thread(turn)
         turn.feed(resp(ID_THREAD, {"thread": {"id": "thr-1", "status": {"type": "idle"}},
                                    "model": "gpt-6-astra"}), 3)
+        # JSONRPCError.json permits arbitrary error.data. This payload is synthetic.
+        if path == "turn-start-data":
+            error = {"message": message, "data": {"codexErrorInfo": kind}}
         return turn.feed(resp(ID_TURN, error={"code": -32000, **error}), 4).outcome, []
     to_running(turn)
     step = turn.feed(note("error", threadId="thr-1", turnId="turn-1", willRetry=False, error=error), 10)
@@ -464,10 +468,9 @@ def test_idle_after_a_final_error_or_a_stop_settles_to_that():
 
 
 @pytest.mark.parametrize("path", ERROR_PATHS)
-@pytest.mark.parametrize("kind", SPEND)
-def test_spend_limit_kinds_end_the_turn_as_limited(kind, path):
-    """C-26.7 Codex reports API spend limits by scope starting with cc7a62e19c."""
-    message = SPEND[kind]
+@pytest.mark.parametrize("kind", [*SPEND, "usageLimitExceeded", "rateLimitExceeded"])
+def test_supported_limit_kinds_end_the_turn_as_limited(kind, path):
+    message = SPEND.get(kind, "A synthetic usage limit.")
     outcome, _ = _fail_turn(kind, message, path)
     assert outcome.state == "failed"
     assert outcome.reason == "limited"
@@ -476,7 +479,7 @@ def test_spend_limit_kinds_end_the_turn_as_limited(kind, path):
     if path == "completed":
         assert outcome.ended_by == "provider"
         assert outcome.detail == message
-    if path == "turn-start":
+    if path.startswith("turn-start"):
         assert not outcome.accepted
 
 
@@ -484,14 +487,73 @@ def test_spend_limit_kinds_end_the_turn_as_limited(kind, path):
 def test_only_nonretrying_spend_errors_supply_the_limit_kind(will_retry):
     turn = CodexTurn(spec())
     kind = "organizationSpendLimitExceeded"
-    step = complete_failed_turn(turn, {"message": "The turn failed", "codexErrorInfo": "someFutureKind"},
+    step = complete_failed_turn(turn, {"message": "The turn failed"},
                                 prior_error={"willRetry": will_retry, "error": {
                                     "message": SPEND[kind], "codexErrorInfo": kind,
                                 }})
 
-    assert step.outcome.reason == ("someFutureKind" if will_retry else "limited")
+    assert step.outcome.reason == ("failed" if will_retry else "limited")
     assert step.outcome.limited is not will_retry
     assert getattr(step.outcome, "limit_kind", None) == (None if will_retry else kind)
+
+
+def test_nested_lifecycle_ids_cannot_finalize_or_accept_another_turn(monkeypatch):
+    turn = CodexTurn(spec())
+    to_running(turn)
+    accept = Mock(wraps=turn._accept)
+    monkeypatch.setattr(turn, "_accept", accept)
+    other = {"id": "nonexistent-other-turn", "status": "failed",
+             "error": {"message": SPEND["projectSpendLimitExceeded"], "codexErrorInfo": "projectSpendLimitExceeded"}}
+    for method in ("turn/started", "turn/completed"):
+        step = turn.feed(note(method, threadId="thr-1", turn=other), 20)
+        assert not step.events and not step.frames and step.outcome is None
+    accept.assert_not_called()
+    assert turn.turn_id == "turn-1" and not turn.limited
+
+    current = {"id": "turn-1", "status": "completed"}
+    assert turn.feed(note("turn/completed", threadId="thr-1", turn=current), 21).outcome.state == "complete"
+    turn.feed(note("turn/completed", threadId="thr-1", turn=other), 22)
+    assert not turn.terminal_after_end
+    turn.feed(note("turn/completed", threadId="thr-1", turn=current), 23)
+    assert turn.terminal_after_end
+
+
+@pytest.mark.parametrize("end", ["idle", "completion-without-kind"])
+@pytest.mark.parametrize("latest", ["projectSpendLimitExceeded", "someFutureKind"])
+def test_latest_nonretrying_error_is_used_without_a_terminal_kind(end, latest):
+    turn = CodexTurn(spec())
+    to_running(turn)
+    prior = "someFutureKind" if latest in SPEND else "projectSpendLimitExceeded"
+    for offset, kind in enumerate((prior, latest), 10):
+        turn.feed(note("error", threadId="thr-1", turnId="turn-1", willRetry=False,
+                       error={"message": kind, "codexErrorInfo": kind}), offset)
+    turn.feed(note("error", threadId="thr-1", turnId="nonexistent-other-turn", willRetry=False,
+                   error={"message": "Another turn", "codexErrorInfo": "rateLimitExceeded"}), 12)
+    if end == "idle":
+        turn.feed(note("thread/status/changed", threadId="thr-1", status={"type": "idle"}), 13)
+        outcome = turn.settle_idle().outcome
+    else:
+        outcome = turn.feed(note("turn/completed", threadId="thr-1", turn={"id": "turn-1", "status": "failed"}), 13).outcome
+    assert outcome.state == "failed"
+    assert outcome.reason == ("limited" if latest in SPEND else latest)
+    assert outcome.detail == latest
+    assert outcome.limited is (latest in SPEND)
+    assert getattr(outcome, "limit_kind", None) == (latest if latest in SPEND else None)
+
+
+@pytest.mark.parametrize("status, expected", [("completed", "complete"), ("interrupted", "interrupted")])
+def test_success_or_interrupt_clears_earlier_nonretrying_quota(status, expected):
+    turn = CodexTurn(spec())
+    to_running(turn)
+    kind = "organizationSpendLimitExceeded"
+    turn.feed(note("error", threadId="thr-1", turnId="turn-1", willRetry=False,
+                   error={"message": SPEND[kind], "codexErrorInfo": kind}), 10)
+    outcome = turn.feed(note("turn/completed", threadId="thr-1", turn={
+        "id": "turn-1", "status": status, "error": {"message": SPEND[kind], "codexErrorInfo": kind},
+    }), 11).outcome
+    assert outcome.state == expected
+    assert not outcome.limited and getattr(outcome, "limit_kind", None) is None
+    assert not turn.limited and turn.limit_kind is None
 
 
 @pytest.mark.parametrize("path", ERROR_PATHS)
@@ -501,7 +563,7 @@ def test_policy_refusal_kinds_end_failed_and_never_limited(kind, path):
     outcome, events = _fail_turn(kind, "The provider refused this content.", path)
     assert outcome.state == "failed"
     assert not outcome.limited
-    assert outcome.reason == ("turn-start-failed" if path == "turn-start" else kind)
+    assert outcome.reason == ("turn-start-failed" if path.startswith("turn-start") else kind)
     if path == "error-then-idle":
         assert [event.kind for event in events] == ["error"]
         assert events[0].data["kind"] == kind

@@ -804,16 +804,93 @@ def test_spend_refusal_requires_an_exact_structured_code(tmp_path, fields, expec
     assert (outcome.closure is not None) is (expected == OutcomeClass.LIMITED)
 
 
-def test_provider_spend_refusal_after_multiline_tool_diagnostic_is_evidence(tmp_path):
+@pytest.fixture
+def classify_synthetic_failure(monkeypatch):
+    path = Path("/nonexistent-subfleet-quota-attempt")
+    adapter = CodexAdapter(now=lambda: NOW)
+    monkeypatch.setattr(codex_module, "_stream_path", lambda *_: path)
+    monkeypatch.setattr(adapter, "deliverable", lambda *_: b"Synthetic answer")
+
+    def classify(*events, stderr="", rc=1):
+        monkeypatch.setattr(codex_module, "_events", lambda *_, **_kw: iter(events))
+        monkeypatch.setattr(adapter, "read_text", lambda _: stderr)
+        return adapter.classify(path, _launch(path), _exit(rc))
+
+    return classify
+
+
+@pytest.mark.parametrize("quoted", [
+    "Quota exceeded.",
+    "ERROR: Insufficient credits.",
+    "ERROR codex_core::review_nonexistent: Your API project has reached its spend limit.",
+    "ERROR codex_core::client: Quota exceeded.",
+])
+def test_unframed_headers_and_quota_text_inside_tool_stderr_are_payload(classify_synthetic_failure, quoted):
+    stderr = f"ERROR codex_core::tools::router: captured tool output\n{quoted}\n"
+    outcome = classify_synthetic_failure(stderr=stderr)
+    assert outcome.closure is None
+    assert outcome.evidence["quota"] is None
+
+
+@pytest.mark.parametrize("message", [
+    '"Quota exceeded."',
+    "Tool runner captured: Quota exceeded.",
+    "The account has not reached its usage limit.",
+    "The model still has credits available.",
+    "The tool reported that credits are exhausted.",
+])
+@pytest.mark.parametrize("where", ["event", "stderr"])
+def test_ambiguous_quota_and_credit_wording_does_not_close(classify_synthetic_failure, message, where):
+    outcome = (classify_synthetic_failure({"type": "error", "message": message}) if where == "event"
+               else classify_synthetic_failure(stderr=message))
+    assert outcome.cls == OutcomeClass.UNKNOWN
+    assert outcome.closure is None
+
+
+@pytest.mark.parametrize("metadata", [
+    {"metadata": {"error": {"message": "Quota exceeded.", "code": "insufficient_credits"}}},
+    {"error": {"message": "Quota exceeded.", "code": "insufficient_credits"}},
+])
+def test_nonterminal_error_uses_only_its_own_provider_fields(classify_synthetic_failure, metadata):
+    outcome = classify_synthetic_failure({"type": "error", "message": "Connection reset.", **metadata})
+    assert outcome.cls == OutcomeClass.TRANSIENT
+    assert outcome.closure is None
+
+
+def test_legacy_quota_keeps_its_reason_scope_and_guessed_clock_beside_metadata(classify_synthetic_failure):
+    outcome = classify_synthetic_failure({"type": "turn.failed", "error": {
+        "message": "Usage limit reached.",
+        "metadata": {"message": "Insufficient credits.", "scope": "nonexistent-metadata-model",
+                     "resets_at": "2026-09-05T18:00:00Z"},
+    }})
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert (outcome.closure.reason.value, outcome.closure.scope, outcome.closure.clock_source,
+            outcome.closure.until_at) == ("provider-limit", "account", ClockSource.GUESSED, "2026-09-05T13:00:00Z")
+
+
+def test_provider_spend_refusal_after_multiline_tool_diagnostic_is_evidence(classify_synthetic_failure):
     stderr = (
         "ERROR codex_core::tools::router: tool verification failed\n"
         "ERROR: Your API organization has reached its spend limit.\n"
-        "ERROR codex_core::client: Your API project has reached its spend limit.\n"
+        "ERROR codex_core::review_nonexistent: Quota exceeded.\n"
+        "2026-09-05T12:00:00Z ERROR codex_core::client: Your API project has reached its spend limit.\n"
     )
-    launch = _events(tmp_path, stderr=stderr)
-    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    outcome = classify_synthetic_failure(stderr=stderr)
     assert outcome.cls == OutcomeClass.LIMITED
     assert outcome.closure.source_event == stderr.splitlines()[-1]
+
+
+def test_structured_quota_after_tool_output_still_closes_and_recovered_quota_can_succeed(classify_synthetic_failure):
+    stderr = "ERROR codex_core::tools::router: tool output\nQuota exceeded.\n"
+    refusal = {"type": "error", "message": "Insufficient credits."}
+    outcome = classify_synthetic_failure(refusal, stderr=stderr)
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.reason.value == "credits"
+    assert outcome.evidence["quota"] == refusal
+
+    outcome = classify_synthetic_failure(refusal, {"type": "turn.completed"}, stderr=stderr, rc=0)
+    assert outcome.cls == OutcomeClass.OK
+    assert outcome.closure is None
 
 
 @pytest.mark.parametrize("terminal,clock_source,until_at", [
@@ -849,6 +926,58 @@ def test_spend_refusal_does_not_use_quoted_metadata_clock(tmp_path):
     assert outcome.closure.scope == "synthetic-model"
     assert outcome.closure.clock_source == ClockSource.GUESSED
     assert outcome.closure.until_at == "2026-09-05T13:00:00Z"
+
+
+@pytest.mark.parametrize("nest_refusal", [False, True], ids=["outer-refusal", "nested-refusal"])
+@pytest.mark.parametrize("paired", [False, True], ids=["one-event", "prior-error"])
+def test_spend_quota_does_not_borrow_scope_or_reset_from_transport(classify_synthetic_failure, nest_refusal, paired):
+    refusal = {"code": "project_spend_limit_exceeded", "model": "nonexistent-requested-model"}
+    transport = {"message": "Connection reset.", "scope": "nonexistent-transport-model",
+                 "resets_at": "2026-09-05T18:00:00Z"}
+    outer, inner = (transport, refusal) if nest_refusal else (refusal, transport)
+    terminal = {"type": "turn.failed", **outer, "error": inner}
+    earlier = [{"type": "error", **refusal}] if paired else []
+
+    outcome = classify_synthetic_failure(*earlier, terminal)
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert (outcome.closure.scope, outcome.closure.clock_source, outcome.closure.until_at) == (
+        "account", ClockSource.GUESSED, "2026-09-05T13:00:00Z")
+
+
+@pytest.mark.parametrize("spend_first", [False, True])
+def test_distinct_failure_events_do_not_share_quota_scope_or_clock(classify_synthetic_failure, spend_first):
+    spend = {"code": "project_spend_limit_exceeded"}
+    transport = {"message": "Connection reset.", "scope": "nonexistent-transport-model",
+                 "resets_at": "2026-09-05T18:00:00Z"}
+    first, last = (spend, transport) if spend_first else (transport, spend)
+    outcome = classify_synthetic_failure({"type": "error", **first}, {"type": "turn.failed", "error": last})
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert (outcome.closure.scope, outcome.closure.clock_source, outcome.closure.until_at) == (
+        "account", ClockSource.GUESSED, "2026-09-05T13:00:00Z")
+
+
+@pytest.mark.parametrize("code, message, reason", [
+    ("project_spend_limit_exceeded", "Your API project has reached its spend limit.", "provider-limit"),
+    ("usage_limit_reached", "Usage limit reached.", "provider-limit"),
+    ("insufficient_credits", "Insufficient credits.", "credits"),
+])
+def test_only_a_reset_field_or_exact_reset_clause_on_the_refusal_can_supply_clock(
+    classify_synthetic_failure, code, message, reason,
+):
+    refusal = {"code": code, "scope": "nonexistent-explicit-model"}
+    for evidence in (
+        {"message": message + " The example resets at 2026-09-05T18:00:00Z."},
+        {"message": message + " Try again at 2026-09-05T18:00:00Z according to the example."},
+        {"message": message, "extra": "Try again at 2026-09-05T18:00:00Z."},
+    ):
+        outcome = classify_synthetic_failure({"type": "turn.failed", "error": {**refusal, **evidence}})
+        assert (outcome.closure.scope, outcome.closure.reason.value, outcome.closure.clock_source,
+                outcome.closure.until_at) == ("nonexistent-explicit-model", reason, ClockSource.GUESSED,
+                                              "2026-09-05T13:00:00Z")
+
+    with_clock = {"type": "turn.failed", "error": {**refusal, "message": message + " Try again at 2026-09-05T14:00:00Z."}}
+    outcome = classify_synthetic_failure(with_clock)
+    assert (outcome.closure.clock_source, outcome.closure.until_at) == (ClockSource.REPORTED, "2026-09-05T14:00:00Z")
 
 
 def test_quota_exceeded_wording_is_limited(tmp_path):

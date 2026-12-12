@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from subfleet.contracts import ExitInfo, Launch, Outcome, OutcomeClass
+from subfleet.conversations import classify, reconcile
 from subfleet.conversations.claude_turn import (
     INIT_REQUEST_ID, INTERRUPT_REQUEST_ID, ClaudeTurn, argv,
 )
@@ -231,14 +236,29 @@ def test_eof_without_result_is_left_to_reconciliation():
     assert step.outcome.accepted
 
 
-def test_rate_limit_rejection_marks_the_turn_limited():
-    """C-26.7 a rejected rate-limit event makes the failure a limit."""
+@pytest.mark.parametrize("rate_limited", [False, True])
+def test_rate_limit_rejection_marks_the_turn_limited(rate_limited, monkeypatch):
+    """C-26.7 a literal result subtype requires separate provider quota evidence."""
     turn = ClaudeTurn(spec(), read_bytes=lambda p: b"")
     started(turn)
-    turn.feed(line(type="rate_limit_event", rate_limit_info={"status": "rejected", "rateLimitType": "five_hour",
-                                                             "resetsAt": 1789000000}), 3)
-    end = turn.feed(line(type="result", subtype="success", is_error=True, result="You've hit your limit"), 4)
-    assert end.outcome.state == "failed" and end.outcome.reason == "limited" and end.outcome.limited
+    if rate_limited:
+        turn.feed(line(type="rate_limit_event", rate_limit_info={"status": "rejected", "rateLimitType": "five_hour",
+                                                                 "resetsAt": 1789000000}), 3)
+    end = turn.feed(line(type="result", subtype="limited", is_error=True, result="Synthetic failure"), 4)
+    record = asdict(end.outcome)
+    assert (record["state"], record["reason"], record["limited"]) == ("failed", "limited", rate_limited)
+
+    path = Path("/nonexistent-subfleet-claude-turn")
+    launch = Launch((), {}, (), str(path), None, "", "", None, None, lane_id="nonexistent-claude-lane")
+    monkeypatch.setattr(classify, "read_turn", lambda _: record)
+    inner = SimpleNamespace(classify=lambda *_: Outcome(OutcomeClass.UNKNOWN, "Synthetic base outcome"))
+    outcome = classify.TurnAdapter("claude", inner=inner).classify(path, launch, ExitInfo(1, None, 0, None))
+    assert outcome.cls == (OutcomeClass.LIMITED if rate_limited else OutcomeClass.UNKNOWN)
+    assert (outcome.closure is not None) is rate_limited
+
+    settlement = reconcile.settle(record, provider="claude", turn_seq=1,
+                                  gather=lambda: pytest.fail("a provider-ended turn settles from its record"))
+    assert settlement.continue_elsewhere is rate_limited
 
 
 def test_replay_produces_the_same_events_and_frames():

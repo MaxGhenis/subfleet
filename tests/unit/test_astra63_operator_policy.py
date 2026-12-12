@@ -90,6 +90,11 @@ def test_astra63_the_retargeted_astra_and_the_retired_id_resolve(policy):
         resolve_model(policy, "gpt-6-astra")
 
 
+def test_each_raw_ordered_review_slot_keeps_sol62_after_astra63():
+    # Walking the tiers can pick up a missing standard fallback from the hard slot.
+    assert CHAINS["review"][2:] == [["astra63", "sol62", "opus"], ["astra63", "sol62", "opus"]]
+
+
 @pytest.mark.parametrize("task,family", list(ROUTES))
 def test_every_codex_slot_routes_astra63(policy, task, family):
     for index, expected in enumerate(ROUTES[task, family]):
