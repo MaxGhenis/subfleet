@@ -76,9 +76,10 @@
   "models": {
     "fable": {
       "provider": "claude",
-      "id": "claude-fable-5-1",
+      "id": "claude-fable-5-2",
       "priority": 4,
-      "scope": "fable"
+      "scope": "fable",
+      "effort": "high"
     },
     "opus": {
       "provider": "claude",
@@ -120,7 +121,8 @@
   },
   "retired": {
     "sol": "sol62",
-    "claude-fable-5": "fable"
+    "claude-fable-5": "fable",
+    "claude-fable-5-1": "fable"
   },
   "desktop_login": "never",
   "caps": {
