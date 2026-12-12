@@ -152,6 +152,24 @@ def test_c18_2_jobs_section_orders_live_work_and_keeps_recent_results():
     assert [row["job_id"] for row in result["recent"][1:3]] == ["j-done-11", "j-done-10"]
 
 
+def test_c12_12_menu_shows_requested_sandbox_without_internal_flag():
+    """The status.json projection names full access and leaves plain rows unchanged."""
+    jobs = [_job("j-running-1", "running", full_access=True),
+            _job("j-queued-2", "queued", full_access=False),
+            _job("j-done-3", "succeeded", rc=0, finished_at=NOW)]
+    snapshot = {"lanes": [], "jobs": jobs, "now": NOW}
+    before = copy.deepcopy(snapshot)
+    legacy = build_status({**snapshot, "jobs": [
+        {key: value for key, value in job.items() if key != "full_access"} for job in jobs]})["jobs"]
+
+    shown = build_status(snapshot)["jobs"]
+    assert shown["live"][0]["sandbox"] == "danger-full-access"
+    assert "full_access" not in json.dumps(shown)
+    legacy["live"][0]["sandbox"] = "danger-full-access"
+    assert shown == legacy
+    assert snapshot == before  # the internal writer records still belong to admission
+
+
 def test_c18_2_a_snapshot_without_jobs_still_has_the_section():
     """C-18.2 the menu decodes one shape whether or not anything is running."""
     assert build_status({"lanes": []})["jobs"] == {"live": [], "recent": [], "counts": {"queued": 0, "running": 0, "waiting": 0}}
