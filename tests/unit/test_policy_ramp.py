@@ -18,9 +18,10 @@ def test_shipped_policy_preserves_raw_hash_and_disabled_ramp_defaults():
     # A daemon without policy.json copies these bytes, whose hash enters every
     # admission decision even when the ramp is absent or disabled (C-6.18 R6).
     # D-PROBE-DEADLINE1 adds the admission deadline to the shipped bytes,
-    # D-WAKE-CALLER1 adds three session keys and D-REVIEW-FAMILY1 updates the
-    # shipped reviewer choices; loading ramp defaults still changes no bytes.
-    before = "299189fa51b5dfc4bfbf2f1e435cc642bb55671db51ca1df0e1ffee9c748d042"
+    # D-WAKE-CALLER1 adds three session keys, D-FABLE52-1 updates the Fable
+    # model and effort, and D-REVIEW-FAMILY1 updates the shipped reviewer
+    # choices. Loading ramp defaults still changes no bytes.
+    before = "3c6e7182cc665eddb0a49ff15367d0890cece65f628942bb46698ce73a938c8f"
     assert "ramp" not in json.loads(DEFAULT_POLICY_PATH.read_bytes())["admission"]
     assert policy_hash(DEFAULT_POLICY_PATH) == before
     loaded = load_policy(DEFAULT_POLICY_PATH)
