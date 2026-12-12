@@ -1206,6 +1206,56 @@ def _submit_unknown(verb: str, exc: OutcomeUnknown, request_id: str, *,
     return int(Exit.OPERATIONAL)
 
 
+def _report_run_submission(args: argparse.Namespace, submit: protocol.SubmitArgs, result: dict[str, Any],
+                           job_id: str, root: Path, *, minted: bool) -> bool:
+    """Print the accepted submission and return whether the caller will wait inline."""
+    request_id = submit.request_id
+    mode, reason = launch_mode(args)
+    wait_inline = bool(args.attach) or mode == "sync"
+    deliverable, log = _hint_paths(root, job_id, submit.out_path, result)
+    created, acknowledged = _submitted(result, minted=minted)
+    sandbox, worktree = result.get("sandbox"), result.get("worktree")
+
+    if args.json:
+        emit({
+            "job_id": job_id, "run_id": job_id, "request_id": request_id,
+            "created": created, "outcome": "created" if created else "existing",
+            "requeried": bool(result.get("requeried")),
+            "state": result.get("state"), "model": result.get("model"),
+            "lane": result.get("lane") or result.get("lane_id"),
+            "detached": mode == "detached", "wait_inline": wait_inline,
+            "reason": reason, "out": deliverable, "log": log,
+            "sandbox": sandbox, "worktree": worktree,
+        })
+        return wait_inline
+
+    out(job_id)
+    note(f"{PROG} run: dispatched job={job_id} request={request_id}"
+         + acknowledged + f" ({mode} — {reason})")
+    note(f"  out: {deliverable}")
+    note(f"  log: {log}")
+    if sandbox:
+        scope = {
+            FULL_ACCESS: " (Codex can write anywhere the OS user can and access the network and local sockets)",
+            Sandbox.WORKSPACE_WRITE.value: " (Codex writes within the workspace and permitted writable roots)",
+            Sandbox.READ_ONLY.value: " (the job cannot write)",
+        }.get(sandbox, "")
+        note(f"  sandbox: {sandbox}{scope}")
+    if worktree:
+        snapshot = "a copy of this repository's HEAD, without uncommitted files"
+        if sandbox == FULL_ACCESS:
+            note(f"  starts in {worktree} ({snapshot})")
+        else:
+            note(f"  writes in {worktree} ({snapshot}); --in-place writes here, -s read-only writes nowhere")
+    if wait_inline:
+        note(f"  waiting inline; if this session restarts: {PROG} wait {job_id}")
+    else:
+        note(f"  done → {PROG} wait {job_id}   (blocks; ok under run_in_background)")
+    note(f"  status: {PROG} runs --mine · details: {PROG} runs show {job_id}"
+         f" · cancel: {PROG} kill {job_id}")
+    return wait_inline
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     if getattr(args, "batch", None):
         return cmd_run_batch(args)
@@ -1253,40 +1303,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     job_id = result.get("job_id") or result.get("id") or ""
     if not job_id:
         return fail(Exit.OPERATIONAL, "run: the daemon returned no job id")
-    mode, reason = launch_mode(args)
-    wait_inline = bool(args.attach) or mode == "sync"
-    deliverable, log = _hint_paths(root, job_id, submit.out_path, result)
-    created, acknowledged = _submitted(result, minted=minted)
-
-    if args.json:
-        emit({
-            "job_id": job_id, "run_id": job_id, "request_id": request_id,
-            "created": created, "outcome": "created" if created else "existing",
-            "requeried": bool(result.get("requeried")),
-            "state": result.get("state"), "model": result.get("model"),
-            "lane": result.get("lane") or result.get("lane_id"),
-            "detached": mode == "detached", "wait_inline": wait_inline,
-            "reason": reason, "out": deliverable, "log": log,
-            "sandbox": result.get("sandbox"), "worktree": result.get("worktree"),
-        })
-    else:
-        out(job_id)
-        note(f"{PROG} run: dispatched job={job_id} request={request_id}"
-             + acknowledged + f" ({mode} — {reason})")
-        note(f"  out: {deliverable}")
-        note(f"  log: {log}")
-        if result.get("worktree"):
-            # d261: a build job writes by policy, in its own worktree, not here.
-            note(f"  writes in {result['worktree']} (a copy of this repository's HEAD, without "
-                 f"uncommitted files); --in-place writes here, -s read-only writes nowhere")
-        elif result.get("sandbox"):
-            note(f"  sandbox: {result['sandbox']}")
-        if wait_inline:
-            note(f"  waiting inline; if this session restarts: {PROG} wait {job_id}")
-        else:
-            note(f"  done → {PROG} wait {job_id}   (blocks; ok under run_in_background)")
-        note(f"  status: {PROG} runs --mine · details: {PROG} runs show {job_id}"
-             f" · cancel: {PROG} kill {job_id}")
+    wait_inline = _report_run_submission(args, submit, result, job_id, root, minted=minted)
 
     if not wait_inline:
         if args.json and args.no_wait_queue and result.get("state") == JobState.QUEUED.value:
@@ -2135,8 +2152,6 @@ def _format_job(job: dict[str, Any]) -> str:
                        ("unmeasured_reserve_reason", "unmeasured reserve"),
                        ("cancel_requested_at", "cancel requested")):
         value = job.get(key)
-        if key == "sandbox" and value and job.get("full_access"):
-            value = FULL_ACCESS
         if value not in (None, ""):
             lines.append(f"{label:<8} {value}")
     copy = render.uncommitted_text(job.get("uncommitted") or (job.get("job") or {}).get("uncommitted"))

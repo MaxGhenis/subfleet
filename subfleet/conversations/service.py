@@ -41,6 +41,7 @@ from ..relay import FRAME_MAX as RELAY_FRAME_MAX
 from ..retention_git import discard_registration
 from ..salvage import SalvageError
 from ..state_files import open_state, read_state
+from ..store import public_job
 from . import attachments as attachment_store
 from . import claude_turn, codex_turn, reconcile
 from . import diff as turn_diff
@@ -388,8 +389,8 @@ class ConversationService:
             return {"runs": []}
         latest = "(SELECT {col} FROM attempts a WHERE a.job_id=j.job_id ORDER BY a.seq DESC LIMIT 1)"
         rows = self.daemon.store.query(
-            "SELECT j.job_id, j.name, j.kind, j.state, j.task, j.tier, j.sandbox, j.wait_reason, j.created_at, "
-            "j.started_at, j.finished_at, j.out_path, j.workdir, "
+            "SELECT j.job_id, j.name, j.kind, j.state, j.task, j.tier, j.sandbox, j.full_access, "
+            "j.wait_reason, j.created_at, j.started_at, j.finished_at, j.out_path, j.workdir, "
             f"{latest.format(col='lane_id')} AS lane_id, {latest.format(col='model_served')} AS model_served, "
             f"{latest.format(col='model_requested')} AS model_requested, "
             f"{latest.format(col='state')} AS attempt_state, "
@@ -399,7 +400,7 @@ class ConversationService:
             "FROM jobs j WHERE j.caller_session=? AND j.kind NOT IN ('turn','revive') "
             "ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?",
             (sid, limit))
-        return {"runs": rows}
+        return {"runs": [public_job(row) for row in rows]}
 
     def op_models_list(self, args, peer) -> dict:
         """The models this fleet routes, each with the value a conversation stores

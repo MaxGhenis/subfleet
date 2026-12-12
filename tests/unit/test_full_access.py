@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from subfleet import cli
+from subfleet import cli, protocol
 from subfleet.adapters.base import AdapterError
 from subfleet.adapters.codex import CodexAdapter
 from subfleet.contracts import FULL_ACCESS, JobSpec, Sandbox
@@ -73,6 +73,71 @@ def test_run_sends_the_spelling_as_the_sandbox(tmp_path, monkeypatch):
                                           "-C", str(tmp_path), "-p", str(tmp_path / "prompt.md")])
     submit, error = cli._prepare_submit(args)
     assert error is None and submit.sandbox == FULL_ACCESS
+
+
+@pytest.mark.parametrize("sandbox", ["workspace-write", FULL_ACCESS, None], ids=["ordinary", "full", "legacy"])
+@pytest.mark.parametrize("worktree_state", ["existing", "missing", "unreported"])
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+def test_submit_response_reports_access_and_worktree(tmp_path, capsys, sandbox, worktree_state, json_output):
+    job_id = "no-such-job-access-description"
+    request_id = "no-such-request-access-description"
+    worktree = tmp_path / "no-such-job-worktree"
+    result = {"job_id": job_id, "state": "queued"}
+    if sandbox is not None:
+        result["sandbox"] = sandbox
+    if worktree_state != "unreported":
+        result["worktree"] = str(worktree)
+    if worktree_state == "existing":
+        worktree.mkdir()
+    argv = ["run", "-d", "synthetic prompt"]
+    if json_output:
+        argv.append("--json")
+    args = cli.build_parser().parse_args(argv)
+    submit = protocol.SubmitArgs(request_id, "dispatch", str(tmp_path), str(tmp_path / "no-such-prompt"),
+                                 sandbox or protocol.POLICY_SANDBOX)
+
+    assert cli._report_run_submission(args, submit, result, job_id, tmp_path, minted=True) is False
+    captured = capsys.readouterr()
+    if json_output:
+        assert json.loads(captured.out) == {
+            "job_id": job_id, "run_id": job_id, "request_id": request_id,
+            "created": True, "outcome": "created", "requeried": False,
+            "state": "queued", "model": None, "lane": None,
+            "detached": True, "wait_inline": False, "reason": "-d",
+            "out": str(tmp_path / "jobs" / job_id / "a1" / "deliverable.md"),
+            "log": str(tmp_path / "jobs" / job_id / "a1" / "lane.log"),
+            "sandbox": sandbox, "worktree": result.get("worktree"),
+        }
+        assert captured.err == ""
+        return
+
+    assert captured.out == f"{job_id}\n"
+    access_lines = [line for line in captured.err.splitlines() if line.startswith("  sandbox:")]
+    if sandbox == FULL_ACCESS:
+        assert len(access_lines) == 1 and access_lines[0].startswith(f"  sandbox: {FULL_ACCESS} ")
+        assert "write anywhere the OS user can" in access_lines[0]
+        assert "network and local sockets" in access_lines[0]
+    elif sandbox == "workspace-write":
+        assert len(access_lines) == 1 and access_lines[0].startswith("  sandbox: workspace-write ")
+        assert "within the workspace and permitted writable roots" in access_lines[0]
+    else:
+        assert access_lines == []
+    assert captured.err.count(str(worktree)) == int(worktree_state != "unreported")
+    if worktree_state != "unreported":
+        location = "starts in" if sandbox == FULL_ACCESS else "writes in"
+        assert f"  {location} {worktree} (a copy of this repository's HEAD" in captured.err
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["dispatch", "resume"])
+def test_full_access_policy_refusal_explains_the_available_repair(resume):
+    error = protocol.ProtocolError("private diagnostic", code=7, reason="full-access-policy",
+                                   details={"task": "no-such-task", "full_access_resume": resume})
+    reply = json.loads(protocol.encode(protocol.refuse("no-such-request", error)))
+    repair = "submit the work as a new dispatch with -s workspace-write" if resume else "pass -s workspace-write"
+    assert reply["error"] == {
+        "code": 7, "reason": "full-access-policy", "message": "the policy does not allow full access for no-such-task jobs",
+        "fix": f'add the task to full_access.tasks in policy.json ("*" allows every job), or {repair}',
+    }
 
 
 def test_an_isolated_review_with_full_access_is_refused_by_the_client(tmp_path, capsys):
