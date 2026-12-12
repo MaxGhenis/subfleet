@@ -3,7 +3,7 @@
 The kit derives the installed TRUST's 0.169.1 pin and refuses unless it equals the TRUST of the
 checkout it runs from, but for hook_sha256. Its docstring says to run it from #333's checkout
 (024b23f80), whose TRUST is 9fb9bcf7.... Later guard changes move this repository's TRUST: D-CODEX-0177
-(2026-12-11) moved codex_version to codex-cli 0.177.1 and appended its own dated sentence, and the guard
+(2026-12-11) moved codex_version to codex-cli 0.177.3 and appended its own dated sentence, and the guard
 sync (#303), once merged, adds its sentences and its hook hash. So the kit refuses this repository's TRUST
 (test_the_kit_refuses_this_repositorys_trust). Every other test rebuilds #333's TRUST from this
 repository's (codex_version back to 0.169.1, any guard-sync sentences before D-CODEX-0169's removed, every

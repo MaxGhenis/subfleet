@@ -615,13 +615,13 @@ parser comes here in one reviewed step, between the heredoc's lines, with `hook_
 The rollback is the previous pair: hook `e869dd4cac5402112c3a135531de861c84089290ee31779f52145474f678dfed` with TRUST
 `36267abbee6e414805defd0672138f0be9b8dd2fd8675f739c77df90332bafc0`. Once D-CODEX-0169 (below) is installed,
 the previous pair becomes hook `e869dd4c…` with TRUST `0224cb3f…`, and once D-CODEX-0177 (below) is installed,
-hook `e869dd4c…` with TRUST `e248f16e…`. TRUST `36267abb…` pins codex-cli 0.159.0, so preflight refuses it
-beside a 0.169.1 CLI, and TRUST `0224cb3f…` pins 0.169.1, so preflight refuses it beside a 0.177.1 CLI.
+hook `e869dd4c…` with TRUST `bc26ad9d…`. TRUST `36267abb…` pins codex-cli 0.159.0, so preflight refuses it
+beside a 0.169.1 CLI, and TRUST `0224cb3f…` pins 0.169.1, so preflight refuses it beside a 0.177.3 CLI.
 
 | File | SHA-256 |
 | --- | --- |
 | `never-rules-hook.sh` | `af5e723943b1f7462c19a4cbc5007e70b3c228c050c30f470f204d2f81c1398f` |
-| `TRUST` | `a3e3cbd26c347cad386ae214a46c6eef7373a3b41680e097814e75417780e964` |
+| `TRUST` | `3d00c50e39e0593e259cd4fe7d59f8a515da171d3e44b1150e2a1cbd5402e366` |
 
 TRUST is the installed TRUST of 2026-09-29 (`b3193b97…`), changing only `hook_sha256` and
 appending four dated provenance additions (D-LANE-SCOPE1's three sentences, r2's one, r3's one
@@ -633,7 +633,7 @@ invariants against the original hook, and `docs/reports/2026-10-24-guard-subflee
 holds the install steps, the live checks, the known limits and the rollback, which restores
 hook `a60d1c51…` with TRUST `b3193b97…`. D-CODEX-0169 (below) then moved `codex_version` to
 `codex-cli 0.169.1` and appended one more dated sentence, and D-CODEX-0177 (below) moved it to
-`codex-cli 0.177.1` and appended another.
+`codex-cli 0.177.3` and appended another.
 
 ### Codex pin 0.169.1 (D-CODEX-0169, 2026-11-17)
 
@@ -655,13 +655,14 @@ TRUST as `TRUST.pre-0.169.1.bak`. Its rollback refuses once a later guard change
 the TRUST.
 `docs/reports/2026-11-17-codex-0169-pin.md` has the evidence, the install steps and the rollback.
 
-### Codex pin 0.177.1 (D-CODEX-0177, 2026-12-11)
+### Codex pin 0.177.3 (D-CODEX-0177, 2026-12-11)
 
 On a ChatGPT login, codex-cli 0.169.1 cannot run GPT-6.3 Astra: the model catalogs it refreshes lack
-`gpt-6.3-astra`, and `codex exec -m gpt-6.3-astra` fails as not supported with a ChatGPT account. 0.177.1
-runs it, and on 2026-12-11 Max asked the fleet to use it for everything. This revision moves
-`codex_version` to `codex-cli 0.177.1` and appends one dated provenance sentence. The hook bytes,
-`hooks_trust_hash` and `override` stay as they were: 0.177.1 computes a hook's trust hash with the same
+`gpt-6.3-astra`, and `codex exec -m gpt-6.3-astra` fails as not supported with a ChatGPT account. 0.177.3
+is the first release that carries `gpt-6.3-astra` in Codex's bundled model catalog (openai/codex #67276),
+and on 2026-12-11 Max asked the fleet to use the model for everything. This revision moves
+`codex_version` to `codex-cli 0.177.3` and appends one dated provenance sentence. The hook bytes,
+`hooks_trust_hash` and `override` stay as they were: 0.177.3 computes a hook's trust hash with the same
 code as 0.169.1, and the two handler fields it adds (`onFailure` and `additionalContextLimit`) stay out
 of the hashed identity when unset, as the override leaves them. It replaces TRUST `9fb9bcf7…`; the table
 above gives the new digest.
@@ -669,9 +670,9 @@ above gives the new digest.
 The live guard keeps hook `e869dd4c…`, so, as for D-CODEX-0169, the hub installs a TRUST that differs
 from this file in `hook_sha256`. `tools/guard_pin_0177.py` derives it from the TRUST that D-CODEX-0169's
 kit installed (`0224cb3f…`) with the same two edits. It refuses unless the result differs from this file
-only in `hook_sha256` and is the pinned `e248f16e…`. It then stages the result in a fresh folder,
+only in `hook_sha256` and is the pinned `bc26ad9d…`. It then stages the result in a fresh folder,
 preflights it on every Codex lane it is given and swaps it in, keeping the previous TRUST as
-`TRUST.pre-0.177.1.bak`. Its rollback refuses once a later guard change replaces the hook or the TRUST.
+`TRUST.pre-0.177.3.bak`. Its rollback refuses once a later guard change replaces the hook or the TRUST.
 `tools/guard_pin_0169.py` stays as it was; once this pin is installed its rollback refuses, since the
 live TRUST is then neither of the two it accepts.
 `docs/reports/2026-12-11-codex-0177-pin.md` has the evidence, the install steps and the rollback.

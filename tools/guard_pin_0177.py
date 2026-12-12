@@ -1,4 +1,4 @@
-"""D-CODEX-0177: move the installed guard TRUST's Codex pin from 0.169.1 to 0.177.1.
+"""D-CODEX-0177: move the installed guard TRUST's Codex pin from 0.169.1 to 0.177.3.
 
 The hub's install kit for docs/reports/2026-12-11-codex-0177-pin.md. It changes the
 installed TRUST only, never the installed hook. The installed hook (e869dd4c...) predates
@@ -17,7 +17,7 @@ subfleet.guard.preflight:
     $PY -E -P tools/guard_pin_0177.py rollback --live ~/.subfleet/guard
 
 `stage` refuses unless the live pair is the expected one (hook e869dd4c..., TRUST
-0224cb3f...) and the derived TRUST is the pinned e248f16e.... It refuses a stage
+0224cb3f...) and the derived TRUST is the pinned bc26ad9d.... It refuses a stage
 folder that exists or sits inside `--live`, and with `--codex` it imports the
 preflight before it writes anything. It runs the guard preflight once for each
 `--lane-home` given, using the live hook, the staged TRUST and no cache. A lane whose
@@ -25,14 +25,14 @@ preflight raises counts as not verified. It writes the PREFLIGHT record, which l
 the lanes, only if every lane given verified, and it writes nothing under `--live`.
 `swap` re-checks the live pair, re-derives the staged TRUST from the live one, and
 checks the recorded digest, the pin and the PREFLIGHT record. It refuses if
-TRUST.pre-0.177.1.bak exists. It writes the backup and then the new TRUST, each by a
+TRUST.pre-0.177.3.bak exists. It writes the backup and then the new TRUST, each by a
 temporary file and an atomic rename within the folder, so neither name ever holds
 partial bytes.
 `rollback` runs only while the live hook is still e869dd4c... and the live TRUST is the
-pinned e248f16e... that `swap` installs, or still the pre-move TRUST after a `swap` that
+pinned bc26ad9d... that `swap` installs, or still the pre-move TRUST after a `swap` that
 stopped before its rename. It reads nothing from the checkout. It writes the backup's
 bytes back by the same atomic rename, then renames the backup to
-TRUST.pre-0.177.1.bak.rolled-back-<UTC time>, so a later `swap` can run from a fresh
+TRUST.pre-0.177.3.bak.rolled-back-<UTC time>, so a later `swap` can run from a fresh
 stage. Once a later guard change replaces the hook or TRUST, `rollback` refuses.
 None of the three touches the Codex CLI: the hub upgrades it right after `swap` and
 downgrades it right after `rollback` (the report's steps).
@@ -56,12 +56,12 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO_TRUST = ROOT / "private/guard/TRUST"
 LIVE_HOOK_SHA256 = "e869dd4cac5402112c3a135531de861c84089290ee31779f52145474f678dfed"
 LIVE_TRUST_SHA256 = "0224cb3f9c1adb3ca2879bde1513d6b67cc4d0766bf19ba4cd8dd8770c283047"
-INSTALLED_TRUST_SHA256 = "e248f16e020a82d0eab0254caab02c5b2f137563b7eb77a280bb825499d96713"
+INSTALLED_TRUST_SHA256 = "bc26ad9df6a58a2ed78facd766946255d35d01286f074fe2a0e938ff4990ec48"
 OLD_VERSION_LINE = '"codex_version": "codex-cli 0.169.1"'
-NEW_VERSION_LINE = '"codex_version": "codex-cli 0.177.1"'
+NEW_VERSION_LINE = '"codex_version": "codex-cli 0.177.3"'
 SENTENCE_START = " 2026-12-11, D-CODEX-0177:"
 TAIL = '"\n}\n'
-BACKUP = "TRUST.pre-0.177.1.bak"
+BACKUP = "TRUST.pre-0.177.3.bak"
 PREFLIGHT = "PREFLIGHT"
 
 

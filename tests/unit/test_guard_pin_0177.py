@@ -1,8 +1,8 @@
 """D-CODEX-0177's install kit (tools/guard_pin_0177.py), on temporary folders only.
 
-The kit derives the installed TRUST's 0.177.1 pin from the live TRUST that D-CODEX-0169's kit installed
+The kit derives the installed TRUST's 0.177.3 pin from the live TRUST that D-CODEX-0169's kit installed
 (0224cb3f...) and refuses unless it equals the TRUST of the checkout it runs from, but for hook_sha256.
-These tests rebuild this pin's TRUST (a3e3cbd2...) from the repository's: at this head that changes
+These tests rebuild this pin's TRUST (3d00c50e...) from the repository's: at this head that changes
 nothing, and after a later guard change (the guard sync, #303, for one) it removes that change's dated
 sentences and puts this pin's hook hash back. They hand the result to the kit through its repo_trust
 parameter: that default is bound when the kit loads, so patching kit.REPO_TRUST would not redirect it.
@@ -30,7 +30,7 @@ kit_0169 = importlib.util.module_from_spec(spec_0169)
 spec_0169.loader.exec_module(kit_0169)
 
 PIN_HOOK_SHA256 = "af5e723943b1f7462c19a4cbc5007e70b3c228c050c30f470f204d2f81c1398f"
-PIN_TRUST_SHA256 = "a3e3cbd26c347cad386ae214a46c6eef7373a3b41680e097814e75417780e964"
+PIN_TRUST_SHA256 = "3d00c50e39e0593e259cd4fe7d59f8a515da171d3e44b1150e2a1cbd5402e366"
 GUARD_SYNC_START = " 2026-11-11, guard sync ("
 D0169_START = " 2026-11-17, D-CODEX-0169:"
 #: The start of a dated provenance sentence; a date inside one ("Max, 2026-12-11:") takes a colon.
@@ -70,7 +70,7 @@ def test_the_repositorys_trust_rebuilds_this_pin_byte_for_byte():
     text = pin_text()
     assert sha(text.encode("utf-8")) == PIN_TRUST_SHA256
     trust = json.loads(text)
-    assert trust["codex_version"] == "codex-cli 0.177.1" and trust["hook_sha256"] == PIN_HOOK_SHA256
+    assert trust["codex_version"] == "codex-cli 0.177.3" and trust["hook_sha256"] == PIN_HOOK_SHA256
     assert trust["provenance"].endswith(text[text.index(kit.SENTENCE_START):-len(kit.TAIL)])
 
 
@@ -110,7 +110,7 @@ def installed_text(pin: Path) -> str:
 
 
 def verified(*_args, **_kwargs):
-    return SimpleNamespace(ok=True, kind="verified", version="codex-cli 0.177.1", message="")
+    return SimpleNamespace(ok=True, kind="verified", version="codex-cli 0.177.3", message="")
 
 
 def refused(*_args, **_kwargs):
@@ -131,7 +131,7 @@ def test_the_rebuilt_installed_trust_is_the_installed_one_and_derives_to_the_rep
     assert sha(text.encode()) == kit.LIVE_TRUST_SHA256
     derived = kit.derive(text, *kit.repo_trust_and_sentence(pin))
     trust = json.loads(derived)
-    assert trust["codex_version"] == "codex-cli 0.177.1" and trust["hook_sha256"] == kit.LIVE_HOOK_SHA256
+    assert trust["codex_version"] == "codex-cli 0.177.3" and trust["hook_sha256"] == kit.LIVE_HOOK_SHA256
     assert derived.replace(kit.LIVE_HOOK_SHA256, PIN_HOOK_SHA256) == pin.read_text(encoding="utf-8")
     assert sha(derived.encode()) == kit.INSTALLED_TRUST_SHA256
     assert sha(kit.derived_bytes(text.encode(), pin)) == kit.INSTALLED_TRUST_SHA256
@@ -176,7 +176,7 @@ def test_stage_swap_and_rollback(live, tmp_path):
     assert staged(live, stage) == 0
     assert (live / "TRUST").read_bytes() == before and not (live / kit.BACKUP).exists()
     new = (stage / "guard/TRUST").read_bytes()
-    assert json.loads(new)["codex_version"] == "codex-cli 0.177.1"
+    assert json.loads(new)["codex_version"] == "codex-cli 0.177.3"
     record = json.loads((stage / kit.PREFLIGHT).read_text())
     assert record["trust_sha256"] == sha(new) and record["lanes"] == ["lane-a", "lane-b"]
     assert swapped(live, stage) == 0
