@@ -38,7 +38,15 @@ from .turn import COMPLETE, FAILED, INTERRUPTED, Approval, Event, Frame, Image, 
 
 ID_INIT, ID_HOOKS, ID_MODELS, ID_THREAD, ID_TURN, ID_INTERRUPT = 1, 2, 3, 4, 5, 6
 FAST_TIER = "priority"
-LIMIT_ERRORS = ("usageLimitExceeded", "rateLimitExceeded")
+# C-26.7: codex-cli 0.172.0 (openai/codex cc7a62e19c) reports API spend limits
+# under the three *SpendLimitExceeded kinds. 0.169.1 sent project and
+# organization spend limits as usageLimitExceeded. Only the exact names below
+# count as limits. Other kinds, including cyberPolicy and bioPolicy, stay the
+# turn's reason and classify as unknown.
+LIMIT_ERRORS = (
+    "usageLimitExceeded", "rateLimitExceeded", "apiKeySpendLimitExceeded",
+    "projectSpendLimitExceeded", "organizationSpendLimitExceeded",
+)
 
 # The thread is always opened read-only: a writable `thread/start` with a cwd
 # writes `[projects."<cwd>"] trust_level = "trusted"` into the lane's

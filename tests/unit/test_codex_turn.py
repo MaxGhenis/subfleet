@@ -32,6 +32,12 @@ RESPONSES = {
 MID = "5b8e5c3a-0000-4000-8000-000000000001"
 CWD = "/Users/max/repo"
 HASH = "sha256:" + "a" * 64
+SPEND = {
+    "apiKeySpendLimitExceeded": "Your API key has reached its spend limit.",
+    "projectSpendLimitExceeded": "Your API project has reached its spend limit.",
+    "organizationSpendLimitExceeded": "Your API organization has reached its spend limit.",
+}
+ERROR_PATHS = ("completed", "error-then-idle", "turn-start")
 
 
 def spec(**kw):
@@ -101,6 +107,28 @@ def to_running(turn, thread_id="thr-1"):
     ack = turn.feed(resp(ID_TURN, {"turn": {"id": "turn-1", "status": "inProgress", "items": []}}), 4)
     assert turn.accepted and ack.events[0].kind == "accepted"
     return body
+
+
+def complete_failed_turn(turn, error):
+    to_running(turn)
+    return turn.feed(note("turn/completed", threadId="thr-1", turn={
+        "id": "turn-1", "status": "failed", "items": [], "error": error}), 40)
+
+
+def _fail_turn(kind, message, path):
+    turn = CodexTurn(spec())
+    error = {"message": message, "codexErrorInfo": kind}
+    if path == "completed":
+        return complete_failed_turn(turn, error).outcome, []
+    if path == "turn-start":
+        to_thread(turn)
+        turn.feed(resp(ID_THREAD, {"thread": {"id": "thr-1", "status": {"type": "idle"}},
+                                   "model": "gpt-6-astra"}), 3)
+        return turn.feed(resp(ID_TURN, error={"code": -32000, **error}), 4).outcome, []
+    to_running(turn)
+    step = turn.feed(note("error", threadId="thr-1", turnId="turn-1", willRetry=False, error=error), 10)
+    turn.feed(note("thread/status/changed", threadId="thr-1", status={"type": "idle"}), 11)
+    return turn.settle_idle().outcome, step.events
 
 
 def test_argv_requires_the_verified_override():
@@ -431,6 +459,76 @@ def test_idle_after_a_final_error_or_a_stop_settles_to_that():
     stopped.interrupt()
     stopped.feed(note("thread/status/changed", threadId="thr-1", status={"type": "idle"}), 11)
     assert stopped.settle_idle().outcome.state == "interrupted"
+
+
+@pytest.mark.parametrize("path", ERROR_PATHS)
+@pytest.mark.parametrize("kind", SPEND)
+def test_spend_limit_kinds_end_the_turn_as_limited(kind, path):
+    """C-26.7 Codex reports API spend limits by scope starting with cc7a62e19c."""
+    message = SPEND[kind]
+    outcome, _ = _fail_turn(kind, message, path)
+    assert outcome.state == "failed"
+    assert outcome.reason == "limited"
+    assert outcome.limited
+    if path == "completed":
+        assert outcome.ended_by == "provider"
+        assert outcome.detail == message
+    if path == "turn-start":
+        assert not outcome.accepted
+
+
+@pytest.mark.parametrize("path", ERROR_PATHS)
+@pytest.mark.parametrize("kind", ("bioPolicy", "cyberPolicy"))
+def test_policy_refusal_kinds_end_failed_and_never_limited(kind, path):
+    """C-26.7 Policy refusals leave the account open."""
+    outcome, events = _fail_turn(kind, "The provider refused this content.", path)
+    assert outcome.state == "failed"
+    assert not outcome.limited
+    assert outcome.reason == ("turn-start-failed" if path == "turn-start" else kind)
+    if path == "error-then-idle":
+        assert [event.kind for event in events] == ["error"]
+        assert events[0].data["kind"] == kind
+        assert events[0].data["will_retry"] is False
+
+
+@pytest.mark.parametrize(("kind", "reason"), (
+    pytest.param("someFutureKind", "someFutureKind", id="string"),
+    pytest.param({"someFutureKind": {"httpStatusCode": 400}}, "someFutureKind", id="object"),
+    pytest.param("someFutureLimitExceeded", "someFutureLimitExceeded", id="unlisted-limit"),
+))
+def test_unknown_error_kinds_pass_through_as_the_reason(kind, reason):
+    """C-26.7, ruling 2. Only the listed error kinds classify as limits."""
+    outcome, _ = _fail_turn(kind, "A future provider error.", "completed")
+    assert outcome.reason == reason
+    assert not outcome.limited
+
+
+@pytest.mark.parametrize("extra", (
+    pytest.param({}, id="absent"),
+    pytest.param({"moderation": {"moderated": True, "display": {"action": "block", "blockType": "cyber"}}},
+                 id="flat"),
+    pytest.param({"moderation": {"moderated": True, "display": {
+        "mode": "block", "version": 1, "reason": {"kind": "cyber", "trustedAccess": False}}}}, id="block"),
+    pytest.param({"moderation": {"moderated": True, "display": {
+        "mode": "hide", "version": 1, "replacement": {"kind": "wellbeingPromptHelpline"}}}}, id="hide"),
+    pytest.param({"moderation": {"moderated": False, "display": {
+        "mode": "show", "version": 1, "trustedContacts": "check"}}}, id="show"),
+    pytest.param({"moderation": {"moderated": True, "display": None}}, id="unreadable"),
+    pytest.param({"moderation": {"moderated": True, "display": {"mode": "show", "version": 2}}}, id="future-version"),
+))
+def test_agent_message_text_ignores_moderation_display(extra):
+    """C-26.8, ruling 4. A decision to honour hide or block must change this test on purpose."""
+    def completed_events(fields):
+        turn = CodexTurn(spec())
+        to_running(turn)
+        step = turn.feed(note("item/completed", threadId="thr-1", turnId="turn-1",
+                              item={"type": "agentMessage", "id": "m1", "text": "Done.", **fields}), 20)
+        assert turn.answered
+        return [(event.kind, event.data) for event in step.events]
+
+    events = completed_events(extra)
+    assert events == [("text", {"block": "m1", "text": "Done."})]
+    assert events == completed_events({})
 
 
 def test_a_blocking_hook_is_shown_as_activity():

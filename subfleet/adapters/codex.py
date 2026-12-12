@@ -55,7 +55,11 @@ CREDITS_RE = re.compile(
 )
 LIMIT_RE = re.compile(
     r"hit your usage limit|usage limit reached|usage_limit_reached|"
-    r"(?:model|account).{0,60}(?:quota|usage limit)|quota exceeded|" + CREDITS_RE.pattern, re.I,
+    r"(?:model|account).{0,60}(?:quota|usage limit)|quota exceeded|"
+    # openai/codex cc7a62e19c: "Your API key has reached its spend limit.",
+    # "Your API project has reached its spend limit.", and
+    # "Your API organization has reached its spend limit."
+    r"reached its spend limit|spend[ _]?limit[ _]?exceeded|" + CREDITS_RE.pattern, re.I,
 )
 # The provider's safety refusals. "This content was flagged for possible cybersecurity risk
 # ... apply for Daybreak access" is gpt-6.1-sol's wording on 2026-10-09; "trusted access" is

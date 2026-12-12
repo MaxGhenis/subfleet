@@ -13,9 +13,12 @@ never from what the model wrote (review F-01, F-02, IR-9, IR-10).
   keeps only an auth-dead or cli-too-old verdict the adapter found in error
   text, and is `unknown` otherwise.
 - Codex: the app-server stream's `account/rateLimits/updated` windows become
-  readings; `usageLimitExceeded` / `rateLimitExceeded` is `limited` with a
-  closure at the reached window's reset; `unauthorized` is `unknown` (C-9.3
-  needs a usage-endpoint 401, not a turn error).
+  readings. A limit kind in `codex_turn.LIMIT_ERRORS` (`usageLimitExceeded`,
+  `rateLimitExceeded`, and the three spend-limit kinds from codex-cli 0.172.0)
+  is `limited` with a closure at the reached window's reset when available,
+  or for a guessed hour otherwise. Any other kind, including
+  `unauthorized`, is `unknown` (C-9.3 requires a usage-endpoint 401 for
+  status-based authentication evidence).
 """
 
 from __future__ import annotations
