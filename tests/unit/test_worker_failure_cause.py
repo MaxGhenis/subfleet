@@ -179,6 +179,63 @@ def test_retention_error_is_type_only_and_deferred_keeps_count():
     assert not service._worker_failures
 
 
+def test_caller_wake_scan_gate_preserves_failure_streak(monkeypatch):
+    service = core()
+    key = "caller-notices"
+    now = 100.0
+    monkeypatch.setattr(daemon_module, "time", SimpleNamespace(monotonic=lambda: now))
+    scans = []
+    failing = True
+
+    def pass_once():
+        scans.append(now)
+        if failing:
+            raise RuntimeError(f"caller wake scan {len(scans)} failed")
+
+    def offer(at):
+        nonlocal now
+        now = at
+        service._schedule(key, service._wake_callers, paced=True)
+        assert key not in service._busy
+
+    service._caller_wakes = SimpleNamespace(pass_once=pass_once)
+    offer(100.0)
+    assert service._worker_retry_at == {key: 100.5}
+
+    # The first retry is eligible before the one-second scan gate opens.
+    for at in (100.5, 100.75):
+        offer(at)
+        assert scans == [100.0]
+        assert service._worker_failures == {key: 1}
+        assert not service._worker_retry_at
+
+    scan_at = 101.0
+    for number in range(2, 34):
+        offer(scan_at)
+        assert len(scans) == number and scans[-1] == scan_at
+        assert service._worker_failures == {key: number}
+        retry_at = scan_at + min(0.5 * 2 ** (number - 1), 60)
+        assert service._worker_retry_at == {key: retry_at}
+        offer(retry_at - 0.25)
+        assert len(scans) == number
+        assert service._worker_retry_at == {key: retry_at}
+        scan_at = retry_at
+
+    assert [str(record.exc_info[1]) for record in causes(service)] == [
+        "caller wake scan 1 failed", "caller wake scan 33 failed"]
+    assert service.stream.getvalue().count("Traceback (most recent call last):") == 2
+
+    failing = False
+    offer(scan_at)
+    assert len(scans) == 34
+    assert not service._worker_failures and not service._worker_retry_at
+
+    failing = True
+    offer(scan_at + 1)
+    assert service._worker_failures == {key: 1}
+    assert str(causes(service)[-1].exc_info[1]) == "caller wake scan 35 failed"
+
+
 def test_done_notifies_only_for_store_generation_and_always_releases_key():
     service = core()
     schedule(service)

@@ -97,17 +97,24 @@ CHAINED = ("The above exception was the direct cause of the following exception:
 
 
 def stray_tracebacks(text: str) -> list[tuple[str, str]]:
-    """Each traceback in `text`, as (the line that owns it, its exception line), that
-    is not a C-5.10 cause record of descriptor exhaustion. A chained traceback's
-    owner is its chain's first; every exception in the chain must be exhaustion."""
+    """Report the owner and either the exception line or the grouped heading.
+
+    Only plain tracebacks from C-5.10 cause records of descriptor exhaustion pass.
+    A chained traceback keeps the owner of its first traceback. Every exception in
+    the chain must be exhaustion.
+    """
     lines = text.splitlines()
     stray, owner = [], ""
     for at, line in enumerate(lines):
-        if line != "Traceback (most recent call last):":
+        grouped = line.lstrip(" \t+|") == "Exception Group Traceback (most recent call last):"
+        if not grouped and line != "Traceback (most recent call last):":
             continue
         before = [earlier for earlier in lines[:at] if earlier.strip()]
         if not (before and before[-1] in CHAINED):
             owner = lines[at - 1] if at else ""
+        if grouped:
+            stray.append((owner, line))
+            continue
         raised = next((later for later in lines[at + 1:] if later[:1] not in (" ", "\t")), "")
         if not (CAUSE_RECORD.match(owner) and raised.startswith(EXHAUSTION)):
             stray.append((owner, raised))
@@ -299,3 +306,17 @@ def test_c16_6_only_a_cause_record_of_exhaustion_may_carry_a_traceback():
                                         "KeyError: 'job'")]
     # A traceback with no line before it has no owner.
     assert len(stray_tracebacks("Traceback (most recent call last):\nOSError: [Errno 24] Too many open files\n")) == 1
+
+
+def test_c16_6_grouped_traceback_is_rejected_under_a_cause_record():
+    owner = "worker admission failed: ExceptionGroup (1 in a row, next try in 0.5 s)"
+    heading = "  + Exception Group Traceback (most recent call last):"
+    grouped = f"""{owner}
+{heading}
+  |   File "nonexistent_fixture.py", line 1, in run
+  | ExceptionGroup: descriptor exhaustion (1 sub-exception)
+  +-+---------------- 1 ----------------
+    | OSError: [Errno 24] Too many open files
+    +------------------------------------
+"""
+    assert stray_tracebacks(grouped) == [(owner, heading)]

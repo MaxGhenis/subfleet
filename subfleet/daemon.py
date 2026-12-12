@@ -687,7 +687,8 @@ HEADLESS_PREAMBLE = (
 #: `ps` read was running, or the table, its boot identity or the guardian could
 #: not be read). `_schedule` counts it as neither a success, which would clear
 #: the key's failure count, nor a failure. `_retention` returns it for a delete
-#: step it took while the hourly pass was due (C-8.7, d3085).
+#: step it took while the hourly pass was due (C-8.7, d3085), and `_wake_callers`
+#: returns it when its scan gate is closed.
 DEFERRED = object()
 
 
@@ -5935,7 +5936,7 @@ class Daemon:
             try:
                 deferred = f.result() is DEFERRED
                 with self._busy_lock:
-                    if not deferred:            # C-5.11: a deferred retry keeps its count
+                    if not deferred:            # C-5.10: a deferred retry keeps its count
                         self._worker_failures.pop(key, None)
                     self._worker_retry_at.pop(key, None)
             except Exception as exc:
@@ -6275,16 +6276,17 @@ class Daemon:
             pass
         return True
 
-    def _wake_callers(self) -> None:
+    def _wake_callers(self) -> object | None:
         """C-15.9: startup and periodic scans share durable delivery state."""
         now = time.monotonic()
         if now < self.__dict__.get("_caller_wake_next", 0):
-            return
+            return DEFERRED
         self._caller_wake_next = now + 1
         from .caller_wakes import CallerWakeEngine
         if "_caller_wakes" not in self.__dict__:
             self._caller_wakes = CallerWakeEngine(self)
         self._caller_wakes.pass_once()
+        return None
 
     def _timer_notice(self, notice: dict) -> bool:
         """C-15.8, C-18.1: an alert is a notice for `alerts.operator_session` when
