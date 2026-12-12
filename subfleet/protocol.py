@@ -44,9 +44,25 @@ JOBS_KIND_CAPABILITY = "jobs.kind.v1"
 #: the field (C-16.2) and never pushes, so a client sends it only to one that lists this.
 PUSH_CAPABILITY = "push.v1"
 
-#: C-11.10: `tasks hold` and `tasks release` honour `if_note_prefix` in their
-#: write transaction. Older daemons drop the field, so clients must discover this first.
+#: C-11.10: the original conditional encoding, kept for clients using plain
+#: `hold` and `release` with `if_note_prefix`.
 TASKS_IF_NOTE_PREFIX_CAPABILITY = "tasks.if_note_prefix.v1"
+
+#: C-11.10: `hold-if` and `release-if` require `if_note_prefix` and check it in
+#: the write transaction. Older daemons refuse these actions before any write.
+TASKS_IF_NOTE_PREFIX_V2_CAPABILITY = "tasks.if_note_prefix.v2"
+
+#: C-11.10 (D-RO-ADMIT1): `tasks` takes a `sandbox` target. An older daemon drops
+#: the field (C-16.2), sees no task and refuses "unknown task None", so a client
+#: sends a sandbox target only to a daemon that lists this.
+TASKS_SANDBOX_CAPABILITY = "tasks.sandbox.v1"
+
+#: C-6.21/22: `submit` retains caller family, review subject and review round.
+#: Older daemons ignore these fields, so callers discover support before sending them.
+REVIEW_SUBJECT_CAPABILITY = "review.subject.v1"
+
+#: C-6.23/24: family-aware review routing, consent, session identity and gate starts.
+REVIEW_FAMILY_CAPABILITY = "review.family.v1"
 
 OPS = (
     "submit", "list", "show", "wait", "kill", "lanes", "readings", "why",
@@ -202,6 +218,17 @@ class SubmitArgs:
     # `default` request starts the provider unclamped only at a launch where the job is
     # `priority` (C-6.16); the daemon decides at each launch, and `why` says which.
     provider_qos: str | None = None
+    # C-6.21–22: caller identity and the review request. Automatic rounds are
+    # assigned only by the daemon's insertion transaction.
+    caller_family: str | None = None
+    review_subject: str | None = None
+    review_round: int | None = None
+    # C-6.23: explicit authorization to accept a same-family review.
+    allow_same_family: bool = False
+    # C-6.5: which harness marker supplied `caller_session`: `claude` for a
+    # Claude Code session id, `codex` for a Codex thread or session id, None
+    # for any other (or an older client). It decides the Codex writer exemption.
+    caller_session_kind: str | None = None
 
 
 @dataclass
@@ -223,6 +250,7 @@ class GateStartArgs:
     merge_method: str | None = "merge"
     main_model: str | None = None
     dry_run: bool = False
+    caller_family: str | None = None
 
 
 @dataclass
@@ -264,6 +292,10 @@ class ShowArgs:
     job_id: str
 
 
+# C-6.5, C-6.23: caller attribution read from job.submitted by both show paths.
+CALLER_ATTRIBUTION_KEYS = ("caller_session_kind", "caller_family_disagreement", "same_family_consent")
+
+
 @dataclass
 class WaitArgs:
     job_ids: list[str] = field(default_factory=list)
@@ -292,12 +324,35 @@ class WhyArgs:
     allow_desktop: bool = False
     needs_shell: bool | None = None
     sandbox: str | None = None
+    caller_family: str | None = None
+    allow_same_family: bool = False
 
 
 @dataclass
 class NoticeArgs:
     session_id: str
     notice_ids: list[int] = field(default_factory=list)   # for ack
+
+
+@dataclass
+class NoticePendingArgs(NoticeArgs):
+    """C-15.9: a session hook atomically claims the rows it will print.
+
+    `own_envelope`: the prompt is Subfleet's own inbox envelope, which is not
+    personal input. `deadline_s`: counted from when the daemon read the request,
+    after which the claim marks nothing, since the hook has stopped waiting.
+    `job_id` (surface `PostToolUse` only): the one job whose notices layer 2
+    claims before it prints them; with `release`, it gives back the
+    `notice_ids` it claimed but could not print (review r2 of #307).
+    """
+
+    surface: str | None = None
+    jobs_only: bool = False
+    source: str | None = None
+    own_envelope: bool = False
+    deadline_s: float | None = None
+    job_id: str | None = None
+    release: bool = False
 
 
 @dataclass
@@ -357,12 +412,14 @@ class LanesArgs:
 @dataclass
 class TasksArgs:
     """`tasks` (C-11.10, D-TASKHOLD1): `list` the holds in force, `hold` a task
-    until an instant with a note, or `release` it."""
+    until an instant with a note, or `release` it. `hold-if` and `release-if`
+    require a note prefix; plain actions retain the original optional field."""
     action: str = "list"
     task: str | None = None
     until: str | None = None
     note: str | None = None
     if_note_prefix: str | None = None
+    sandbox: str | None = None
 
 
 @dataclass
@@ -592,10 +649,17 @@ def refuse(req_id: str, error: BaseException, *, reason: str = "invalid-args") -
     code = getattr(error, "code", Exit.INVALID_INPUT)
     if type(code) not in (int, Exit) or code not in tuple(Exit):
         code = Exit.INVALID_INPUT
-    # `details` is not a generic reflection channel. Only this reason's checked
-    # hold can cross it; exception prose and every other detail remain excluded.
-    from .refusals import task_hold_condition_details
-    hold_details = (task_hold_condition_details(getattr(error, "details", None))
-                    if getattr(error, "reason", None) == "task-hold-condition" else None)
-    return fail(req_id, code, message, fix,
-                reason="task-hold-condition" if hold_details is not None else None, details=hold_details)
+    # `details` is not a generic reflection channel. Only a checked hold can
+    # cross it. Review and full-access refusals carry their fixed public
+    # reasons without details; exception prose and every other detail remain
+    # excluded.
+    from .refusals import PUBLIC_REVIEW_REFUSALS, task_hold_condition_details
+    error_reason = getattr(error, "reason", None)
+    condition = error_reason == "task-hold-condition"
+    hold_details = task_hold_condition_details(getattr(error, "details", None)) if condition else None
+    public_reason = "task-hold-condition" if condition else None
+    if type(error_reason) is str and (error_reason in PUBLIC_REVIEW_REFUSALS or error_reason in (
+            "full-access-kind", "full-access-isolated", "full-access-review",
+            "full-access-policy", "full-access-resume")):
+        public_reason = error_reason
+    return fail(req_id, code, message, fix, reason=public_reason, details=hold_details)

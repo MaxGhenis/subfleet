@@ -238,7 +238,8 @@ def walked_models(policy, job) -> frozenset[str] | None:
         if job["pinned_model"]:
             return frozenset({resolve_model(policy, job["pinned_model"], note=False)})
         if job["task"] in policy["chains"]:
-            chain = policy["chains"][job["task"]][policy["tiers"].index(tier_of(policy, job)):]
+            suffix = policy["chains"][job["task"]][policy["tiers"].index(tier_of(policy, job)):]
+            chain = [model for entry in suffix for model in (entry if isinstance(entry, list) else (entry,))]
             return frozenset(chain[:1] if job["pinned_lane"] else chain)
     except (PolicyError, ValueError, KeyError):
         return None
@@ -996,7 +997,9 @@ class AdmissionMachine(RuleBasedStateMachine):
             if wait["rechecks"]:
                 assert counts[job_id] == decisions[job_id], \
                     f"C-6.10: {job_id} repeated its verdict ({wait['rechecks']} rechecks) and added a decision row"
-            ceiling = 60 if wait["signature"].startswith("probe-wait:") else scheduler.capacity_recheck_delay(wait["rechecks"])
+            verdict_ceiling = scheduler.capacity_recheck_ceiling(decision) if decision is not None else 30
+            ceiling = (60 if wait["signature"].startswith("probe-wait:") else
+                       scheduler.capacity_recheck_delay(wait["rechecks"], verdict_ceiling))
             assert (parse(job["next_check_at"]) - now).total_seconds() <= ceiling, \
                 f"C-6.10: {job_id}'s recheck is {job['next_check_at']}, later than {ceiling} s after its look"
 

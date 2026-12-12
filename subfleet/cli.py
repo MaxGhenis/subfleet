@@ -10,7 +10,9 @@
   subfleet kill <id>             cancel a job (offline: signal the recorded pgid)
   subfleet resume <id> [PROMPT]  continue a job on its own lane (alias: resume-codex)
   subfleet lanes [list|probe|enroll|hold|release|transfer]
-  subfleet tasks [list|hold <task> --until ISO --note TEXT|release <task>]   hold one task at admission
+  subfleet tasks [list]         list task and sandbox holds
+  subfleet tasks hold <task>|--sandbox workspace-write --until ISO --note TEXT
+  subfleet tasks release <task>|--sandbox workspace-write
   subfleet why <id> | --task T --tier X
   subfleet daemon [start|stop|status|logs|install]
   subfleet doctor [--live]      pass/fail/unknown checks, each with a fix line
@@ -46,13 +48,14 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
-from . import capacity, descriptors, ids, protocol, render, task_holds
+from . import capacity, descriptors, ids, protocol, refusals, render, task_holds
 from .client import (
     LOG_NAME,
     SOCKET_NAME,
     Client,
+    DEFAULT_TIMEOUT_S,
     DaemonError,
     DaemonStopped,
     is_stopped,
@@ -65,7 +68,7 @@ from .client import (
     same_process,
     state_root,
 )
-from .contracts import (GIT_LOCATION_ENV, GIT_PATHSPEC_ENV, HOLD_NOTE_MAX, JOB_KINDS,
+from .contracts import (FULL_ACCESS, GIT_LOCATION_ENV, GIT_PATHSPEC_ENV, HOLD_NOTE_MAX, JOB_KINDS,
                         REQUEST_ID_MAX, STOP_BACKSTOP_S, STOP_GRACE_S, JobState, Sandbox, WAIT_POLL_MAX_S, Exit,
                         hold_note, hold_note_of)
 from .offline import (KNOWN_SCHEMA_VERSION, Offline, OfflineUnavailable,
@@ -90,11 +93,13 @@ RETIRED_MODELS = {"sol": "astra"}
 LEGACY_TASK_CLASSES = {"review": "review", "build": "build", "sweep": "sweep"}
 LEGACY_MODEL_CLASSES = {"fable": "fable"}
 
-MODEL_CHOICES = ("fable", "opus", "sonnet", "haiku", "astra", "terra", "luna", "sol61", "sol")
+MODEL_CHOICES = ("fable", "opus", "sonnet", "haiku", "astra", "terra", "luna", "sol61", "sol62", "sol")
 TASK_CHOICES = ("lookup", "research", "sweep", "review", "build",
                 "authored-prose", "strategy", "adjudication")
 TIER_CHOICES = ("trivial", "easy", "standard", "hard")
-SANDBOX_CHOICES = tuple(item.value for item in Sandbox)
+#: C-12.12: `run -s` (and a batch entry's `sandbox`) also takes `danger-full-access`,
+#: a writable job without Codex's sandbox where the policy allows it for the task.
+SANDBOX_CHOICES = (*(item.value for item in Sandbox), FULL_ACCESS)
 LANE_ACTIONS = ("list", "probe", "enroll", "hold", "release", "transfer")
 TASK_ACTIONS = ("list", "hold", "release")
 
@@ -137,9 +142,116 @@ def fail(code: Exit | int, message: str, fix: str | None = None) -> int:
 
 # --- environment -------------------------------------------------------------
 
-def session_id(env: dict[str, str] | None = None) -> str | None:
+def _caller_markers(env: dict[str, str]) -> tuple[bool, bool]:
+    return ("CLAUDECODE" in env or "CLAUDE_CODE_SESSION_ID" in env,
+            "CODEX_THREAD_ID" in env or "CODEX_SESSION_ID" in env)
+
+
+def _ancestor_caller_family() -> str | None:
+    """Identify the nearest model executable when nested callers inherit both markers."""
+    pid, seen = os.getppid(), set()
+    for _ in range(64):
+        if pid <= 1 or pid in seen:
+            return None
+        seen.add(pid)
+        try:
+            result = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                                    capture_output=True, text=True, timeout=0.5, check=False)
+            if result.returncode:
+                return None
+            parent, executable = result.stdout.strip().split(maxsplit=1)
+            pid = int(parent)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        name = Path(executable.strip()).name.lower()
+        if name in ("claude", "codex"):
+            return name
+    return None
+
+
+#: C-6.5: the family whose harness exports each session-id variable. A
+#: `SUBFLEET_SESSION_ID` is of no known kind.
+SESSION_ID_KINDS = {"CLAUDE_CODE_SESSION_ID": "claude", "CODEX_THREAD_ID": "codex", "CODEX_SESSION_ID": "codex"}
+
+
+def session_source(env: dict[str, str] | None = None, *,
+                   family: str | None = None) -> tuple[str | None, str | None]:
+    """The caller's session id and its kind: the family whose harness marker supplied it.
+
+    The kind never follows `--caller-family` or `SUBFLEET_CALLER_FAMILY` (C-6.5):
+    a Claude session that declares codex still carries a Claude session id.
+    With both families' markers, an id chosen by a declared family has a kind
+    only when the process ancestry names that same family.
+    """
     env = os.environ if env is None else env
-    return (env.get("CLAUDE_CODE_SESSION_ID") or env.get("SUBFLEET_SESSION_ID") or "").strip() or None
+    if all(_caller_markers(env)):
+        family = family or caller_family(env=env)
+        names = (("CLAUDE_CODE_SESSION_ID", "SUBFLEET_SESSION_ID") if family == "claude" else
+                 ("SUBFLEET_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID") if family == "codex" else
+                 ("SUBFLEET_SESSION_ID",))
+        name = next((name for name in names if env.get(name, "").strip()), None)
+        if name is None:
+            return None, None
+        kind = SESSION_ID_KINDS.get(name)
+        return env[name].strip(), (kind if kind and _ancestor_caller_family() == kind else None)
+    for name in ("CLAUDE_CODE_SESSION_ID", "SUBFLEET_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        if (env.get(name) or "").strip():
+            return env[name].strip(), SESSION_ID_KINDS.get(name)
+    return None, None
+
+
+def session_id(env: dict[str, str] | None = None, *, family: str | None = None) -> str | None:
+    return session_source(env, family=family)[0]
+
+
+def session_kind(env: dict[str, str] | None = None, *, family: str | None = None) -> str | None:
+    """C-6.5: `claude` or `codex` for the harness that supplied the session id."""
+    return session_source(env, family=family)[1]
+
+
+#: C-6.23: a process launched by a Subfleet job (or a conversation turn) carries
+#: these; same-family consent is refused from it.
+JOB_ENV_MARKERS = ("SUBFLEET_JOB", "SUBFLEET_ATTEMPT", "SUBFLEET_TURN_JOB")
+
+
+def inside_subfleet_job(env: dict[str, str] | None = None) -> str | None:
+    """The job marker in this environment, or None outside a Subfleet job."""
+    env = os.environ if env is None else env
+    return next((name for name in JOB_ENV_MARKERS if (env.get(name) or "").strip()), None)
+
+
+def caller_family(explicit: str | None = None,
+                  env: dict[str, str] | None = None) -> str | None:
+    """The submitting model's family, with caller overrides before detection.
+
+    Codex CLI 0.159.0 injects CODEX_THREAD_ID and CODEX_SESSION_ID into every
+    command after its shell environment policy (unified_exec/process_manager.rs).
+    Homes and package-manager markers identify an installation, not a caller.
+    """
+    env = os.environ if env is None else env
+    value = explicit if explicit is not None else env.get("SUBFLEET_CALLER_FAMILY")
+    if value is not None:
+        if value not in ("claude", "codex"):
+            source = "--caller-family" if explicit is not None else "SUBFLEET_CALLER_FAMILY"
+            raise ValueError(f"{source}: invalid caller family {value!r}; choose claude or codex")
+        return value
+    claude, codex = _caller_markers(env)
+    if claude and codex:
+        return _ancestor_caller_family()
+    if claude:
+        return "claude"
+    if codex:
+        return "codex"
+    return None
+
+
+def _review_caller_family(task: str | None, explicit: str | None = None) -> str | None:
+    family = caller_family(explicit)
+    if task == "review" and family is None and all(_caller_markers(os.environ)):
+        raise ProtocolError("review: cannot identify the caller family from the process ancestry",
+                            Exit.REFUSED, "pass --caller-family claude or --caller-family codex",
+                            reason="refused-args")
+    return family
 
 
 def cmd_wake(args: argparse.Namespace) -> int:
@@ -277,8 +389,20 @@ def in_claude_session(env: dict[str, str] | None = None) -> bool:
         (env.get("CLAUDE_CODE_SESSION_ID") or "").strip())
 
 
-def caller_pid(env: dict[str, str] | None = None) -> int | None:
+def caller_pid(env: dict[str, str] | None = None, *, family: str | None = None) -> int | None:
+    """Claude's established process marker; Codex's thread ids are not pids.
+
+    No Codex PID marker is established here. A fresh command's parent shell
+    also cannot identify the persistent caller process, so a submission that
+    carries a Codex thread id skips the daemon's session-instance comparison
+    while keeping worktree holds.
+    """
     env = os.environ if env is None else env
+    # C-6.5: a Claude session id keeps its process marker whatever family is
+    # declared, so the daemon's writer-instance check can still identify it.
+    if session_kind(env, family=family) != "claude" and (
+            family == "codex" or all(_caller_markers(env)) and (family or caller_family(env=env)) != "claude"):
+        return None
     try:
         value = int((env.get("CLAUDE_PID") or "").strip())
     except ValueError:
@@ -394,6 +518,11 @@ def job_row(row: dict[str, Any]) -> dict[str, Any]:
         "duration_s": merged.get("duration_s"),
         "notice": _first(merged, "notice", "notify", "notice_state"),
         "caller_session": merged.get("caller_session"),
+        "caller_family": merged.get("caller_family"),
+        "allow_same_family": bool(merged.get("allow_same_family", False)),
+        "review_subject": merged.get("review_subject"),
+        "review_round": merged.get("review_round"),
+        "task": merged.get("task"),
         "workdir": merged.get("workdir"),
         "outcome_class": merged.get("outcome_class"),
         "receipts": merged.get("receipts") or {},
@@ -414,7 +543,8 @@ def format_runs(rows: Sequence[dict[str, Any]]) -> str:
     id_width = max(24, *(len(str(row["id"] or "-")) for row in normalised))
     lines = [
         f"{'id':<{id_width}} {'family':<7} {'model':<16} {'lane':<12} "
-        f"{'rc':>9} {'bytes':>9} {'seconds':>8} {'notice':<10} {'caller':<10} workdir"
+        f"{'rc':>9} {'bytes':>9} {'seconds':>8} {'notice':<10} {'caller':<10} "
+        "workdir"
     ]
     for row in normalised:
         state = row["state"]
@@ -431,6 +561,8 @@ def format_runs(rows: Sequence[dict[str, Any]]) -> str:
         seconds = as_number(row["duration_s"])
         duration = "-" if seconds is None else f"{seconds:.1f}"
         caller = row["caller_session"] or ""
+        review_label = (f"  {row['name'] or '-'} [round {row['review_round']}]"
+                        if row["task"] == "review" and row["review_round"] is not None else "")
         lines.append(
             f"{str(row['id'] or '-'):<{id_width}} "
             f"{str(row['family'] or '-'):<7.7} "
@@ -438,7 +570,7 @@ def format_runs(rows: Sequence[dict[str, Any]]) -> str:
             f"{str(row['lane'] or '-'):<12.12} "
             f"{rc:>9.9} {int(as_number(row['out_bytes']) or 0):>9} {duration:>8} "
             f"{str(row['notice'] or '-'):<10.10} {(caller[:8] or '-'):<10.10} "
-            f"{row['workdir'] or '-'}"
+            f"{row['workdir'] or '-'}{review_label}"
         )
     return "\n".join(lines)
 
@@ -556,7 +688,7 @@ def format_status(data: dict[str, Any]) -> str:
             lines.append("  " + render.closure_line(closure, home=render.lane_home(lane)))
     holds = rows_of(data.get("task_holds"))
     if holds:
-        # C-11.10: the operator's holds on tasks, each with the jobs it keeps waiting.
+        # C-11.10: the operator's holds, each with the jobs it keeps waiting.
         lines.append("")
         lines.append("task holds")
         for hold in holds:
@@ -565,8 +697,11 @@ def format_status(data: dict[str, Any]) -> str:
             waiting = hold.get("waiting")
             if not isinstance(waiting, int) or isinstance(waiting, bool):
                 waiting = sum(1 for row in live if row.get("wait_reason") == "task-held"
-                              and row.get("task") == hold.get("task"))
-            lines.append(f"  {hold.get('task')} until {hold.get('until')} ({waiting} waiting): {hold.get('note')}")
+                              and row.get("kind") != "turn" and row.get("task")
+                              and ((row.get("sandbox") or "workspace-write") == hold.get("sandbox")
+                                   if hold.get("sandbox") else row.get("task") == hold.get("task")))
+            target = f"sandbox {hold['sandbox']}" if hold.get("sandbox") else hold.get("task")
+            lines.append(f"  {target} until {hold.get('until')} ({waiting} waiting): {hold.get('note')}")
     lines.append("")
     callers = rows_of(data.get("priority_callers"))
     if isinstance(data.get("disk"), dict):
@@ -842,6 +977,13 @@ def _prompt_path(args: argparse.Namespace, request_id: str,
 
 def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
     """Client-side admission checks that never need a daemon (C-6.1, C-6.5)."""
+    review_fields = getattr(args, "subject", None) is not None or getattr(args, "round", None) is not None
+    if review_fields and args.task != "review":
+        return None, fail(Exit.INVALID_INPUT, "run: --subject and --round require --task review")
+    if getattr(args, "round", None) is not None and getattr(args, "subject", None) is None:
+        return None, fail(Exit.INVALID_INPUT, "run: --round requires --subject")
+    if getattr(args, "round", None) is not None and args.round < 1:
+        return None, fail(Exit.INVALID_INPUT, "run: --round must be at least 1")
     if args.task and not args.tier:
         return None, fail(Exit.INVALID_INPUT, "run: --tier is required with --task")
     if args.tier and not args.task:
@@ -870,13 +1012,29 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
         if args.H:
             return None, fail(Exit.REFUSED, "run --mcp: only a Claude launch starts MCP servers, and -H pins "
                                             "a Codex lane (C-12.9)", "pin a Claude lane with -a, or drop --mcp")
-    workdir = Path(args.C).expanduser()
+    from .folders import one_line                     # D-REVIEW-CWD1: a path in a message stays on one line
     try:
-        resolved = workdir.resolve()
-    except OSError as exc:
-        return None, fail(Exit.INVALID_INPUT, f"run: -C {workdir}: {exc}")
+        resolved = Path(args.C).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:     # RuntimeError: `~name` with no such account; a loop, on Python 3.12
+        return None, fail(Exit.INVALID_INPUT, f"run: -C {one_line(args.C)}: {exc}")
     if not resolved.is_dir():
         return None, fail(Exit.INVALID_INPUT, f"run: -C {resolved} is not a directory")
+    if getattr(args, "isolated_review", False):
+        # D-REVIEW-CWD1: the daemon refuses these too, naming no folder; here, before
+        # connecting, each broad place is named, on one line. -D resolves as
+        # `_prepare_submit` sends it; whether it exists is the daemon's check.
+        from .adapters.isolation import broad_places
+        try:
+            root = Path(args.review_root).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            return None, fail(Exit.INVALID_INPUT, f"run: -D {one_line(args.review_root)}: {exc}")
+        found = broad_places(root, resolved)
+        if found:
+            places = {"isolated-review-root": f"-D {one_line(root)}", "isolated-review-cwd": f"-C {one_line(resolved)}"}
+            return None, fail(Exit.REFUSED, "run -I: " + "; ".join(f"{exc} ({places[exc.reason]})" for exc in found)
+                              + " (D-REVIEW-CWD1)",
+                              "; ".join(exc.fix + (" (-C defaults to the current folder)"
+                                                   if exc.reason == "isolated-review-cwd" else "") for exc in found))
     parts = resolved.parts
     if not args.allow_tmp and (parts[:2] == ("/", "tmp") or parts[:3] == ("/", "private", "tmp")):
         return None, fail(Exit.REFUSED,
@@ -914,6 +1072,17 @@ def _prepare_submit(args: argparse.Namespace,
             return None, fail(Exit.INVALID_INPUT,
                               "run: --allow-unmeasured-reserve requires a nonblank reason of at most 2000 characters")
     _apply_deprecations(args)
+    try:
+        family = _review_caller_family(args.task, getattr(args, "caller_family", None))
+    except ValueError as exc:
+        return None, fail(Exit.INVALID_INPUT, f"run: {exc}")
+    except ProtocolError as exc:
+        return None, _protocol_failure(exc)
+    marker = inside_subfleet_job() if getattr(args, "allow_same_family", False) else None
+    if marker or getattr(args, "allow_same_family", False) and getattr(args, "parent", None):
+        # Check the marker or explicit parent before any submission goes out (C-6.23).
+        message, fix = refusals.HANDLER_MESSAGES["same-family-consent"]
+        return None, fail(Exit.REFUSED, f"same-family-consent: {message} ({marker or '--parent'} is set)", fix)
     workdir, error = _validate_run(args)
     if error is not None:
         return None, error
@@ -948,8 +1117,13 @@ def _prepare_submit(args: argparse.Namespace,
         in_place=bool(args.in_place),
         independent=bool(args.independent),
         parent_job_id=args.parent or os.environ.get("SUBFLEET_TURN_JOB"),
-        caller_session=session_id(),
-        caller_pid=caller_pid(),
+        caller_session=session_id(family=family),
+        caller_session_kind=session_kind(family=family),
+        caller_family=family,
+        allow_same_family=bool(getattr(args, "allow_same_family", False)),
+        review_subject=getattr(args, "subject", None),
+        review_round=getattr(args, "round", None),
+        caller_pid=caller_pid(family=family),
         no_preamble=bool(args.no_preamble),
         dry_run=bool(args.dry_run or args.why),
         isolated_review=bool(getattr(args, "isolated_review", False)),
@@ -1042,6 +1216,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     minted = not args.request_id
     try:
         client = _client(args)
+        _require_review_capability(client, submit)
         if submit.push_branch is not None:
             refused = _push_unsupported(client, "run")
             if refused is not None:
@@ -1268,6 +1443,14 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
         prepared.append((options["name"], submit))
 
     client, root = _client(args), _root(args)
+    try:
+        _require_review_capability(client, *(submit for _, submit in prepared))
+    except DaemonUnavailable as exc:
+        return _daemon_down(exc)
+    except DaemonError as exc:
+        return _daemon_error(exc)
+    except ProtocolError as exc:
+        return _protocol_failure(exc)
     if any(submit.push_branch is not None for _, submit in prepared):
         try:
             refused = _push_unsupported(client, "run --batch")
@@ -1450,6 +1633,47 @@ def _jobs_from_wait(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return jobs
 
 
+#: C-15.10: how many skipped job ids `wait`'s one line names before "and N more".
+RETIRED_SHOWN = 5
+
+
+def _retired_from_wait(result: dict[str, Any]) -> list[str]:
+    """C-15.10: the resolved jobs a `wait` answer says retention retired during its poll."""
+    named = result.get("retired")
+    return [job_id for job_id in named if isinstance(job_id, str) and job_id] if isinstance(named, list) else []
+
+
+def _unknown_job(exc: BaseException) -> str | None:
+    """C-15.10: the job id an `unknown job <id>` refusal names (exit 2), else None.
+
+    The daemon names the id only when it is a job id's shape (`refusals`); a bare
+    `unknown job` names none, and nothing here guesses which job it meant."""
+    if not isinstance(exc, DaemonError) or exc.code != int(Exit.INVALID_INPUT):
+        return None
+    match = re.fullmatch(r"unknown job (\S+)", str(exc))
+    return match.group(1) if match else None
+
+
+def _retired_note(retired: set[str]) -> str:
+    """C-15.10: the one line `wait` prints for the resolved jobs it skipped."""
+    shown = sorted(retired)
+    count = len(shown)
+    names = ", ".join(shown[:RETIRED_SHOWN]) + (
+        f" and {count - RETIRED_SHOWN} more" if count > RETIRED_SHOWN else "")
+    return (f"{PROG} wait: skipped {count} retired job{'' if count == 1 else 's'}, which retention "
+            f"removed from the store while this wait ran: {names}")
+
+
+def _note_retired_before_error(retired: set[str], retired_in_answers: set[str], exc: Exception) -> None:
+    """C-15.10: report skipped jobs before the wait's error. Omit a job skipped only
+    on an older daemon's refusal when the ending error refuses it again. Keep any
+    job an answer named in `retired`."""
+    refused = _unknown_job(exc)
+    skipped = retired - {refused} if refused is not None and refused not in retired_in_answers else retired
+    if skipped:
+        note(_retired_note(skipped))
+
+
 def _wait_summary(job: dict[str, Any]) -> str:
     row = job_row(job)
     state = str(row["state"] or "unknown").upper()
@@ -1486,6 +1710,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
     # that mentions another job must not change what this call blocks on or
     # what it exits with (C-17.3).
     adopting = bool(mine) or bool(last) or not requested
+    retired: set[str] = set()       # C-15.10: resolved jobs retention retired meanwhile
+    retired_in_answers: set[str] = set()
     idle_polls = 0
     busy: DaemonError | None = None
     busy_streak = 0
@@ -1524,6 +1750,14 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 if timeout is not None and time.monotonic() - started >= timeout:
                     timed_out = True
                     break
+                # C-15.10: a daemon older than `retired` calls a job retention
+                # retired under a resolver's poll unknown. One this call did not
+                # name is skipped, once; the next poll's `list` no longer names it.
+                gone = _unknown_job(exc) if adopting else None
+                if gone is not None and gone not in requested and gone not in retired:
+                    retired.add(gone)
+                    pending.discard(gone)
+                    continue
                 # C-16.7: a daemon at its connection cap answers "try again
                 # shortly" before it reads the poll. The loop does, backing off,
                 # inside `--timeout` (review of the descriptor hotfix, F8). A
@@ -1557,10 +1791,20 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     pause = min(pause, left)
                 time.sleep(pause)
                 continue
+            except OSError as exc:
+                # The client lets some transport errors out raw (e.g. creating the
+                # socket in _call_once). Add the skipped line before main reports it.
+                _note_retired_before_error(retired, retired_in_answers, exc)
+                raise
             if timeout is not None and time.monotonic() - started > timeout:
                 timed_out = True
                 break
             busy, busy_streak, unverified_since = None, 0, None
+            if adopting:
+                reported = {job_id for job_id in _retired_from_wait(result) if job_id not in requested}
+                retired_in_answers.update(reported)
+                retired.update(reported)
+                pending -= retired
             jobs = {job_id: job for job_id, job in _jobs_from_wait(result).items()
                     if adopting or job_id in requested}
             progress = False
@@ -1576,6 +1820,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
             if not pending and (finished or jobs):
                 break
             if not pending and not finished and not result.get("timeout"):
+                if retired:
+                    note(_retired_note(retired))
                 note(f"{PROG} wait: nothing to wait for")
                 return int(Exit.OK)
             idle_polls = 0 if progress else idle_polls + 1
@@ -1587,10 +1833,13 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     pause = min(pause, max(0.0, timeout - (time.monotonic() - started)))
                 time.sleep(pause)
     except DaemonUnavailable as exc:
+        _note_retired_before_error(retired, retired_in_answers, exc)
         return _daemon_down(exc)
     except DaemonError as exc:
+        _note_retired_before_error(retired, retired_in_answers, exc)
         return _daemon_error(exc)
     except ProtocolError as exc:
+        _note_retired_before_error(retired, retired_in_answers, exc)
         return _protocol_failure(exc)
 
     worst = int(Exit.OK)
@@ -1603,6 +1852,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
         else:
             note(_wait_summary(job))
         worst = max(worst, exit_for_job(job, quiet=as_json))
+    if finished:
+        _offer_waited(client, finished.values())
     elapsed = time.monotonic() - started
     for job_id in sorted(pending):
         if as_json:
@@ -1620,6 +1871,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
             note(f"{PROG} wait: nothing reached a terminal state in "
                  f"{elapsed:.0f}s (timeout)")
         worst = max(worst, int(Exit.WAIT_TIMEOUT))
+    if retired:
+        note(_retired_note(retired))
     return worst
 
 
@@ -1630,8 +1883,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
         mine = session_id()
         if mine is None:
             return fail(Exit.INVALID_INPUT,
-                        "wait: --mine needs CLAUDE_CODE_SESSION_ID "
-                        "(run it from a Claude session)")
+                        "wait: --mine needs CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, "
+                        "CODEX_SESSION_ID or SUBFLEET_SESSION_ID")
     if not ids and not args.mine and not args.last:
         return fail(Exit.INVALID_INPUT, "wait: name a job id, or use --mine or --last")
     if ids and not getattr(args, "json", False):
@@ -1672,6 +1925,38 @@ def _push_unsupported(client: Client, verb: str) -> int | None:
                 f"would drop the branch and never push; it is older than this CLI", RESTART_DAEMON)
 
 
+def _require_review_capabilities(client: Client, *, subject: bool = False, family: bool = False,
+                                 known: frozenset[str] | None = None) -> None:
+    """C-25.1: check that the daemon supports the review semantics the request uses."""
+    if not (subject or family):
+        return
+    capabilities = _daemon_capabilities(client) if known is None else known
+    missing_subject = subject and protocol.REVIEW_SUBJECT_CAPABILITY not in capabilities
+    if family and protocol.REVIEW_FAMILY_CAPABILITY not in capabilities:
+        missing = f"`{protocol.REVIEW_FAMILY_CAPABILITY}`"
+        if missing_subject:
+            missing += f" or `{protocol.REVIEW_SUBJECT_CAPABILITY}`"
+        raise ProtocolError(
+            f"this daemon does not advertise {missing}. "
+            "Restart it to use family-aware review routing and caller session identity",
+            Exit.DAEMON_UNAVAILABLE, RESTART_DAEMON, reason="refused-args")
+    if missing_subject:
+        raise ProtocolError(
+            f"this daemon does not advertise `{protocol.REVIEW_SUBJECT_CAPABILITY}`; "
+            "it is older than this CLI and would discard the review subject, round or caller family",
+            Exit.DAEMON_UNAVAILABLE, RESTART_DAEMON, reason="refused-args")
+
+
+def _require_review_capability(client: Client, *submits: protocol.SubmitArgs,
+                                known: frozenset[str] | None = None) -> None:
+    subject = any(submit.review_subject is not None or submit.review_round is not None
+                  or submit.caller_family is not None for submit in submits)
+    family = any(submit.allow_same_family or submit.caller_session_kind is not None
+                 or (submit.caller_family is not None and (submit.task == "review" or submit.kind == "resume"))
+                 for submit in submits)
+    _require_review_capabilities(client, subject=subject, family=family, known=known)
+
+
 def _listed(row: dict[str, Any], *, kind: str | None, include_turns: bool) -> bool:
     """C-26.12 on the client: does this `list` row answer the request?
 
@@ -1704,8 +1989,8 @@ def cmd_runs(args: argparse.Namespace) -> int:
         mine = session_id()
         if mine is None:
             return fail(Exit.INVALID_INPUT,
-                        "runs: --mine needs CLAUDE_CODE_SESSION_ID "
-                        "(run it from a Claude session)")
+                        "runs: --mine needs CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, "
+                        "CODEX_SESSION_ID or SUBFLEET_SESSION_ID")
     offline = False
     honoured = True
     try:
@@ -1760,6 +2045,9 @@ def cmd_runs(args: argparse.Namespace) -> int:
     rows = kept
     if args.json:
         for row in rows:
+            # A daemon from before the review contract has no stored result.
+            # Never infer one from an artifact during a read.
+            row.setdefault("review", None)
             emit(row)
         return int(Exit.OK)
     if offline:
@@ -1847,6 +2135,8 @@ def _format_job(job: dict[str, Any]) -> str:
                        ("unmeasured_reserve_reason", "unmeasured reserve"),
                        ("cancel_requested_at", "cancel requested")):
         value = job.get(key)
+        if key == "sandbox" and value and job.get("full_access"):
+            value = FULL_ACCESS
         if value not in (None, ""):
             lines.append(f"{label:<8} {value}")
     copy = render.uncommitted_text(job.get("uncommitted") or (job.get("job") or {}).get("uncommitted"))
@@ -1888,6 +2178,55 @@ def _format_job(job: dict[str, Any]) -> str:
     for notice in rows_of(job.get("notices")):
         lines.append(f"notice   [{notice.get('state')}] {notice.get('text')}")
     return "\n".join(lines)
+
+
+def _offer_waited(client: Client, jobs: Iterable[dict[str, Any]]) -> None:
+    """C-15.3, C-15.9: after `wait` (or an attached `run`) has printed terminal
+    results, mark its session's own pending notices for them `offered`, with
+    transport `wait`, so no completion wake repeats a result the caller has
+    just read (review r1 of #307, finding 1).
+
+    `offered`, not acknowledged: C-15.3 keeps `wait` from acknowledging, so a
+    waiter that outlives its turn cannot consume C-24.10's only wake, which
+    still treats an offered notice as unread. Inside a process Subfleet launched
+    (a conversation turn or a lane, C-26.13) nothing is marked: C-15.9 never
+    wakes such a session, and C-24.10 later surfaces only `pending` notices.
+    Best effort, like `_ack_notices`.
+    """
+    from .hooks import launched_by_subfleet
+    session = session_id()
+    if not session or launched_by_subfleet(os.environ):
+        return
+    ids = sorted({notice.get("notice_id") for job in jobs for notice in rows_of(job.get("notices"))
+                  if notice.get("session_id") == session and notice.get("state") == "pending"
+                  and isinstance(notice.get("notice_id"), int)
+                  and not isinstance(notice.get("notice_id"), bool)})
+    if not ids:
+        return
+    try:
+        client.call("notice.mark", _asdict(protocol.NoticeMarkArgs(
+            session_id=session, notice_ids=ids, state="offered", transport="wait")),
+            timeout=DEFAULT_TIMEOUT_S)
+    except (DaemonUnavailable, DaemonError, ProtocolError):
+        pass
+
+
+def _review_line(job: dict[str, Any]) -> str | None:
+    """One readable line beside the metadata, without changing artifact output."""
+    review = job.get("review")
+    if not isinstance(review, dict):
+        return None
+    verdict = str(review.get("verdict") or "unknown").upper()
+    levels = review.get("levels") or {}
+    counts = ", ".join(f"{level} {levels[level]}" for level in ("P0", "P1", "P2", "P3")
+                       if levels.get(level))
+    text = f"review: {verdict} ({counts or 'no findings'}); round "
+    text += "valid" if review.get("valid") else "invalid"
+    if not review.get("valid") and review.get("reason"):
+        text += f" ({review['reason']})"
+    if review.get("consistent") is False:
+        text += "; verdict inconsistent with levels"
+    return text
 
 
 def _ack_notices(client: Client, job: dict[str, Any]) -> None:
@@ -1939,6 +2278,7 @@ def cmd_runs_show(args: argparse.Namespace) -> int:
         return _protocol_failure(exc)
     if not job:
         return fail(Exit.INVALID_INPUT, f"runs show: no job {args.id!r}")
+    job.setdefault("review", (job.get("job") or {}).get("review"))
     if args.json:
         emit(job)
         return int(Exit.OK)
@@ -1960,6 +2300,9 @@ def cmd_runs_show(args: argparse.Namespace) -> int:
     # artifacts are evidence paths on stderr, never result text on stdout.
     # `--out`, `--err` alone, and `--json` are v2's single-artifact forms.
     emit(job)
+    review_line = _review_line(job)
+    if review_line:
+        note(review_line)
     out("\n--- out.md ---")
     path = _shown_deliverable(job)
     if path:
@@ -2187,7 +2530,14 @@ def _source_lane(source: dict[str, Any]) -> str | None:
 def cmd_resume(args: argparse.Namespace) -> int:
     """Continue a job on the lane that owns its provider-side thread."""
     try:
+        family = caller_family(getattr(args, "caller_family", None))
+    except ValueError as exc:
+        return fail(Exit.INVALID_INPUT, f"resume: {exc}")
+    caller_session, caller_session_kind = session_source(family=family)
+    family_aware = family is not None or caller_session_kind is not None
+    try:
         client = _client(args)
+        _require_review_capabilities(client, subject=family_aware, family=family_aware)
         source = client.call("show", _asdict(protocol.ShowArgs(job_id=args.id)))
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
@@ -2202,6 +2552,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
     # CLI's cwd when the real job/worktree was inside the envelope.
     if isinstance(source.get("job"), dict):
         source = {**source, **source["job"]}
+    if source.get("task") == "review" and family is None and all(_caller_markers(os.environ)):
+        return fail(Exit.REFUSED, "resume: cannot identify the review caller family from the process ancestry",
+                    "pass --caller-family claude or --caller-family codex")
     exclusions = source.get("exclusions", source.get("exclusions_json", []))
     if isinstance(exclusions, str):
         try:
@@ -2232,11 +2585,17 @@ def cmd_resume(args: argparse.Namespace) -> int:
         name=source.get("name"),
         parent_job_id=args.id,
         independent=True,  # a continuation may follow an explicitly cancelled job
-        caller_session=session_id(),
-        caller_pid=caller_pid(),
+        caller_session=caller_session,
+        caller_session_kind=caller_session_kind,
+        caller_family=family,
+        caller_pid=caller_pid(family=family),
+        review_subject=source.get("review_subject"),
+        review_round=source.get("review_round"),
     )
     minted = not args.request_id
     try:
+        if not family_aware:
+            _require_review_capability(client, submit)
         result = client.call_settled("submit", _asdict(submit), request_id=request_id,
                                      minted=minted, on_lost=_resubmitting("resume", request_id))
     except OutcomeUnknown as exc:
@@ -2247,6 +2606,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
     except DaemonError as exc:
+        if exc.reason == "review-same-family":
+            return fail(exc.code, str(exc), refusals.RESUME_SAME_FAMILY_FIX)
         return _daemon_error(exc)
     except ProtocolError as exc:
         return _protocol_failure(exc)
@@ -2419,7 +2780,7 @@ def cmd_lanes(args: argparse.Namespace) -> int:
 
 
 def cmd_tasks(args: argparse.Namespace) -> int:
-    """C-11.10: `tasks [list]`, `tasks hold <task> --until <iso> --note <text>`, `tasks release <task>`.
+    """C-11.10: list, hold or release one task or the workspace-write sandbox.
 
     The daemon decides (the task names are its policy's); a note or an end this
     CLI can already tell is wrong is refused here, before anything is sent."""
@@ -2428,10 +2789,11 @@ def cmd_tasks(args: argparse.Namespace) -> int:
     prefix = getattr(args, "if_note_prefix", None)
     if prefix is not None:
         try:
-            prefix = task_holds.note_text(prefix)
+            if task_holds.note_text(prefix) != prefix:
+                raise ValueError("prefix has surrounding spaces")
         except ValueError:
             return fail(Exit.INVALID_INPUT, "task-hold-note: --if-note-prefix must be one line of printable "
-                        f"characters, at most {task_holds.NOTE_MAX}, with no credential")
+                        f"characters, at most {task_holds.NOTE_MAX}, with no credential or surrounding spaces")
     if action == "hold":
         if not (until or "").strip():
             return fail(Exit.INVALID_INPUT, "tasks hold: --until is required")
@@ -2452,24 +2814,48 @@ def cmd_tasks(args: argparse.Namespace) -> int:
     payload = _asdict(request)
     # An unconditional call keeps the old wire shape, even as TasksArgs grows.
     payload.pop("if_note_prefix", None)
+    payload.pop("sandbox", None)
+    if getattr(args, "sandbox", None) is not None:
+        payload["sandbox"] = args.sandbox
+    if prefix is not None:
+        # Old daemons refuse these actions before opening a transaction, so a
+        # restart or retry can never turn a conditional call into a plain write.
+        payload["action"] = f"{action}-if"
+        payload["if_note_prefix"] = prefix
     try:
         client = _client(args)
-        if prefix is not None:
-            if protocol.TASKS_IF_NOTE_PREFIX_CAPABILITY not in _daemon_capabilities(client):
+        if "sandbox" in payload:
+            # D-RO-ADMIT1 (fix r1 of #309): an older daemon drops `sandbox`, sees no task
+            # and refuses "unknown task None". Ask first, so it is sent nothing and the
+            # operator reads why. One swapped for an older daemon after this check still
+            # refuses that way, writing nothing.
+            capability = protocol.TASKS_SANDBOX_CAPABILITY
+            if capability not in _daemon_capabilities(client):
                 if args.json:
-                    emit({"refused": "task-hold-capability", "capability": protocol.TASKS_IF_NOTE_PREFIX_CAPABILITY})
+                    emit({"refused": "task-hold-capability", "capability": capability})
                 return fail(Exit.CLI_TOO_OLD,
-                            "task-hold-capability: tasks --if-note-prefix needs daemon capability "
-                            f"`{protocol.TASKS_IF_NOTE_PREFIX_CAPABILITY}`; this daemon would ignore the condition",
+                            f"task-hold-capability: tasks {action} --sandbox needs daemon capability "
+                            f"`{capability}`; this daemon does not support sandbox holds",
                             RESTART_DAEMON)
-            payload["if_note_prefix"] = prefix
-        result = client.call("tasks", payload)
+        try:
+            result = client.call("tasks", payload)
+        except DaemonError as exc:
+            if prefix is not None and exc.code == Exit.INVALID_INPUT:
+                capability = protocol.TASKS_IF_NOTE_PREFIX_V2_CAPABILITY
+                if capability not in _daemon_capabilities(client):
+                    if args.json:
+                        emit({"refused": "task-hold-capability", "capability": capability})
+                    return fail(Exit.CLI_TOO_OLD,
+                                "task-hold-capability: tasks --if-note-prefix needs daemon capability "
+                                f"`{capability}`; this daemon refused the conditional action",
+                                RESTART_DAEMON)
+            raise
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
     except DaemonError as exc:
         if exc.reason == "task-hold-condition":
             if args.json:
-                emit({"refused": exc.reason, "task_hold": exc.details["task_hold"]})
+                emit({"refused": exc.reason, "task_hold": exc.details["task_hold"] if exc.details else None})
             return fail(exc.code, f"task-hold-condition: {exc}", exc.fix)
         if protocol.UNKNOWN_OP in str(exc):
             return fail(Exit.DAEMON_UNAVAILABLE, "the daemon does not hold tasks; it is older than this CLI",
@@ -2482,7 +2868,8 @@ def cmd_tasks(args: argparse.Namespace) -> int:
         return int(Exit.OK)
     if action == "hold":
         hold = result.get("task_hold") if isinstance(result.get("task_hold"), dict) else {}
-        out(f"held: {hold.get('task')} until {hold.get('until')} ({hold.get('note')})")
+        target = f"sandbox {hold['sandbox']}" if hold.get("sandbox") else hold.get("task")
+        out(f"held: {target} until {hold.get('until')} ({hold.get('note')})")
         replaced = result.get("replaced")
         if isinstance(replaced, dict):
             out(f"replaced: the hold until {replaced.get('until')} ({replaced.get('note')})")
@@ -2501,11 +2888,21 @@ def cmd_why(args: argparse.Namespace) -> int:
         return fail(Exit.INVALID_INPUT, "why: name a job id, or --task T --tier X")
     if args.task and not args.tier:
         return fail(Exit.INVALID_INPUT, "why: --tier is required with --task")
+    try:
+        family = _review_caller_family(args.task, getattr(args, "caller_family", None)) if not args.id else None
+    except ValueError as exc:
+        return fail(Exit.INVALID_INPUT, f"why: {exc}")
+    except ProtocolError as exc:
+        return _protocol_failure(exc)
     why = protocol.WhyArgs(job_id=args.id, task=args.task, tier=args.tier,
                            pinned_model=args.m, exclusions=list(args.exclude or []),
-                           allow_desktop=bool(args.allow_desktop))
+                           allow_desktop=bool(args.allow_desktop), caller_family=family,
+                           allow_same_family=bool(getattr(args, "allow_same_family", False)))
     try:
-        result = _client(args).call("why", _asdict(why))
+        client = _client(args)
+        _require_review_capabilities(
+            client, family=not args.id and (why.allow_same_family or (args.task == "review" and family is not None)))
+        result = client.call("why", _asdict(why))
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
     except DaemonError as exc:
@@ -3262,7 +3659,7 @@ def _plist(root: Path) -> bytes:
 
 
 def cmd_daemon_install_hooks(args: argparse.Namespace) -> int:
-    """`daemon install --hooks`: the three Claude Code hook entries (C-15.2).
+    """`daemon install --hooks`: the four Claude Code hook entries (C-15.2).
 
     The diff is printed first, always — with `--dry-run` instead of writing and
     without it before writing. `~/.claude/settings.json` is a file the user
@@ -3286,8 +3683,12 @@ def cmd_daemon_install_hooks(args: argparse.Namespace) -> int:
         return int(Exit.OK)
     sys.stdout.write(report["diff"])
     if args.dry_run:
+        drift = report.get("drift") or {}
+        # The same `Event (reason)` list `doctor` prints (C-23.25).
+        events = ", ".join(f"{event} ({drift[event]})" if event in drift else event
+                           for event in report["changed_events"])
         note(f"{PROG} daemon install --hooks --dry-run: would write "
-             f"{report['path']} ({', '.join(report['changed_events'])})")
+             f"{report['path']}: {events}")
         return int(Exit.OK)
     written = hooks.apply()
     if not written.get("written"):
@@ -3589,6 +3990,15 @@ def build_parser() -> argparse.ArgumentParser:
                       help=argparse.SUPPRESS)          # deprecated (C-17.2)
     p_run.add_argument("--tier", choices=TIER_CHOICES,
                        help="minimum capability for --task")
+    p_run.add_argument("--caller-family", choices=("claude", "codex"),
+                       help="submitting model family (overrides SUBFLEET_CALLER_FAMILY and detection)")
+    p_run.add_argument("--allow-same-family", action="store_true",
+                       help="authorize a same-family model pin (-m) or fallback for reviews; "
+                            "refused inside a Subfleet job")
+    p_run.add_argument("--subject", metavar="TEXT",
+                       help="review subject: a GitHub PR URL or caller key (requires --task review)")
+    p_run.add_argument("--round", type=int, metavar="N",
+                       help="review round, 1 to 4 (default: next accepted round for --subject)")
     p_run.add_argument("-m", dest="m", metavar="MODEL",
                        help="pin a live policy model (" + ", ".join(MODEL_CHOICES) + "); never falls back (sol is retired → astra)")
     pins = p_run.add_mutually_exclusive_group()
@@ -3600,16 +4010,24 @@ def build_parser() -> argparse.ArgumentParser:
                             "requires explicit -m and -a/-H plus operator reason/evidence "
                             "(1–2000 characters); does not override known limits")
     p_run.add_argument("-C", dest="C", default=os.getcwd(), metavar="DIR",
-                       help="workdir (default: the current directory)")
-    p_run.add_argument("-I", "--independent-review", dest="isolated_review", action="store_true")
-    p_run.add_argument("-D", "--review-root", dest="review_root")
+                       help="workdir, where the job starts (default: the current directory); an "
+                            "isolated review (-I) may not start in /, the account's home or a folder "
+                            "that holds it")
+    p_run.add_argument("-I", "--independent-review", dest="isolated_review", action="store_true",
+                       help="isolated review: inherits no context; needs -s read-only and -D")
+    p_run.add_argument("-D", "--review-root", dest="review_root", metavar="DIR",
+                       help="the folder an isolated review (-I) reviews; not /, the account's home "
+                            "or a folder that holds it")
     p_run.add_argument("-o", dest="o", metavar="OUT", help="export the deliverable here")
     p_run.add_argument("--push-branch", metavar="BRANCH",
                        help="after acceptance, have the host push push.bundle to this branch (requires push policy)")
     p_run.add_argument("-n", "--name", dest="name", metavar="NAME",
                        help="short label for the job id")
     p_run.add_argument("-s", dest="s", choices=SANDBOX_CHOICES,
-                       help="sandbox (default: policy permissions for --task; reviews write in their own git worktree)")
+                       help="sandbox (default: policy permissions for --task; reviews write in their own git worktree); "
+                            "danger-full-access writes in its own worktree but may write anywhere and reach any "
+                            "socket, with the never-rules guard as the only check, for tasks the policy's "
+                            "full_access.tasks names")
     shell = p_run.add_mutually_exclusive_group()
     shell.add_argument("--needs-shell", dest="needs_shell", action="store_true", default=None,
                        help="commands only, no writes; for tests use -s workspace-write (default: policy requires for --task)")
@@ -3746,6 +4164,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("prompt", nargs="?")
     p_resume.add_argument("-o", "--output", help="also write the final response here")
     p_resume.add_argument("--request-id", metavar="ID", type=ids.request_id_arg)
+    p_resume.add_argument("--caller-family", choices=("claude", "codex"),
+                          help="submitting model family (overrides caller detection)")
     _add_json(p_resume)
     p_resume.set_defaults(handler=cmd_resume)
 
@@ -3786,36 +4206,50 @@ def build_parser() -> argparse.ArgumentParser:
                             help="print the roster diff and write nothing")
     _add_json(l_transfer, nested=True)
 
-    p_tasks = sub.add_parser("tasks", help="hold one task at admission; lanes stay open to the rest",
+    p_tasks = sub.add_parser("tasks", help="hold one task or sandbox at admission; lanes stay open",
                              description="C-11.10: --if-note-prefix P on hold/release checks ownership inside "
-                             "the write transaction. While a hold on a task is in force, no new attempt of a "
-                             "detached job of that task starts; every other task, and every conversation turn, "
-                             "is placed as before, and running attempts are never touched. "
-                             "Exit 7: task-hold-condition; exit 6: daemon missing tasks.if_note_prefix.v1. "
+                             "the write transaction. Hold either a task or --sandbox workspace-write. "
+                             "While its hold is in force, no new attempt of a matching detached job starts; "
+                             "other jobs place as before. Conversation turns and jobs with no task are never "
+                             "held, and running attempts are never touched. "
+                             "Prefixes must have no surrounding spaces. "
+                             "Exit 7: task-hold-condition; exit 6: daemon missing tasks.if_note_prefix.v2, "
+                             "or tasks.sandbox.v1 for --sandbox. "
                              "With --json each refusal is one JSON object on stdout; prose stays on stderr.")
     _add_json(p_tasks)
     p_tasks.set_defaults(handler=cmd_tasks, tasks_command=None)
     tasks_sub = p_tasks.add_subparsers(dest="tasks_command")
     t_list = tasks_sub.add_parser("list", help="the holds in force")
     _add_json(t_list, nested=True)
-    t_hold = tasks_sub.add_parser("hold", help="hold a task until an instant; a second hold replaces the first",
-                                 description="Hold a task. With --if-note-prefix P, write only if no hold is in force "
+    t_hold = tasks_sub.add_parser("hold", help="hold a task or sandbox until an instant; a second hold replaces it",
+                                 description="Hold either a task or --sandbox workspace-write. Conversation turns "
+                                 "and jobs with no task are never held; running attempts are never touched. "
+                                 "With --if-note-prefix P, write only if no hold is in force "
                                  "or its note starts with P; --note must also start with P. "
-                                 "Exit 7: task-hold-condition; exit 6: daemon missing tasks.if_note_prefix.v1. "
+                                 "Exit 7: task-hold-condition; exit 6: daemon missing tasks.if_note_prefix.v2, "
+                                 "or tasks.sandbox.v1 for --sandbox. "
                                  "--json refusals are one object on stdout, with prose on stderr.")
-    t_hold.add_argument("task", help=f"a task the policy routes ({', '.join(TASK_CHOICES)})")
+    hold_target = t_hold.add_mutually_exclusive_group(required=True)
+    hold_target.add_argument("task", nargs="?", help=f"a task the policy routes ({', '.join(TASK_CHOICES)})")
+    hold_target.add_argument("--sandbox", choices=("workspace-write",),
+                             help="hold detached jobs that have a task and this stored sandbox")
     t_hold.add_argument("--until", help="ISO 8601 instant; no zone is UTC")
     t_hold.add_argument("--note", help=f"required: why, one line of at most {task_holds.NOTE_MAX} characters")
-    t_hold.add_argument("--if-note-prefix", metavar="P", help="case-sensitive note prefix after trimming spaces; "
+    t_hold.add_argument("--if-note-prefix", metavar="P", help="case-sensitive note prefix; no surrounding spaces; "
                         "one printable line, at most 160 characters, with no credential")
     _add_json(t_hold, nested=True)
-    t_release = tasks_sub.add_parser("release", help="end a task's hold at once",
-                                    description="Release a task's hold. With --if-note-prefix P, delete only if "
+    t_release = tasks_sub.add_parser("release", help="end a task or sandbox hold at once",
+                                    description="Release either a task's hold or --sandbox workspace-write. "
+                                    "Conversation turns and jobs with no task are never held; running attempts "
+                                    "are never touched. With --if-note-prefix P, delete only if "
                                     "the stored note starts with P, even for an expired hold; no row succeeds. "
-                                    "Exit 7: task-hold-condition; exit 6: daemon missing tasks.if_note_prefix.v1. "
+                                    "Exit 7: task-hold-condition; exit 6: daemon missing tasks.if_note_prefix.v2, "
+                                    "or tasks.sandbox.v1 for --sandbox. "
                                     "--json refusals are one object on stdout, with prose on stderr.")
-    t_release.add_argument("task")
-    t_release.add_argument("--if-note-prefix", metavar="P", help="case-sensitive note prefix after trimming spaces; "
+    release_target = t_release.add_mutually_exclusive_group(required=True)
+    release_target.add_argument("task", nargs="?")
+    release_target.add_argument("--sandbox", choices=("workspace-write",))
+    t_release.add_argument("--if-note-prefix", metavar="P", help="case-sensitive note prefix; no surrounding spaces; "
                            "one printable line, at most 160 characters, with no credential")
     _add_json(t_release, nested=True)
 
@@ -3823,6 +4257,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_why.add_argument("id", nargs="?")
     p_why.add_argument("--task", choices=TASK_CHOICES)
     p_why.add_argument("--tier", choices=TIER_CHOICES)
+    p_why.add_argument("--caller-family", choices=("claude", "codex"),
+                       help="review caller family (default: detect as run does)")
+    p_why.add_argument("--allow-same-family", action="store_true",
+                       help="show the review chain with authorized same-family fallback")
     p_why.add_argument("-m", dest="m", metavar="MODEL")
     p_why.add_argument("-x", "--exclude", action="append", default=[], metavar="EMAIL")
     p_why.add_argument("--allow-desktop", action="store_true")
@@ -3853,7 +4291,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help="print instead of writing (the plist, or with "
                                 "--hooks the settings diff)")
     d_install.add_argument("--hooks", action="store_true",
-                           help="install the three Claude Code hook entries into "
+                           help="install the four Claude Code hook entries into "
                                 "~/.claude/settings.json instead of the plist "
                                 "(prints the diff first, always)")
 

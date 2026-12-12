@@ -1,4 +1,4 @@
-"""Offline, row-preserving store compaction (C-3.8, D-STORE-FREE1).
+"""Offline, row-preserving store compaction (C-3.10, D-STORE-FREE1).
 
 Run ``python -m subfleet.compact_store --state-root PATH`` to measure, then
 add ``--apply`` while the daemon is stopped. No Store writer is constructed:

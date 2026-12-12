@@ -37,13 +37,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .contracts import Closure, Credential, Decision, IdentityStatus, Lane, LaneOwner, Reading
+from .contracts import FULL_ACCESS, Closure, Credential, Decision, IdentityStatus, Lane, LaneOwner, Reading
 from .lockwatch import WatchedLock, thread_name
 
 SHELL_REQUIREMENT_MIGRATION = 8
 LAUNCH_CAPABILITY_MIGRATION = 9
 PROVIDER_QOS_MIGRATION = 10
-SCHEMA_VERSION = PROVIDER_QOS_MIGRATION
+NOTICE_WAKE_MIGRATION = 11
+REVIEW_SUBJECT_MIGRATION = 12
+REVIEW_FAMILY_MIGRATION = 13
+# C-12.12, D-FULL-ACCESS1: after #330 took slot 13 (merged first).
+FULL_ACCESS_MIGRATION = 14
+SCHEMA_VERSION = FULL_ACCESS_MIGRATION
+#: C-15.9: `wake_reason` of a notice already unread when the store migrated.
+NOTICE_WAKE_PREDATES = "before-migration"
 #: C-12.4: jobs whose attempts in the last 24 h had no shell or no writes. A
 #: range on `reserved_at`, which `attempts_reserved` indexes, in the stored
 #: spelling (`restricted_window`): `julianday(reserved_at)` could use no index and
@@ -96,8 +103,10 @@ CLOSE_WAIT_S = 5.0
 #: disk. SQLite's automatic checkpoints are PASSIVE: they never wait for a
 #: reader, only stop short of the oldest snapshot still open.
 WAL_SIZE_LIMIT = 64 * 1024 * 1024
+#: C-3.8: the event columns besides its kind and data that `Store.audit_as` may set.
+AUDIT_IDS = frozenset({"job_id", "attempt_id", "lane_id"})
 
-#: C-3.8: one maintenance transaction reclaims at most 128 freelist pages
+#: C-3.10: one maintenance transaction reclaims at most 128 freelist pages
 #: (512 KiB at 4 KiB, plus any removable bookkeeping pages) per probe cycle.
 #: Leave a 4 MiB reserve so small free lists do
 #: not turn ordinary churn into extra writes. See the D-STORE-FREE1 report
@@ -141,13 +150,47 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
         "ALTER TABLE jobs ADD COLUMN provider_qos TEXT "
         "CHECK (provider_qos IS NULL OR provider_qos IN ('utility','default'))",
     ),
+    # C-15.1, D-WAKE-CALLER1: keep delivery claims and retry clocks beside the
+    # notice, and the caller's activity and wake bounds across daemon restarts.
+    # `_migrate` then records every notice still unread as `stale` (C-15.9).
+    NOTICE_WAKE_MIGRATION: (
+        "ALTER TABLE notices ADD COLUMN wake_state TEXT "
+        "CHECK (wake_state IS NULL OR wake_state IN ('claimed','delivered','undeliverable','stale'))",
+        "ALTER TABLE notices ADD COLUMN wake_attempts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE notices ADD COLUMN wake_next_at REAL",
+        "ALTER TABLE notices ADD COLUMN wake_at REAL",
+        "ALTER TABLE notices ADD COLUMN wake_reason TEXT",
+        "CREATE TABLE IF NOT EXISTS caller_wake_sessions ("
+        "session_id TEXT PRIMARY KEY, active_at REAL NOT NULL DEFAULT 0, source TEXT, "
+        "wake_streak INTEGER NOT NULL DEFAULT 0, last_wake_at REAL)",
+    ),
+    # D-REVIEW-SUBJECT1: caller attribution and a review's durable subject/round.
+    # The schema file creates jobs_review_subject after these columns exist.
+    REVIEW_SUBJECT_MIGRATION: (
+        "ALTER TABLE jobs ADD COLUMN caller_family TEXT "
+        "CHECK (caller_family IS NULL OR caller_family IN ('claude','codex'))",
+        "ALTER TABLE jobs ADD COLUMN review_subject TEXT",
+        "ALTER TABLE jobs ADD COLUMN review_round INTEGER "
+        "CHECK (review_round IS NULL OR review_round BETWEEN 1 AND 4)",
+    ),
+    # D-SCHEMA-SLOTS1, D-REVIEW-FAMILY1: everything #330 adds beyond #314's
+    # slots. The explicit same-family authorization.
+    REVIEW_FAMILY_MIGRATION: (
+        "ALTER TABLE jobs ADD COLUMN allow_same_family INTEGER NOT NULL DEFAULT 0 "
+        "CHECK (allow_same_family IN (0,1))",
+    ),
+    # C-12.12, D-FULL-ACCESS1: the job's caller asked for full access and the policy
+    # allowed it. Every job from before the column asked for none.
+    FULL_ACCESS_MIGRATION: (
+        "ALTER TABLE jobs ADD COLUMN full_access INTEGER NOT NULL DEFAULT 0 CHECK (full_access IN (0,1))",
+    ),
 }
 
 
 def shell_flags(row: Mapping[str, Any]) -> Row:
     """Boolean launch fields for domain records, never arbitrary SQL results."""
     value = dict(row)
-    for key in ("needs_shell", "has_shell", "publish_denied"):
+    for key in ("needs_shell", "has_shell", "publish_denied", "full_access"):
         if key in value and value[key] is not None:
             value[key] = bool(value[key])
     return value
@@ -158,10 +201,30 @@ def job_flags(row: Mapping[str, Any]) -> Row:
     (C-5.1, D-QOS-BOOKED1). NULL, which every job from before the column has, is
     `utility`, the clamp; so is a missing column, as a read-only Store reads a schema-9
     file it may not migrate (#277 review r1, P2). Attempt rows take `shell_flags` alone,
-    so they gain no job field; raw SQL still reads NULL."""
+    so they gain no job field; raw SQL still reads NULL. Review metadata absent
+    from an older schema reads as NULL, as it does after migration. A missing
+    same-family authorization reads as false, as its migration default does."""
     value = shell_flags(row)
     if value.get("provider_qos") is None:
         value["provider_qos"] = "utility"
+    value["allow_same_family"] = bool(value.get("allow_same_family", False))
+    # A read-only handle may open an older store without migrating it.
+    for key in ("caller_family", "review_subject", "review_round"):
+        value.setdefault(key, None)
+    # C-12.12: a job from before `full_access` asked for none.
+    value.setdefault("full_access", False)
+    return value
+
+
+def public_job(row: Mapping[str, Any]) -> Row:
+    """C-12.12: show the requested sandbox, not the internal writer flag.
+
+    Keep the domain record unchanged for admission, worktrees and retention.
+    Plain public rows retain exactly their pre-full-access fields.
+    """
+    value = dict(row)
+    if value.pop("full_access", False):
+        value["sandbox"] = FULL_ACCESS
     return value
 
 
@@ -181,7 +244,7 @@ def cancel_info(at: str, data_json: str) -> dict[str, Any]:
     return data
 
 
-def _pin_notice_key(data_json: str | None) -> tuple | None:
+def _pin_notice_key(data_json: str | None, *, include_outcome_digest: bool = False) -> tuple | None:
     """C-11.8: (id, session, creation time) of the service notice a `job.pin_noticed` event names."""
     try:
         data = json.loads(data_json or "{}")
@@ -189,22 +252,68 @@ def _pin_notice_key(data_json: str | None) -> tuple | None:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("service_notice_id"), int):
         return None
-    return data["service_notice_id"], data.get("session_id"), data.get("created_at")
+    key = data["service_notice_id"], data.get("session_id"), data.get("created_at")
+    return (*key, data.get("outcome_sha256")) if include_outcome_digest else key
 
 
-#: C-11.8: the expression `events_pin_notice` indexes, character for character.
+#: C-11.8: the expression `events_pin_notice` (and `events_notice_retired`) indexes,
+#: character for character.
 PIN_NOTICE_ID = "(CASE WHEN json_valid(data_json) THEN json_extract(data_json,'$.service_notice_id') END)"
+
+#: The events that name a service notice about a job, each kind with its own
+#: partial index on `PIN_NOTICE_ID`: a pin's notice (C-11.8, `events_pin_notice`)
+#: and the outcome of a job retention retired with its notice unread (C-8.4,
+#: `retention_notices`, `events_notice_retired`).
+NOTICE_EVENT_KINDS = ("job.pin_noticed", "retention.notice_retired")
+
+
+def batch_submission_rows(query: Callable[[str, Sequence[Any]], Iterable[Any]],
+                          job_ids: Sequence[str]) -> list[Any]:
+    """Batch-bearing first submissions, bounded by jobs rather than their history.
+
+    Submit inserts each job and its submission atomically. Repeated submissions
+    (a fabricated history, or an archived id reused after clock rollback) use
+    the first identity, as dependencies and ``Daemon._submitted`` already do.
+    Keep the old literal batch filter here and leave JSON parsing and label
+    validation to each caller.
+    """
+    ids = sorted(set(job_ids))
+    found = []
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        # The scalar lookup stops at the first submission in events_job order.
+        # Filtering the payload afterwards also stops a batch-less submission
+        # from walking the job's later events. +kind avoids events_kind's walk
+        # of all submissions. VALUES handles unknown ids without a jobs row.
+        found.extend(query(
+            "WITH wanted(job_id) AS (VALUES " + ",".join("(?)" for _ in chunk) + ") "
+            "SELECT e.job_id,e.data_json FROM wanted JOIN events e ON e.event_id=("
+            "SELECT first.event_id FROM events first WHERE first.job_id=wanted.job_id "
+            "AND +first.kind='job.submitted' ORDER BY first.event_id LIMIT 1) "
+            "WHERE e.data_json LIKE '%\"batch\"%'", chunk))
+    return found
 
 
 def pin_notice_jobs(query: Callable[[str, Sequence[Any]], Iterable[Any]],
-                    rows: Iterable[Mapping[str, Any]]) -> dict[int, str]:
+                    rows: Iterable[Mapping[str, Any]], *,
+                    kinds: Sequence[str] = NOTICE_EVENT_KINDS) -> dict[int, str]:
     """C-11.8, C-15.2: service notice id -> the job a pin's notice is about, from its
-    `job.pin_noticed` event. `rows` are service notice rows with their stored
+    `job.pin_noticed` event, or the job an outcome notice reports (C-8.4: retention
+    retired it with its notice unread), from its `retention.notice_retired` event;
+    `kinds` limits which. `rows` are service notice rows with their stored
     (positive) ids. A row matches its event by id, session and creation time
     together: a service notice's id is reused once the row with the highest id is
     deleted (it has no AUTOINCREMENT), and a ping, a nudge or an alert that gets an
-    old pin notice's id names none."""
-    wanted = {(row["notice_id"], row["session_id"], row["created_at"]): row["notice_id"] for row in rows}
+    old pin notice's id names none. A retirement event additionally requires the
+    outcome's full text digest, for every caller; events without one name no
+    row. Only rows matching a retirement event on the first three fields are
+    hashed, lazily and at most once per row. Pin events retain their three-field
+    identity, without hashing text."""
+    wanted = {}
+    for row in rows:
+        key = row["notice_id"], row["session_id"], row["created_at"]
+        wanted[key] = row
+    digests: dict[tuple, str] = {}
     found: dict[int, str] = {}
     ids = sorted({key[0] for key in wanted})
     # Exactly the events that name one of these notices, newest first, with no
@@ -213,19 +322,39 @@ def pin_notice_jobs(query: Callable[[str, Sequence[Any]], Iterable[Any]],
     # notice's event out of the newest 1,000 and left that notice unnamed. The
     # CASE keeps json_extract off a payload json_valid refuses, since SQLite does
     # not promise to test WHERE terms in written order. Such a row names no notice:
-    # a pin record holds strings, ints and lists of strings, never a float, so it
-    # is never a NaN or Infinity payload that json.loads would read and json_valid
-    # refuse. No ORDER BY: it would steer the planner to `events_kind`, which
-    # walks every pin event; the few matches are ordered here, newest first.
+    # a pin record holds strings, ints and lists of strings, never a float, and an
+    # outcome record's one float is finite or null, so neither is a NaN or Infinity
+    # payload that json.loads would read and json_valid refuse. No ORDER BY: it
+    # would steer the planner to `events_kind`, which walks every pin event; the
+    # few matches are ordered here, newest first. Each kind is named as a
+    # literal, so the planner can match its partial index.
     events = []
-    for start in range(0, len(ids), 500):
-        chunk = ids[start:start + 500]
-        events += query("SELECT event_id,job_id,data_json FROM events WHERE kind='job.pin_noticed' AND "
-                        f"{PIN_NOTICE_ID} IN ({','.join('?' * len(chunk))})", chunk)
+    for kind in kinds:
+        if kind not in NOTICE_EVENT_KINDS:
+            raise ValueError(f"not an event that names a service notice: {kind!r}")
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            events += query(f"SELECT event_id,kind,job_id,data_json FROM events WHERE kind='{kind}' AND "
+                            f"{PIN_NOTICE_ID} IN ({','.join('?' * len(chunk))})", chunk)
     for event in sorted(events, key=lambda event: event["event_id"], reverse=True):
-        key = _pin_notice_key(event["data_json"])
-        if key in wanted and event["job_id"]:
-            found.setdefault(wanted[key], event["job_id"])
+        retired = event["kind"] == "retention.notice_retired"
+        key = _pin_notice_key(event["data_json"], include_outcome_digest=retired)
+        if key is None or not event["job_id"]:
+            continue
+        identity = key[:3]
+        if identity not in wanted:
+            continue
+        row = wanted[identity]
+        if row["notice_id"] in found:
+            continue
+        if retired:
+            if not key[3]:
+                continue
+            if identity not in digests:
+                digests[identity] = hashlib.sha256(str(row["text"]).encode("utf-8", "surrogatepass")).hexdigest()
+            if key[3] != digests[identity]:
+                continue
+        found[row["notice_id"]] = event["job_id"]
     return found
 
 
@@ -321,10 +450,19 @@ class Store:
         # held it, for how long, and what they were doing.
         self._lock = WatchedLock("store")
         self._depth = 0
-        # C-3.2: each open transaction's audit event, innermost last (`audit_as`).
-        self._audits: list[list] = []
-        # Bumped by every committed top-level transaction that changed a row.
-        # A reader compares it without taking `_lock` (an int read is atomic)
+        # C-3.2, C-3.8: each open transaction's audit event, innermost last (`audit_as`):
+        # its kind, data and ids, which the event is written with when it commits.
+        self._audits: list[dict[str, Any]] = []
+        # C-3.8: per open transaction, innermost last, the changes its nested transactions
+        # (at any depth) made and then rolled back, which `total_changes` still counts.
+        self._undone: list[int] = []
+        # D-ADMIT-IDLE1: connection-local mutation notices, published only after
+        # the outer transaction commits. No persistent schema or polling read.
+        self._admission_watch: Callable[[str], None] | None = None
+        self._admission_pending: set[str] = set()
+        # Bumped by every committed top-level transaction that kept a change (C-3.8: net
+        # of what nested transactions rolled back, whatever its event's name, None
+        # included). A reader compares it without taking `_lock` (an int read is atomic)
         # to learn whether anything it derived from the store can have changed.
         self.generation = 0
         if not self.read_only and initialize:
@@ -357,20 +495,37 @@ class Store:
                 # Columns first, then the schema file: `store_schema.sql` always
                 # describes the newest version, and its indexes cannot be created
                 # over an older table until that table has caught up (C-3.1).
-                migrated_from = None
-                if version and version < SCHEMA_VERSION:
-                    self.connection.execute("BEGIN IMMEDIATE")
-                    self._migrate(version)          # records one schema_version row per step
-                    self.connection.commit()
-                    migrated_from, version = version, SCHEMA_VERSION
                 schema = Path(__file__).with_name("store_schema.sql").read_text()
-                self.connection.executescript("BEGIN IMMEDIATE;\n" + schema)
-                if (migrated_from is not None and migrated_from < 3) or (version and version < 3):
+                self.connection.execute("BEGIN IMMEDIATE")
+                migrated_from = None
+                if version:
+                    self._migrate(version)
+                    if version < SCHEMA_VERSION:
+                        migrated_from = version
+                # executescript commits any open transaction before it starts.
+                # Execute complete statements ourselves so the migration DDL,
+                # schema, versions and audit events commit or roll back together.
+                statement = ""
+                for line in schema.splitlines(keepends=True):
+                    statement += line
+                    if sqlite3.complete_statement(statement):
+                        self.connection.execute(statement)
+                        statement = ""
+                if statement.strip():
+                    self.connection.execute(statement)
+                if version and version < 3:
                     columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(jobs)")}
                     for name, declaration in (("isolated_review", "INTEGER NOT NULL DEFAULT 0"),
                                               ("review_root", "TEXT"), ("round_lease", "TEXT")):
                         if name not in columns:
                             self.connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {declaration}")
+                if migrated_from is not None:
+                    # Versions are written only after every schema statement
+                    # succeeds, still inside the same SQLite transaction.
+                    for step in range(migrated_from + 1, SCHEMA_VERSION + 1):
+                        self.connection.execute("INSERT INTO schema_version VALUES (?,?)", (step, utc_now()))
+                        self.connection.execute("INSERT INTO events(ts,kind,data_json) VALUES (?,?,?)",
+                                                (utc_now(), "schema.migrated", _json({"version": step})))
                 if not version:
                     self.connection.execute("INSERT INTO schema_version VALUES (?,?)", (SCHEMA_VERSION, utc_now()))
                 if not version or migrated_from is not None:
@@ -393,14 +548,19 @@ class Store:
         }
 
     def _migrate(self, version: int) -> None:
-        """C-3.1: carry an older database forward, one numbered step at a time.
+        """C-3.1: reconcile additive columns, including shared migration slots.
 
         Runs inside the caller's open transaction, so a database is either fully
         migrated or untouched, and before `store_schema.sql` is applied, so the
         newest schema's indexes find their columns. Each `ADD COLUMN` is skipped
         when the column is already there, so an interrupted upgrade re-runs safely.
         """
-        for step in range(version + 1, SCHEMA_VERSION + 1):
+        # An old #314 store and a #307 store both report 11 with different
+        # columns. Old #330 could also record 12 before failing its schema.
+        # Recheck slots 11 onward by presence even when the version already
+        # says 12 or 13 (D-SCHEMA-SLOTS1).
+        for step in range(min(version + 1, NOTICE_WAKE_MIGRATION), SCHEMA_VERSION + 1):
+            added = set()
             for statement in MIGRATIONS.get(step, ()):
                 if statement.startswith("ALTER TABLE "):
                     _alter, _table_kw, table, _add, _column_kw, column, *_rest = statement.split()
@@ -409,20 +569,59 @@ class Store:
                     # The schema file creates any table absent from an old store.
                     if not present or column in present:
                         continue
+                    added.add((table, column))
                 self.connection.execute(statement)
-            if step == LAUNCH_CAPABILITY_MIGRATION and self.connection.execute(
+            if ("notices", "wake_state") in added:
+                # C-15.9 (review r1 of #307, finding 3): a notice from before this
+                # feature is never a reason to wake its caller; the hooks still show
+                # it. Keyed to the step that adds the column, wherever it is numbered.
+                self.connection.execute(
+                    "UPDATE notices SET wake_state='stale',wake_reason=? "
+                    "WHERE wake_state IS NULL AND state IN ('pending','offered')", (NOTICE_WAKE_PREDATES,))
+            if step > version and step == LAUNCH_CAPABILITY_MIGRATION and self.connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
                 self.connection.execute(
                     "UPDATE attempts SET capability=CASE WHEN has_shell=0 THEN 'none' "
                     "WHEN has_shell=1 AND (SELECT sandbox FROM jobs WHERE jobs.job_id=attempts.job_id)="
                     "'workspace-write' THEN 'writable' WHEN has_shell=1 THEN 'commands' ELSE NULL END")
-            self.connection.execute("INSERT INTO schema_version VALUES (?,?)", (step, utc_now()))
-            self.connection.execute("INSERT INTO events(ts,kind,data_json) VALUES (?,?,?)",
-                                    (utc_now(), "schema.migrated", _json({"version": step})))
 
     @property
     def conn(self) -> sqlite3.Connection:
         return self.connection
+
+    def watch_admission(self, callback: Callable[[str], None]) -> None:
+        """Wake admission for committed queue/capacity changes on this writer.
+
+        Daemon and timer workers sometimes mutate rows through raw transaction
+        SQL, so method-specific hooks miss changes. TEMP triggers belong only
+        to this connection and collect categories; a rollback restores the set
+        alongside its savepoint. A callback must only update in-memory state.
+        """
+        with self._lock:
+            self._admission_watch = callback
+            self.connection.create_function(
+                "subfleet_admission_changed", 1, self._admission_pending.add)
+            triggers = [
+                ("jobs_insert", "INSERT", "jobs", "NEW.state IN ('queued','waiting')", "jobs"),
+                ("jobs_update", "UPDATE", "jobs",
+                 "NEW.state IN ('queued','waiting') AND ("
+                 "OLD.state NOT IN ('queued','waiting') OR "
+                 "(NEW.state='queued' AND OLD.state!='queued') OR "
+                 "(OLD.wait_reason='task-held' AND NEW.wait_reason IS NOT 'task-held'))", "jobs"),
+                ("leases_delete", "DELETE", "leases", "1", "lease"),
+            ]
+            for table, category, columns in (
+                    ("closures", "closure", ("lane_id", "scope", "until_at", "reason", "clock_source",
+                                              "source_event", "released_at")),
+                    ("lanes", "lane", tuple(sorted(self._columns["lanes"] - {"created_at", "updated_at"})))):
+                changed = " OR ".join(f"OLD.{column} IS NOT NEW.{column}" for column in columns)
+                for operation in ("INSERT", "DELETE", "UPDATE"):
+                    triggers.append((f"{table}_{operation.lower()}", operation, table,
+                                     changed if operation == "UPDATE" else "1", category))
+            for name, operation, table, condition, category in triggers:
+                self.connection.execute(
+                    f"CREATE TEMP TRIGGER IF NOT EXISTS admission_{name} AFTER {operation} ON main.{table} "
+                    f"WHEN {condition} BEGIN SELECT subfleet_admission_changed('{category}'); END")
 
     @contextmanager
     def transaction(self, kind: str = "state.changed", *, job_id: str | None = None,
@@ -441,46 +640,78 @@ class Store:
                 "snapshot")
         with self._lock:
             depth = self._depth
+            pending_before = self._admission_pending.copy()
+            notices: tuple[str, ...] = ()
             savepoint = f"store_{depth}"
             self.connection.execute("BEGIN IMMEDIATE" if depth == 0 else f"SAVEPOINT {savepoint}")
             self._depth += 1
             before = self.connection.total_changes
-            audit = [kind, data]
+            audit = {"kind": kind, "data": data, "job_id": job_id, "attempt_id": attempt_id, "lane_id": lane_id}
             self._audits.append(audit)
+            self._undone.append(0)
             try:
                 yield self.connection
-                if self.connection.total_changes != before and audit[0] is not None:
+                # C-3.8: what this transaction kept, net of what its nested transactions rolled
+                # back. It decides the event (unless the name is None) and, at the top level,
+                # the generation (whatever the name: a repeated wait still moved a clock).
+                kept = self.connection.total_changes - before != self._undone[-1]
+                if kept and audit["kind"] is not None:
+                    # C-3.8: the ids too are the entry's, which `audit_as` may have set.
                     self.connection.execute(
                         "INSERT INTO events(ts,kind,job_id,attempt_id,lane_id,data_json) VALUES (?,?,?,?,?,?)",
-                        (utc_now(), audit[0], job_id, attempt_id, lane_id, _json(audit[1] or {})))
+                        (utc_now(), audit["kind"], audit["job_id"], audit["attempt_id"], audit["lane_id"],
+                         _json(audit["data"] or {})))
                 self.connection.execute("COMMIT" if depth == 0 else f"RELEASE SAVEPOINT {savepoint}")
-                if depth == 0 and self.connection.total_changes != before:
+                if depth:
+                    # The parent's count includes all this one counted, so also what this
+                    # one's children rolled back: hand that on, or a grandchild's undone
+                    # write would make the parent record an event.
+                    self._undone[-2] += self._undone[-1]
+                elif kept:
                     self.generation += 1
+                if depth == 0:
+                    notices = tuple(sorted(self._admission_pending))
+                    self._admission_pending.clear()
             except BaseException:
+                self._admission_pending.clear()
+                self._admission_pending.update(pending_before)
                 if depth == 0:
                     self.connection.rollback()
                 else:
                     self.connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                     self.connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    self._undone[-2] += self.connection.total_changes - before
                 raise
             finally:
                 self._audits.pop()
+                self._undone.pop()
                 self._depth -= 1
+        if self._admission_watch is not None:
+            for category in notices:
+                self._admission_watch(category)
 
-    def audit_as(self, kind: str | None, data: Mapping[str, Any] | None = None) -> None:
+    def audit_as(self, kind: str | None, data: Mapping[str, Any] | None = None, **ids: str | None) -> None:
         """C-3.2: the audit event of the innermost transaction open on this thread is `kind`
         with `data`, for a transaction that learns inside itself what it did; with `kind`
         None it writes none, its block having recorded its own events. C-11.10 (review r3
         of #260, R3-1): an admission write that finds the task held becomes that hold's take,
         so it records `job.task_held`, and an episode that opens behind a hold records its
-        own `job.pin_unadmittable` before the take that pauses it."""
+        own `job.pin_unadmittable` before the take that pauses it.
+
+        C-3.8: `ids` may also set the event's `job_id`, `attempt_id` and `lane_id`, which
+        otherwise stay as the transaction opened with them: admission learns the attempt and
+        lane only when it reserves one (`attempt.reserved`). Any other field is refused
+        (`ValueError`); `kind` and `data` are replaced whole, as before."""
+        stray = set(ids) - AUDIT_IDS
+        if stray:
+            raise ValueError(f"audit_as: an event has no field {', '.join(sorted(stray))}")
         with self._lock:
             if not self._audits:
                 raise RuntimeError("audit_as: no transaction is open on this thread")
-            self._audits[-1][:] = [kind, data]
+            self._audits[-1].update(kind=kind, data=data, **ids)
 
     def incremental_vacuum(self, *, cancel: threading.Event | None = None) -> int:
-        """C-3.8: reclaim a bounded batch without waiting behind any writer.
+        """C-3.10: reclaim a bounded batch without waiting behind any writer.
 
         NONE/read-only stores and an already closing store execute no SQL.
         A busy writer, cancellation or the VM deadline skips/rolls back this

@@ -96,6 +96,13 @@ class OutcomeClass(str, enum.Enum):  # C-9.2
     UNKNOWN = "unknown"
 
 
+# D-WALL1, D-WALL-RETRY1: settled outside faults give back their provider time.
+# State and killed_by must also permit exclusion; a live or stopped attempt counts.
+WALL_EXEMPT_OUTCOME_CLASSES = (
+    OutcomeClass.LIMITED.value, OutcomeClass.TRANSIENT.value, OutcomeClass.AUTH_DEAD.value,
+)
+
+
 class ReadingLabel(str, enum.Enum):  # C-9.1
     PROVIDER = "provider"
     STALE_PROVIDER = "stale-provider"
@@ -141,6 +148,15 @@ class ActionState(str, enum.Enum):  # C-19.1
 class Sandbox(str, enum.Enum):
     READ_ONLY = "read-only"
     WORKSPACE_WRITE = "workspace-write"
+
+
+#: C-12.12, D-FULL-ACCESS1: a submit's `sandbox` asking for full access. It is a
+#: request spelling only: the job is stored as `workspace-write` with
+#: `full_access` set, so every writable path (its worktree, salvage, holds,
+#: retention) treats it as any writer. Never a `Sandbox` member, so an older
+#: daemon that does not know it refuses the submit instead of running the job
+#: with less access than it asked for.
+FULL_ACCESS = "danger-full-access"
 
 
 class Capability(str, enum.Enum):
@@ -251,6 +267,7 @@ WORKSPACE_RETRY_CEILING_S = 300
 #: consecutive recheck that reaches the same verdict, to the ceiling.
 CAPACITY_RECHECK_BASE_S = 1
 CAPACITY_RECHECK_CEILING_S = 30
+CAPACITY_RECHECK_EVENT_CEILING_S = 600
 #: C-6.10: one job's admission probes are reserved at least this far apart. The
 #: clock runs from the reservation, so a probe that ran this long (its deadline
 #: stopped it) leaves its vehicle due at once, and one that failed in a second
@@ -290,6 +307,9 @@ EXIT_SETTLE_S = 3
 # wall clock are still read every tick; a death verdict is never taken from a
 # shared table.
 INSPECT_INTERVAL_S = 1.0
+# C-5.12, D-WALL1: unchanged live membership needs a durable observation only
+# once per minute. Identity changes still carry their newest observation.
+LIVENESS_WRITE_S = 60
 # C-5.11: how often a probe's guardian re-records the group members it owns
 # (C-5.4); it runs inside the probe monitor's paced liveness check, which uses
 # `INSPECT_INTERVAL_S`, so at most that often too. A running attempt records its
@@ -331,6 +351,11 @@ RETENTION_MAX_BYTES = 2 * 1024 ** 3
 TURN_RETENTION_MAX_JOBS = 2000
 TURN_RETENTION_MAX_BYTES = 4 * 1024 ** 3
 TURN_RETENTION_KEEP_DAYS = 14
+# C-8.4 (D-NOTICE-KEEP1): an unread notice addressed to a session keeps its job
+# this many days after the notice was written, and no longer; 0 keeps it for
+# ever. A session that never runs again never reads its notice, and on
+# 2026-11-05 such notices alone kept 88 trees (25.47 GB) on disk.
+NOTICE_RETENTION_KEEP_DAYS = 7
 # d635, final review of e50716e8 (N1): a job whose baseline no network remote
 # holds bundles the shared history no remote holds as well as its own; above
 # this many bytes (git's measure on disk) the job is kept instead. 0 keeps
@@ -507,11 +532,22 @@ class JobSpec:
     # (`network.codex_workspace_write`), not the job row; Claude's writable
     # launch has it already, and read-only and isolated launches never do.
     network: bool = False
+    # C-12.12, D-FULL-ACCESS1: a writable job its caller asked to run with full
+    # access (`run -s danger-full-access`), which the policy allowed for its task
+    # (`full_access.tasks`). From the job row. A Codex launch drops its sandbox;
+    # a Claude launch is unchanged, since a writable Claude launch has no OS
+    # sandbox to drop.
+    full_access: bool = False
     # C-12.9, d714: the MCP servers a writable Claude launch starts, none unless
     # the job named them (`run --mcp`), and the daemon's copy of their entries
     # (`jobs/<job>/mcp.json`). Read-only and isolated launches start none.
     mcp_servers: tuple[str, ...] = ()
     mcp_config: str | None = None
+    # D-REVIEW-SUBJECT1: requesting family and optional review identity.
+    caller_family: str | None = None
+    review_subject: str | None = None
+    review_round: int | None = None
+    allow_same_family: bool = False
 
 
 @dataclass(frozen=True)

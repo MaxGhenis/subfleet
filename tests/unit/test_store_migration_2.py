@@ -7,6 +7,7 @@ it moved — and the same code must produce an identical shape on a fresh store.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import json
 from pathlib import Path
@@ -220,7 +221,19 @@ def _schema_before_migration(conn, migration):
         if version >= migration:
             for statement in reversed(statements):
                 parts = statement.split()
+                if statement.startswith('CREATE TABLE IF NOT EXISTS '):
+                    conn.execute(f'DROP TABLE IF EXISTS "{parts[5]}"')
+                    continue
                 assert parts[:2] == ['ALTER', 'TABLE'] and parts[3:5] == ['ADD', 'COLUMN']
+                # New columns can have indexes in today's schema. Remove those
+                # before reconstructing the historical table without the column.
+                for index in conn.execute(f'PRAGMA index_list("{parts[2]}")').fetchall():
+                    indexed = {row[2] for row in conn.execute(f'PRAGMA index_info("{index[1]}")')}
+                    definition = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (index[1],)).fetchone()[0] or ''
+                    # A partial index can mention the column only in its predicate.
+                    if parts[5] in indexed or re.search(r'\b' + re.escape(parts[5]) + r'\b', definition):
+                        conn.execute(f'DROP INDEX "{index[1]}"')
                 conn.execute(f'ALTER TABLE "{parts[2]}" DROP COLUMN "{parts[5]}"')
     conn.execute("INSERT INTO schema_version VALUES (?,'2026-10-14T00:00:00Z')", (migration - 1,))
 

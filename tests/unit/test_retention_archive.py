@@ -36,6 +36,10 @@ from tests.unit.retention_world import (
     Clock, World, all_commits, git, inode_groups, snapshot, trust_temporary_directories,
 )
 
+# One listing a pass (D-HOLDERS-LSOF1): a retirement finishes in the pass after its
+# archive, as the daemon's catch-up runs it; see `catch_up` in tests/conftest.py.
+pytestmark = pytest.mark.retention_catch_up
+
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
@@ -377,8 +381,10 @@ def test_pinned_at_commit_rolls_back_then_retires_when_unpinned(world):
     asked = []
 
     def pins():
-        asked.append(w.store.connection.in_transaction)
-        return {"job-pin-late"} if len(asked) == 3 else set()
+        inside = w.store.connection.in_transaction
+        asked.append(inside)
+        # Asked inside a transaction by the selection, then by the commit.
+        return {"job-pin-late"} if inside and sum(asked) == 2 else set()
 
     state, clock = retention.RetentionState(), Clock()
     first = run(w, pins=pins, state=state, clock=clock)
@@ -613,9 +619,20 @@ def test_batch_bounds_a_pass_and_takes_the_oldest_first(world):
     w = world
     for n in range(5):
         w.job(f"j{n}", worktree=False, created=f"2026-09-01T00:0{n}:00Z")
-    result = run(w, batch=2)
-    assert result["pruned"] == ["j0", "j1"] and result["more"] is True
-    assert run(w, batch=2)["pruned"] == ["j2", "j3"]
+    # Single passes (D-HOLDERS-LSOF1): a pass archives at most a batch of new
+    # jobs, which take their check 2 from the next pass's listing; finishing
+    # them holds no place in that pass's batch.
+    single = getattr(retention.maintenance, "real", retention.maintenance)
+    state = retention.RetentionState()
+
+    def one_pass():
+        return single(w.store, w.root, max_jobs=0, max_bytes=0, holders=lambda watches, **_: {}, batch=2,
+                      state=state)
+    first = one_pass()
+    assert first["pruned"] == [] and first["awaiting_check2"] == ["j0", "j1"] and first["more"] is True
+    second = one_pass()
+    assert second["pruned"] == ["j0", "j1"] and second["awaiting_check2"] == ["j2", "j3"]
+    assert one_pass()["pruned"] == ["j2", "j3"]
 
 
 def test_a_pool_over_its_count_is_pruned_without_sizing_everything(world, monkeypatch):
@@ -902,19 +919,35 @@ def test_retention_never_prunes_other_registrations(world):
     assert (w.repo / ".git" / "worktrees" / "other-tree").is_dir()
 
 
-def test_discarding_a_broken_allocation_removes_only_its_own_registration(world):
+def test_discarding_a_broken_allocation_removes_only_its_own_registration(tmp_path, monkeypatch):
+    """The daemon's proof keeps unrelated missing registrations; no remote writes are needed."""
+    import logging
+    from types import SimpleNamespace
     from subfleet.daemon import Daemon
-    w = world
-    other = w.base / "elsewhere" / "other"
+    from subfleet import procs
+    repo, root = tmp_path / "repo", tmp_path / "state"
+    repo.mkdir()
+    root.mkdir()
+    git(repo, "init", "-b", "feature")
+    (repo / "tracked").write_text("baseline")
+    git(repo, "add", "tracked")
+    git(repo, "commit", "-m", "baseline")
+    head = git(repo, "rev-parse", "HEAD")
+    other = tmp_path / "elsewhere" / "other"
     other.parent.mkdir()
-    git(w.repo, "worktree", "add", "--quiet", "--detach", str(other), "HEAD")
+    git(repo, "worktree", "add", "--quiet", "--detach", str(other), head)
     shutil.rmtree(other)
-    broken = w.root / "worktrees" / "broken"
-    git(w.repo, "worktree", "add", "--quiet", "--detach", str(broken), "HEAD")
-    Daemon._discard_worktree(str(w.repo), str(broken), 30)
+    broken = root / "worktrees" / "broken"
+    git(repo, "worktree", "add", "--quiet", "--detach", str(broken), head)
+    core = object.__new__(Daemon)
+    core.root, core.log = root, logging.getLogger("test-discard-proof")
+    core.store = SimpleNamespace(get_job=lambda _: {"job_id": "broken", "workdir": str(repo), "workdir_head": head})
+    core._recorded_common = lambda _: str(repo / ".git")
+    monkeypatch.setattr(procs, "containment", lambda *args, **kwargs: procs.Containment())
+    core._discard_worktree(str(repo), str(broken), 30)
     assert not broken.exists()
-    assert not (w.repo / ".git" / "worktrees" / "broken").exists()
-    assert (w.repo / ".git" / "worktrees" / "other").is_dir()
+    assert not (repo / ".git" / "worktrees" / "broken").exists()
+    assert (repo / ".git" / "worktrees" / "other").is_dir()
 
 
 @pytest.mark.parametrize("leftover", ["plain-directory", "detached-worktree"])
@@ -1889,7 +1922,7 @@ def test_a_remote_that_holds_only_unrelated_history_counts_as_none(world):
     (pages / "index.html").write_text("<p>docs</p>\n")
     git(pages, "add", ".")
     git(pages, "commit", "--quiet", "-m", "pages")
-    git(pages, "push", "--quiet", str(server), "HEAD:refs/heads/gh-pages")
+    git(server, "fetch", "--quiet", str(pages), "HEAD:refs/heads/gh-pages")
     git(w.repo, "remote", "add", "origin", "https://git.example.invalid/project.git")
     git(w.repo, "fetch", "--quiet", str(server), "+refs/heads/gh-pages:refs/remotes/origin/gh-pages")
     w.job("job-pages")

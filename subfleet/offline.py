@@ -23,10 +23,12 @@ from .alerts import LATCH_QUERY, active_alerts, load_latches
 from .client import same_process
 from .contracts import READING_TTL_S, Exit, JobState
 from . import task_holds
+from .protocol import CALLER_ATTRIBUTION_KEYS
 from .quota_projection import weekly_projections
+from .review_record import stored_review_result
 from .status_json import closure_row, decision_rows
 from .store import SCHEMA_VERSION as KNOWN_SCHEMA_VERSION
-from .store import WEEKLY_HISTORY_SQL, cancel_info, job_flags, notice_rows, shell_flags, weekly_history_params
+from .store import WEEKLY_HISTORY_SQL, cancel_info, job_flags, notice_rows, public_job, shell_flags, weekly_history_params
 
 STORE_NAME = "state.sqlite3"
 RECEIPTS = ("start", "exit")            # C-5.2 receipts beside the store (C-17.5)
@@ -196,6 +198,7 @@ class Offline:
                a.boot_id         AS boot_id,
                a.proc_start      AS proc_start,
                a.attestation     AS attestation,
+               accepted_review.evidence_json AS _review_evidence_json,
                l.provider        AS provider,
                l.account_key     AS account_key,
                (SELECT SUM(bytes) FROM artifacts
@@ -207,6 +210,9 @@ class Offline:
                                      WHERE attempts.job_id = j.job_id
                                      ORDER BY seq DESC LIMIT 1)
           LEFT JOIN lanes l ON l.lane_id = a.lane_id
+          LEFT JOIN attempts accepted_review
+                 ON accepted_review.attempt_id = j.accepted_attempt_id
+                AND j.task = 'review'
     """
 
     def list_jobs(self, *, session: str | None = None, running: bool = False,
@@ -278,9 +284,13 @@ class Offline:
             submitted = conn.execute("SELECT data_json FROM events WHERE job_id=? AND +kind='job.submitted' "
                                      "ORDER BY event_id LIMIT 1", (job_id,)).fetchone()
             try:
-                job["uncommitted"] = json.loads(submitted["data_json"] or "{}").get("uncommitted") if submitted else None
-            except (json.JSONDecodeError, TypeError, AttributeError):
-                job["uncommitted"] = None
+                submission = json.loads(submitted["data_json"] or "{}") if submitted else {}
+            except (json.JSONDecodeError, TypeError):
+                submission = {}
+            if not isinstance(submission, dict):
+                submission = {}
+            job["uncommitted"] = submission.get("uncommitted")
+            job.update({key: submission[key] for key in CALLER_ATTRIBUTION_KEYS if key in submission})
             job["pushes"] = ([dict(item) for item in conn.execute(
                 "SELECT * FROM job_pushes WHERE job_id=?", (job_id,))]
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='job_pushes'").fetchone() else [])
@@ -320,6 +330,7 @@ class Offline:
         # (#221 review r1b, P3-4): offline JSON gave 1 where the daemon gave true.
         # D-QOS-BOOKED1: and a job's requested provider QoS, `utility` from a store before the column.
         job = job_flags({key: row[key] for key in row.keys()})
+        job["review"] = stored_review_result(job, job.pop("_review_evidence_json", None))
         job["duration_s"] = _duration_s(job.get("started_at"), job.get("finished_at"))
         job["model"] = job.get("model_served") or job.get("model_requested")
         job["family"] = job.get("provider")
@@ -329,7 +340,7 @@ class Offline:
             job["exclusions"] = json.loads(job.get("exclusions") or "[]")
         except (json.JSONDecodeError, TypeError):
             job["exclusions"] = []
-        return job
+        return public_job(job)
 
     # --- status (C-17.1) -----------------------------------------------------
 
@@ -383,6 +394,9 @@ class Offline:
             # C-11.10: the operator's task holds in force, read as the daemon reads them.
             holds = (task_holds.in_force([dict(row) for row in conn.execute(
                 task_holds.ROWS_SQL, task_holds.ROWS_PARAMS)], at) if "leases" in tables else {})
+            if "leases" in tables:
+                holds.update(task_holds.in_force([dict(row) for row in conn.execute(
+                    task_holds.ROWS_SQL, task_holds.SANDBOX_ROWS_PARAMS)], at))
             # Each hold's count of the jobs it keeps waiting, over every row: the job list
             # below shows 50, and a count read from it would stop there (C-17.4).
             held_jobs = (task_holds.waiting_counts(conn.execute(task_holds.WAITING_SQL).fetchall())

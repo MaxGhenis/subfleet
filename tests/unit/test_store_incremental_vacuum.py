@@ -1,4 +1,4 @@
-"""C-3.8: opt-in, bounded, cancellable free-page maintenance."""
+"""C-3.10: opt-in, bounded, cancellable free-page maintenance."""
 
 from __future__ import annotations
 

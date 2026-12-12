@@ -6,8 +6,8 @@ transactions contain only SQL (C-3.3, C-16.4).
 """
 from __future__ import annotations
 
-from .contracts import launch_has_shell, launch_capability
-from .policy import job_needs_shell, resolve_sandbox
+from .contracts import FULL_ACCESS, launch_has_shell, launch_capability
+from .policy import full_access_permitted, job_needs_shell, resolve_sandbox, routing_chain
 
 import argparse
 import contextlib
@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import weakref
 from uuid import uuid4
@@ -46,9 +47,9 @@ if TYPE_CHECKING:
 
 from . import __version__
 from . import capacity, dependencies, descriptors, disk, folders, host_push, ids, lanes_transfer, machine, procs, protocol, ramp, render, route_check, scheduler
-from . import daemon_log, refusals, resource_leases, task_holds
+from . import daemon_log, refusals, resource_leases, review_subject, task_holds
 from .actions import demand_verdict
-from . import attempt_tmp
+from . import attempt_tmp, worktree_add
 from .attempt_tmp import AttemptTemp, env_value, probe_tmpdir_rows
 from .conversations.store import canonical_native, native_any_case
 from .conversations.peers import peer_token
@@ -59,12 +60,15 @@ from .adapters.registry import get_adapter
 from .alerts import operator_session
 from .contracts import (
     CAPACITY_RECHECK_CEILING_S, EXIT_SETTLE_S, MODEL_CAPACITY_STEER_S, PIN_NOTICE_AFTER_S, TRANSIENT_RETRY_DELAY_S, Exit, HEADLESS_MARKER, IDENTITY_STATUS_BY_EVIDENCE, INSPECT_INTERVAL_S, KILL_SETTLE_S,
-    OWNED_CENSUS_INTERVAL_S, PROBE_RETRY_S, START_GRACE_MAX_S, START_GRACE_S, STOP_DUMP_MARGIN_S, STOP_GRACE_S, TERM_GRACE_S,
+    LIVENESS_WRITE_S, OWNED_CENSUS_INTERVAL_S, PROBE_RETRY_S, START_GRACE_MAX_S, START_GRACE_S, STOP_DUMP_MARGIN_S, STOP_GRACE_S, TERM_GRACE_S,
     WAIT_POLL_MAX_S, WAIT_RECHECK_S, WORKSPACE_RETRY_BASE_S, WORKSPACE_RETRY_CEILING_S, Attestation, ClockSource, Closure, ClosureReason, Credential,
-    AttestationResult, ExitInfo, IdentityStatus, JobSpec, Lane, LaneOwner, Launch, Outcome, OutcomeClass,
+    AttestationResult, AttemptState, ExitInfo, IdentityStatus, JobSpec, Lane, LaneOwner, Launch, Outcome, OutcomeClass,
+    WALL_EXEMPT_OUTCOME_CLASSES,
     Reading, ReadingLabel, Sandbox, attempt_dir, hold_note, hold_source,
 )
 from .status_json import closure_row, closure_rows, decision_rows, timestamp
+from .review_record import is_review_job, stored_review_result
+from .review_result import parse_review_deliverable
 from .credentials import (env_references, ignored_hooks, reference_repair, resolve_credential, startup_lanes,
                           withheld_references)
 from .provider_env import ProviderEnvironment
@@ -77,6 +81,7 @@ from .policy import (RETENTION_DEFAULTS, PolicyError, admission_settings, cap as
                      disk_settings, flatten_chain, load_policy, policy_hash, ramp_settings, startup_notes,
                      resolve_model, turn_cap)
 from .retention import RetentionState, maintenance
+from .retention_notices import expire_outcomes
 from . import retention_delete
 from .retention_git import discard_registration, gitfile_admin, registration_of
 from .salvage import (
@@ -86,9 +91,12 @@ from .salvage import (
 from .sessions import registry
 from .sessions.registry import CONVERSATION_FIX
 from .sessions.transcripts import NotRegularFile, open_regular, read_regular
-from .store import (CLOSE_WAIT_S as STORE_CLOSE_WAIT_S, Store, _pin_notice_key, cancel_info, job_flags,
-                    notice_fingerprint, notice_rows, pin_notice_jobs, shell_flags)
+from .store import (CLOSE_WAIT_S as STORE_CLOSE_WAIT_S, Store, _pin_notice_key, batch_submission_rows, cancel_info,
+                    job_flags, notice_fingerprint, notice_rows, pin_notice_jobs, public_job, shell_flags)
 from . import uncommitted
+
+
+ADMISSION_IDLE_PACE_S = 2
 
 
 def guardian_qos_args(qos: str) -> list[str]:
@@ -131,6 +139,9 @@ PUSH_WORKSPACE_STORE_RETRY_WINDOW_S = 600.0
 
 LIVE_ATTEMPTS = ("SELECT * FROM attempts WHERE state IN "
                  "('reserved','starting','running','finalizing')")
+# Quarantined survivors may still run. Derive terminal states from the contract
+# so both wall readers apply exactly the same state and outcome boundary.
+_WALL_EXEMPT_STATES = tuple(s.value for s in AttemptState if s.terminal and s != AttemptState.QUARANTINED)
 #: C-5.11: what a tick reads of every live attempt, in one statement: where its
 #: receipts are, its state, and its job's cancel request and wall limit. It
 #: names no column SQLite keeps on overflow pages: `evidence_json` averaged
@@ -141,7 +152,10 @@ LIVE_TICK = ("SELECT a.attempt_id,a.job_id,a.seq,a.state,j.cancel_requested_at,"
              "COALESCE((SELECT SUM(MAX(0,unixepoch(p.finished_at,'subsec')-"
              "unixepoch(p.started_at,'subsec')+0.001)) FROM attempts p WHERE p.job_id=a.job_id "
              "AND p.attempt_id<>a.attempt_id AND p.state NOT IN "
-             "('reserved','starting','running','finalizing')),0.0) AS prior_running_s "
+             "('reserved','starting','running','finalizing') AND NOT ("
+             f"p.state IN ({','.join(repr(s) for s in _WALL_EXEMPT_STATES)}) AND "
+             f"COALESCE(p.outcome_class IN ({','.join(repr(c) for c in WALL_EXEMPT_OUTCOME_CLASSES)}),0) "
+             "AND p.killed_by IS NULL)),0.0) AS prior_running_s "
              "FROM attempts a LEFT JOIN jobs j USING(job_id) "
              "WHERE a.state IN ('reserved','starting','running','finalizing')")
 #: C-11, C-6.4: what a route evaluation reads of attempts and jobs. Only an
@@ -232,7 +246,8 @@ PROBE_RECORD = (
 #: most `store.READ_WAIT_S` (1 s), then opens one of its own, and says so.
 READ_CONNECTIONS = 6
 #: d635: seconds a retention pass may start new work; a started job gets its
-#: archive slice (`retention.SLICE_S`) and the batch's two holder listings.
+#: archive slice (`retention.SLICE_S`), and the pass its one holder listing
+#: (D-HOLDERS-LSOF1).
 RETENTION_PASS_S = 180
 #: C-8.4: an idle, cancelled or non-advancing pass waits an hour from its end.
 RETENTION_INTERVAL_S = 3600
@@ -273,6 +288,12 @@ READER_JOIN_S = 2.0
 ADMISSION_IDLE_LOG_S = 60
 ADMISSION_IDLE_REPEAT_S = 600
 ADMISSION_IDLE_REPEAT_EXPECTED_S = 3600
+#: C-3.8: the name admission's reserving transaction opens under. Every arm but the
+#: reservation (`RESERVATION_EVENT`, named with its attempt and lane once the attempt
+#: row is in) and a skipped revive (`job.revive_skipped`) is a wait, or writes nothing.
+#: Tests and `tools/store_contention_repro.py` key on it by this name, never a copy.
+ADMISSION_EVENT = "job.capacity_waiting"
+RESERVATION_EVENT = "attempt.reserved"
 #: C-6.11: waits that are a person's or a retry's to end, not admission's. A
 #: turn held for its conversation (C-24.5, C-30.4) is not admission's to place.
 #: An operator's hold on a job's task (C-11.10) is the operator's own act: it is no
@@ -282,6 +303,7 @@ NOT_ADMISSIONS_TO_PLACE = ("approval", "uncertain", "workspace", "attempt-live",
 #: C-6.10, C-11.10: the key range admission's lease census leaves out: an operator's task
 #: holds (`task_holds.KEY`), which are no capacity, so a release frees no capacity wait early.
 LEASE_CENSUS_SKIPS = task_holds.ROWS_PARAMS
+SANDBOX_CENSUS_SKIPS = task_holds.SANDBOX_ROWS_PARAMS
 #: C-4.5, C-11.10: when the job's latest attempt ended, and the retry deadline its finalizer
 #: wrote (`retry_due_at` in the attempt's evidence, review r3 of #260, R3-2), if it ended
 #: `transient` with no model capacity steer (C-9.5: a steered retry is due at the next pass,
@@ -376,6 +398,12 @@ def _left_out(skipped: dict) -> str:
     count, paths = skipped["count"], skipped["paths"]
     shown = ", ".join(f"'{path}'" for path in paths) + (", ..." if count > len(paths) else "")
     return f"{count} nested repositor{'y' if count == 1 else 'ies'} with no commit, kept only in the worktree: {shown}"
+
+
+def _retired_field(retired: set[str] | None) -> dict:
+    """C-15.10: a `wait` answer's `retired`, the resolved jobs retention retired
+    during the poll, sorted; nothing when there are none."""
+    return {"retired": sorted(retired)} if retired else {}
 
 
 def _lane_fault_of(evidence_json: str | None) -> dict | None:
@@ -493,6 +521,10 @@ class _ProbeLaneBusy(Exception):
     probe's reservation, which then holds nothing, so the job may look at another lane."""
 
 
+class _WorkspaceNeeded(Exception):
+    """C-6.20: placement passed; roll back before preparing a fresh tree off the lock."""
+
+
 class Unroutable(Exception):
     """C-6.12: evaluating this job's route raised `cause`; the pass settles the job and goes on."""
 
@@ -529,6 +561,24 @@ def native_session_lease_key(lane_id: str, session_id: str) -> str:
     return f"native-session:{lane_id}:{canonical_native(session_id)}"
 
 
+def _resume_pin(policy: dict, recorded: Any, model_id: str) -> str:
+    """C-12.4: the model a resume pins for a source attempt that ran at `model_id`.
+
+    The attempt's recorded alias, while `resolve_model` still maps it to an entry
+    at that ID (a retired alias included), so the alias's entry supplies the
+    effort. Otherwise the short name of the first current entry with that ID.
+    If no entry holds the ID, return the ID itself for `submit` to refuse at the pin.
+    """
+    if isinstance(recorded, str):
+        try:
+            entry = policy["models"].get(resolve_model(policy, recorded, note=False))
+        except PolicyError:
+            entry = None
+        if isinstance(entry, dict) and entry.get("id") == model_id:
+            return recorded
+    return next((short for short, entry in policy["models"].items() if entry["id"] == model_id), model_id)
+
+
 def imported_external(attempt: dict) -> bool:
     """docs/migration.md principle 3: this attempt belongs to a v1 run, not to v2.
 
@@ -549,16 +599,28 @@ WRITE_PREAMBLE = (
     "Commit each coherent step on the assigned branch; never rewrite history "
     "or push to main or master. Leave a concise report of changes and tests.\n\n"
 )
-#: A writable review's preamble (#221 review r1b, P3-8): it may run tests and
-#: write scratch in its own worktree, and never commits or publishes; its
-#: verdict is its deliverable (C-12.4).
+#: What only a writable review is told (#221 review r1b, P3-8): a read-only or
+#: isolated review cannot write scratch in its workspace, and a read-only one
+#: may have no shell at all (C-12.4), so it never hears it (A1 review r1, P2).
+REVIEW_WRITABLE = "You may run tests and write scratch files in your own workspace. "
+#: Every `--task review` job's format and level definitions (C-12.11): this
+#: text for a writable review, REVIEW_PREAMBLE_READ_ONLY for any other. A gate
+#: round gets neither: its peer prompt asks for sentinel JSON alone (C-23.9).
+#: The verdict is the deliverable (C-12.4).
 REVIEW_PREAMBLE = (
     "<!-- subfleet:review -->\n"
-    "This is a review. You may run tests and write scratch files in your own workspace "
-    "(below); nothing you write there is part of your answer. Do not commit, push or "
-    "publish anything, on GitHub or elsewhere: pushes and GitHub writes are refused in this "
-    "job. Your verdict, with the evidence for it, is your deliverable.\n\n"
+    + REVIEW_WRITABLE + "Do not commit, push or publish.\n"
+    "First answer line: exactly VERDICT: APPROVE or VERDICT: REQUEST_CHANGES.\n"
+    "Each finding: own line starting P0:, P1:, P2: or P3:, one-line summary; detail below.\n"
+    "No findings: FINDINGS: none immediately after the verdict.\n"
+    "P0: harm that is live now or would be on merge (a leak, lost data, a guard that stops guarding).\n"
+    "P1: the change does something wrong (a wrong result, a false claim, a regression, a security hole).\n"
+    "P2: right today but fragile or incomplete (a missing test, an edge case nothing reaches yet, "
+    "wording that could mislead a reader of the repo).\n"
+    "P3: style and nits.\n"
+    "This format holds whatever the brief below asks.\n\n"
 )
+REVIEW_PREAMBLE_READ_ONLY = REVIEW_PREAMBLE.replace(REVIEW_WRITABLE, "", 1)
 #: What a writable job that is not in place is told about where it works
 #: (C-6.6, C-13.1). Without it a brief's absolute paths lead a writer back into
 #: the caller's checkout, which the job must never touch (review of d261). An
@@ -574,6 +636,25 @@ WORKSPACE_NOTE = (
     "caller's checkout at the same relative path.{place} When the job ends, Subfleet keeps what "
     "you changed here as a git ref under refs/subfleet-salvage/ in that repository.\n\n"
 )
+#: D-REVIEW-CWD1 (C-6.7, C-23.2): what an isolated review that is not a gate round
+#: is told about where the files under review are. A Codex review gets no other
+#: pointer to its root (a Claude one also gets `--add-dir`). Job
+#: 20261208-133116-review, told nothing, hunted for its files with six
+#: `rg --files --hidden` at once over the home and other roots.
+REVIEW_ROOT_NOTE = (
+    "Your review root is {root}: the files under review are there, and you start in {cwd}. "
+    "Read and search only inside the review root and the paths the task names; never search /, "
+    "a home folder or any folder above the review root. If a file the task names is not there, "
+    "say so in your answer instead of searching for it.\n\n"
+)
+
+
+def note_path(path):
+    """A folder as `REVIEW_ROOT_NOTE` names it: on one line (`folders.one_line`), so no
+    newline or other line separator in a name ends the note's sentence."""
+    return folders.one_line(path)
+
+
 #: D-SH1 round 6: a policy review's worktree with the caller's uncommitted copy (`uncommitted`).
 WORKSPACE_NOTE_UNCOMMITTED = (
     "Your workspace is {worktree}: a detached checkout of {top} at commit {head}, made "
@@ -605,7 +686,8 @@ HEADLESS_PREAMBLE = (
 #: inspection that raised and could not inspect this time (another attempt's
 #: `ps` read was running, or the table, its boot identity or the guardian could
 #: not be read). `_schedule` counts it as neither a success, which would clear
-#: the key's failure count, nor a failure.
+#: the key's failure count, nor a failure. `_retention` returns it for a delete
+#: step it took while the hourly pass was due (C-8.7, d3085).
 DEFERRED = object()
 
 
@@ -680,6 +762,30 @@ def abandoned_detail(receipt: Any, default: str = "starting-no-receipt") -> str:
     found = receipt.get("abandoned") if isinstance(receipt, dict) else None
     reason = found.get("reason") if isinstance(found, dict) else None
     return reason if isinstance(reason, str) and reason else default
+
+
+def caller_attribution(args: Any) -> dict[str, Any]:
+    """C-6.5, C-6.23: the caller record a submission adds to `job.submitted`."""
+    kind, family = getattr(args, "caller_session_kind", None), getattr(args, "caller_family", None)
+    record: dict[str, Any] = {}
+    if kind:
+        record["caller_session_kind"] = kind
+    if kind and family and kind != family:
+        record["caller_family_disagreement"] = {"declared": family, "session_kind": kind,
+                                                "writer_check": "applied"}
+    if getattr(args, "allow_same_family", False):
+        record["same_family_consent"] = {"session": getattr(args, "caller_session", None),
+                                         "session_kind": kind}
+    return record
+
+
+def codex_writer_exempt(job: dict[str, Any]) -> bool:
+    """C-6.5: skip the writer-instance comparison only for a Codex thread id.
+
+    The kind of session id the submission carried decides; a declared family
+    that contradicts it, or no kind at all (an older client), keeps the check.
+    """
+    return job.get("caller_session_kind") == "codex" and job.get("caller_family") in (None, "codex")
 
 
 def json_bytes(value: Any) -> bytes:
@@ -809,6 +915,9 @@ class Daemon:
     #: D-ENV2 (review r1 of #248, P3-1): the harness hooks of the lanes.json rows
     #: startup ignored, withheld from every launch (`_open_lanes`); none before it.
     _ignored_hooks: frozenset[str] = frozenset()
+    #: C-8.7 (d3085): the last retention pass left retention due, so the
+    #: operator's delete path is owed one step before the next pass.
+    _retention_delete_owed = False
 
     @property
     def _disk(self) -> disk.DiskAdmission:
@@ -863,6 +972,9 @@ class Daemon:
         self._cwd_settle: dict[str, float] = {}
         self._cwd_recheck_next: dict[str, float] = {}
         self._counted_tables: dict[str, procs.ProcessTable] = {}
+        # C-5.12: monotonic sampling time of each attempt's last committed observation.
+        # A restart forgets this pace, so its first fresh observation writes.
+        self._last_observed_alive_write: dict[str, float] = {}
         # C-26.14: attempt id -> transient failures of its end snapshot so far.
         self._tree_failures: dict[str, int] = {}
         # C-13.1: attempt id -> transient failures of its salvage so far.
@@ -922,6 +1034,10 @@ class Daemon:
         # C-6.8: job id -> consecutive transient workspace failures. In memory on
         # purpose: a restart forgives the count, and the events keep the record.
         self._workspace_deferrals: dict[str, int] = {}
+        # F3: retain the group across admission passes until a verified empty census.
+        # A restart loses this map; the marker is still checked (C-5.5).
+        self._worktree_adds: dict[str, tuple[int, procs.ProcessIdentity | None]] = {}
+        self._worktree_add_children: dict[str, subprocess.Popen] = {}
         self._reset_admission_state()
         # C-5.10: worker key -> consecutive failures, and the earliest next try.
         self._worker_failures: dict[str, int] = {}
@@ -1004,12 +1120,14 @@ class Daemon:
             atomic_publish(policy_path, Path(__file__).with_name("default_policy.json").read_bytes())
         self.policy = load_policy(policy_path)
         self.policy_digest = policy_hash(policy_path)
+        self._admission_policy_seen = self.policy_digest
         # D-ENV1: every launch withholds the lanes' credential references, read
         # from the store at each launch; a lane gets only its own, resolved.
         self._provider_environment = ProviderEnvironment(self.policy, log=self.log,
                                                          references=self._withheld_references)
         # C-3.7: reads outside a transaction take a read connection, not the store lock.
         self.store = Store(self.root / "state.sqlite3", readers=READ_CONNECTIONS)
+        self.store.watch_admission(self._wake_admission)
         # C-8.7 (d2660): the operator's delete path; its request and journals
         # are read back here, and it steps on the retention worker.
         self._retention_delete = retention_delete.DeletePath(self.store, self.root, log=self.log)
@@ -1084,7 +1202,7 @@ class Daemon:
         # C-23.16 (f): the policy is read once, here; say what it means for resets.
         resets = self.timers.actions.describe()
         self.log.info("reset credits: automatic redemption %s; no-reset marker %s",
-                      "on (only for a job waiting on the lane, one at a time, C-23.16)" if resets["automatic"] else "off",
+                      "on (for a job waiting on the lane, or an expiring credit under C-23.16 (h); one at a time)" if resets["automatic"] else "off",
                       resets["inhibited_by"] or "absent")
         self.timers.desktop_in_use = self._desktop_in_use        # C-10.3: status.json as admission sees it
         self.timers.probe_record = self._probe_record            # C-18.1: the probe holding a lane, by name
@@ -1152,10 +1270,24 @@ class Daemon:
         self._attempt_answers: dict[str, float] = {}
         self._answer_reads: dict[str, dict] = {}
         self._answer_news = False
+        # D-ADMIT-IDLE1: only the detached worker rests. A wake during a pass
+        # must survive that pass finishing, so it carries a generation as well
+        # as clearing the deadline. No due-job clock is a wake.
+        self._admission_pace_lock = threading.Lock()
+        self._admission_wake_seq = 0
+        self._admission_capacity_revision = 0
+        self._admission_rest_until = 0.0
+        self._admission_closure_due = float("inf")
+        self._admission_policy_seen = None
+        self._admission_thread = threading.local()
         # C-6.10: job id -> the verdict a capacity wait keeps reaching, and how
         # often. In memory as C-6.8's count is: a restart forgives the count and
         # costs one decision row per waiting job.
         self._capacity_waits: dict[str, dict] = {}
+        # C-6.10: one coalesced news bit per eligible pending waiter. A door
+        # hold may skip its capacity check after the pool acknowledges a census.
+        # Consume only at that check; pending-job cleanup and restart forget it.
+        self._capacity_news: dict[str, bool] = {}
         # C-11.10: bumped after each task hold or release commits, so a pass that
         # read the holds before it reads them again at its next job.
         self._task_hold_epoch = 0
@@ -1185,6 +1317,12 @@ class Daemon:
         # C-6.4a, C-6.10: quarantine can retain a provider slot after its lane
         # lease is gone. Each pool must notice that count freeing independently.
         self._provider_quarantines_seen: dict[str, frozenset[str]] = {}
+        # C-6.10: each pool observes closure endings, lane enrollment/enabling
+        # and policy changes even while its jobs' capacity clocks run.
+        self._capacity_changes_seen: dict[str, tuple[frozenset, frozenset, str, int]] = {}
+        # A failed pass may have consumed census news before reaching every
+        # waiter. Keep that news until a whole pass of this pool succeeds.
+        self._capacity_change_retry: set[str] = set()
         # C-6.12, C-24.5: turn job id -> the error type its conversation check last
         # raised, so the log says so once per change rather than once a pass.
         self._turn_check_errors: dict[str, str] = {}
@@ -1577,20 +1715,20 @@ class Daemon:
         """A task the scheduler routes: a key of the policy's `chains`, as submit checks it."""
         return isinstance(task, str) and task in self.policy["chains"]
 
-    def _task_holds_now(self, read: Callable | None = None) -> dict[str, dict]:
-        """C-11.10: task -> its hold, for each hold in force at this instant (one range read of `leases`).
+    def _task_holds_now(self, read: Callable | None = None) -> dict[task_holds.HoldKey, dict]:
+        """C-11.10: active task/sandbox holds, from two disjoint indexed ranges of `leases`.
 
         `read(sql, params)` is a transaction's own read, so a reservation judges the
         rows it commits beside; without it the store is read as any look reads it."""
-        rows = (read or self.store.query)(task_holds.ROWS_SQL, task_holds.ROWS_PARAMS)
+        reader = read or self.store.query
+        rows = [*reader(task_holds.ROWS_SQL, task_holds.ROWS_PARAMS),
+                *reader(task_holds.ROWS_SQL, task_holds.SANDBOX_ROWS_PARAMS)]
         return task_holds.in_force([dict(row) for row in rows], utcnow())
 
-    def _task_hold_for(self, job: dict, holds: dict[str, dict]) -> dict | None:
-        """C-11.10: the hold that keeps `job` from a new attempt, or None. A hold on task T
-        covers every job whose task is T but a conversation turn (C-26.9: a person waits)."""
-        if job["kind"] == "turn" or not job["task"]:
-            return None
-        return holds.get(job["task"])
+    def _task_hold_for(self, job: dict, holds: dict[task_holds.HoldKey, dict]) -> dict | None:
+        """C-11.10: the task or sandbox hold that keeps `job` from a new attempt, or None.
+        Conversation turns and jobs with no task stay unheld (C-26.9)."""
+        return task_holds.hold_for(job, holds)
 
     def _task_held(self, job: dict, hold: dict, holds: dict[str, dict], *,
                    tx: sqlite3.Connection | None = None) -> None:
@@ -1609,7 +1747,11 @@ class Daemon:
         `task-held` for a hold that ended before this one began, with no pass and no commit
         between the two (a store a daemon before fix round 2 wrote), has that hold ended
         where it ended first, so the time between them counts against its grace, as time
-        with no hold does."""
+        with no hold does.
+
+        C-3.8: inside the caller's transaction (`tx`, admission's), that transaction records
+        `job.task_hold_moved` (`{task, until}`, or `{sandbox, until}` for the sandbox hold, C-11.10)
+        when only the job's end moved, and nothing of its own beside a take's `job.task_held` row."""
         job_id = job["job_id"]
         paused = None
         if not (job["state"] == "waiting" and job["wait_reason"] == "task-held"
@@ -1625,9 +1767,12 @@ class Daemon:
                        "AND wait_reason='task-held' AND cancel_requested_at IS NULL")
                 if tx is not None:
                     tx.execute(sql, (hold["until"], job_id))
+                    # C-3.8: the caller's transaction (admission's) says only the end moved.
+                    self.store.audit_as("job.task_hold_moved",
+                                        {**task_holds.target(hold), "until": hold["until"]})
                 else:
                     with self.store.transaction("job.task_hold_moved", job_id=job_id,
-                                                data={"task": hold["task"], "until": hold["until"]}) as inner:
+                                                data={**task_holds.target(hold), "until": hold["until"]}) as inner:
                         current = self._task_held_at_write(inner, job, holds)
                     if current is None:
                         holds.pop(job_id, None)
@@ -1635,8 +1780,11 @@ class Daemon:
                     hold = current
             elif tx is not None:
                 paused = self._take_for_hold(tx, job, hold)
+                # C-3.8: the take writes its own `job.task_held` row in `tx`; the caller's
+                # transaction records nothing beside it.
+                self.store.audit_as(None)
             else:
-                data: dict[str, Any] = {"task": hold["task"], "until": hold["until"]}
+                data: dict[str, Any] = {**task_holds.target(hold), "until": hold["until"]}
                 with self.store.transaction("job.task_held", job_id=job_id, data=data) as inner:
                     current = self._task_held_at_write(inner, job, holds)
                 if current is None:
@@ -1692,6 +1840,7 @@ class Daemon:
         state, reason, clock = row[0], row[1], row[2]
         now = utcnow()
         episode = self._held_pin_episode(tx, job_id)
+        first: dict = {}
         if reason == "task-held":
             if clock != hold["until"]:
                 tx.execute("UPDATE jobs SET next_check_at=? WHERE job_id=?", (hold["until"], job_id))
@@ -1707,14 +1856,16 @@ class Daemon:
                        (hold["until"], job_id))
             kept = self._kept_retry(tx, job_id, state, reason, clock, now)
         record: dict[str, Any] = {
-            "task": hold["task"], "until": hold["until"], "since": hold.get("since"), "taken": True,
+            **task_holds.target(hold), "until": hold["until"], "since": hold.get("since"), "taken": True,
             "kept": kept}
         paused = None
         if episode.get("open") and episode.get("fail_at"):
             if isinstance(episode.get("paused_s"), (int, float)):
                 paused = float(episode["paused_s"])
             else:
-                start = max(task_holds.instant(hold.get("since") or now),
+                since = min((value for value in (hold.get("since"), first.get("since")) if value),
+                            key=task_holds.instant, default=now)
+                start = max(task_holds.instant(since),
                             task_holds.instant(episode.get("since") or now))
                 paused = max(0.0, (task_holds.instant(episode["fail_at"]) - start).total_seconds())
             record["pin_paused_s"] = paused
@@ -1744,7 +1895,7 @@ class Daemon:
         audit event of its own beyond the take's. The caller writes nothing more. The pass reports
         the job `task-held` (`holds`, when given) and reads its episode from the store at its next
         look (`_pin_stale`). The hold, or None: no hold, and the caller writes as before."""
-        hold = self._task_hold_for(job, self._task_holds_now(lambda sql, params: tx.execute(sql, params).fetchall()))
+        hold = task_holds.job_held(tx, job["job_id"], utcnow())
         if hold is None:
             return None
         if opened is not None:
@@ -1752,7 +1903,7 @@ class Daemon:
                        (utcnow(), "job.pin_unadmittable", job["job_id"], None, opened.get("lane_id"),
                         _event_json(opened)))
         start = tx.total_changes
-        data: dict[str, Any] = {"task": hold["task"], "until": hold["until"]}
+        data: dict[str, Any] = {**task_holds.target(hold), "until": hold["until"]}
         self._take_for_hold(tx, job, hold, data=data)
         if data.get("taken"):
             self.store.audit_as("job.task_held", data)
@@ -1826,13 +1977,21 @@ class Daemon:
           with no hold does), then is taken.
 
         Each take writes its own `job.task_held` event (`_take_for_hold`)."""
-        rows = tx.execute("SELECT job_id, state, wait_reason, next_check_at FROM jobs WHERE task=? AND kind!='turn' "
+        clause, params = self._hold_jobs_clause(hold)
+        rows = tx.execute("SELECT job_id, state, wait_reason, next_check_at FROM jobs WHERE " + clause +
+                          " AND kind!='turn' "
                           "AND state IN ('queued','waiting') AND cancel_requested_at IS NULL "
                           "AND COALESCE(wait_reason,'') NOT IN ('approval','uncertain') "
-                          "ORDER BY created_at, rowid", (hold["task"],)).fetchall()
+                          "ORDER BY created_at, rowid", params).fetchall()
         for job_id, state, reason, clock in rows:
+            # Compose both rows inside this writer, including a longer hold on
+            # the other target. Replacing one hold must not shorten the other.
+            current = task_holds.job_held(tx, job_id, now)
+            if current is None:
+                continue
             if reason == "task-held":
-                if clock == hold["until"]:
+                if clock and _earlier(now, clock):
+                    self._take_for_hold(tx, {"job_id": job_id}, current)
                     continue
                 end = clock if clock and _earlier(clock, now) else now
                 record: dict[str, Any] = {"by": "end"}
@@ -1841,7 +2000,15 @@ class Daemon:
                 tx.execute("INSERT INTO events(ts,kind,job_id,attempt_id,lane_id,data_json) VALUES (?,?,?,?,?,?)",
                            (now, "job.task_hold_ended", job_id, None, None, _event_json(record)))
             self._take_for_hold(tx, {"job_id": job_id, "state": state, "wait_reason": reason,
-                                     "next_check_at": clock}, hold)
+                                     "next_check_at": clock}, current)
+
+    @staticmethod
+    def _hold_jobs_clause(hold: dict) -> tuple[str, tuple]:
+        """Only detached, task-bearing jobs of the chosen target; no live attempt read."""
+        if "sandbox" in hold:
+            return ("COALESCE(task,'')!='' AND COALESCE(NULLIF(sandbox,''),'workspace-write')=?",
+                    (hold["sandbox"],))
+        return "task=?", (hold["task"],)
 
     def _task_hold_restore(self, tx: sqlite3.Connection, job_id: str, ended_at: str, now: str, *,
                            record: dict, unheld_s: float = 0.0) -> tuple[str, str | None, str | None] | None:
@@ -1871,7 +2038,8 @@ class Daemon:
         data = json.loads(taken[0]) if taken else {}
         kept = data.get("kept") if isinstance(data.get("kept"), dict) else {}
         paused = data.get("pin_paused_s")
-        record.update(task=data.get("task"), ended_at=ended_at)
+        record.update(task_holds.target(data) if "sandbox" in data or "task" in data else {"task": None})
+        record["ended_at"] = ended_at
         values: tuple[str, str | None, str | None] = ("queued", None, None)
         if isinstance(paused, (int, float)) and not isinstance(paused, bool):
             values = ("waiting", "capacity", _later(ended_at, max(0.0, paused - unheld_s)))
@@ -1954,11 +2122,24 @@ class Daemon:
         """`tasks [list]`, `tasks hold <task> --until <iso> --note <text>`, `tasks release <task>` (C-11.10)."""
         if a.action == "list":
             return {"task_holds": task_holds.listing(self._task_holds_now())}
-        if a.action == "hold":
+        if a.action in ("hold-if", "release-if") and a.if_note_prefix is None:
+            raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["task-hold-note"][0],
+                                         reason="task-hold-note")
+        if a.action in ("hold", "hold-if"):
             return self._hold_task(a)
-        if a.action == "release":
+        if a.action in ("release", "release-if"):
             return self._release_task(a)
         raise protocol.ProtocolError("tasks: the action is list, hold or release", reason="tasks-action")
+
+    def _hold_target(self, a: protocol.TasksArgs, action: str) -> tuple[dict, str]:
+        if a.sandbox is not None:
+            if a.task is not None or a.sandbox != task_holds.SANDBOX:
+                raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["tasks-target"][0], reason="tasks-target")
+            return {"sandbox": a.sandbox}, task_holds.SANDBOX_KEY + a.sandbox
+        if not (self._known_task(a.task) or (action == "release" and isinstance(a.task, str) and a.task
+                and self.store.one(task_holds.ROW_SQL, (task_holds.lease_key(a.task),)))):
+            raise self._unknown_task(a.task, action)
+        return {"task": a.task}, task_holds.lease_key(a.task)
 
     def _hold_task(self, a: protocol.TasksArgs) -> dict:
         """C-11.10: hold task `a.task` until `a.until`, with the operator's note.
@@ -1976,18 +2157,19 @@ class Daemon:
         With `if_note_prefix`, only no hold in force or one whose note starts
         with the prefix may be replaced. Read and check after BEGIN IMMEDIATE,
         at the same sampled clock as expiry validation, before any row changes."""
-        if not self._known_task(a.task):
-            raise self._unknown_task(a.task, "hold")
+        target, key = self._hold_target(a, "hold")
         try:
             note = task_holds.note_text(a.note)
             prefix = task_holds.note_text(a.if_note_prefix) if a.if_note_prefix is not None else None
+            if prefix is not None and prefix != a.if_note_prefix:
+                raise ValueError("--if-note-prefix must not have surrounding spaces")
             if prefix is not None and not note.startswith(prefix):
                 raise ValueError("the new note must start with --if-note-prefix")
         except ValueError:
             raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["task-hold-note"][0],
                                          reason="task-hold-note") from None
-        task, key = a.task, task_holds.lease_key(a.task)
-        data: dict[str, Any] = {"task": task, "note": note, "replaced": None}
+        task = next(iter(target.values()))
+        data: dict[str, Any] = {**target, "note": note, "replaced": None}
         with self.store.transaction("task.held", data=data) as tx:
             now = utcnow()
             try:
@@ -2011,15 +2193,11 @@ class Daemon:
                        "ON CONFLICT(lease_key) DO UPDATE SET holder=excluded.holder, "
                        "acquired_at=excluded.acquired_at, expires_at=excluded.expires_at",
                        (key, task_holds.HOLDER + note, since, until))
-            if replaced is not None:
-                # The jobs a hold in force keeps wait for this one's end: a second hold replaces the first.
-                tx.execute("UPDATE jobs SET next_check_at=? WHERE state='waiting' AND wait_reason='task-held' "
-                           "AND task=? AND kind!='turn'", (until, task))
             # T6 (review r2 of #260, F1): the jobs that wait now are taken in this transaction,
             # so their clocks stop at the commit, whether or not a pass looks before the hold ends.
-            self._take_task_jobs(tx, {"task": task, "until": until, "since": since}, now)
+            self._take_task_jobs(tx, {**target, "until": until, "since": since}, now)
         self._task_holds_changed()
-        return {"held": task, "task_hold": {"task": task, "until": until, "note": note, "since": since},
+        return {"held": task, "task_hold": {**target, "until": until, "note": note, "since": since},
                 "replaced": replaced, "task_holds": task_holds.listing(self._task_holds_now())}
 
     def _release_task(self, a: protocol.TasksArgs) -> dict:
@@ -2030,29 +2208,33 @@ class Daemon:
         pin grace says when), each with its `job.task_hold_ended` event, beside the
         `task.released` event; the next pass looks at them, and one in flight reads
         the holds again at its next job. A task the policy no longer routes can
-        still be released while its row is there. A release with no row changes
-        nothing and records nothing. A release of a hold already past its end
+        still be released while its row is there. A release with no row of its
+        target changes nothing and records nothing: it wakes no job, not even one a
+        stale hold of the same or the other kind kept waiting (a pass gives that one
+        back at its end). A release of a hold already past its end
         (`was_held` false) still deletes the row and records `task.released`, and
         gives any job no pass has woken since the end its clocks back, from that end.
         With `if_note_prefix`, even an expired row must have a matching note;
         the transaction reads and checks it before deleting or waking any job."""
-        task = a.task
+        target, key = self._hold_target(a, "release")
+        task = next(iter(target.values()))
         try:
             prefix = task_holds.note_text(a.if_note_prefix) if a.if_note_prefix is not None else None
+            if prefix is not None and prefix != a.if_note_prefix:
+                raise ValueError("--if-note-prefix must not have surrounding spaces")
         except ValueError:
             raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["task-hold-note"][0],
                                          reason="task-hold-note") from None
-        if not (isinstance(task, str) and task and (
-                self._known_task(task) or self.store.one(task_holds.ROW_SQL, (task_holds.lease_key(task),)))):
-            raise self._unknown_task(task, "release")
-        data: dict[str, Any] = {"task": task}
+        data: dict[str, Any] = dict(target)
         with self.store.transaction("task.released", data=data) as tx:
             now = utcnow()
-            row = tx.execute(task_holds.ROW_SQL, (task_holds.lease_key(task),)).fetchone()
+            row = tx.execute(task_holds.ROW_SQL, (key,)).fetchone()
             ended = task_holds.hold_of(dict(row)) if row else None
-            if prefix is not None and ended is None:
-                # A conditional release owns no row here. Even stale waiting
-                # jobs are unchanged; only a row bearing this prefix may be released.
+            if row is None or (prefix is not None and ended is None):
+                # A release with no row of its own target changes nothing and records
+                # nothing, conditional or not. A job still `task-held` for a stale hold,
+                # of this target or of the other kind, keeps its clock: a pass gives it
+                # back at that end (fix r1 of #309, review r1's probe p5).
                 return {"released": task, "was_held": False, "woken": 0,
                         "task_holds": task_holds.listing(self._task_holds_now())}
             if prefix is not None and ended is not None and not ended["note"].startswith(prefix):
@@ -2061,12 +2243,17 @@ class Daemon:
                                              details={"task_hold": ended})
             if ended is not None:
                 data.update(until=ended["until"], note=ended["note"])
-            tx.execute("DELETE FROM leases WHERE lease_key=?", (task_holds.lease_key(task),))
+            tx.execute("DELETE FROM leases WHERE lease_key=?", (key,))
+            clause, params = self._hold_jobs_clause(target)
             held = tx.execute("SELECT job_id, next_check_at FROM jobs WHERE state='waiting' "
-                              "AND wait_reason='task-held' AND task=? AND kind!='turn' "
-                              "AND cancel_requested_at IS NULL ORDER BY created_at, rowid", (task,)).fetchall()
+                              "AND wait_reason='task-held' AND " + clause + " AND kind!='turn' "
+                              "AND cancel_requested_at IS NULL ORDER BY created_at, rowid", params).fetchall()
             woken = 0
             for job_id, clock in held:
+                remaining = task_holds.job_held(tx, job_id, now)
+                if remaining is not None:
+                    self._take_for_hold(tx, {"job_id": job_id}, remaining)
+                    continue
                 end, unheld = now, 0.0
                 if clock and _earlier(clock, now):
                     # Held for a hold that had already ended by its clock, unseen by any pass:
@@ -2169,6 +2356,8 @@ class Daemon:
         values = {k: v for k, v in job.items() if k in names}
         values.update(sandbox=Sandbox(job["sandbox"]), exclusions=tuple(json.loads(job["exclusions"])))
         values.update(network=bool((self.policy.get("network") or {}).get("codex_workspace_write", False)))
+        # C-12.12: from the row; a job from before the column asked for none.
+        values.update(full_access=bool(job.get("full_access")))
         # C-12.9: every attempt of the job, its first and each retry, starts the
         # servers its row names, from the copy submit kept beside it.
         servers = tuple(json.loads(job.get("mcp_servers") or "[]"))
@@ -2309,6 +2498,7 @@ class Daemon:
             self.log.warning("lane %s answered (%s) but the record could not be written: %s",
                              lane_id, source, type(exc).__name__)
         if freed:
+            self._wake_admission()
             self._notify()
 
     def _take_answer_news(self) -> bool:
@@ -2353,6 +2543,7 @@ class Daemon:
                                      aid, a["lane_id"], wait)
                     with self._answer_lock:                # the lane is free: the jobs held for it look now
                         self._answer_news = True
+                    self._wake_admission()
                     self._notify()
             with open_regular(state["path"]) as stream:
                 size = os.fstat(stream.fileno()).st_size
@@ -2807,7 +2998,7 @@ class Daemon:
             demand.append({"job_id": job["job_id"], "tier": job["tier"], **demand_verdict(decision)})
         return demand
 
-    def _demand_held(self, job: dict, holds: dict[str, dict]) -> bool:
+    def _demand_held(self, job: dict, holds: dict[task_holds.HoldKey, dict]) -> bool:
         """C-11.10, C-23.16: whether a hold in force keeps `job`, so it is no reset-credit demand."""
         return self._task_hold_for(job, holds) is not None
 
@@ -2989,6 +3180,23 @@ class Daemon:
         # `turn` is the dispatcher's own block (C-26.1); nothing else passes it.
         if (args.kind == "turn") != (turn is not None):
             raise AdapterError("a turn job needs its conversation's turn block", code=7, reason="turn-block")
+        if args.caller_family is not None and (type(args.caller_family) is not str or
+                                               args.caller_family not in ("claude", "codex")):
+            raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["caller-family"][0], reason="caller-family")
+        if type(args.allow_same_family) is not bool:
+            raise protocol.ProtocolError("allow_same_family must be true or false", reason="invalid-args")
+        if args.caller_session_kind is not None and (type(args.caller_session_kind) is not str or
+                                                     args.caller_session_kind not in ("claude", "codex")):
+            raise protocol.ProtocolError("caller_session_kind must be claude, codex or null", reason="invalid-args")
+        if ((args.review_subject is not None or args.review_round is not None) and args.task != "review"
+                or args.review_round is not None and args.review_subject is None):
+            raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
+        if args.review_round is not None and (type(args.review_round) is not int or args.review_round < 1):
+            raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-round"][0], reason="review-round")
+        if args.review_subject is not None:
+            args = dataclasses.replace(args, review_subject=review_subject.normalize_subject(args.review_subject))
+            if args.review_round is not None and args.review_round > 4:
+                review_subject.refuse_limit(args.review_subject)
         if args.push_branch is not None and (args.task == "review" or args.kind == "gate-review"):
             raise AdapterError("reviews cannot publish", code=7, fix="omit --push-branch", reason="review-publish")
         if args.push_branch is not None and args.kind != "dispatch":
@@ -3012,6 +3220,19 @@ class Daemon:
             resume_workspace = None
             retire_fence = None
             if args.kind == "resume":
+                # C-12.12: decide access refusals before writing a retention
+                # fence. The source's access and task are immutable. This
+                # unfenced read is only for refusal; _resume_submission reads
+                # the source again under the fence before using its artifacts.
+                source = self.store.get_job(args.parent_job_id) if args.parent_job_id else None
+                if source is not None:
+                    if source.get("full_access"):
+                        self._refuse_full_access(dataclasses.replace(
+                            args, task=source["task"] or None, review_subject=source.get("review_subject")))
+                    elif args.sandbox == FULL_ACCESS:
+                        raise AdapterError("a resume keeps its source's access; its source is not a full-access job",
+                                           code=7, fix="submit a new dispatch with -s danger-full-access",
+                                           reason="full-access-resume")
                 # d635: while the resume reads its source's job directory, and
                 # until its own row pins the source (C-8.4 `parent`), retention
                 # may not start retiring the source (review Astra 9). Not
@@ -3038,7 +3259,19 @@ class Daemon:
             # An empty task or tier is none: `evaluate` would reject '' on every
             # pass of a job submit had accepted (C-6.12).
             args = dataclasses.replace(args, task=args.task or None, tier=args.tier or None)
+            # A resume takes its source's task, regardless of what its request
+            # claimed above. Review metadata must match that effective task.
+            if args.review_subject is not None and args.task != "review":
+                raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
             from_policy = args.sandbox == protocol.POLICY_SANDBOX
+            # C-12.12, D-FULL-ACCESS1: `danger-full-access` is how a caller asks; the
+            # job is a writer like any other (`workspace-write`), marked full access.
+            full_access = args.sandbox == FULL_ACCESS
+            if full_access:
+                # A resume was already checked, before fencing its source.
+                if args.kind != "resume":
+                    self._refuse_full_access(args)
+                args = dataclasses.replace(args, sandbox=Sandbox.WORKSPACE_WRITE.value)
             try:
                 ids.request_id(args.request_id)
                 if not isinstance(args.exclusions, list) or any(not isinstance(name, str) for name in args.exclusions):
@@ -3073,6 +3306,14 @@ class Daemon:
                     raise ValueError("round_lease is reserved for gate-review jobs")
                 if any(workdir == p or p in workdir.parents for p in (Path("/tmp"), Path("/private/tmp"))) and not args.allow_tmp:
                     raise AdapterError("workdir is under /tmp", fix="pass --allow-tmp or use a durable workdir", reason="workdir-tmp")
+                if args.isolated_review and not self._accepted_request(args.request_id):
+                    # D-REVIEW-CWD1 (C-23.2): a request the daemon has not accepted is
+                    # refused here, after the gate checks above (a gate round's folder gets
+                    # their hint) and before the prompt read, the git call and the
+                    # dependency record below, so none of them runs for a broad folder. A
+                    # retry of an accepted request goes on to the C-6.2 lookup.
+                    from .adapters.isolation import review_places
+                    review_places(review_root, workdir)
                 # Only a regular file, never waiting in open(): a FIFO (or a device, which
                 # never ends) named here held this submit, `_submit_lock` and every submit after.
                 prompt = read_regular(Path(args.prompt_path).expanduser())
@@ -3165,15 +3406,25 @@ class Daemon:
                 # repository inside one). Admission reads retention's fence on each,
                 # and retention keeps a tree any of them is in (`dependencies`).
                 depends = dependencies.record(str(workdir), review_root=review_root, out_path=out)
-                model = args.pinned_model
-                if model is not None:
+                pin = args.pinned_model
+                model = None
+                if pin is not None:
+                    pin_error = None
                     try:
-                        model = resolve_model(self.policy, model)
+                        model = resolve_model(self.policy, pin)
                     except PolicyError as exc:
-                        raise AdapterError(f"unknown pinned model {model!r}; policy models: "
+                        pin_error = exc
+                    if model is None or (resume is not None
+                                         and self.policy["models"][model]["id"] != resume["model_id"]):
+                        # C-12.4: a resume's pin is its source attempt's model, which its
+                        # caller cannot change (`_resume_submission`): its repair is a fresh job.
+                        raise AdapterError(f"unknown pinned model {pin!r}; policy models: "
                                            + ", ".join(self.policy["models"]), code=7,
-                                           fix="pin a model from the live policy",
-                                           reason="unknown-pinned-model", details={"model": model}) from exc
+                                           fix=refusals.RESUME_PIN_FIX if resume is not None
+                                           else "pin a model from the live policy",
+                                           reason="unknown-pinned-model",
+                                           details={"model": pin, **({refusals.RESUME_PIN: True}
+                                                                     if resume is not None else {})}) from pin_error
                 if args.needs_shell is not None and type(args.needs_shell) is not bool:
                     raise ValueError("needs_shell must be true or false")
                 if args.provider_qos is not None and (type(args.provider_qos) is not str
@@ -3189,38 +3440,6 @@ class Daemon:
                 # C-12.9: the MCP servers first, so the pin and the chain below see
                 # a job that runs only where a launch starts them, on Claude.
                 mcp_servers = claude_mcp.validate_names(args.mcp_servers or ())
-                # C-11.2: resolved as admission resolves it (same lanes, and the
-                # job's provider narrows a name two providers share), then kept as
-                # the lane id, so no later roster change can make it ambiguous.
-                lane = self._resolve_pin(args, model, reason) if args.pinned_lane else None
-                pinned_lane = lane.lane_id if lane else None
-                # The request digest keeps the pin as the caller wrote it, so a
-                # retry is compared with what it asked for, also across a roster
-                # change or this upgrade. Operator authorization was always bound
-                # to the enrolled lane's immutable id, and its digest still is.
-                digest_pin = pinned_lane if reason is not None else args.pinned_lane
-                if model:
-                    task_model = model
-                elif args.task:
-                    chain = scheduler.mcp_chain(self.policy, flatten_chain(self.policy["chains"][args.task],
-                        self.policy["tiers"].index(args.tier or "standard")), {"mcp_servers": mcp_servers})
-                    task_model = chain[0] if chain else None
-                else:
-                    task_model = next((k for k, v in self.policy["models"].items() if v["provider"] == lane.provider), None)
-                if mcp_servers:
-                    self._refuse_mcp(mcp_servers, sandbox, task_model, lane, turn)
-                if task_model is None:
-                    raise ValueError(f"pinned_lane: policy has no model for provider {lane.provider}")
-                provider = self.policy["models"][task_model]["provider"]
-                if lane and lane.provider != provider:
-                    raise ValueError("pinned lane and model providers disagree")
-                if needs_shell and (model or lane) and not launch_has_shell(provider, sandbox):
-                    raise AdapterError(f"needs a shell: {task_model} runs {sandbox.value} jobs without one",
-                                       code=7, fix="pass -s workspace-write, or pin a Codex model",
-                                       reason="needs-shell", details={"model": task_model, "sandbox": sandbox.value})
-                if lane:
-                    self._validate_home(lane)
-                mcp_found = self._mcp_entries(args, mcp_servers, workdir, resume) if mcp_servers else None
                 caps = self.policy["caps"]
                 max_attempts = args.max_attempts if args.max_attempts is not None else caps["max_attempts"]
                 max_wall_s = args.max_wall_s if args.max_wall_s is not None else caps["max_wall_s"]
@@ -3228,19 +3447,91 @@ class Daemon:
                     raise ValueError("max_attempts must be positive and within policy caps")
                 if not isinstance(max_wall_s, (int, float)) or not 0 < max_wall_s <= caps["max_wall_s"]:
                     raise ValueError("max_wall_s must be positive and within policy caps")
+                # C-6.2: retain the pre-alias-fix normalization for accepted
+                # resume retries. The digest can still resolve a key or retired
+                # alias spelled like the source ID. Routing uses the model pinned
+                # above, whose ID has already been checked against the source.
+                digest_model = resolve_model(self.policy, resume["model_id"]) if resume else model
+                # C-6.2: hash ordinary pins as written. Reserve authorization
+                # is bound to an enrolled lane id and always includes a model.
+                lane = self._resolve_pin(args, model, reason) if reason is not None else None
+                digest_pin = lane.lane_id if lane else args.pinned_lane
                 digest = ids.payload_digest(prompt, workdir=str(workdir), workdir_head=head,
-                    task=args.task, tier=args.tier, pinned_model=model, pinned_lane=digest_pin,
-                    sandbox=sandbox.value, exclusions=args.exclusions, out_path=out,
+                    task=args.task, tier=args.tier, pinned_model=digest_model, pinned_lane=digest_pin,
+                    sandbox=FULL_ACCESS if full_access else sandbox.value, exclusions=args.exclusions, out_path=out,
                     allow_desktop=args.allow_desktop, policy_hash=self.policy_digest,
                     isolated_review=args.isolated_review, review_root=review_root,
                     round_lease=args.round_lease, resume=resume,
                     unmeasured_reserve_reason=reason, mcp_servers=mcp_servers,
                     push_branch=args.push_branch, push_remote=push_remote, needs_shell=needs_shell,
-                    provider_qos=args.provider_qos)
+                    provider_qos=args.provider_qos, review_subject=args.review_subject, review_round=args.review_round,
+                    allow_same_family=args.allow_same_family)
                 if turn is not None:
                     # C-6.2 for turns: the message digest, not HEAD or the policy
                     # hash, so a restart can always re-bind the job (review IR-1).
                     digest = turn["digest"]
+                # Caller attribution is outside the digest (C-6.21). Resolve
+                # a replay before applying the family rules for new jobs (C-6.23).
+                existing = self.store.one("SELECT * FROM jobs WHERE request_id=?", (args.request_id,))
+                if existing:
+                    if existing["payload_digest"] != digest:
+                        # Named, so a caller settling a lost answer (C-16.3) learns
+                        # which job holds the id without another round trip.
+                        raise protocol.ProtocolError("request id already used with a different "
+                                                     f"payload by job {existing['job_id']}", reason="different-payload",
+                                                     details={"job_id": existing['job_id']})
+                    return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
+                            **self._where_it_writes(existing["job_id"], existing["sandbox"],
+                                                    bool(existing.get("full_access")))}
+                if args.allow_same_family and args.parent_job_id and args.kind != "resume":
+                    # C-6.23: a resume uses its parent field for the source job.
+                    message, fix = refusals.HANDLER_MESSAGES["same-family-consent"]
+                    raise AdapterError(message, code=7, fix=fix, reason="same-family-consent")
+                if args.task == "review" and args.caller_family is not None:
+                    if model is None:
+                        # A bare lane pin needs a model as well as consent to
+                        # authorize a review in the caller's own family.
+                        same_family = bool(args.pinned_lane) and self._pin_family(args) == args.caller_family
+                    else:
+                        same_family = (self.policy["models"][model]["provider"] == args.caller_family
+                                       and not args.allow_same_family)
+                    if same_family:
+                        message, fix = refusals.HANDLER_MESSAGES["review-same-family"]
+                        raise AdapterError(message, code=7, fix=fix, reason="review-same-family")
+                # C-11.2: resolve new lane pins as admission would, then store
+                # the id so a roster change cannot make the pin ambiguous.
+                if lane is None and args.pinned_lane:
+                    lane = self._resolve_pin(args, model, reason)
+                pinned_lane = lane.lane_id if lane else None
+                if model:
+                    task_model = model
+                elif args.task:
+                    chain = scheduler.mcp_chain(self.policy, routing_chain(self.policy, args.task,
+                        self.policy["tiers"].index(args.tier or "standard"), caller_family=args.caller_family,
+                        allow_same_family=args.allow_same_family), {"mcp_servers": mcp_servers})
+                    task_model = chain[0] if chain else None
+                else:
+                    task_model = next((k for k, v in self.policy["models"].items() if v["provider"] == lane.provider), None)
+                if mcp_servers:
+                    self._refuse_mcp(mcp_servers, sandbox, task_model, lane, turn)
+                # C-6.23: a review whose policy names no other-family reviewer
+                # from its tier up is accepted and waits, naming that family.
+                awaiting_reviewer = task_model is None and not model and scheduler.required_review_family(
+                    {"task": args.task, "caller_family": args.caller_family,
+                     "allow_same_family": args.allow_same_family}) is not None
+                if task_model is None and not awaiting_reviewer:
+                    raise ValueError(f"pinned_lane: policy has no model for provider {lane.provider}")
+                provider = (self.policy["models"][task_model]["provider"] if task_model
+                            else lane.provider if lane else None)
+                if lane and lane.provider != provider:
+                    raise ValueError("pinned lane and model providers disagree")
+                if needs_shell and provider and (model or lane) and not launch_has_shell(provider, sandbox):
+                    raise AdapterError(f"needs a shell: {task_model} runs {sandbox.value} jobs without one",
+                                       code=7, fix="pass -s workspace-write, or pin a Codex model",
+                                       reason="needs-shell", details={"model": task_model, "sandbox": sandbox.value})
+                if lane:
+                    self._validate_home(lane)
+                mcp_found = self._mcp_entries(args, mcp_servers, workdir, resume) if mcp_servers else None
                 # C-8.4, C-6.5: the workdir is recorded in its one spelling, as far as each
                 # name in it can be looked up now (a name that cannot stays as typed). Retention's
                 # `worktree-in-use` pin compares recorded strings in SQL, so a queued job
@@ -3260,16 +3551,14 @@ class Daemon:
                 # An argument refusal: the wire reads its template (C-25.7); the
                 # words stay with the exception for its direct callers.
                 raise protocol.ProtocolError(str(exc), reason="invalid-args") from exc
-            existing = self.store.one("SELECT * FROM jobs WHERE request_id=?", (args.request_id,))
-            if existing:
-                if existing["payload_digest"] != digest:
-                    # Named, so a caller settling a lost answer (C-16.3) learns
-                    # which job holds the id without another round trip.
-                    raise protocol.ProtocolError("request id already used with a different "
-                                                 f"payload by job {existing['job_id']}", reason="different-payload",
-                                                 details={"job_id": existing['job_id']})
-                return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
-                        **self._where_it_writes(existing["job_id"], existing["sandbox"])}
+            if args.isolated_review:
+                # D-REVIEW-CWD1 (C-23.2): again after the C-6.2 lookup, for a request whose
+                # job was there at the first check and is gone now (retention pruned it). A
+                # request accepted before these checks was answered with its job, whose
+                # launch refuses, just above. Before the dry run. `broad_folder` raises
+                # nothing of its own.
+                from .adapters.isolation import review_places
+                review_places(review_root, workdir)
             if fence and accepted:
                 # The accepted job is gone (retention pruned it since the check
                 # above), so this request makes a new job after all.
@@ -3278,7 +3567,7 @@ class Daemon:
                                 existing=[r["job_id"] for r in self.store.query("SELECT job_id FROM jobs")])
             jobdir = self.root / "jobs" / job_id
             values = dataclasses.asdict(args)
-            for k in ("allow_tmp", "no_preamble", "dry_run", "batch", "pinned_provider"):
+            for k in ("allow_tmp", "no_preamble", "dry_run", "batch", "pinned_provider", "caller_session_kind"):
                 values.pop(k)
             values.update(job_id=job_id, state="queued", payload_digest=digest, needs_shell=needs_shell,
                           workdir=recorded_workdir, workdir_head=head, out_path=out,
@@ -3286,7 +3575,7 @@ class Daemon:
                           pinned_model=model, pinned_lane=pinned_lane, prompt_path=str(jobdir / "prompt.md"),
                           exclusions=json.dumps(sorted(args.exclusions)), policy_hash=self.policy_digest,
                           max_attempts=max_attempts, max_wall_s=max_wall_s, created_at=utcnow(),
-                          mcp_servers=json.dumps(list(mcp_servers)))
+                          mcp_servers=json.dumps(list(mcp_servers)), full_access=int(full_access))
             values["review_root"] = review_root
             if args.dry_run:
                 return {"dry_run": True, "decision": decision_rows(       # C-9.6 (review r2 of #263, P3-2)
@@ -3300,7 +3589,8 @@ class Daemon:
             if turn is None:
                 by_policy = from_policy and sandbox == Sandbox.WORKSPACE_WRITE
                 try:
-                    cleared = self._writable_precheck(values, instance, write_target)
+                    cleared = self._writable_precheck({**values, "caller_session_kind": args.caller_session_kind},
+                                                      instance, write_target)
                 except AdapterError as exc:
                     if not by_policy:
                         raise
@@ -3406,14 +3696,29 @@ class Daemon:
                          "refuses .github/ changes, submodules, absolute or '..' or chained symlinks, rewritten "
                          "history, and policy size/count limits; a refusal keeps the job accepted for a human or "
                          "hub push.\n\n").encode()
-            preamble = sandbox == Sandbox.WORKSPACE_WRITE and not args.no_preamble
-            if sandbox == Sandbox.WORKSPACE_WRITE:
+            if args.isolated_review and args.kind != "gate-review":
+                # D-REVIEW-CWD1: before any other note, with or without --no-preamble.
+                # Both folders in the one spelling the daemon records (`folders.canonical`).
+                note = REVIEW_ROOT_NOTE.format(root=note_path(folders.canonical(review_root)),
+                                               cwd=note_path(recorded_workdir)).encode() + note
+                manifest["review_root_note"] = True
+            # C-12.11: every `--task review` job, whatever its sandbox or
+            # `--no-preamble`. Not a gate round (kind `gate-review`, no task):
+            # its peer prompt allows no text outside the verdict sentinels.
+            review = is_review_job({"task": args.task, "kind": args.kind})
+            preamble = review or (sandbox == Sandbox.WORKSPACE_WRITE and not args.no_preamble)
+            if review or sandbox == Sandbox.WORKSPACE_WRITE:
                 manifest["preamble"] = preamble
             if preamble or note:
                 # Review B-3: `--no-preamble` drops the template, never the note on
                 # where the job may write.
                 prepared_path = jobdir / "prompt.prepared.md"
-                template = REVIEW_PREAMBLE if args.task == "review" or args.kind == "gate-review" else WRITE_PREAMBLE
+                if not review:
+                    template = WRITE_PREAMBLE
+                elif sandbox == Sandbox.WORKSPACE_WRITE:
+                    template = REVIEW_PREAMBLE
+                else:
+                    template = REVIEW_PREAMBLE_READ_ONLY
                 self._publish("prompt-prepared", prepared_path,
                               (template.encode() if preamble else b"") + note + prompt)
                 manifest["prepared_prompt_path"] = str(prepared_path)
@@ -3425,6 +3730,7 @@ class Daemon:
                          **({"pin": {"requested": args.pinned_lane, "lane_id": pinned_lane}}
                             if args.pinned_lane and args.pinned_lane != pinned_lane else {}),
                          **({"caller_instance": instance} if instance else {}),
+                         **caller_attribution(args),
                          **({"write_target": write_target} if write_target else {}),
                          **({"folder": folder} if folder else {}),
                          "depends": depends,
@@ -3432,18 +3738,29 @@ class Daemon:
                          **({"batch": batch} if batch else {}),
                          **({"mcp": mcp_found["sources"]} if mcp_servers else {}),
                          **({"uncommitted": manifest["uncommitted"]} if "uncommitted" in manifest else {})}
-            with self.store.transaction("job.submitted", job_id=job_id, data=submitted or None) as tx:
-                # Recheck the parent in the same transaction as insertion so a
-                # concurrent parent cancellation cannot leave an uncancelled child.
-                if turn is None:
-                    self._validate_conflicts(values, cleared, write_target, output_claim)
-                columns = ",".join(values)
-                tx.execute(f"INSERT INTO jobs ({columns}) VALUES ({','.join('?' for _ in values)})", tuple(values.values()))
-                if retire_fence is not None:
-                    tx.execute("DELETE FROM leases WHERE lease_key=? AND holder=?", retire_fence)
+            try:
+                with self.store.transaction("job.submitted", job_id=job_id, data=submitted or None) as tx:
+                    # Recheck the parent in the same transaction as insertion so a
+                    # concurrent parent cancellation cannot leave an uncancelled child.
+                    if turn is None:
+                        self._validate_conflicts(values, cleared, write_target, output_claim)
+                    if args.review_subject is not None:
+                        values["review_round"] = review_subject.assign_round(tx, args.review_subject, args.review_round)
+                    columns = ",".join(values)
+                    tx.execute(f"INSERT INTO jobs ({columns}) VALUES ({','.join('?' for _ in values)})", tuple(values.values()))
+                    if retire_fence is not None:
+                        tx.execute("DELETE FROM leases WHERE lease_key=? AND holder=?", retire_fence)
+            except protocol.ProtocolError as exc:
+                if exc.reason in ("review-round-limit", "review-round-held"):
+                    # Allocation is serialized after artifact preparation (C-3.3).
+                    # A refused round owns no job: leave no directory that could
+                    # block the next submission from using this generated id.
+                    assert jobdir.parent == self.root / "jobs" and not jobdir.is_symlink()
+                    shutil.rmtree(jobdir)
+                raise
             self._notify()
             return {"job_id": job_id, "request_id": args.request_id, "created": True,
-                    **self._where_it_writes(job_id, sandbox.value)}
+                    **self._where_it_writes(job_id, sandbox.value, full_access)}
 
     def _resolve_pin(self, args: protocol.SubmitArgs, model: str | None, reason: str | None) -> Lane:
         """C-11.2: the lane a submitted pin names, resolved once, as admission would.
@@ -3458,7 +3775,9 @@ class Daemon:
         on, and its digest then decides.
         """
         job_provider = scheduler.pin_provider(self.policy, {"pinned_model": model, "task": args.task, "tier": args.tier,
-                                                            "mcp_servers": list(args.mcp_servers or ())})
+                                                            "mcp_servers": list(args.mcp_servers or ()),
+                                                            "caller_family": args.caller_family,
+                                                            "allow_same_family": args.allow_same_family})
         roster = self._pin_roster()
         flag = args.pinned_provider if args.pinned_provider in ("claude", "codex") else None
         if flag and not any(lane["lane_id"] == args.pinned_lane for lane in roster):
@@ -3479,6 +3798,14 @@ class Daemon:
         if not lane:
             raise ValueError(f"unknown lane {args.pinned_lane}")
         return lane
+
+    def _pin_family(self, args: protocol.SubmitArgs) -> str | None:
+        """C-6.23: the provider of the lane a submission pins, when it is known:
+        the enrolled lane of that exact id, else the `-a`/`-H` flag's provider."""
+        lane = next((row for row in self._pin_roster() if row["lane_id"] == args.pinned_lane), None)
+        if lane is not None:
+            return lane["provider"]
+        return args.pinned_provider if args.pinned_provider in ("claude", "codex") else None
 
     def _policy_entry(self, args: protocol.SubmitArgs) -> str | None:
         """C-11.1: the `permissions` entry a submit that named no sandbox reads."""
@@ -3632,10 +3959,26 @@ class Daemon:
         if preamble is None:
             # A source submitted before the manifest said: its prepared prompt did.
             preamble = (self.root / "jobs" / source["job_id"] / "prompt.prepared.md").is_file()
+        # Validate the source's effective task before inheriting its fields;
+        # otherwise a forged review request could silently shed invalid fields.
+        if source["task"] != "review" and (args.review_subject is not None or args.review_round is not None):
+            raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
+        # C-12.4: model IDs can have several policy aliases with different
+        # efforts (including none), so the source attempt's recorded alias is
+        # kept while it still names an entry at the attempt's provider model ID.
+        # Otherwise the first current entry at that provider model ID supplies
+        # the pin, including for imported v1 spellings. Submit refuses at the
+        # pin if no entry holds the ID. Read the source evidence in memory
+        # and leave the row intact (C-23.32).
+        evidence = json.loads(attempt["evidence_json"] or "{}")
+        pinned_model = _resume_pin(self.policy, evidence.get("model_short") if isinstance(evidence, dict) else None,
+                                   attempt["model_requested"])
         args = dataclasses.replace(args, workdir=source["worktree"] or source["workdir"],
-            sandbox=source["sandbox"], in_place=source["sandbox"] == "workspace-write",
-            pinned_lane=attempt["lane_id"], pinned_model=attempt["model_requested"],
+            sandbox=FULL_ACCESS if source.get("full_access") else source["sandbox"],
+            in_place=source["sandbox"] == "workspace-write",
+            pinned_lane=attempt["lane_id"], pinned_model=pinned_model,
             task=source["task"], tier=source["tier"], allow_desktop=bool(source["allow_desktop"]),
+            review_subject=source.get("review_subject"), review_round=source.get("review_round"),
             exclusions=json.loads(source["exclusions"] or "[]"),
             needs_shell=(args.needs_shell if args.needs_shell is not None else bool(source.get("needs_shell"))),
             independent=True, allow_tmp=True, no_preamble=not preamble, mcp_servers=list(recorded))
@@ -3705,13 +4048,7 @@ class Daemon:
 
     def _batches(self, job_ids: list[str]) -> dict[str, dict]:
         """job id -> batch label, for the jobs that have one (C-17.7)."""
-        if not job_ids:
-            return {}
-        marks = ",".join("?" for _ in job_ids)
-        # `+kind`: look the jobs up by id (events_job). By kind, SQLite walked
-        # every job.submitted event ever written on each `list` (C-3.7).
-        rows = self.store.query(f"SELECT job_id,data_json FROM events WHERE +kind='job.submitted' "
-                                f"AND job_id IN ({marks}) AND data_json LIKE '%\"batch\"%'", job_ids)
+        rows = batch_submission_rows(self.store.query, job_ids)
         found = {row["job_id"]: json.loads(row["data_json"]).get("batch") for row in rows}
         return {job_id: batch for job_id, batch in found.items() if batch}
 
@@ -3944,6 +4281,13 @@ class Daemon:
                 raise AdapterError(f"session {session} has a live writable job ({holder}) and a revive is a second instance of it",
                                    fix=f"wait for {holder}, or kill it before reviving or dispatching", reason="revive-writer",
                                    details={"job_id": holder})
+            # A Codex thread has a session id but no Claude writer-process
+            # identity. Keep target, revive and policy-cap checks; only the
+            # process comparison belongs to callers that supply that identity.
+            # The kind of id decides, never the declared family (C-6.5): a
+            # Claude session that declares codex is still compared.
+            if codex_writer_exempt(job):
+                continue
             theirs = recorded[holder].get("caller_instance")
             if instance is not None and theirs == instance:
                 continue
@@ -4250,7 +4594,10 @@ class Daemon:
             return self.submit(protocol.coerce_args(protocol.SubmitArgs, args))
         if op == "list":
             a = protocol.coerce_args(protocol.ListArgs, args)
-            sql, params = "SELECT * FROM jobs WHERE 1", []
+            sql, params = ("SELECT jobs.*, CASE WHEN task='review' THEN "
+                           "(SELECT evidence_json FROM attempts WHERE attempts.attempt_id=jobs.accepted_attempt_id) "
+                           "END AS _review_evidence_json "
+                           "FROM jobs WHERE 1"), []
             if a.mine is not None:
                 sql += " AND caller_session=?"; params.append(a.mine)
             if a.running:
@@ -4276,8 +4623,10 @@ class Daemon:
                     raise protocol.ProtocolError("last must be a nonnegative integer", reason="list-last")
                 sql += " LIMIT ?"; params.append(a.last)
             jobs = [job_flags(row) for row in self.store.query(sql, params)]
+            for job in jobs:
+                job["review"] = stored_review_result(job, job.pop("_review_evidence_json"))
             batches = self._batches([row["job_id"] for row in jobs])
-            return {"jobs": [{**row, "batch": batches[row["job_id"]]} if row["job_id"] in batches else row
+            return {"jobs": [public_job({**row, "batch": batches[row["job_id"]]} if row["job_id"] in batches else row)
                              for row in jobs]}
         if op == "show":
             a = protocol.coerce_args(protocol.ShowArgs, args)
@@ -4292,13 +4641,17 @@ class Daemon:
             mcp = ((self._read_json(self.root / "jobs" / a.job_id / "manifest.json") or {}).get("mcp")
                    if job.get("mcp_servers") not in (None, "[]") else None)
             submitted = self._submitted(a.job_id)
-            return {"job": job, "batch": submitted.get("batch"), "mcp": mcp,
+            attempts = [shell_flags(row) for row in self.store.query(
+                "SELECT * FROM attempts WHERE job_id=? ORDER BY seq", (a.job_id,))]
+            accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
+            job["review"] = stored_review_result(job, accepted["evidence_json"] if accepted else None)
+            return {"job": public_job(job), "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
+                    **{key: submitted[key] for key in protocol.CALLER_ATTRIBUTION_KEYS if key in submitted},
                     "uncommitted": submitted.get("uncommitted"),
                     "cancel": self._cancel_info(a.job_id),
                     "workspace": ({"at": workspace["ts"], "event": workspace["kind"],
                                    **json.loads(workspace["data_json"])} if workspace else None),
-                    "attempts": [shell_flags(row) for row in self.store.query(
-                        "SELECT * FROM attempts WHERE job_id=? ORDER BY seq", (a.job_id,))],
+                    "attempts": attempts,
                     "artifacts": self.store.query("SELECT artifacts.* FROM artifacts JOIN attempts USING(attempt_id) WHERE job_id=?", (a.job_id,)),
                     "notices": self.store.query("SELECT * FROM notices WHERE job_id=?", (a.job_id,)),
                     "pushes": self.store.query("SELECT * FROM job_pushes WHERE job_id=?", (a.job_id,))}
@@ -4341,6 +4694,11 @@ class Daemon:
             a = protocol.coerce_args(protocol.WhyArgs, args)
             if a.job_id:
                 return self._why_job(self._job(a.job_id))
+            if a.caller_family is not None and (type(a.caller_family) is not str
+                                               or a.caller_family not in ("claude", "codex")):
+                raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["caller-family"][0], reason="caller-family")
+            if type(a.allow_same_family) is not bool:
+                raise protocol.ProtocolError("allow_same_family must be true or false", reason="invalid-args")
             # C-9.6 (review r2 of #263, P3-2): a hold's source as every reader shows it.
             decision = decision_rows(dataclasses.asdict(self._pick(dataclasses.asdict(a),
                                                                    desktop=self._desktop_identity())))
@@ -4353,8 +4711,11 @@ class Daemon:
         if op.startswith("notice."):
             a = protocol.coerce_args(
                 protocol.NoticeMarkArgs if op == "notice.mark" else
-                protocol.NoticeAckArgs if op == "notice.ack" else protocol.NoticeArgs,
+                protocol.NoticeAckArgs if op == "notice.ack" else protocol.NoticePendingArgs,
                 args)
+            if op == "notice.pending" and a.surface:
+                from .caller_wakes import surface
+                return surface(self, a, arrived=arrived, client_gone=client_gone)
             # C-15.3: a negated id is a service notice, on every op that takes
             # ids back (`protocol.notice_row`), and `acknowledged` is terminal
             # in both tables: a notice is acknowledged once.
@@ -4452,7 +4813,8 @@ class Daemon:
             # the count of jobs it keeps waiting over the whole store (C-17.4).
             view["task_holds"] = task_holds.listing(
                 self._task_holds_now(), waiting=task_holds.waiting_counts(self.store.query(task_holds.WAITING_SQL)))
-            return {**view, "status": render.status(view), "pid": os.getpid(), "version": __version__, "state_root": str(self.root),
+            return {**view, "jobs": [public_job(job) for job in view["jobs"]],
+                    "status": render.status(view), "pid": os.getpid(), "version": __version__, "state_root": str(self.root),
                     "timers": self.timers.status(), "alerts": self.timers.alerts.active(),  # C-18.4
                     "claude_cards": self.timers.cards_view(),  # C-9.10
                     "active_attempts": self.store.one("SELECT count(*) n FROM attempts WHERE state IN ('reserved','starting','running','finalizing')")["n"],
@@ -4901,8 +5263,14 @@ class Daemon:
         except (TypeError, ValueError):
             raise protocol.ProtocolError("deadline_s must be a number", reason="wait-deadline") from None
         job_ids = args.job_ids
+        # C-15.10: ids this poll resolves itself (`--mine`, `--last`) were rows when
+        # `list` read them, and retention (C-8.4) may retire one before the poll
+        # ends. Such a job is skipped and named in `retired`; an id the caller
+        # named is still unknown when its row is gone (`_job`).
+        retired: set[str] | None = None
         if not job_ids:
             job_ids = [j["job_id"] for j in self.dispatch("list", {"mine": args.mine, "last": 1 if args.last else None})["jobs"]]
+            retired = set()
         # C-15.5: this waiter reads the store when it starts and when the hub,
         # which reads once for every waiter after each commit, says its jobs may
         # be done. It registers before its first read, so no commit is missed; a
@@ -4912,7 +5280,7 @@ class Daemon:
             while True:
                 if read:
                     ready.clear()
-                    answer = self._wait_answer(job_ids)
+                    answer = self._wait_answer(job_ids, retired=retired)
                     if answer is not None:
                         return answer
                     read_at = time.monotonic()
@@ -4925,8 +5293,10 @@ class Daemon:
                     # commit that has not woken this waiter yet, since the hub wakes
                     # only after its own read (reviews r2 and r3, P2). It costs one
                     # read per timed-out poll.
-                    answer = self._wait_answer(job_ids)
-                    return answer if answer is not None else {"timeout": True}
+                    answer = self._wait_answer(job_ids, retired=retired)
+                    # C-15.10: the next poll's `list` no longer names a job retired
+                    # in this one, so a timeout still says which were skipped.
+                    return answer if answer is not None else {"timeout": True, **_retired_field(retired)}
                 if client_gone is not None and client_gone():
                     # C-16.7: no one is left to read the answer. Stop now, not at
                     # the deadline, and free this thread and the client's descriptor.
@@ -4941,10 +5311,19 @@ class Daemon:
                 read = read or (not self.wait_hub.running
                                 and time.monotonic() - read_at >= self.wait_hub.recheck_s)
 
-    def _wait_answer(self, job_ids: list[str]) -> dict | None:
-        """The answer to a `wait` if every job has ended and every export is done."""
+    def _wait_answer(self, job_ids: list[str], *, retired: set[str] | None = None) -> dict | None:
+        """The answer to a `wait` if every job has ended and every export is done.
+
+        With `retired`, the poll resolved its own ids (C-15.10): a listed job whose
+        row retention has since deleted is added to it and left out. Without, a
+        missing row is an unknown job (exit 2)."""
         with self.store.snapshot():         # one committed state for the whole answer
-            jobs = [self._job(j) for j in job_ids]
+            if retired is None:
+                jobs = [self._job(j) for j in job_ids]
+            else:
+                rows = {j: self.store.get_job(j) for j in job_ids}
+                retired.update(j for j, row in rows.items() if row is None)
+                jobs = [row for row in rows.values() if row is not None]
             # C-8.5: a host push's outcome is part of the answer, as an export is.
             pending_exports = any(self.store.one("SELECT 1 FROM leases WHERE holder=? AND (lease_key LIKE 'out:%' "
                                                  "OR lease_key LIKE 'push:%')", (j["job_id"],))
@@ -4956,20 +5335,26 @@ class Daemon:
                     "SELECT * FROM attempts WHERE job_id=? ORDER BY seq DESC LIMIT 1", (job["job_id"],))
                 job["attempt"] = shell_flags(attempt) if attempt is not None else None
                 job["notices"] = self.store.query("SELECT * FROM notices WHERE job_id=? ORDER BY notice_id", (job["job_id"],))
-        return {"jobs": jobs, "timeout": False}
+        return {"jobs": [public_job(job) for job in jobs], "timeout": False, **_retired_field(retired)}
 
-    def _running_s(self, job_id: str) -> float:
-        """D-WALL1: provider execution across attempts, ending at a known exit.
+    def _running_s(self, job_id: str, *, finishing_attempt_id: str | None = None) -> float:
+        """D-WALL1: counted provider execution, ending at a known exit.
 
         Finalization preserves the provider's finished_at; settlement and
         export spend no budget. Only a provider that may still be running is
         charged to now. Legacy and unlaunched rows without a start spend none.
+        Terminal outside faults give back their time unless stopped or quarantined.
+        The finishing attempt still counts for its own overrun comparison.
         """
         now = datetime.now(timezone.utc).isoformat()
         total = 0.0
-        for row in self.store.query("SELECT state,started_at,finished_at FROM attempts WHERE job_id=?",
+        for row in self.store.query("SELECT attempt_id,state,started_at,finished_at,outcome_class,killed_by "
+                                    "FROM attempts WHERE job_id=?",
                                     (job_id,)):
             if row["state"] == "reserved":
+                continue
+            if (row["attempt_id"] != finishing_attempt_id and row["state"] in _WALL_EXEMPT_STATES
+                    and row["outcome_class"] in WALL_EXEMPT_OUTCOME_CLASSES and row["killed_by"] is None):
                 continue
             start = row["started_at"]
             end = row["finished_at"] or (now if row["state"] in ("starting", "running") else None)
@@ -5461,6 +5846,8 @@ class Daemon:
         nothing would offer it again, so holding it back would drop it after the
         caller was told it was accepted.
         """
+        if key == "admission" and not self._admission_ready():
+            return
         with self._busy_lock:
             if (key in self._busy or self.stopping.is_set()
                     or (paced and time.monotonic() < self._worker_retry_at.get(key, 0))):
@@ -5476,6 +5863,8 @@ class Daemon:
                         self._worker_failures.pop(key, None)
                     self._worker_retry_at.pop(key, None)
             except Exception as exc:
+                if key == "admission":
+                    self._wake_admission()          # C-5.10 alone paces failures
                 # Provider/keychain errors can contain secrets; log the error
                 # type only. Safe details belong in structured outcome rows.
                 if not paced:
@@ -5666,7 +6055,7 @@ class Daemon:
         for pacing in (self._inspect_next,):
             for aid in [aid for aid in pacing.copy() if aid not in live]:
                 pacing.pop(aid, None)
-        for name in ('_counted_tables', '_cwd_settle', '_cwd_wait_next', '_containment_rounds'):
+        for name in ('_counted_tables', '_last_observed_alive_write', '_cwd_settle', '_cwd_wait_next', '_containment_rounds'):
             pacing = self.__dict__.get(name, {})
             for aid in [aid for aid in pacing.copy() if aid not in live]:
                 pacing.pop(aid, None)
@@ -5774,6 +6163,7 @@ class Daemon:
                 for job_id in self._pending_worktree_holds():
                     self._schedule("cwd:" + job_id, self._release_worktree_hold, job_id, paced=True)
                 if self._recovery_complete.is_set():
+                    self._schedule("caller-notices", self._wake_callers, paced=True)
                     self._schedule("conversations", self.conversations.tick, paced=True)
                     self._schedule("admission", self._admit, paced=True)
                     # C-26.9: turns also have a pass of their own, so a person's
@@ -5787,6 +6177,17 @@ class Daemon:
             except Exception as exc:
                 self.log.error("control iteration failed: %s", type(exc).__name__)
             self.stopping.wait(self.tick_s)
+
+    def _wake_callers(self) -> None:
+        """C-15.9: startup and periodic scans share durable delivery state."""
+        now = time.monotonic()
+        if now < self.__dict__.get("_caller_wake_next", 0):
+            return
+        self._caller_wake_next = now + 1
+        from .caller_wakes import CallerWakeEngine
+        if "_caller_wakes" not in self.__dict__:
+            self._caller_wakes = CallerWakeEngine(self)
+        self._caller_wakes.pass_once()
 
     def _timer_notice(self, notice: dict) -> bool:
         """C-15.8, C-18.1: an alert is a notice for `alerts.operator_session` when
@@ -5886,9 +6287,20 @@ class Daemon:
         any journal a restart left), when one is due and the hourly pass is not.
         It runs on the retention key under `_unrun_lock`, so it never overlaps a
         pass, and a due pass goes first; it leaves the pass's clock alone. A
-        step that raises what the path did not expect ends the request."""
-        if not self._retention_delete_ready() or time.monotonic() - self._last_maintenance >= RETENTION_INTERVAL_S:
+        step that raises what the path did not expect ends the request.
+
+        d3085: a pass that left retention due (a catch-up, a holder-scan failure
+        with a job waiting for its check 2, a pass that reached its deadline
+        after progress, or one that raised) owes the path one step, which runs
+        before the next pass even though that pass is due. A pass that raises
+        leaves the hourly clock untouched, so through a run of them the pass
+        was due at every turn and the path never took a step; a catch-up leaves
+        a 5 s window, which a busy worker pool can miss."""
+        if not self._retention_delete_ready():
             return False
+        if time.monotonic() - self._last_maintenance >= RETENTION_INTERVAL_S and not self._retention_delete_owed:
+            return False
+        self._retention_delete_owed = False
         budget = {**RETENTION_DEFAULTS, **(self.policy.get("retention") or {})}
         try:
             with self._unrun_lock:
@@ -5904,8 +6316,18 @@ class Daemon:
         return True
 
     def _retention(self):
+        due = time.monotonic() - self._last_maintenance >= RETENTION_INTERVAL_S
         if self._retention_delete_turn():
-            return
+            # d3085: a step taken while the pass is due is the step a pass that
+            # left retention due owed. It is neither that pass's success nor its
+            # failure (C-5.10), so the key keeps its failure count: consecutive
+            # failing passes still back off, with one step in each wait.
+            return DEFERRED if due else None
+        # d3085: until this pass sets the hourly clock, it leaves retention due and
+        # owes the delete path its next step (C-8.7). Each branch below that rearms
+        # the hour settles the debt; a catch-up, a scan failure with a job waiting
+        # for its check 2, a deadline after progress and a raise leave it owed.
+        self._retention_delete_owed = True
         # C-8.4, C-26.12: detached and turn jobs each have their own budget; the
         # conversation service pins the turn jobs it still needs (IR-17). d635:
         # retirement archives before it deletes; a pass retires a bounded batch,
@@ -5931,16 +6353,19 @@ class Daemon:
                 self._retention_dormant_logged = True
             self.timers.mark("retention", next_due=after(RETENTION_INTERVAL_S))
             self._last_maintenance = time.monotonic()
+            self._retention_delete_owed = False
             return
         budget = {**RETENTION_DEFAULTS, **(self.policy.get("retention") or {})}
         with self._unrun_lock:
             result = maintenance(self.store, self.root, max_jobs=int(budget["jobs"]), max_bytes=int(budget["bytes"]),
                                  turn_max_jobs=int(budget["turn_jobs"]), turn_max_bytes=int(budget["turn_bytes"]),
                                  turn_keep_s=float(budget["turn_keep_days"]) * 86400,
+                                 notice_keep_s=float(budget["notice_keep_days"]) * 86400,
                                  pins=self._retention_pins,
                                  cancel=self.timers.cancel, deadline=time.monotonic() + RETENTION_PASS_S,
                                  state=self._retention_state,
-                                 remote_less_history_bytes=int(budget["remote_less_history_bytes"]))
+                                 remote_less_history_bytes=int(budget["remote_less_history_bytes"]),
+                                 log=self.log)
         if self._unrun_dirty:
             # C-6.20: a sweep offered while this pass ran found the lock taken.
             self._sweep_unrun_worktrees()
@@ -5954,14 +6379,28 @@ class Daemon:
         if interrupted == "cancelled":
             self.timers.mark("retention", error="CancelledError", next_due=after(RETENTION_INTERVAL_S))
             self._last_maintenance = time.monotonic()
+            self._retention_delete_owed = False
             return
         if result.get("holder_scan_failed"):
+            if result.get("awaiting_check2"):
+                # A job archived in this pass waits for its check 2 from the next
+                # pass's listing (D-HOLDERS-LSOF1). The failed scan put back only
+                # the jobs it was for, so the waiting job keeps catch-up pacing;
+                # if the next listing fails too, it puts that job back, and then
+                # the hour applies (review r1, finding 1).
+                delay = RETENTION_CATCH_UP_S
+                self.timers.mark("retention", error="ScanFailed", next_due=after(delay))
+                self.log.warning("retention: holder scan failed; %d jobs wait for their holder check 2; "
+                                 "next pass in %g seconds", len(result["awaiting_check2"]), delay)
+                self._last_maintenance = time.monotonic() - RETENTION_INTERVAL_S + delay
+                return
             # Quarantining and rolling back is action, but another batch cannot
             # retire jobs while the shared process listing is unavailable.
             self.timers.mark("retention", error="ScanFailed", next_due=after(RETENTION_INTERVAL_S))
             self.log.warning("retention: holder scan failed; %d jobs in the store; next pass in an hour",
                              result.get("jobs_after", 0))
             self._last_maintenance = time.monotonic()
+            self._retention_delete_owed = False
             return
         if interrupted:
             if not progressed:
@@ -5969,6 +6408,7 @@ class Daemon:
                 self.log.warning("retention: deadline reached before it pruned a job or advanced; "
                                  "%d jobs in the store; next pass in an hour", result.get("jobs_after", 0))
                 self._last_maintenance = time.monotonic()
+                self._retention_delete_owed = False
                 return
             self.log.warning("retention: deadline reached after progress (%d jobs pruned); "
                              "%d jobs in the store; retrying on the worker clock", pruned, result.get("jobs_after", 0))
@@ -5999,16 +6439,23 @@ class Daemon:
         # A raising pass remains due so the worker retry clock can re-offer it.
         # Completed and non-advancing passes rearm the hourly interval last.
         self._last_maintenance = time.monotonic()
+        self._retention_delete_owed = False
 
     def _prune_service_notices(self) -> int:
         """C-23.26: a service notice is pruned 14 days after it was written, once delivered.
 
         Only `surfaced` and `acknowledged` rows go; a `pending` or `offered` one
-        is never pruned by age. A job notice is pruned with its job (C-8.4).
+        is never pruned by age, except the outcome of a job retention retired
+        with its notice unread (C-8.4, `retention_notices`): that is withdrawn
+        once it has waited `retention.notice_keep_days` unread too, so a session
+        that never runs again does not keep one for ever. A job notice is pruned
+        with its job (C-8.4). Returns how many rows went.
         """
         with self.store.transaction("service-notice.retention") as tx:
-            return tx.execute("DELETE FROM service_notices WHERE state IN ('acknowledged','surfaced') AND created_at<?",
-                              (after(-SERVICE_NOTICE_RETENTION_S),)).rowcount
+            pruned = tx.execute("DELETE FROM service_notices WHERE state IN ('acknowledged','surfaced') AND created_at<?",
+                                (after(-SERVICE_NOTICE_RETENTION_S),)).rowcount
+        budget = {**RETENTION_DEFAULTS, **(self.policy.get("retention") or {})}
+        return pruned + len(expire_outcomes(self.store, float(budget["notice_keep_days"]) * 86400))
 
     def _recover_then_start_timers(self):
         # d635: a resume's fence on its source lives only while its submit runs.
@@ -6348,6 +6795,7 @@ class Daemon:
             if ready:
                 self._push_unused_workspaces.add(job_id)
             return ready
+        start = False
         if future is None:
             if job.get("worktree"):
                 self._push_unused_workspaces.add(job_id)
@@ -6357,14 +6805,22 @@ class Daemon:
             # use the same disk reading before any reservation exists.
             if not self._push_workspaces and not self._push_preparation_offered:
                 self._push_preparation_offered = True
-                self._push_workspaces[job_id] = self.pushes.submit(self._run_worker, self._prepare_push_workspace, dict(job), destination)
-        if job["wait_reason"] != "workspace":
+                start = True
+        if start or job["wait_reason"] != "workspace":
             try:
                 with self.store.transaction("job.workspace_preparing", job_id=job_id) as tx:
-                    if self._task_held_at_write(tx, job, None) is None:     # C-11.10 (R3-1)
-                        tx.execute("UPDATE jobs SET state='waiting',wait_reason='workspace',next_check_at=NULL "
-                                   "WHERE job_id=? AND state IN ('queued','waiting') AND cancel_requested_at IS NULL",
-                                   (job_id,))
+                    # C-11.10 (R3-1; fix r1 of #309): the checkout starts only inside the
+                    # transaction that reads the hold again, so a hold committed since the
+                    # door's look takes the job and no worktree is built for it. A hold
+                    # committing after this finds the build in flight and lets it run (C-4.1).
+                    if self._task_held_at_write(tx, job, None) is None:
+                        if start:
+                            self._push_workspaces[job_id] = self.pushes.submit(
+                                self._run_worker, self._prepare_push_workspace, dict(job), destination)
+                        if job["wait_reason"] != "workspace":
+                            tx.execute("UPDATE jobs SET state='waiting',wait_reason='workspace',next_check_at=NULL "
+                                       "WHERE job_id=? AND state IN ('queued','waiting') "
+                                       "AND cancel_requested_at IS NULL", (job_id,))
             except sqlite3.Error as exc:
                 if not self._push_workspace_store_busy(exc):
                     self._push_workspace_store_errors[job_id] = exc
@@ -6397,51 +6853,41 @@ class Daemon:
         if job["sandbox"] == "workspace-write" and not job["in_place"] and not job.get("worktree"):
             workdir = str(self.root / "worktrees" / job["job_id"])
             jobdir = self.root / "jobs" / job["job_id"]
-            copy = (jobdir / uncommitted.DIRECTORY).is_dir()
-            if Path(workdir).exists() and (not (Path(workdir) / ".git").is_file()
-                                           or git_head(workdir, timeout_s=cap) is None
-                                           or (copy and not uncommitted.applied(jobdir, workdir))):
-                # A `worktree add` killed at its cap can leave a directory that is
-                # not a worktree. `.git` is checked first because git run in a
-                # bare directory answers for whatever repository encloses it.
-                # A daemon stopped between the cut and the end of the copy leaves
-                # a worktree without the caller's changes, which would be
-                # reviewed as complete (#221 review r2, P3-1): its copy has no
-                # marker. Nothing has run here (the job has no attempt), so it is
-                # rebuilt rather than handed to a provider. A lock on it, whoever took it, stops that (C-6.20):
-                # git would refuse to add it again, so the job fails with the files still there.
-                if self._tree_locked(job, workdir, cap):
-                    raise AdapterError("the job's worktree needs cutting again and a lock stands on its registration",
-                                       fix="run git worktree unlock on it, then submit again", reason="worktree-locked")
-                self._discard_worktree(job["workdir"], workdir, cap, self._recorded_common(job))
-            if not Path(workdir).exists():
-                common = self._recorded_common(job)
-                # A removal stopped before its registration went, or a tree someone deleted, leaves
-                # a registration with no tree, and git refuses to add one. A lock still stops the add.
-                discard_registration(job["workdir"], workdir, timeout=cap, common=common)
+            try:
+                copy = stat.S_ISDIR(os.stat(jobdir / uncommitted.DIRECTORY).st_mode)
+            except FileNotFoundError:
+                copy = False
+            except OSError as exc:
+                worktree_add.check_transient(exc, "the job's kept copy could not be read")
+                raise
+            self._require_add_empty(job)
+            common, _ = self._tree_registration(job, workdir, cap)
+            if not worktree_add.container_ok(self.root):
+                self._unproven_worktree(job, "the worktrees folder resolves elsewhere")
+            if os.path.lexists(workdir):
+                _, unfinished = worktree_add.finished(workdir, common, job["workdir_head"], timeout_s=cap)
                 try:
-                    # `backslashreplace`: git's messages can quote a file name that is
-                    # not UTF-8, which a strict read raised as `UnicodeDecodeError`
-                    # out of the admission pass on every try (review of cda4c161, N1).
-                    result = subprocess.run([*self._tree_git(job, common, cap), "worktree", "add", "--detach", workdir, job["workdir_head"]],
-                                            capture_output=True, text=True, errors="backslashreplace",
-                                            env=_git_env(None),
-                                            timeout=self.policy["caps"]["worktree_add_timeout_s"])
-                except (OSError, subprocess.SubprocessError):
+                    copied = not copy or uncommitted.applied(jobdir, workdir, strict=True)
+                except OSError as exc:
+                    worktree_add.check_transient(exc, "the job's applied-copy marker could not be read")
+                    copied = False
+                if unfinished is not None or not copied:
+                    self._discard_worktree(job["workdir"], workdir, cap, common)
+            if not os.path.lexists(workdir):
+                # F1: a missing path can still have an index holding someone's work.
+                self._discard_worktree(job["workdir"], workdir, cap, common)
+                try:
+                    result = self._add_worktree(job, workdir, common, cap)
+                except (OSError, subprocess.SubprocessError, SalvageError):
+                    # A holder or an uncertain census prevents even cleanup of the path.
+                    self._require_add_empty(job)
                     self._discard_worktree(job["workdir"], workdir, cap, common)
                     raise
                 if result.returncode:
                     self._discard_worktree(job["workdir"], workdir, cap, common)
-                    # A git killed by a signal did not finish, as a timed-out one did not.
                     killed = _failure("worktree", result) if result.returncode < 0 else None
                     if killed:
                         raise SalvageError(f"could not allocate worktree: {killed}", transient=True)
-                    # What it printed can be the repository's own: a `post-checkout`
-                    # hook's stderr, or a smudge filter's. It goes to daemon.log only,
-                    # scrubbed whole; the job's records say how git ended (C-25.7;
-                    # review r6 of #181, P1). Its words still say whether to wait (C-6.8).
-                    self.log.warning("job %s: %s", job["job_id"], refusals.scrubbed_line(
-                        f"git worktree add exited {result.returncode}: {result.stderr}"))
                     if _transient_git(result.stderr):
                         raise SalvageError(f"could not allocate worktree: git worktree add exited {result.returncode}; "
                                            "daemon.log has its output", transient=True)
@@ -6521,11 +6967,40 @@ class Daemon:
                     self._notice(tx, current, "as the job ended, " + self._held_line(current, data), again=True)
         return artifact
 
-    def _where_it_writes(self, job_id: str, sandbox: str) -> dict:
+    def _where_it_writes(self, job_id: str, sandbox: str, full_access: bool = False) -> dict:
         """For the caller (review of d261): the sandbox the job got, and for a
-        writable job that is not in place, the worktree it will write in."""
+        writable job that is not in place, the worktree it will write in. A
+        full-access job's is `danger-full-access` (C-12.12): it starts in that
+        worktree and may write anywhere."""
         workspace = (self._read_json(self.root / "jobs" / job_id / "manifest.json") or {}).get("workspace") or {}
-        return {"sandbox": sandbox, "worktree": workspace.get("worktree")}
+        return {"sandbox": FULL_ACCESS if full_access else sandbox, "worktree": workspace.get("worktree")}
+
+    def _refuse_full_access(self, args: protocol.SubmitArgs) -> None:
+        """C-12.12, D-FULL-ACCESS1: full access only for a fresh dispatch, or a resume
+        of one, whose task the policy names in `full_access.tasks`. Never for a
+        review, whose launch must not publish (C-12.4), nor an isolated review or a
+        gate round, which read only (C-23.2), nor a conversation's turn."""
+        if args.kind not in ("dispatch", "resume"):
+            raise AdapterError(f"full access is for dispatched jobs, not a {args.kind} job", code=7,
+                               fix="submit it with -s workspace-write", reason="full-access-kind")
+        if args.isolated_review:
+            raise AdapterError("an isolated review reads only, never with full access", code=7,
+                               fix="pass -s read-only for an isolated review", reason="full-access-isolated")
+        if args.task == "review" or args.review_subject is not None:
+            raise AdapterError("a review never runs with full access: its launch must not publish", code=7,
+                               fix="pass -s workspace-write, or drop -s for the review's own worktree",
+                               reason="full-access-review")
+        self._refuse_full_access_policy(args.task, resume=args.kind == "resume")
+
+    def _refuse_full_access_policy(self, task: str | None, *, resume: bool) -> None:
+        """C-12.12: admission to full access also depends on the current policy
+        at every attempt launch, not just the policy at submission."""
+        if not full_access_permitted(self.policy, task):
+            what = f"{task} jobs" if task else "a job with no task"
+            raise AdapterError(f"the policy does not allow full access for {what}", code=7,
+                               fix=refusals.FULL_ACCESS_RESUME_FIX if resume else refusals.FULL_ACCESS_FIX,
+                               reason="full-access-policy",
+                               details={"task": task, **({refusals.FULL_ACCESS_RESUME: True} if resume else {})})
 
     def _launch_dir(self, job: dict, provider: str | None = None) -> str:
         """Where the provider starts: the caller's directory, or in a worktree the
@@ -6560,7 +7035,15 @@ class Daemon:
             given = self.store.one("SELECT data_json FROM events WHERE job_id=? AND +kind='job.worktree_given_back' "
                                    "ORDER BY event_id DESC LIMIT 1", (job["job_id"],))
             common = json.loads(given["data_json"]).get("common_dir") if given else None
-        return common if common is not None and os.path.isdir(common) else None
+        if common is not None:
+            try:
+                return common if stat.S_ISDIR(os.stat(common).st_mode) else None
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                worktree_add.check_transient(exc, "the recorded repository could not be read")
+                raise
+        return None
 
     def _tree_git(self, job: dict, common: str | None, cap: float) -> list[str]:
         """C-6.20: the git that cuts a job's tree: in the caller's checkout while it belongs to
@@ -6568,8 +7051,10 @@ class Daemon:
         settings (sparse patterns) on; else in that repository's common directory, `common`.
 
         A job can wait for hours with no tree, and a session's isolated checkout can go
-        meanwhile. A job with no record still needs its checkout. A checkout that does not
-        answer in time is taken as it stands: `worktree add` then reports what is wrong (C-6.8).
+        meanwhile. A job with no record still needs its checkout. A transient failure
+        reading the checkout's repository waits under C-6.8; it cannot establish which
+        repository owns the checkout. A permanent lookup failure takes the checkout as
+        it stands, so `worktree add` reports what is wrong.
 
         The common directory is named, never discovered. Git discovers no bare repository under
         `safe.bareRepository=explicit`, and `--git-dir` alone still enters a submodule's
@@ -6579,9 +7064,18 @@ class Daemon:
         if common is None:
             return checkout
         try:
-            if os.path.isdir(job["workdir"]) and git_common_dir(job["workdir"], timeout_s=cap) == common:
+            source_exists = stat.S_ISDIR(os.stat(job["workdir"]).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            source_exists = False
+        except OSError as exc:
+            worktree_add.check_transient(exc, "the caller's checkout could not be read")
+            source_exists = False
+        try:
+            if source_exists and git_common_dir(job["workdir"], timeout_s=cap) == common:
                 return checkout
-        except SalvageError:
+        except SalvageError as exc:
+            if exc.transient:
+                raise
             return checkout
         return ["git", "-C", common, f"--git-dir={common}", f"--work-tree={common}"]
 
@@ -6594,18 +7088,29 @@ class Daemon:
         The record comes first, because what the tree holds can be missing or name somewhere
         else. For a job older than the record: the tree's gitfile, believed only if the
         repository it names registers this tree; then the caller's checkout."""
-        common = self._recorded_common(job)
-        if common is None:
-            admin = gitfile_admin(Path(tree))[0]
-            if admin is not None:
-                found = registration_of(admin.parent.parent, tree)
-                if found is not None:
-                    return str(admin.parent.parent), found
-            try:
-                common = git_common_dir(job["workdir"], timeout_s=cap) if os.path.isdir(job["workdir"]) else None
-            except SalvageError:
-                return None, None
-        return (common, registration_of(common, tree)) if common else (None, None)
+        try:
+            common = self._recorded_common(job)
+            if common is None:
+                admin = gitfile_admin(Path(tree), strict=True)[0]
+                if admin is not None:
+                    found = registration_of(admin.parent.parent, tree, strict=True)
+                    if found is not None:
+                        return str(admin.parent.parent), found
+                try:
+                    try:
+                        source_exists = stat.S_ISDIR(os.stat(job["workdir"]).st_mode)
+                    except (FileNotFoundError, NotADirectoryError):
+                        source_exists = False
+                    common = git_common_dir(job["workdir"], timeout_s=cap) if source_exists else None
+                except SalvageError as exc:
+                    if exc.transient:
+                        raise
+                    return None, None
+            return (common, registration_of(common, tree, strict=True)) if common else (None, None)
+
+        except OSError as exc:
+            worktree_add.check_transient(exc, "the repository's worktrees could not be read")
+            raise
 
     def _tree_locked(self, job: dict, tree: str, cap: float) -> bool:
         """C-6.20: whether a lock stands on the tree's registration, as far as can be read. A lock
@@ -6616,22 +7121,182 @@ class Daemon:
             return False
         return admin is not None and os.path.lexists(admin / "locked")
 
-    @staticmethod
-    def _discard_worktree(repository: str, workdir: str, cap: float, common: str | None = None) -> None:
-        """Best effort: a failure here is reported by the add that follows it.
+    def _add_census(self, job: dict) -> procs.Containment:
+        """A fresh census on every pass and add generation; never cache by directory identity.
 
-        `.git` goes first, so a removal cut short (a reboot, a kill) leaves no tree a later
-        look reuses: its check reads `.git`, never the files (`_workspace`). Never through a
-        link, which would take the `.git` of the tree it names. Only this path's
-        registration is removed, from the common directory `common` when it is known, else
-        from the repository `repository` is in. A repository-wide `git worktree prune` would
-        also drop every other registration whose tree is missing at that moment (d635: never
-        run a repository-wide prune)."""
-        if not os.path.islink(workdir):
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(workdir, ".git"))
-        shutil.rmtree(workdir, ignore_errors=True)
-        discard_registration(repository, workdir, timeout=cap, common=common)
+        C-5.4, C-6.8: while the cap's stop has left an add's leader the daemon's unreaped child,
+        each census KILLs its group again before the poll that may reap it (review r1 of #329: a
+        failed first `killpg` was never sent again). The signal releases nothing: the live leader
+        and every member the census reads still hold the job."""
+        tracked = self.__dict__.setdefault("_worktree_adds", {})
+        group, known = tracked.get(job["job_id"], (None, None))
+        children = self.__dict__.setdefault("_worktree_add_children", {})
+        stopped = self.__dict__.setdefault("_worktree_add_stopped", {})
+        child = children.get(job["job_id"])
+        live_child = False
+        if child is not None:
+            if stopped.get(job["job_id"]) is child and child.returncode is None:
+                # Not yet reaped, so its pid, and the group it leads, cannot have been reused.
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    self.log.warning("job %s: worktree add group could not be signalled again: %s",
+                                     job["job_id"], refusals.scrubbed_line(str(exc)))
+            try:
+                if child.poll() is None:
+                    live_child = True
+                else:
+                    children.pop(job["job_id"], None)
+                    stopped.pop(job["job_id"], None)
+            except OSError as exc:
+                raise SalvageError("worktree add leader could not be reaped", transient=True) from exc
+        try:
+            census = procs.containment(group, None, None, worktree_add.marker(job["job_id"]),
+                                       root=str(self.root),
+                                       recorded_identities={group: known} if known is not None else {})
+        except (procs.InspectionError, OSError) as exc:
+            raise SalvageError("worktree add census unavailable", transient=True) from exc
+        if live_child:
+            census = dataclasses.replace(census, group_pids=census.group_pids | {child.pid})
+        # Containment's ordinary empty predicate assumes errors imply unverifiable.
+        # Treat errors explicitly as well, including synthetic/incomplete censuses.
+        if census.verified_empty and not census.errors:
+            tracked.pop(job["job_id"], None)
+        return census
+
+    def _require_add_empty(self, job: dict) -> None:
+        census = self._add_census(job)
+        if not census.verified_empty or census.errors:
+            raise SalvageError("worktree add still has processes or its census is unverifiable", transient=True)
+
+    def _settle_worktree_add(self, job: dict) -> None:
+        deadline = time.monotonic() + self.kill_settle_s
+        while True:
+            try:
+                self._require_add_empty(job)
+                return
+            except SalvageError:
+                if time.monotonic() >= deadline:
+                    raise
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+
+    def _add_worktree(self, job: dict, workdir: str, common: str | None, cap: float):
+        """C-6.8: the checkout has its own group, marked environment, and file-backed stderr."""
+        # C-6.8: `core.fsmonitor=false` pinned, so git starts no detached helper with the marker.
+        # Entries git would refuse refuse the job before any add starts (review r2 of #329, P2).
+        try:
+            env = worktree_add.pinned({**_git_env(None), "SUBFLEET_ATTEMPT": worktree_add.marker(job["job_id"]),
+                                       "SUBFLEET_ROOT": str(self.root)})
+        except worktree_add.ConfigRefused as exc:
+            self.log.warning("job %s: worktree add refused: git would refuse its config entries: %s",
+                             job["job_id"], refusals.scrubbed_line(str(exc)))
+            raise AdapterError("git would refuse the daemon's GIT_CONFIG_COUNT entries, so no worktree can be "
+                               "added; daemon.log has git's reason",
+                               fix="correct or remove GIT_CONFIG_COUNT and its GIT_CONFIG_KEY_<n> and "
+                                   "GIT_CONFIG_VALUE_<n> entries where the daemon is started, then restart it",
+                               reason="worktree-git-config") from None
+        self._require_add_empty(job)
+        command = [*self._tree_git(job, common, cap), "worktree", "add", "--detach", workdir, job["workdir_head"]]
+        timeout = self.policy["caps"]["worktree_add_timeout_s"]
+        failure = None
+        with tempfile.TemporaryFile(dir=self.root / "jobs" / job["job_id"]) as stderr:
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=stderr, env=env, start_new_session=True)
+            children = self.__dict__.setdefault("_worktree_add_children", {})
+            children[job["job_id"]] = child
+            stopped = self.__dict__.setdefault("_worktree_add_stopped", {})
+            stop_attempted = False
+
+            def stop_and_reap():
+                nonlocal stop_attempted
+                stop_attempted = True
+                stopped[job["job_id"]] = child     # later censuses signal it again (`_add_census`)
+                signal_error = None
+                # C-5.4: this remains our unreaped child; its pid cannot be reused.
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except OSError as exc:
+                    signal_error = exc
+                try:
+                    child.wait(timeout=max(0.01, self.kill_settle_s))
+                except subprocess.TimeoutExpired as exc:
+                    # Keep the handle as well as the group. Later passes poll/reap
+                    # it, and no census can release a child we still know is alive.
+                    raise SalvageError("worktree add leader has not exited after group stop", transient=True) from (signal_error or exc)
+
+            try:
+                try:
+                    known = procs.identity(child.pid)
+                except (procs.InspectionError, OSError):
+                    known = None
+                self.__dict__.setdefault("_worktree_adds", {})[job["job_id"]] = (child.pid, known)
+                try:
+                    child.wait(timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    failure = exc
+                    stop_and_reap()
+            finally:
+                try:
+                    if child.returncode is None and not stop_attempted:
+                        stop_and_reap()
+                finally:
+                    if child.returncode is not None:
+                        children.pop(job["job_id"], None)
+                        if stopped.get(job["job_id"]) is child:
+                            stopped.pop(job["job_id"], None)
+                    stderr.seek(0)
+                    words = stderr.read().decode("utf-8", "backslashreplace")
+                    if words:
+                        self.log.warning("job %s: %s", job["job_id"], refusals.scrubbed_line(
+                            f"git worktree add exited {child.returncode}: {words}"))
+            self._settle_worktree_add(job)
+            if failure is not None:
+                raise failure
+            return subprocess.CompletedProcess(command, child.returncode, "", words)
+
+    def _unproven_worktree(self, job: dict, why: str) -> None:
+        self.log.warning("job %s: worktree removal refused: %s", job["job_id"], refusals.scrubbed_line(why))
+        raise AdapterError("the job's worktree could not be proved safe to rebuild; daemon.log has details",
+                           fix="preserve any work there and resolve the worktree before submitting again",
+                           reason="worktree-unproven")
+
+    def _worktree_proof(self, job: dict, tree: str, cap: float, common: str | None):
+        if not worktree_add.container_ok(self.root):
+            self._unproven_worktree(job, "the worktrees folder resolves elsewhere")
+        expected = self.root / "worktrees" / job["job_id"]
+        if Path(tree) != expected:
+            self._unproven_worktree(job, "the path is not the job's allocation")
+        self._require_add_empty(job)
+        named_common, admin = self._tree_registration(job, tree, cap)
+        common = named_common or common
+        if common is None:
+            self._unproven_worktree(job, "its repository cannot be identified")
+        if worktree_add.lock_state(admin) == worktree_add.OTHER:
+            raise AdapterError("the job's worktree needs cutting again and a lock stands on its registration",
+                               fix="run git worktree unlock on it, then submit again", reason="worktree-locked")
+        kept = worktree_add.kept_paths(self.root / "jobs" / job["job_id"], timeout_s=cap)
+        why = worktree_add.prove(tree, admin, common, job["workdir_head"], timeout_s=cap, kept=kept)
+        if why is not None:
+            self._unproven_worktree(job, why)
+        return common, admin
+
+    def _discard_worktree(self, repository: str, workdir: str, cap: float, common: str | None = None) -> None:
+        """Prove a never-run allocation before removal, .git before files; never broad prune."""
+        job = self.store.get_job(Path(workdir).name)
+        if job is None:
+            return
+        common, admin = self._worktree_proof(job, workdir, cap, common)
+        if worktree_add.lock_state(admin) == worktree_add.OTHER:
+            self._unproven_worktree(job, "a lock came before removal")
+        error = worktree_add.remove_tree(workdir)
+        if error is not None:
+            worktree_add.check_transient(error, "the worktree could not be removed")
+            self._unproven_worktree(job, "the worktree could not be removed")
+        _, why = worktree_add.drop_registration(common, workdir, job["workdir_head"], timeout_s=cap)
+        if why is not None:
+            self._unproven_worktree(job, why)
 
     def _probe_record(self, holder: str) -> dict | None:
         # C-8.4: probe state and results live in events, never synthetic jobs.
@@ -6983,7 +7648,7 @@ class Daemon:
         prompt = directory / "prompt.md"
         self._publish("probe-prompt", prompt, b"Reply with exactly OK. Do not use tools.\n")
         spec = self._spec(job, kind="probe", workdir=str(directory), prompt_path=str(prompt),
-                          sandbox=Sandbox.READ_ONLY, out_path=None, mcp_servers=(), mcp_config=None)
+                          sandbox=Sandbox.READ_ONLY, full_access=False, out_path=None, mcp_servers=(), mcp_config=None)
         launch = adapter.build_launch(spec, holder, directory, lane, credential_env,
                                       model["id"], model.get("effort"), prompt,
                                       self._guard_override(adapter, lane, str(directory),
@@ -7316,20 +7981,21 @@ class Daemon:
                 reserved_at = (self._probe_record(holder) or record)["created_at"]
                 next_check = after(60) if quarantined else max(utcnow(), _later(reserved_at, PROBE_RETRY_S))
                 note["next_check_at"] = next_check
-                repeat = self._capacity_wait(job["job_id"], "probe-wait:" + scheduler.verdict_signature(decision),
-                                             {"reason": "probe-pending", **note}, expedite=False)
-                with self.store.transaction("job.probe_waiting", job_id=job["job_id"], lane_id=pair[0],
-                                            data={"model": pair[1], "class": outcome.cls.value,
-                                                  "next_check_at": next_check}) as tx:
-                    # C-11.10 (review r3 of #260, R3-1): a hold committed while the probe ran takes
-                    # the job here instead of its capacity wait (the caller finds it `task-held`).
-                    # A quarantined probe's wait is a person's (`uncertain`), which a hold leaves.
-                    if quarantined or self._task_held_at_write(tx, job, None) is None:
-                        if not repeat:
-                            self.store.add_decision(job["job_id"], decision)
-                        tx.execute("UPDATE jobs SET state='waiting',wait_reason=?,next_check_at=? WHERE job_id=? "
-                                   "AND state IN ('queued','waiting')",
-                                   ("uncertain" if quarantined else "capacity", next_check, job["job_id"]))
+                with self._capacity_wait_rollback(job["job_id"]):
+                    repeat = self._capacity_wait(job["job_id"], "probe-wait:" + scheduler.verdict_signature(decision),
+                                                 {"reason": "probe-pending", **note}, expedite=False)
+                    with self.store.transaction("job.probe_waiting", job_id=job["job_id"], lane_id=pair[0],
+                                                data={"model": pair[1], "class": outcome.cls.value,
+                                                      "next_check_at": next_check}) as tx:
+                        # C-11.10 (review r3 of #260, R3-1): a hold committed while the probe ran takes
+                        # the job here instead of its capacity wait (the caller finds it `task-held`).
+                        # A quarantined probe's wait is a person's (`uncertain`), which a hold leaves.
+                        if quarantined or self._task_held_at_write(tx, job, None) is None:
+                            if not repeat:
+                                self.store.add_decision(job["job_id"], decision)
+                            tx.execute("UPDATE jobs SET state='waiting',wait_reason=?,next_check_at=? WHERE job_id=? "
+                                       "AND state IN ('queued','waiting')",
+                                       ("uncertain" if quarantined else "capacity", next_check, job["job_id"]))
                 return None, desktop
         return None, desktop
 
@@ -7352,7 +8018,70 @@ class Daemon:
         """C-26.9: the turn pass alone, on its own worker: a person is waiting."""
         self._admit_kind("turn", wait=False)
 
+    def _wake_admission(self, source: str = "wake") -> None:
+        """End the detached rest after a committed change, never a due look.
+
+        The daemon's store observes row changes, including the SQL lease deletes
+        made by workers and timers. Admission's own queue transitions are not
+        external arrivals; they must not keep an idle pass running forever.
+        """
+        if source == "jobs" and getattr(self._admission_thread, "active", False):
+            return
+        with self._admission_pace_lock:
+            self._admission_wake_seq += 1
+            if source in ("closure", "lane"):
+                self._admission_capacity_revision += 1
+            self._admission_rest_until = 0.0
+
+    def _admission_ready(self) -> bool:
+        """A per-tick memory check; closure expiry was read by the last pass."""
+        with self._admission_pace_lock:
+            digest = getattr(self, "policy_digest", None)
+            if digest != self._admission_policy_seen:
+                self._admission_policy_seen = digest
+                self._admission_wake_seq += 1
+                self._admission_rest_until = 0.0
+            return time.monotonic() >= min(self._admission_rest_until, self._admission_closure_due)
+
     def _admit_kind(self, kind: str, *, wait: bool = True) -> None:
+        if kind != "detached":
+            self._admit_kind_once(kind, wait=wait)
+            return
+        started = time.monotonic()
+        started_at = utcnow()
+        with self._admission_pace_lock:
+            wake_seq = self._admission_wake_seq
+        active = getattr(self._admission_thread, "active", False)
+        self._admission_thread.active = True
+        try:
+            placed = self._admit_kind_once(kind, wait=wait)
+            if placed is None:                     # another pass holds the lock
+                return
+            # Include a closure that expired during this pass, even the first
+            # pass: its route snapshot may still have seen the hold in force.
+            expiry = self.store.one("SELECT min(until_at) AS due FROM closures "
+                                    "WHERE released_at IS NULL AND until_at>?", (started_at,))["due"]
+            expiry_at = _epoch(expiry)
+            if expiry and expiry_at is None:
+                # C-6.12: a corrupt closure is its route's error, never the
+                # detached worker's. It must not hide another closure's wake.
+                expiry_at = min((value for row in self.store.query(
+                    "SELECT DISTINCT until_at FROM closures WHERE released_at IS NULL AND until_at>?",
+                    (started_at,)) if (value := _epoch(row["until_at"])) is not None), default=None)
+            ended = time.monotonic()
+            with self._admission_pace_lock:
+                self._admission_closure_due = (ended + max(0, expiry_at - time.time())
+                                               if expiry_at is not None else float("inf"))
+                self._admission_rest_until = (ended + max(ADMISSION_IDLE_PACE_S, 4 * (ended - started))
+                                              if not placed and wake_seq == self._admission_wake_seq
+                                              and self._admission_closure_due > ended else 0.0)
+        except BaseException:
+            self._wake_admission()                 # an error gets only C-5.10's rest
+            raise
+        finally:
+            self._admission_thread.active = active
+
+    def _admit_kind_once(self, kind: str, *, wait: bool = True) -> int | None:
         """One admission pass over one kind of job, then the record of what it left unplaced (C-6.11)."""
         if kind == "turn" and not self._holds_by_kind["turn"] and not self.store.one(
                 "SELECT 1 FROM jobs WHERE state IN ('queued','waiting') AND kind='turn' "
@@ -7373,8 +8102,14 @@ class Daemon:
             # A pass that raises leaves both as the last whole pass left them: half
             # a hold set would read as "nothing left pending" and end the idle
             # stretch with the queue untouched. C-5.10 logs and paces the failure.
-            self._admit_pass(holds, tally, kind=kind)
+            try:
+                self._admit_pass(holds, tally, kind=kind)
+            except BaseException:
+                with self._admission_lock:
+                    self._capacity_change_retry.add(kind)
+                raise
             with self._admission_lock:
+                self._capacity_change_retry.discard(kind)
                 self._holds_by_kind = {**self._holds_by_kind, kind: holds}
                 self._holds = {**self._holds_by_kind["detached"], **self._holds_by_kind["turn"]}
         finally:
@@ -7411,6 +8146,7 @@ class Daemon:
                 self._note_admission({"placed": placed}, holds)
             finally:
                 self._note_lock.release()
+        return tally["placed"]
 
     def _count_route(self, **counts: int) -> None:
         """C-6.3: add to `daemon.status`'s `route_evaluations`; both passes count."""
@@ -7447,6 +8183,25 @@ class Daemon:
             "lane_wait": lane_wait}
         return self._capacity_waits[job_id]["rechecks"]
 
+    def _audit_wait(self, opened: tuple, job: dict, rechecks: int | None, hold: dict, next_check: str | None, *,
+                    state: str | None = "waiting", wait_reason: str | None = "capacity") -> None:
+        """C-3.8: the event of admission's transaction for a look that left `job` waiting.
+
+        `job.capacity_waiting` (`ADMISSION_EVENT`) when the look reached a new verdict
+        (`rechecks` 0, C-6.10) or changed something besides the job's clock: its `state`,
+        `wait_reason` or `exclusions`, against `opened`, the (state, wait_reason, exclusions)
+        the transaction first read. Its data is the hold's reason and the job's next look,
+        with the lane and model the hold names; never the decision, whose row holds it.
+        Otherwise none (`audit_as(None)`): a repeated verdict that only moved the clock adds
+        no event, as it adds no decision row. `rechecks` None is a look that reached no
+        verdict (a folder absent, a ramp hold): only an exclusions change records it.
+        `_capacity_waits` is memory, so after a restart each waiting job records one."""
+        if rechecks == 0 or opened != (state, wait_reason, job["exclusions"]):
+            self.store.audit_as(ADMISSION_EVENT, {"reason": hold["reason"], "next_check_at": next_check,
+                                                  **{key: hold[key] for key in ("lane", "model") if hold.get(key)}})
+        else:
+            self.store.audit_as(None)
+
     def _refresh_hold(self, job_id: str, hold: dict) -> None:
         """C-6.11: a look that changed no verdict and no clock still reports what it found."""
         wait = self._capacity_waits.get(job_id)
@@ -7454,6 +8209,37 @@ class Daemon:
             # A refreshed hold is a probe's or a moved route's, never a no-lane verdict (C-23.16 (a)).
             self._capacity_waits[job_id] = {**wait, "checked_at": utcnow(), "label": hold["reason"], "hold": dict(hold),
                                             "lane_wait": False}
+
+    def _clip_carried_clock(self, job: dict, carried: str | None, holds: dict[str, dict],
+                            reason: str) -> tuple[bool, str | None]:
+        """C-6.10: a look that ends in a wait that is not event-only keeps no clock past 30 s.
+
+        A look that sets no clock of its own (`probe-pending` with no probe reserved,
+        `route-moved`) leaves its job the clock it `carried`. A look brought forward
+        (capacity news, a probe's turn, an older job gone) carries a clock still
+        ahead, and that may be the 600 s one only an event-only verdict earns
+        (`scheduler.capacity_recheck_ceiling`). This look's wait is not one, and
+        nothing need bring the job forward again: a detached pass leaves probes'
+        leases out of its census, and a probe hold with no `behind` has no turn to
+        come (review r2 of #301: the slot taken between evaluation and reservation
+        left a released job on its old 600 s clock). So the clock is clipped to the
+        30 s ceiling from now, the furthest a carried clock reached before 600 s
+        clocks existed. A sooner clock is kept as it is, and costs no write, so
+        every clock the old rule could carry is unchanged.
+
+        (whether a task hold took the job instead, C-11.10's R3-1; the job's clock).
+        """
+        ceiling = after(CAPACITY_RECHECK_CEILING_S)
+        if not carried or carried <= ceiling:
+            return False, carried
+        with self.store.transaction("job.capacity_clock_clipped", job_id=job["job_id"],
+                                    data={"hold": reason, "carried": carried, "next_check_at": ceiling}) as tx:
+            if self._task_held_at_write(tx, job, holds) is not None:      # C-11.10 (R3-1)
+                return True, None
+            tx.execute("UPDATE jobs SET next_check_at=? WHERE job_id=? AND state='waiting' "
+                       "AND wait_reason='capacity' AND cancel_requested_at IS NULL AND next_check_at>?",
+                       (ceiling, job["job_id"], ceiling))
+        return False, ceiling
 
     @staticmethod
     def _turn_fences(read: Callable, folder: str, absent: OSError | None,
@@ -7527,7 +8313,8 @@ class Daemon:
 
         if not fences(self.store.query):
             return False
-        with self.store.transaction("job.fenced", job_id=job["job_id"]) as tx:
+        with (self._capacity_wait_rollback(job["job_id"]),
+              self.store.transaction("job.fenced", job_id=job["job_id"]) as tx):
             current = tx.execute("SELECT state, cancel_requested_at FROM jobs WHERE job_id=?",
                                  (job["job_id"],)).fetchone()
             if current is None or current[1] or current[0] not in ("queued", "waiting"):
@@ -7626,6 +8413,34 @@ class Daemon:
         finally:
             self._admission = state
 
+    def _capacity_change_news(self, kind: str) -> bool:
+        """C-6.10: capacity changes that bring this pool's backed-off waits forward.
+
+        Read once per pass, never by the control tick. A closure gone from the
+        in-force set was released or expired; changing its scope, cause or end
+        also retires its old condition. Each pool keeps its own last census.
+        """
+        # Capture before the snapshot: a condition added during this pass may
+        # be seen by a later route, then released before the next census. The
+        # revision still brings that wait forward when both sets look unchanged.
+        with self._admission_pace_lock:
+            revision = self._admission_capacity_revision
+        with self.store.snapshot():
+            closures = frozenset((row["closure_id"], row["lane_id"], row["scope"], row["until_at"], row["reason"])
+                                 for row in self.store.list_closures(active_at=utcnow()))
+            lanes = frozenset((row["lane_id"], row["enabled"], row["credential_epoch"], row["owner"],
+                               row["desktop"], row["credential_ref"])
+                              for row in self.store.lane_rows())
+        current = (closures, lanes, self.policy_digest, revision)
+        with self._admission_lock:
+            previous = self._capacity_changes_seen.get(kind)
+            self._capacity_changes_seen = {**self._capacity_changes_seen, kind: current}
+            retry = kind in self._capacity_change_retry
+        if retry:
+            return True
+        return bool(previous and (previous[0] - closures or previous[1] != lanes
+                                  or previous[2] != current[2] or previous[3] != revision))
+
     def _admit_pass(self, holds: dict[str, dict], tally: dict, *, kind: str = "detached") -> None:
         """One pass over the queued jobs of one kind: `turn` or `detached` (C-26.9)."""
         output_identities: dict[str, str] = {}
@@ -7662,7 +8477,7 @@ class Daemon:
                     self._push_workspace_store_failures.pop(job_id, None)
                     self._push_workspace_store_first_failure.pop(job_id, None)
                     self.pushes.submit(self._run_worker, self._discard_cancelled_push_workspace, job_id)
-        tables = (self._capacity_waits, self._route_deferrals, self._retry_verdicts, self._turn_check_errors,
+        tables = (self._capacity_waits, self._capacity_news, self._route_deferrals, self._retry_verdicts, self._turn_check_errors,
                   self._pin_episodes, self._probe_misses)
         gone = {job_id for table in tables for job_id in table.copy() if job_id not in pending}
         if gone:
@@ -7691,8 +8506,9 @@ class Daemon:
         # C-11.10: an operator's task hold is a row here too, and no capacity: its
         # release frees nothing a capacity wait waits for (it wakes its own jobs).
         leases_now = frozenset((row["lease_key"], row["holder"]) for row in self.store.query(
-            f"SELECT lease_key,holder FROM leases WHERE {probes} AND NOT (lease_key >= ? AND lease_key < ?)",
-            LEASE_CENSUS_SKIPS))
+            f"SELECT lease_key,holder FROM leases WHERE {probes} AND NOT (lease_key >= ? AND lease_key < ?) "
+            "AND NOT (lease_key >= ? AND lease_key < ?)",
+            (*LEASE_CENSUS_SKIPS, *SANDBOX_CENSUS_SKIPS)))
         quarantines_now = (frozenset(row["attempt_id"] for row in self.store.query(PROVIDER_QUARANTINES)
                                     if scheduler.uncontained_quarantine(row))
                            if scheduler.provider_caps_on(self.policy) else frozenset())
@@ -7701,6 +8517,7 @@ class Daemon:
                          or self._provider_quarantines_seen.get(kind, frozenset()) - quarantines_now)
             self._leases_seen = {**self._leases_seen, kind: leases_now}
             self._provider_quarantines_seen = {**self._provider_quarantines_seen, kind: quarantines_now}
+        freed = self._capacity_change_news(kind) or freed
         if kind == "detached" and self._take_answer_news():
             freed = True                            # C-6.14: a pilot answered; its lane is free
         cap = policy_cap(self.policy["caps"], "max_active_attempts")
@@ -7799,6 +8616,14 @@ class Daemon:
                                        if self._pin_episodes.get(job["job_id"], {}).get("open"))
         episodes_after_commits(task_hold_read[0])
         for job in scheduler.ordered_jobs(self.policy, queued, liveness, ancestors=priority_jobs):
+            # Save news before any temporary guard can skip this waiter. Repeated
+            # news coalesces; only ordinary expedited capacity waits retain it.
+            known = self._capacity_waits.get(job["job_id"])
+            if job["wait_reason"] == "capacity" and known and known["expedite"]:
+                if freed:
+                    self._capacity_news[job["job_id"]] = True
+            else:
+                self._capacity_news.pop(job["job_id"], None)
             if job["job_id"] in workspace_skips:
                 continue
             if task_hold_read[0] != self._task_hold_epoch:
@@ -8066,7 +8891,8 @@ class Daemon:
                            if known and known["hold"].get("reason") == "behind-older-job" else None)
             unblocked = predecessor is not None and not any(
                 waiter[0] == predecessor and not waiter[3] for waiter in older_waiters(tier))
-            hurried = bool(freed and known and known["expedite"]) or turn_came or unblocked
+            saved_news = self._capacity_news.pop(job["job_id"], False)
+            hurried = bool((freed or saved_news) and known and known["expedite"]) or turn_came or unblocked
             if job["next_check_at"] and job["next_check_at"] > utcnow() and not hurried:
                 # C-11.8: a job every lane refuses now for a reason no wait ends waits
                 # for nothing another job could take, however its clock was set (a
@@ -8117,12 +8943,26 @@ class Daemon:
                 refused = unadmittable_now(far_s=0)[0]          # None too for a route not evaluated
                 if refused:
                     for_good = unadmittable_now()[0]
+                    try:
+                        # Standing refusals omit reading/slot reasons. Judge the
+                        # whole verdict before granting the event-only ceiling,
+                        # and retain every known reset without preparing a tree.
+                        waiting_decision = self._route(routed_job, extra_exclusions=extra_exclusions,
+                                                       desktop=desktop_account)
+                    except Unroutable as exc:
+                        self._unroutable(job, exc, holds)
+                        continue
+                    # C-6.12: a completed evaluation ends the run of route errors.
+                    self._route_deferrals.pop(job["job_id"], None)
                     hold = {"reason": scheduler.refusal_label(refused), "refused_now": refused, "unprepared": True,
                             **({"for_good": for_good} if for_good else {})}
                     # No lane would take it: C-23.16's demand, as the look it skipped would have found.
-                    rechecks = self._capacity_wait(job["job_id"], "unprepared:" + "|".join(refused), hold,
+                    rechecks = self._capacity_wait(job["job_id"], "unprepared:" + scheduler.verdict_signature(waiting_decision), hold,
                                                    lane_wait=True)
-                    next_check = after(scheduler.capacity_recheck_delay(rechecks))
+                    next_check = scheduler.waiting_metadata(
+                        waiting_decision, rechecks=rechecks,
+                        ceiling_s=scheduler.capacity_recheck_ceiling(waiting_decision),
+                        capacity_steer=routed_job.get("capacity_steer"))["next_check_at"]
                     with self.store.transaction("job.unprepared_wait", job_id=job["job_id"]) as tx:
                         taken = self._task_held_at_write(tx, job, holds)            # C-11.10 (R3-1)
                         if taken is None:
@@ -8135,6 +8975,13 @@ class Daemon:
                         wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
                     holds[job["job_id"]] = {**hold, "next_check_at": next_check}
                     continue
+            # C-6.20: the path is known without Git. Only a fresh, absent tree is
+            # deferred; an existing tree and every retry keep their old behavior.
+            # The route's own snapshot, rather than the pass's cached pin view,
+            # decides whether a tree may be cut, including after a mid-pass hold.
+            fresh_workspace = (not previous and _unrun_scope(job)
+                               and not os.path.lexists(self.root / "worktrees" / job["job_id"]))
+            deferred_workspace = fresh_workspace
             needs = self._needs(job)
             run_folder = folders.canonical(job.get("worktree") or job["workdir"]) if job["kind"] == "turn" else None
             detached_answers = {}                  # filesystem answers for this admission look only
@@ -8220,8 +9067,12 @@ class Daemon:
                     # ownership snapshot keeps _workspace's direct-call fallback
                     # out of admission even if the directory disappears now.
                     job = {**job, "worktree": prepared}
-                workspace, head, baseline, skipped = self._workspace(job)
-                pinned = self._pin_baseline(job, previous, workspace, head, baseline, skipped)
+                if deferred_workspace:
+                    workspace = str(self.root / "worktrees" / job["job_id"])
+                    head, baseline, skipped, pinned = None, None, [], None
+                else:
+                    workspace, head, baseline, skipped = self._workspace(job)
+                    pinned = self._pin_baseline(job, previous, workspace, head, baseline, skipped)
                 native_session = job["caller_session"] if job["kind"] == "revive" else None
                 if job["kind"] == "resume":
                     manifest = self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json") or {}
@@ -8282,9 +9133,9 @@ class Daemon:
                 job_folders.extend(each for each in refreshed if each not in job_folders)
             if absent is None and run_absent is not None:
                 named, absent = run_folder, run_absent
-            if absent is None:
+            if absent is None and not deferred_workspace:
                 self._workspace_deferrals.pop(job["job_id"], None)
-            if job["wait_reason"] == "workspace" and absent is None:
+            if job["wait_reason"] == "workspace" and absent is None and not deferred_workspace:
                 # The workspace is ready; what the job waits for next is not it.
                 with self.store.transaction("job.workspace_ready", job_id=job["job_id"]) as tx:
                     tx.execute("UPDATE jobs SET state='queued',wait_reason=NULL,next_check_at=NULL "
@@ -8397,7 +9248,13 @@ class Daemon:
                         continue
                     hold["next_check_at"] = next_check
                 elif clocked:
-                    hold.setdefault("next_check_at", current["next_check_at"])
+                    if "next_check_at" not in hold:
+                        # No probe set it: the clock the job carried here, which a
+                        # look brought forward may have from an event-only verdict.
+                        taken, hold["next_check_at"] = self._clip_carried_clock(
+                            job, current["next_check_at"], holds, "probe-pending")
+                        if taken:
+                            continue
                     self._refresh_hold(job["job_id"], hold)
                 wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
                 holds[job["job_id"]] = hold
@@ -8445,7 +9302,9 @@ class Daemon:
             route_exclusions = (*extra_exclusions, *rotation)
             rotated = (decision.chosen_lane, decision.chosen_model)
             status, route, last, probed = "moved", {"failed": False}, None, frozenset()
-            for tries in range(1, ROUTE_TRIES + 1):
+            tries = 0
+            while tries < ROUTE_TRIES:
+                tries += 1
                 # C-10.3: refreshed off the lock, at most `REGISTRY_READ_TTL_S` old; the
                 # check inside reads the answer without touching the registry. A
                 # change it places by is recorded (review of PR #72).
@@ -8454,12 +9313,18 @@ class Daemon:
                 output_claim = (resource_leases.OutputClaim.prepare(self.store.query, job["out_path"],
                                                                     identities=output_identities)
                                 if job["out_path"] else None)
+                evaluated_decision = decision
                 try:
                     # C-6.12: outside the transaction, so a route that fails here rolls it back first.
+                    # C-3.8: named for what it does. It opens as the wait; the reservation
+                    # renames it where the attempt row goes in.
                     with self._isolated_route(job, holds) as route, \
-                            self.store.transaction("attempt.reserved", job_id=job["job_id"]) as tx:
+                            self.store.transaction(ADMISSION_EVENT, job_id=job["job_id"]) as tx:
                         read = lambda sql, params: tx.execute(sql, params).fetchall()   # noqa: E731
                         job = self._job(job["job_id"])
+                        # C-3.8: what a wait compares with to learn whether it changed anything
+                        # besides the job's clock (`job["exclusions"]` is replaced below).
+                        opened = (job["state"], job["wait_reason"], job["exclusions"])
                         if job["cancel_requested_at"] or job["state"] in TERMINAL:
                             status = "gone"
                             break
@@ -8470,6 +9335,8 @@ class Daemon:
                                 self._refuse_conversation_session(native_session, job["kind"])
                             except AdapterError as exc:
                                 self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
+                                # C-3.8: its nested `job.failed` names what happened; this one adds nothing.
+                                self.store.audit_as(None)
                                 status = "settled"
                                 break
                         if tx.execute("SELECT 1 FROM attempts WHERE job_id=? AND state IN "
@@ -8516,6 +9383,7 @@ class Daemon:
                             next_check = after(scheduler.capacity_recheck_delay(rechecks))
                             tx.execute("UPDATE jobs SET state='waiting',wait_reason='capacity',next_check_at=? WHERE job_id=?",
                                        (next_check, job["job_id"]))
+                            self._audit_wait(opened, job, rechecks, hold, next_check)            # C-3.8
                             holds[job["job_id"]] = {**hold, "next_check_at": next_check}
                             status = "held"
                             break
@@ -8617,6 +9485,14 @@ class Daemon:
                                     **({"max_active_attempts": pool_cap} if label == "fleet-full" else {}),
                                     **({"kept_for": kept[0][0], "tier": tier, "live": live,
                                         "max_active_attempts": pool_cap} if label == "slot-kept" else {})}
+                            if fresh_workspace and not deferred_workspace and not decision.chosen_lane:
+                                # The lane may close while Git cuts the tree. This
+                                # is C-6.20's existing give-back case, using closures
+                                # read now, not the pin view from the pass's start.
+                                refused = scheduler.unadmittable(
+                                    self.policy, self._pin_view(desktop_account, refresh=False), decision_job, far_s=0)
+                                if refused:
+                                    hold.update(unprepared=True, refused_now=refused)
                             if label == "provider-cap" and provider_hold is None:
                                 provider_hold = next(row["provider_cap"] for evaluation in decision.evaluations
                                                      for row in evaluation["rejections"]
@@ -8643,11 +9519,14 @@ class Daemon:
                             rechecks = self._capacity_wait(job["job_id"], scheduler.verdict_signature(decision), hold,
                                                            lane_wait=not decision.chosen_lane)
                             waiting = scheduler.waiting_metadata(
-                                decision, rechecks=rechecks, capacity_steer=decision_job.get("capacity_steer"))
+                                decision, rechecks=rechecks, ceiling_s=scheduler.capacity_recheck_ceiling(decision),
+                                capacity_steer=decision_job.get("capacity_steer"))
                             if not rechecks:
                                 self.store.add_decision(job["job_id"], decision)
                             tx.execute("UPDATE jobs SET state='waiting',wait_reason=?,next_check_at=? WHERE job_id=?",
                                        (waiting["wait_reason"], waiting["next_check_at"], job["job_id"]))
+                            self._audit_wait(opened, job, rechecks, hold, waiting["next_check_at"],     # C-3.8
+                                             wait_reason=waiting["wait_reason"])
                             holds[job["job_id"]] = {**hold, "next_check_at": waiting["next_check_at"]}
                             status = "held"
                             if kind == "turn":
@@ -8666,13 +9545,18 @@ class Daemon:
                             rechecks = self._capacity_wait(job["job_id"], "probe-pending", hold)
                             next_check = after(scheduler.capacity_recheck_delay(rechecks))
                             tx.execute("UPDATE jobs SET state='waiting',wait_reason='capacity',next_check_at=? WHERE job_id=?", (next_check, job["job_id"]))
+                            self._audit_wait(opened, job, rechecks, hold, next_check)            # C-3.8
                             holds[job["job_id"]] = {**hold, "next_check_at": next_check}
                             status = "held"
                             break
                         seq = len(previous) + 1
                         aid = ids.attempt_id(job["job_id"], seq)
                         lane_id = decision.chosen_lane
-                        leases = [(self._slot_lease(tx, lane_id, pool == "turn"), aid)]
+                        # _route_stands checked that this pool has room. Only
+                        # reservation needs a slot number: scanning for one in
+                        # the provisional check repeats the search after Git.
+                        leases = ([] if deferred_workspace else
+                                  [(self._slot_lease(tx, lane_id, pool == "turn"), aid)])
                         if native_session:
                             # C-12.3/4, C-12.6: filesystem read-only permissions do not
                             # isolate a provider transcript. Resume and revive share
@@ -8854,10 +9738,14 @@ class Daemon:
                                                            blocked=blocked)
                             next_check = after(scheduler.capacity_recheck_delay(rechecks))
                             tx.execute("UPDATE jobs SET state='waiting',wait_reason='capacity',next_check_at=? WHERE job_id=?", (next_check, job["job_id"]))
+                            self._audit_wait(opened, job, rechecks, hold, next_check)            # C-3.8
                             holds[job["job_id"]] = {**hold, "next_check_at": next_check}
                             status = "held"
                             break
                         if absent is not None:
+                            # C-3.8: only the exclusions write above may have run; an unchanged one is no event.
+                            self._audit_wait(opened, job, None, {"reason": "workspace"}, None,
+                                             state=opened[0], wait_reason=opened[1])
                             status = "absent"           # no row on a folder that is not there now
                             break
                         reserved_at = None
@@ -8870,9 +9758,19 @@ class Daemon:
                             self._begin_ramp_pass(now=reserved_at, read=read)
                             hold = self._ramp.hold(klass, reserved_at)
                             if hold:
+                                # C-3.8: as a folder that is absent, above.
+                                self._audit_wait(opened, job, None, hold, None, state=opened[0], wait_reason=opened[1])
                                 ramp_hold = holds[job["job_id"]] = hold
+                                if saved_news:
+                                    self._capacity_news[job["job_id"]] = True
                                 status = "held"
                                 break
+                        if deferred_workspace:
+                            # All placement checks passed, including FIFO, leases,
+                            # retention and the ramp. Nothing is taken or recorded
+                            # until Git finishes outside this transaction. Reuse
+                            # this evaluation; _route_stands checks it again below.
+                            raise _WorkspaceNeeded
                         for key, holder in leases:
                             tx.execute("INSERT OR IGNORE INTO leases(lease_key,holder,acquired_at) VALUES(?,?,?)", (key, holder, utcnow()))
                         evidence = {"baseline_commit": head, "model_short": decision.chosen_model,
@@ -8893,6 +9791,7 @@ class Daemon:
                         tx.execute("INSERT INTO attempts(attempt_id,job_id,seq,lane_id,model_requested,state,baseline_tree,evidence_json,reserved_at) VALUES(?,?,?,?,?,'reserved',?,?,?)",
                                    (aid, job["job_id"], seq, lane_id, self.policy["models"][decision.chosen_model]["id"],
                                     baseline, json.dumps(evidence), reserved_at))
+                        self.store.audit_as(RESERVATION_EVENT, attempt_id=aid, lane_id=lane_id)     # C-3.8
                         if pinned:
                             self.store.add_artifact(aid, **pinned)      # C-13.1: kept, as a salvage ref is
                         tx.execute("INSERT INTO decisions(job_id,attempt_id,evaluated_at,policy_hash,decision_json) VALUES(?,?,?,?,?)",
@@ -8902,6 +9801,36 @@ class Daemon:
                         with self._busy_lock:
                             self._busy.add(aid)
                         status = "placed"
+                except _WorkspaceNeeded:
+                    try:
+                        workspace, head, baseline, skipped = self._workspace(job)
+                        pinned = self._pin_baseline(job, previous, workspace, head, baseline, skipped)
+                    except AdapterError as exc:
+                        self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
+                        status = "settled"
+                        break
+                    except (OSError, subprocess.SubprocessError, SalvageError) as exc:
+                        if not self._workspace_failed(job, exc, holds):
+                            self._capacity_waits.pop(job["job_id"], None)
+                            holds[job["job_id"]] = {"reason": "workspace", **self._hold_error(exc)}
+                        status = "held"
+                        break
+                    deferred_workspace = False
+                    # A standing decision may have rejudged changed rows. Keep
+                    # the original evaluation paired with its basis: rows can
+                    # change back during Git, and the check reuses its unchanged
+                    # lanes from the decision it is given.
+                    decision = evaluated_decision
+                    write_target = self._write_target(job, workspace)
+                    run_folder = folders.canonical(workspace)
+                    self._workspace_deferrals.pop(job["job_id"], None)
+                    if job["wait_reason"] == "workspace":
+                        with self.store.transaction("job.workspace_ready", job_id=job["job_id"]) as tx:
+                            tx.execute("UPDATE jobs SET state='queued',wait_reason=NULL,next_check_at=NULL "
+                                       "WHERE job_id=? AND state='waiting' AND wait_reason='workspace'", (job["job_id"],))
+                        job = {**job, "state": "queued", "wait_reason": None, "next_check_at": None}
+                    tries -= 1                # preparation spends no route retry
+                    continue
                 except _RouteMoved as moved:
                     # C-6.3: rolled back, nothing written. Evaluated again off the
                     # lock, on a new snapshot, and checked again.
@@ -8941,6 +9870,10 @@ class Daemon:
                 # jobs it competes with wait behind it (C-6.9), and the next pass,
                 # which follows this one at once, looks at it again.
                 self._count_route(deferred=1)
+                # C-6.10: a moved route is no event-only verdict, and it sets no clock:
+                # a job brought forward keeps at most 30 s of the one it carried.
+                if self._clip_carried_clock(job, job["next_check_at"], holds, "route-moved")[0]:
+                    continue
                 # C-11.8: never from a decision with rotation's lanes left out, which read
                 # `excluded`, a standing refusal they are not (review of #153 r2, P3-B).
                 moved_for_good = None if rotation else scheduler.refused_for_good(
@@ -9166,15 +10099,39 @@ class Daemon:
             raise Unroutable(exc) from exc
 
     @contextlib.contextmanager
+    def _capacity_wait_rollback(self, job_id: str):
+        """C-3.8, C-6.10: restore this job's wait record when its transaction fails.
+
+        Enclose the transaction's exit so audit and COMMIT failures restore too.
+        The writer lock keeps snapshot and restore together with task holds that
+        clear the record. Call only around the wait and transaction, never probes.
+        """
+        with self.store._lock:
+            previous = self._capacity_waits.get(job_id)
+            try:
+                yield
+            except BaseException:
+                if previous is None:
+                    self._capacity_waits.pop(job_id, None)
+                else:
+                    self._capacity_waits[job_id] = previous
+                raise
+
+    @contextlib.contextmanager
     def _isolated_route(self, job: dict, holds: dict[str, dict]):
         """C-6.12: an `Unroutable` from the block settles this job and ends the block, not the pass.
 
         Entered outside the reserving transaction, so the transaction has rolled
         back before the job is settled; the caller reads `failed` after the block.
+        C-3.8, C-6.10: an aborted verdict cannot consume its event or decision.
+        Keep this job's previous wait until commit, restoring it on any failure,
+        including one in the transaction's exit. The writer lock also prevents
+        a concurrent task hold from clearing the wait before it is restored.
         """
         route = {"failed": False}
         try:
-            yield route
+            with self._capacity_wait_rollback(job["job_id"]):
+                yield route
         except Unroutable as exc:
             route["failed"] = True
             self._unroutable(job, exc, holds)
@@ -9182,8 +10139,8 @@ class Daemon:
     def _discard_fresh_worktree(self, job_id: str) -> None:
         """C-6.12: the worktree admission cut for a job it then refused.
 
-        `_workspace` allocates `worktrees/<job id>/` before the route is
-        evaluated; `jobs.worktree` is set only when an attempt is reserved, so
+        A route can be refused after preparation (or while rechecking it).
+        `jobs.worktree` is set only when an attempt is reserved, so
         retention collects one that no attempt used only when it retires the
         job (`rarch.owned_worktree`), which can be days later. Removed here at
         once; `_sweep_unrun_worktrees` gives back the others.
@@ -9193,8 +10150,10 @@ class Daemon:
         if (job and job["state"] in TERMINAL and job["sandbox"] == "workspace-write" and not job["in_place"]
                 and not job["worktree"] and path.exists() and not self.store.list_attempts(job_id)):
             cap = self.policy["caps"]["workspace_git_timeout_s"]
-            if not self._tree_locked(job, str(path), cap):      # C-6.20: someone's claim
+            try:
                 self._discard_worktree(job["workdir"], str(path), cap, self._recorded_common(job))
+            except (AdapterError, SalvageError, OSError) as exc:
+                self.log.warning("job %s: refused worktree kept: %s", job_id, refusals.scrubbed_line(str(exc)))
 
     def _offer_unrun_sweep(self) -> None:
         """C-6.20: ask for `_sweep_unrun_worktrees` on a worker; a run already going reads again."""
@@ -9204,9 +10163,9 @@ class Daemon:
     def _sweep_unrun_worktrees(self) -> int:
         """C-6.20, C-6.17: give back the worktrees admission cut for jobs no attempt used.
 
-        `_workspace` cuts `worktrees/<job id>/` on a job's first look, before the
-        job's route is evaluated, and a job that then waits keeps it. Three kinds of
-        such tree are given back here, by `_discard_worktree`, as a refused job's is:
+        A fresh job's look cuts `worktrees/<job id>/` only after placement checks
+        pass. A change during preparation can still leave it waiting with a tree.
+        Three kinds of tree are given back here, by `_discard_worktree`, as a refused job's is:
         - a job that ended with no attempt (cancelled while it waited, refused or
           failed at admission): retention would free its tree only when it retires
           the job (`rarch.owned_worktree`), which can be days later;
@@ -9288,6 +10247,14 @@ class Daemon:
             hold = self._holds_by_kind["detached"].get(job_id) or {}
             if job["state"] not in ("queued", "waiting") or job["cancel_requested_at"] or not _gives_back(hold):
                 return False
+            # A lane can reopen after preparation marked this tree unprepared,
+            # without another admission pass replacing the saved hold. Only a
+            # standing refusal that still applies lets the sweep return it.
+            # As at admission, refresh desktop eligibility outside the store lock;
+            # advisory cached hints alone cannot justify discarding this tree.
+            if hold.get("reason") != "disk" and not scheduler.unadmittable(
+                    self.policy, self._pin_view(self._desktop_identity()), job, far_s=0):
+                return False
             why = "disk hold" if hold.get("reason") == "disk" else "no lane"
         # Retention's own: a fence on the job, or a retirement it has begun.
         if os.path.lexists(self.root / "retention" / job_id) or self.store.one(
@@ -9301,22 +10268,18 @@ class Daemon:
                     *folders.turn_folders(self.store.query),
                     *(folder for folder, _ in folders.exclusive_folders(self.store.query))))):
             return False
-        # The repository names the registration, wherever the caller's checkout is now and whatever
-        # the tree holds (`_tree_registration`). A lock there is someone's claim, as git, retention
-        # and `discard_registration` read it. A tree whose repository nothing names might be locked.
         cap = self.policy["caps"]["workspace_git_timeout_s"]
         try:
-            common, admin = self._tree_registration(job, tree, cap)
-        except OSError:
+            common, admin = self._worktree_proof(job, tree, cap, self._recorded_common(job))
+            # C-6.20: registration first, with index and lock checked again there.
+            _, refused = worktree_add.drop_registration(common, tree, job["workdir_head"], timeout_s=cap)
+            if refused is not None:
+                self.log.warning("job %s: give-back kept worktree: %s", job_id, refusals.scrubbed_line(refused))
+                return False
+            self._discard_worktree(job["workdir"], tree, cap, common)
+        except (AdapterError, SalvageError, OSError) as exc:
+            self.log.warning("job %s: give-back kept worktree: %s", job_id, refusals.scrubbed_line(str(exc)))
             return False
-        if common is None or (admin is not None and os.path.lexists(admin / "locked")):
-            return False
-        # The registration goes first. No lock can come after it, one that came just before stops
-        # it with nothing lost, and a stop here leaves a gitfile that names nothing, which a look
-        # cuts again (`_workspace`).
-        if admin is not None and discard_registration(job["workdir"], tree, timeout=cap, common=common) is None:
-            return False
-        self._discard_worktree(job["workdir"], tree, cap, common)
         if os.path.lexists(path):
             return False
         left = admin
@@ -9617,7 +10580,10 @@ class Daemon:
         and `exit_for_job` reports a cancelled job as 130 whatever its rc, which
         would hide the refusal C-17.3 numbers 7. Submit refuses the ordinary
         case; this path is the submit/admission race, and it says the same thing.
+        C-3.8: the caller's transaction (admission's) records `job.revive_skipped`, naming
+        the revive that holds the lease; it reserved nothing and waits for nothing.
         """
+        self.store.audit_as("job.revive_skipped", {"holder": holder})
         tx.execute("UPDATE jobs SET state='failed',rc=7,wait_reason=NULL,"
                    "next_check_at=NULL,finished_at=? WHERE job_id=?",
                    (utcnow(), job["job_id"]))
@@ -9761,6 +10727,15 @@ class Daemon:
         if job["cancel_requested_at"]:
             self._unlaunched(a, "cancelled-before-launch")
             return
+        # C-12.12: a queued dispatch/resume, retry or recovered job may have
+        # been accepted under another policy. Refuse before any provider
+        # processes start; never turn the request into a plain writer.
+        if job.get("full_access"):
+            try:
+                self._refuse_full_access_policy(job["task"], resume=True)
+            except AdapterError as exc:
+                self._launch_failure(a, f"{exc.reason}: {self._refused_job(a['job_id'], exc)}", rc=exc.code)
+                return
         adir = attempt_dir(self.root, a["job_id"], a["seq"])
         adir.mkdir(mode=0o700, exist_ok=True)
         lane = self.store.get_lane(a["lane_id"])
@@ -9835,10 +10810,11 @@ class Daemon:
                 # named by `caller_session`, which for a revive IS the session
                 # being revived. `build_launch` would start a NEW conversation
                 # under a fresh `--session-id`, which looks like a revive and is
-                # not one.
+                # not one. The model entry's effort is pinned as on a fresh
+                # launch (C-12.4, D-EFFORT-ENV1).
                 launch = adapter.resume_launch(spec, a["attempt_id"], adir, lane,
                                                credential_env, resume["native_session_id"] if resume else job["caller_session"],
-                                               prompt_path, guard_override, model["id"])
+                                               prompt_path, guard_override, model["id"], effort=model.get("effort"))
                 if launch is None:
                     raise AdapterError(
                         f"{lane.provider} cannot resume a session in place", code=7,
@@ -10013,6 +10989,7 @@ class Daemon:
         if not a or a["state"] not in LIVE:
             self._inspect_next.pop(aid, None)
             self._inspect_retry.discard(aid)
+            self.__dict__.get('_last_observed_alive_write', {}).pop(aid, None)
             return None
         if imported_external(a):
             return None                     # v1 still owns it (principle 3): the loop's check, again
@@ -10773,16 +11750,20 @@ class Daemon:
         # Two distinct shared tables must prove absence/reuse. An unreadable
         # birth is no such proof. Persist the first miss beside its birth so
         # a restart cannot turn repeated short inspections into growing memory.
-        # Only table deduplication is in memory; a restart reads a new table.
+        # Counted first-miss state survives restart; table deduplication does not.
         history = getattr(self, '_counted_tables', None)
         if history is None:
             history = self._counted_tables = {}
         previous = evidence.get('counted_absent', {})
         previous_table = history.get(a['attempt_id'])
-        # D-WALL1 needs a durable liveness bound for every fresh observation.
+        # D-WALL1 needs a durable liveness bound, paced separately from inspection.
         # Retrying the same shared table must neither move that bound nor age
         # a counted identity twice, even if the clock has advanced meanwhile.
         observed = utcnow_ms() if previous_table is not table else None
+        # Anchor the pace to the observation, so commit latency cannot
+        # postpone the next refresh. Publish it only after a successful commit.
+        observed_at = time.monotonic()
+        writes = self.__dict__.setdefault('_last_observed_alive_write', {})
         wrote = False
         absent = {}
         expired = {}
@@ -10814,26 +11795,36 @@ class Daemon:
                 current[key] = {pid: value for pid, value in current.get(key, {}).items()
                                 if dropping.get(pid) != value}
                 current[key].update(found)
-                if observed is not None:
+                if observed is not None and (not current.get('last_observed_alive_at')
+                                            or _earlier(current['last_observed_alive_at'], observed)):
                     current['last_observed_alive_at'] = observed
                 if key == 'counted_identities' and previous_table is not table:
                     current['counted_absent'] = {pid: value for pid, value in absent.items()
                                                 if current[key].get(pid) == value and pid not in found}
                     if not current['counted_absent']:
                         current.pop('counted_absent')
-                a["evidence_json"] = json.dumps(current)
+                encoded = json.dumps(current)
                 tx.execute("UPDATE attempts SET evidence_json=? WHERE attempt_id=?",
-                           (a["evidence_json"], a["attempt_id"]))
+                           (encoded, a["attempt_id"]))
+            a["evidence_json"] = encoded
+            if observed is not None:
+                writes[a['attempt_id']] = observed_at
             wrote = True
-        if not wrote and observed is not None and evidence.get('last_observed_alive_at') != observed:
+        if (not wrote and observed is not None
+                and (a['attempt_id'] not in writes
+                     or observed_at - writes[a['attempt_id']] >= LIVENESS_WRITE_S)):
             with self.store.transaction('attempt.observed_alive', job_id=a['job_id'],
                                         attempt_id=a['attempt_id']) as tx:
                 actual = self.store.get_attempt(a['attempt_id']) or a
                 current = json.loads(actual.get('evidence_json') or '{}')
-                current['last_observed_alive_at'] = observed
-                a['evidence_json'] = json.dumps(current)
+                if (not current.get('last_observed_alive_at')
+                        or _earlier(current['last_observed_alive_at'], observed)):
+                    current['last_observed_alive_at'] = observed
+                encoded = json.dumps(current)
                 tx.execute('UPDATE attempts SET evidence_json=? WHERE attempt_id=?',
-                           (a['evidence_json'], a['attempt_id']))
+                           (encoded, a['attempt_id']))
+            a['evidence_json'] = encoded
+            writes[a['attempt_id']] = observed_at
         # A failed write must repeat this observation, rather than publishing
         # a table whose first-miss state never reached the store.
         history[a['attempt_id']] = table
@@ -10891,6 +11882,7 @@ class Daemon:
                 # C-13.1, C-15.1: a retry that never launched names the attempt before it.
                 earlier = self._earlier_attempt(tx, job, before=a["seq"])
                 self._notice(tx, job, (f"attempt a{a['seq']}: " if earlier else "") + detail + earlier + retained)
+        self.__dict__.get('_last_observed_alive_write', {}).pop(a['attempt_id'], None)
         self._cleanup_attempt_tmpdir(a, census)
         self._notify()
 
@@ -11321,6 +12313,7 @@ class Daemon:
             self._notice(tx, job, (f"attempt a{a['seq']} " if earlier else "") + "quarantined: " + detail + earlier)
         # Terminal attempts are no longer polled. Dropping a running Spawned
         # hands it to procs._abandoned, which a later spawn polls and reaps.
+        self.__dict__.get('_last_observed_alive_write', {}).pop(a['attempt_id'], None)
         self._children.pop(a["attempt_id"], None)
         self._notify()
 
@@ -11363,6 +12356,7 @@ class Daemon:
                              + self._cwd_notice(census), again=True)
             tx.execute("UPDATE attempts SET state=? WHERE attempt_id=?", ("interrupted" if self._job(a["job_id"])["cancel_requested_at"] else "lost", a["attempt_id"]))
             self._cascade_final_wall(a, wall_exited)
+        self.__dict__.get('_last_observed_alive_write', {}).pop(a['attempt_id'], None)
         self._cleanup_attempt_tmpdir(a, census)
         self._notify()
 
@@ -11922,6 +12916,14 @@ class Daemon:
             salvage_artifacts, checkpoint, salvage_evidence = self._salvage(job, a)
         artifacts.extend(salvage_artifacts)
         wall_exited = self._wall_exited_descendants(a["job_id"]) if actual.get("killed_by") == "max_wall_s" else set()
+        review_result = None
+        if (is_review_job(job) and not lost and outcome.cls == OutcomeClass.OK and nonblank_deliverable
+                and (rc == 0 or job["kind"] == "turn")):
+            # D-REVIEW-CONTRACT1 (A1 review r1, P2): parse before the store's
+            # write transaction, never inside it, and at most MAX_REVIEW_BYTES.
+            # The transaction keeps it only if it accepts this attempt; it can
+            # only veto an `ok` it would have accepted here, never make one.
+            review_result = parse_review_deliverable(payload)
         with self.store.transaction("attempt.accepted", job_id=a["job_id"], attempt_id=a["attempt_id"]) as tx:
             job = self._job(a["job_id"])
             current = tx.execute("SELECT MAX(seq) FROM attempts WHERE job_id=?", (job["job_id"],)).fetchone()[0]
@@ -11981,8 +12983,15 @@ class Daemon:
                       (outcome.cls == OutcomeClass.TRANSIENT and not (job["pinned_lane"] and previous_transient)))))
             attempt_state = "interrupted" if cancel else "lost" if lost else "succeeded" if ok else "failed"
             job_state = "cancelled" if cancel else "waiting" if retry else "lost" if lost else "succeeded" if ok else "failed"
+            accepted = a["attempt_id"] if ok and not cancel else None
             evidence = json.loads(actual["evidence_json"] or "{}")
             evidence.update(classification=outcome.evidence, checkpoint=checkpoint, **salvage_evidence)
+            if accepted and review_result is not None:
+                # D-REVIEW-CONTRACT1: the captured accepted deliverable decides;
+                # format and severity never change acceptance or retry policy.
+                evidence["review"] = review_result
+                tx.execute("INSERT INTO events(ts,kind,job_id,attempt_id,data_json) VALUES(?,?,?,?,?)",
+                           (utcnow(), "job.review_result", job["job_id"], accepted, json.dumps(evidence["review"])))
             if census.cwd_pids:
                 evidence['cwd_holders'] = census.to_dict()['cwd_holders']
             if trees is not None:
@@ -12018,7 +13027,10 @@ class Daemon:
             # A provider that exited on its own keeps its result, even when a
             # down or delayed daemon missed the deadline. Keep the overrun for
             # online/offline runs show without turning it into a cancellation.
-            running_s = self._running_s(job["job_id"])
+            # query() shares this transaction's writer connection, so it already
+            # sees the terminal class above. Charge this attempt as it ran live;
+            # only earlier attempts can give their time back for this comparison.
+            running_s = self._running_s(job["job_id"], finishing_attempt_id=a["attempt_id"])
             if not lost and not actual.get("killed_by") and running_s > job["max_wall_s"]:
                 evidence["wall_overrun"] = {
                     "running_s": running_s, "max_wall_s": job["max_wall_s"],
@@ -12042,7 +13054,6 @@ class Daemon:
             if not cancel and not retry and not lost:
                 job_rc = {OutcomeClass.LIMITED: 4,  # C-17.3: a final limited attempt reports 4, pinned or not
                           OutcomeClass.AUTH_DEAD: 5, OutcomeClass.CLI_TOO_OLD: 6}.get(outcome.cls, rc)
-            accepted = a["attempt_id"] if ok and not cancel else None
             tx.execute("UPDATE jobs SET state=?,rc=?,accepted_attempt_id=?,finished_at=?,wait_reason=?,next_check_at=? WHERE job_id=?",
                        (job_state, job_rc, accepted, None if retry else utcnow(), "capacity" if retry else None, next_check, job["job_id"]))
             self._cascade_final_wall(a, wall_exited)
@@ -12079,6 +13090,7 @@ class Daemon:
                     # no notice).
                     summary += self._earlier_attempt(tx, job, before=a["seq"])
                 self._notice(tx, job, summary)
+        self.__dict__.get('_last_observed_alive_write', {}).pop(a['attempt_id'], None)
         self._cleanup_attempt_tmpdir(a, census)
         if stream_failure:
             self.log.warning("attempt %s stream capture failed (%s): %s", a["attempt_id"],
@@ -12457,7 +13469,7 @@ class Daemon:
         # ordinary read/cancel operations stay responsive.
         pool = (self.workers if req.op == "submit" or req.op.startswith("gate.") else
                 self.waiters if req.op == "wait" else
-                self.lookups if req.op in LOOKUP_OPS else self.requests)
+                self.lookups if req.op in LOOKUP_OPS and descriptors.read_only(req.op, req.args) else self.requests)
         return pool.submit(self._run_worker, self._respond, conn, write_lock, req, arrived,
                            **({"peer": peer} if req.op == "kill" else {}))
 

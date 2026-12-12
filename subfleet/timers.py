@@ -28,6 +28,10 @@ from .store import Store
 #: lane lease (C-18.3).
 BUSY = 'busy'
 
+# Probe cycles include a reset pass. The scheduler serializes all three
+# entry points that can list or redeem Codex reset credits.
+_RESET_CYCLES = {'probe', 'reset_credits', 'reset_credit_listing'}
+
 
 def instant(value=None):
     if isinstance(value, str):
@@ -52,8 +56,8 @@ class Timers:
         # the stored lanes' (`credentials.withheld_references`).
         self.references = references
         # C-23.16 (a): the daemon's admission view of the jobs waiting on capacity
-        # (`Daemon._reset_demand`). Without one no credit is ever spent, by the
-        # timer or for an operator's `reset codex <lane>`.
+        # (`Daemon._reset_demand`). The timer and `reset codex <lane>` use this
+        # view for demand-driven spends.
         self.demand = demand
         # C-10.3: whether Claude Code is using the desktop login now, a callable the
         # daemon supplies (`Daemon._desktop_in_use`); None judges the desktop lane
@@ -98,6 +102,9 @@ class Timers:
         settings = policy.get('timers', {})
         self.intervals = {'probe': settings.get('probe_interval_s', 60),
                           'keepalive': settings.get('keepalive_interval_s', 18300)}
+        listing_interval = settings.get('reset_credit_listing_interval_s', 600)
+        if listing_interval:
+            self.intervals['reset_credit_listing'] = listing_interval
         # C-23.28 and plan decision 8: the desktop sidebar mirror is a 60 s
         # file-copy timer. Its interval lives under `sessions`, not `timers`,
         # because it is the sessions kit's cadence; `mirror_interval_s: 0`
@@ -117,7 +124,7 @@ class Timers:
             self.intervals['claude_cards'] = float(cards['interval_min']) * 60
         self._status = {name: {'last_run': None, 'next_due': None, 'last_error_type': None}
                         for name in ('probe', 'keepalive', 'reset_credits', 'alerts',
-                                     'retention', 'mirror', 'mirror_hot', 'claude_cards')}
+                                     'reset_credit_listing', 'retention', 'mirror', 'mirror_hot', 'claude_cards')}
         self.metadata = self._latest('timer.verdict')
         # Failure pacing is sensor state, not a credential/admission verdict.
         # Busy failures are withheld from metadata but still need a durable
@@ -151,7 +158,13 @@ class Timers:
             for name, interval in self.intervals.items():
                 # C-9.10: the first card read comes a minute after start, not a
                 # whole interval later; a restart must not hide a card for hours.
-                interval = min(interval, 60) if name == 'claude_cards' else interval
+                if name == 'claude_cards':
+                    interval = min(interval, 60)
+                elif name == 'reset_credit_listing':
+                    # C-23.16 (h): due at the first probe tick, not ten
+                    # minutes after startup. The reset-cycle guard runs it
+                    # beside neither that probe nor a reset.
+                    interval = min(interval, self.intervals['probe'])
                 self._status[name]['next_due'] = iso(self.now() + timedelta(seconds=interval))
                 self._due[name] = time.monotonic() + interval
             self._status['retention']['next_due'] = iso(self.now() + timedelta(hours=1))
@@ -172,13 +185,16 @@ class Timers:
         if persist:
             self.store.add_event('timer.run', data=data)
 
+    def _cycle_running(self, name):
+        return (name in self._running or name in _RESET_CYCLES
+                and not self._running.isdisjoint(_RESET_CYCLES))
+
     def tick(self):
         with self._lock:
             if not self.started or self.cancel.is_set():
                 return
             for name, interval in self.intervals.items():
-                if (name in self._running or self._due[name] > time.monotonic()
-                        or name == 'probe' and 'reset_credits' in self._running):
+                if self._cycle_running(name) or self._due[name] > time.monotonic():
                     continue
                 self._running.add(name)
                 self._due[name] = time.monotonic() + interval
@@ -203,8 +219,7 @@ class Timers:
                 return {'status': 'recovering', 'timer': name,
                         'detail': 'Daemon recovery has not finished; no maintenance was queued.',
                         'fix': 'Retry this command after startup recovery finishes; inspect subfleet daemon logs if it persists.'}
-            if (name in self._running or name == 'reset_credits' and 'probe' in self._running
-                    or name == 'probe' and 'reset_credits' in self._running):
+            if self._cycle_running(name):
                 return {'status': 'already-running', 'timer': name}
             self._running.add(name)
         # C-3.7: the store write happens outside `_lock` (see `mark`). The name
@@ -233,7 +248,8 @@ class Timers:
                 error = self._cycle_error
         except Exception as exc:
             error = type(exc).__name__
-            self.store.add_event('timer.error', data={'timer': name, 'error_type': error})
+            if name != 'reset_credit_listing':
+                self.store.add_event('timer.error', data={'timer': name, 'error_type': error})
         finally:
             if name == 'probe':
                 # The automatic cadence starts at cycle completion. Every
@@ -253,11 +269,11 @@ class Timers:
                         companions.append({'timer': companion, **self._status[companion]})
                 for data in companions:             # outside `_lock` (C-3.7, see `mark`)
                     self.store.add_event('timer.run', data=data)
-            # A hot mirror pass runs every few seconds; the store keeps its
-            # timer.run events forever and replays them at start, so only a
-            # pass that changed something or failed is recorded there.
+            # Credit listing state lives in memory. For the hot mirror, only
+            # record a pass that changed something or failed.
             self.mark(name, error=error,
-                      persist=name != 'mirror_hot' or error is not None or bool(result))
+                      persist=name != 'reset_credit_listing' and
+                      (name != 'mirror_hot' or error is not None or bool(result)))
             with self._lock:
                 self._running.discard(name)
 
@@ -291,9 +307,8 @@ class Timers:
     def current_demand(self, *, record=True, errors=None):
         """C-23.16 (a): the waiting jobs, as admission judges them, or None if unknown.
 
-        A reader that raises is no demand: an unreadable queue never spends a
-        credit. The failure is an event unless `record` is false (a preview
-        writes nothing, C-19.1), and its type is appended to `errors` if given.
+        A reader that raises is no demand. Its type is appended to `errors`
+        if given. A preview passes `record=False` to skip the event (C-19.1).
         """
         if self.demand is None:
             return None
@@ -307,25 +322,39 @@ class Timers:
                                                           'error_type': type(exc).__name__})
             return None
 
-    def evaluate_resets(self, snapshot, *, target=None):
+    def evaluate_resets(self, snapshot, *, target=None, expiry_only=False):
         """C-23.16: one reset-credit evaluation, demand read only if it is needed.
 
-        The timer and an operator's `reset codex <lane>` (`target`) both judge
-        the same waiting demand; the operator's names the one lane a credit may
-        go on. A demand reader that raised spends nothing, and says so: the
-        result is `demand-error` with its `error_type`, so the timer's status
-        shows it rather than a quiet `no-demand`. The error travels with this
-        call, not on the component, so a preview on another thread cannot
-        relabel it. The daemon's clock goes with it: the lanes are judged again
-        at the spend, at the time it then reads (C-23.16 (c), (d)).
+        The timer and an operator's `reset codex <lane>` (`target`) use the
+        same waiting demand after the expiry check. The operator names the one
+        lane a credit may go on. A failed demand read yields `demand-error`
+        with its `error_type`. The error travels with this call, so a preview
+        on another thread cannot relabel it. The daemon's clock goes with it:
+        the lanes are judged again at the spend (C-23.16 (c), (d), (h)).
+
+        An offline probe cycle runs only expiry verification; usage on held
+        lanes was not read, so it says nothing about their entitlement endpoint.
         """
         errors = []
         result = self.actions.evaluate(snapshot, now=self.now(), cancel=self.cancel,
                                        deadline=time.monotonic() + 60, target_lane_id=target,
-                                       demand=lambda: self.current_demand(errors=errors), clock=self.now)
+                                       demand=lambda: self.current_demand(errors=errors), clock=self.now,
+                                       expiry_only=expiry_only)
         if errors and result.get('status') in ('no-demand', 'demand-changed'):
             result = {**result, 'status': 'demand-error', 'error_type': errors[-1]}
         return result
+
+    def reset_credit_listing_cycle(self):
+        """C-23.16 (h): refresh the cached credit listings without waiting demand."""
+        if 'reset_credit_listing' not in self.intervals or self.cancel.is_set():
+            return
+        settings = self.actions.describe()
+        if not settings['automatic'] or settings['inhibited_by']:
+            return
+        deadline = time.monotonic() + 60
+        if self.actions.list_expiries(self.snapshot(), now=self.now(), deadline_mono=deadline,
+                                      cancel=self.cancel, clock=self.now) and not self.cancel.is_set():
+            self.publish_status(self.snapshot())
 
     def reset_credits_cycle(self, *, target=None):
         snapshot = self.snapshot()
@@ -373,6 +402,7 @@ class Timers:
         snapshot['alerts'] = self.alerts.active()          # C-18.4: every publication
         if 'claude_cards' not in snapshot:
             snapshot['claude_cards'] = self.cards_view()   # C-9.10: every publication
+        snapshot['credit_expiry_status'] = self.actions.expiry_status()
         return write_status(self.root, snapshot, now=self.now())
 
     def probe_rows(self):
@@ -1018,7 +1048,7 @@ class Timers:
     def probe_cycle(self):
         if self.cancel.is_set():
             return
-        # C-3.8: one bounded free-page step per existing probe cycle (normally
+        # C-3.10: one bounded free-page step per existing probe cycle (normally
         # 60 s), before provider work. NONE stores return without issuing SQL.
         self.store.incremental_vacuum(cancel=self.cancel)
         self._cycle_error = None
@@ -1084,8 +1114,10 @@ class Timers:
         codex = [p for lane, p, _ in results if lane.provider == 'codex']
         offline = bool(codex) and all(p.get('status') == 'network-error' for p in codex)
         snapshot = self.snapshot()
-        if not offline:
-            result = self.evaluate_resets(snapshot)
+        # Offline still refuses every demand-driven spend, but not an enabled
+        # expiry check: the unprobed held lanes may have healthy listings.
+        if not offline or self.actions.describe()['automatic']:
+            result = self.evaluate_resets(snapshot, expiry_only=offline)
             self.mark('reset_credits', error=result.get('error_type'), next_due=self.status()['probe']['next_due'])
             if result.get('status') == 'confirmed':
                 row = next(row for row in snapshot['lanes'] if row['lane_id'] == result['lane_id'])

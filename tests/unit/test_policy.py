@@ -239,6 +239,22 @@ def test_probe_cadence_defaults_below_ttl_without_overriding_config(tmp_path, po
     assert policy["caps"]["reading_ttl_s"] == 120
 
 
+def test_reset_credit_listing_interval_defaults_and_validates(tmp_path, policy_data):
+    key = "reset_credit_listing_interval_s"
+    timers = policy_data["timers"]
+    timers.pop(key, None)
+    assert load_policy(write_policy(tmp_path, policy_data))["timers"][key] == 600
+
+    timers[key] = 0
+    assert load_policy(write_policy(tmp_path, policy_data))["timers"][key] == 0
+
+    for value in (True, float("nan"), -1):
+        timers[key] = value
+        with pytest.raises(PolicyError) as caught:
+            load_policy(write_policy(tmp_path, policy_data))
+        assert caught.value.key == f"timers.{key}"
+
+
 def test_serialized_metadata_cannot_override_file_hash(tmp_path, policy_data):
     """C-11.1: policy provenance always describes the bytes actually loaded."""
     policy_data.update(_policy_hash="spoofed", _policy_path="wrong.json")
@@ -248,13 +264,13 @@ def test_serialized_metadata_cannot_override_file_hash(tmp_path, policy_data):
     assert loaded["_policy_path"] == str(path)
 
 
-def test_retired_sol_alias_resolves_to_astra_with_note(capsys):
-    """C-11.1: the retired sol alias resolves to Astra with a stderr note."""
+def test_retired_sol_alias_resolves_to_sol62_with_note(capsys):
+    """C-11.1: the shipped policy resolves the retired sol alias to Sol 6.2 with a stderr note."""
     policy = load_policy(DEFAULT_POLICY_PATH)
-    assert resolve_model(policy, "sol") == "astra"
+    assert resolve_model(policy, "sol") == "sol62"
     captured = capsys.readouterr()
     assert not captured.out
-    assert "retired" in captured.err and "sol" in captured.err and "astra" in captured.err
+    assert "retired" in captured.err and "sol" in captured.err and "sol62" in captured.err
 
 
 @pytest.mark.parametrize("name", ["astra", "gpt-6-astra"])
@@ -266,7 +282,7 @@ def test_current_name_and_exact_id_resolve_without_note(name, capsys):
 
 def test_retired_note_can_be_suppressed_for_repeat_evaluations(capsys):
     """C-11.1: reevaluation may suppress a retired alias note already emitted."""
-    assert resolve_model(load_policy(DEFAULT_POLICY_PATH), "sol", note=False) == "astra"
+    assert resolve_model(load_policy(DEFAULT_POLICY_PATH), "sol", note=False) == "sol62"
     assert not capsys.readouterr().err
 
 
@@ -296,12 +312,16 @@ def test_conversation_and_retention_sections_default_and_follow_the_policy_file(
     assert (policy["retention"]["turn_jobs"], policy["retention"]["turn_bytes"],
             policy["retention"]["turn_keep_days"]) == (2000, 4 * 1024 ** 3, 14)
     assert policy["retention"]["remote_less_history_bytes"] == 64 * 1024 ** 2      # d635 N1
+    assert policy["retention"]["notice_keep_days"] == 7                             # D-NOTICE-KEEP1
     policy_data["conversations"] = {"catalog_interval_s": 0, "compact_after_s": 0}
-    policy_data["retention"] = {"turn_jobs": 50, "turn_keep_days": 0}
+    policy_data["retention"] = {"turn_jobs": 50, "turn_keep_days": 0, "notice_keep_days": 0}
     policy = load_policy(write_policy(tmp_path, policy_data))
     assert policy["conversations"]["catalog_interval_s"] == 0 and policy["conversations"]["compact_after_s"] == 0
     assert policy["conversations"]["approval_wait_s"] is None
     assert policy["retention"]["turn_jobs"] == 50 and policy["retention"]["turn_keep_days"] == 0
+    assert policy["retention"]["notice_keep_days"] == 0                             # 0: for ever
+    policy_data["retention"] = {"notice_keep_days": 2.5}
+    assert load_policy(write_policy(tmp_path, policy_data))["retention"]["notice_keep_days"] == 2.5
     assert policy["retention"]["jobs"] == 500
 
 
@@ -313,6 +333,9 @@ def test_conversation_and_retention_sections_default_and_follow_the_policy_file(
     ("retention", "turn_jobs", 0),
     ("retention", "bytes", "2GiB"),
     ("retention", "turn_keep_days", -1),
+    ("retention", "notice_keep_days", -1),
+    ("retention", "notice_keep_days", True),
+    ("retention", "notice_keep_days", "7"),
     ("retention", "remote_less_history_bytes", -1),
     ("retention", "remote_less_history_bytes", 1.5),
 ])
