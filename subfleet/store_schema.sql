@@ -1,5 +1,5 @@
--- subfleet v2 store schema, version 13 (#307 storage, caller family and review subjects/rounds,
--- then the same-family review authorization).
+-- subfleet v2 store schema, version 14 (#307 storage, caller family and review subjects/rounds,
+-- then the same-family review authorization, then full access).
 -- See docs/acceptance-contract.md section 3.
 -- Applied by subfleet/store.py with journal_mode=WAL, synchronous=FULL, foreign_keys=ON.
 -- Version 2 (C-3.1, additive and numbered) adds identity, label, and
@@ -97,6 +97,9 @@ CREATE TABLE IF NOT EXISTS jobs (
   -- C-5.1, D-QOS-BOOKED1 (schema version 10): `run --qos`; NULL is `utility`, the clamp.
   provider_qos TEXT CHECK (provider_qos IS NULL OR provider_qos IN ('utility','default')),
   sandbox TEXT NOT NULL CHECK (sandbox IN ('read-only','workspace-write')),
+  -- C-12.12, D-FULL-ACCESS1 (schema version 14): `run -s danger-full-access`, on a
+  -- `workspace-write` job only; 0 for every other job.
+  full_access INTEGER NOT NULL DEFAULT 0 CHECK (full_access IN (0,1)),
   exclusions TEXT NOT NULL DEFAULT '[]',
   allow_desktop INTEGER NOT NULL DEFAULT 0,
   in_place INTEGER NOT NULL DEFAULT 0,

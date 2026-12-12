@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .contracts import Closure, Credential, Decision, IdentityStatus, Lane, LaneOwner, Reading
+from .contracts import FULL_ACCESS, Closure, Credential, Decision, IdentityStatus, Lane, LaneOwner, Reading
 from .lockwatch import WatchedLock, thread_name
 
 SHELL_REQUIREMENT_MIGRATION = 8
@@ -46,7 +46,9 @@ PROVIDER_QOS_MIGRATION = 10
 NOTICE_WAKE_MIGRATION = 11
 REVIEW_SUBJECT_MIGRATION = 12
 REVIEW_FAMILY_MIGRATION = 13
-SCHEMA_VERSION = REVIEW_FAMILY_MIGRATION
+# C-12.12, D-FULL-ACCESS1: after #330 took slot 13 (merged first).
+FULL_ACCESS_MIGRATION = 14
+SCHEMA_VERSION = FULL_ACCESS_MIGRATION
 #: C-15.9: `wake_reason` of a notice already unread when the store migrated.
 NOTICE_WAKE_PREDATES = "before-migration"
 #: C-12.4: jobs whose attempts in the last 24 h had no shell or no writes. A
@@ -165,13 +167,18 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
         "ALTER TABLE jobs ADD COLUMN allow_same_family INTEGER NOT NULL DEFAULT 0 "
         "CHECK (allow_same_family IN (0,1))",
     ),
+    # C-12.12, D-FULL-ACCESS1: the job's caller asked for full access and the policy
+    # allowed it. Every job from before the column asked for none.
+    FULL_ACCESS_MIGRATION: (
+        "ALTER TABLE jobs ADD COLUMN full_access INTEGER NOT NULL DEFAULT 0 CHECK (full_access IN (0,1))",
+    ),
 }
 
 
 def shell_flags(row: Mapping[str, Any]) -> Row:
     """Boolean launch fields for domain records, never arbitrary SQL results."""
     value = dict(row)
-    for key in ("needs_shell", "has_shell", "publish_denied"):
+    for key in ("needs_shell", "has_shell", "publish_denied", "full_access"):
         if key in value and value[key] is not None:
             value[key] = bool(value[key])
     return value
@@ -192,6 +199,20 @@ def job_flags(row: Mapping[str, Any]) -> Row:
     # A read-only handle may open an older store without migrating it.
     for key in ("caller_family", "review_subject", "review_round"):
         value.setdefault(key, None)
+    # C-12.12: a job from before `full_access` asked for none.
+    value.setdefault("full_access", False)
+    return value
+
+
+def public_job(row: Mapping[str, Any]) -> Row:
+    """C-12.12: show the requested sandbox, not the internal writer flag.
+
+    Keep the domain record unchanged for admission, worktrees and retention.
+    Plain public rows retain exactly their pre-full-access fields.
+    """
+    value = dict(row)
+    if value.pop("full_access", False):
+        value["sandbox"] = FULL_ACCESS
     return value
 
 

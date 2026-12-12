@@ -203,6 +203,11 @@ def _identity(raw: dict) -> dict:
     }
 
 
+def _identity_key(identity: dict) -> str | None:
+    account = identity["account_id"] or identity["email"]
+    return "codex:" + str(account) if account else None
+
+
 def _events(path: Path, *, frozen: bool = False) -> Iterator[dict]:
     """Stream complete JSONL records, tolerating truncated/malformed lines. Only a
     regular file is read: a FIFO where a rollout or a stream belongs is none."""
@@ -410,7 +415,7 @@ class CodexAdapter(Adapter):
         identity = _identity(raw)
         base = {"readings": (), "checked_at": _iso(self._now()),
                 "credential_epoch": raw.get("last_refresh"),
-                "account_key": "codex:" + str(identity["account_id"] or identity["email"]) if identity["account_id"] or identity["email"] else None,
+                "account_key": _identity_key(identity),
                 "email": identity["email"], "plan_type": identity["plan"]}
         if _api_key(raw) or not identity["token"]:
             return {**base, "status": "no-auth"}
@@ -504,23 +509,55 @@ class CodexAdapter(Adapter):
                     "detail": error.get("message", f"HTTP {status}")}
         return {"status": "ok", "payload": decoded}
 
+    def reset_credit_account_key(self, lane: Lane) -> str | None:
+        """Read the subscription home's current account key, never its credential."""
+        return _identity_key(_identity(_read_auth(Path(lane.home or lane.credential.ref).expanduser())))
+
     def list_reset_credits(self, lane: Lane, credential_env: dict[str, str] | None = None,
-                           *, timeout: float | None = None) -> dict:
+                           *, timeout: float | None = None, require_identity: bool = False) -> dict:
         """C-23.7: this entitlement endpoint lists gifted credits only."""
-        result = self._request(_read_auth(Path(lane.home or lane.credential.ref).expanduser()),
-                               WHAM_RESET_CREDITS_URL, timeout=timeout)
+        raw = _read_auth(Path(lane.home or lane.credential.ref).expanduser())
+        if require_identity and _identity_key(_identity(raw)) != lane.account_key:
+            return {"status": "identity-mismatch"}
+        result = self._request(raw, WHAM_RESET_CREDITS_URL, timeout=timeout)
         if result["status"] != "ok":
             return result
-        credits = result["payload"].get("credits", [])
-        return {"status": "ok", "credits": [credit for credit in credits
-                if isinstance(credit, dict) and credit.get("reset_type") == "codex_rate_limits"
-                and credit.get("status") == "available" and isinstance(credit.get("id"), str)
-                and credit["id"] and credit.get("source") not in ("purchase", "purchased", "paid")
-                and credit.get("gifted") is not False] if isinstance(credits, list) else []}
+        credits = result["payload"].get("credits")
+        if not isinstance(credits, list):
+            return {"status": "invalid-response"}
+        keys: set[str] = set()
+        ambiguous = 0
+        gifts, credit_observations = [], []
+        for credit in credits:
+            if not isinstance(credit, dict):
+                return {"status": "invalid-response"}
+            reset_type = credit.get("reset_type")
+            status = credit.get("status")
+            credit_id = credit.get("id")
+            is_codex = reset_type == "codex_rate_limits"
+            valid_id = isinstance(credit_id, str) and bool(credit_id.strip())
+            blank_status = isinstance(status, str) and not status.strip()
+            if is_codex and not valid_id and (status in (None, "available") or blank_status):
+                return {"status": "invalid-response"}
+            if (not isinstance(reset_type, str) or not reset_type.strip()
+                    or (is_codex and (not isinstance(status, str) or blank_status))
+                    or (credit_id is not None and not valid_id)):
+                ambiguous += 1
+            keys.update(credit)
+            if not valid_id:
+                continue
+            is_gift = (is_codex and status == "available"
+                       and credit.get("source") not in ("purchase", "purchased", "paid")
+                       and credit.get("gifted") is not False)
+            if is_gift:
+                gifts.append(credit)
+            credit_observations.append((credit_id, "available-gift" if is_gift else "other"))
+        return {"status": "ok", "keys": sorted(keys), "ambiguous_entries": ambiguous,
+                "credits": gifts, "credit_observations": credit_observations}
 
     def consume_reset_credit(self, lane: Lane, credit: dict, redeem_request_id: str,
                              credential_env: dict[str, str] | None = None,
-                             *, timeout: float | None = None) -> dict:
+                             *, timeout: float | None = None, require_identity: bool = False) -> dict:
         """C-23.7, C-23.16: consume one concrete gift using the durable UUID4."""
         request_id = uuid.UUID(redeem_request_id)
         if request_id.version != 4 or str(request_id) != redeem_request_id:
@@ -529,8 +566,10 @@ class CodexAdapter(Adapter):
                 or not isinstance(credit.get("id"), str) or not credit["id"]
                 or credit.get("source") in ("purchase", "purchased", "paid") or credit.get("gifted") is False):
             raise ValueError("a concrete available gifted entitlement is required")
-        result = self._request(_read_auth(Path(lane.home or lane.credential.ref).expanduser()),
-                               WHAM_RESET_CREDITS_CONSUME_URL, timeout=timeout,
+        raw = _read_auth(Path(lane.home or lane.credential.ref).expanduser())
+        if require_identity and _identity_key(_identity(raw)) != lane.account_key:
+            return {"status": "identity-mismatch"}
+        result = self._request(raw, WHAM_RESET_CREDITS_CONSUME_URL, timeout=timeout,
                                payload={"credit_id": credit["id"], "redeem_request_id": redeem_request_id})
         if result["status"] != "ok":
             return result
@@ -540,6 +579,11 @@ class CodexAdapter(Adapter):
                 credential_env: dict[str, str], prompt_path: Path, guard_override: str | None,
                 model_id: str | None, effort: str | None, session_id: str | None) -> Launch:
         sandbox = Sandbox(job.sandbox)
+        if job.full_access and (sandbox != Sandbox.WORKSPACE_WRITE or job.isolated_review or publishing_denied(job)):
+            # C-12.12: submit refuses these; a launch never widens one that got past it.
+            raise AdapterError("full access is only for a writable job that is not a review",
+                               fix="submit it with -s workspace-write", reason="codex-full-access-refused")
+        full_access = job.full_access
         if sandbox == Sandbox.WORKSPACE_WRITE and not guard_override:
             raise AdapterError("Writable Codex jobs require the never-rules guard", fix="Run the guard trust preflight and supply its hooks override.", reason="codex-guard-required")
         from ..guard.preflight import PUBLISH_HOOK_KEY
@@ -580,19 +624,22 @@ class CodexAdapter(Adapter):
             argv += ["-m", model_id]
         if effort:
             argv += ["-c", f"model_reasoning_effort={effort}"]
-        argv += ["--sandbox", sandbox.value]
-        network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review
+        # C-12.12, D-FULL-ACCESS1: no sandbox, so the shell writes anywhere this
+        # user can and reaches the network and every local socket; the never-rules
+        # guard (required above, as for any writer) is the one layer left.
+        argv += ["--sandbox", "danger-full-access" if full_access else sandbox.value]
+        network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review and not full_access
         if network:
             # d260: gh, curl and git push reach the network, as in a writable
             # Claude job (verified live 2026-09-25: HTTP 200 with this key, "Could
             # not resolve host" without). The never-rules guard still judges
             # every command; its preflight refuses a launch without jq.
             argv += ["-c", "sandbox_workspace_write.network_access=true"]
-        if network or os.environ.get("SUBFLEET_CODEX_UNIFIED_EXEC") == "off":
+        if network or full_access or os.environ.get("SUBFLEET_CODEX_UNIFIED_EXEC") == "off":
             # C-23.6: unified exec's write_stdin feeds a running shell text the
-            # never-rules guard never sees; with the network open that hole
-            # matters, so `shell_command` is the only shell tool (network still
-            # verified live with this switch: HTTP 200).
+            # never-rules guard never sees; with the network open (always, under
+            # full access) that hole matters, so `shell_command` is the only shell
+            # tool (network still verified live with this switch: HTTP 200).
             argv += ["-c", "features.unified_exec=false"]
         if guard_override and not job.isolated_review:
             argv += ["-c", guard_override if guard_override.startswith("hooks=") else f"hooks={guard_override}"]
@@ -616,7 +663,8 @@ class CodexAdapter(Adapter):
         atomic_publish(sent_path, read_regular(prompt_path))
         return protect_launch(job, Launch(tuple(argv), env, ("CODEX_API_KEY", "OPENAI_API_KEY"), job.workdir,
                       str(sent_path), str(attempt_dir / "stdout"), str(attempt_dir / "stderr"),
-                      str(attempt_dir / "stream.jsonl"), session_id, lane.lane_id, notes={"capability": launch_capability("codex", sandbox).value, "sandbox": sandbox.value}), attempt_dir)
+                      str(attempt_dir / "stream.jsonl"), session_id, lane.lane_id, notes={"capability": launch_capability("codex", sandbox).value, "sandbox": sandbox.value,
+                             **({"full_access": True} if full_access else {})}), attempt_dir)
 
     def build_launch(self, job: JobSpec, attempt_id: str, attempt_dir: Path, lane: Lane,
                      credential_env: dict[str, str], model_id: str, effort: str | None,

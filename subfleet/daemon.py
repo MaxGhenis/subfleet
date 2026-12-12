@@ -6,8 +6,8 @@ transactions contain only SQL (C-3.3, C-16.4).
 """
 from __future__ import annotations
 
-from .contracts import launch_has_shell, launch_capability
-from .policy import job_needs_shell, resolve_sandbox, routing_chain
+from .contracts import FULL_ACCESS, launch_has_shell, launch_capability
+from .policy import full_access_permitted, job_needs_shell, resolve_sandbox, routing_chain
 
 import argparse
 import contextlib
@@ -92,7 +92,7 @@ from .sessions import registry
 from .sessions.registry import CONVERSATION_FIX
 from .sessions.transcripts import NotRegularFile, open_regular, read_regular
 from .store import (CLOSE_WAIT_S as STORE_CLOSE_WAIT_S, Store, _pin_notice_key, batch_submission_rows, cancel_info,
-                    job_flags, notice_fingerprint, notice_rows, pin_notice_jobs, shell_flags)
+                    job_flags, notice_fingerprint, notice_rows, pin_notice_jobs, public_job, shell_flags)
 from . import uncommitted
 
 
@@ -1202,7 +1202,7 @@ class Daemon:
         # C-23.16 (f): the policy is read once, here; say what it means for resets.
         resets = self.timers.actions.describe()
         self.log.info("reset credits: automatic redemption %s; no-reset marker %s",
-                      "on (only for a job waiting on the lane, one at a time, C-23.16)" if resets["automatic"] else "off",
+                      "on (for a job waiting on the lane, or an expiring credit under C-23.16 (h); one at a time)" if resets["automatic"] else "off",
                       resets["inhibited_by"] or "absent")
         self.timers.desktop_in_use = self._desktop_in_use        # C-10.3: status.json as admission sees it
         self.timers.probe_record = self._probe_record            # C-18.1: the probe holding a lane, by name
@@ -2356,6 +2356,8 @@ class Daemon:
         values = {k: v for k, v in job.items() if k in names}
         values.update(sandbox=Sandbox(job["sandbox"]), exclusions=tuple(json.loads(job["exclusions"])))
         values.update(network=bool((self.policy.get("network") or {}).get("codex_workspace_write", False)))
+        # C-12.12: from the row; a job from before the column asked for none.
+        values.update(full_access=bool(job.get("full_access")))
         # C-12.9: every attempt of the job, its first and each retry, starts the
         # servers its row names, from the copy submit kept beside it.
         servers = tuple(json.loads(job.get("mcp_servers") or "[]"))
@@ -3218,6 +3220,19 @@ class Daemon:
             resume_workspace = None
             retire_fence = None
             if args.kind == "resume":
+                # C-12.12: decide access refusals before writing a retention
+                # fence. The source's access and task are immutable. This
+                # unfenced read is only for refusal; _resume_submission reads
+                # the source again under the fence before using its artifacts.
+                source = self.store.get_job(args.parent_job_id) if args.parent_job_id else None
+                if source is not None:
+                    if source.get("full_access"):
+                        self._refuse_full_access(dataclasses.replace(
+                            args, task=source["task"] or None, review_subject=source.get("review_subject")))
+                    elif args.sandbox == FULL_ACCESS:
+                        raise AdapterError("a resume keeps its source's access; its source is not a full-access job",
+                                           code=7, fix="submit a new dispatch with -s danger-full-access",
+                                           reason="full-access-resume")
                 # d635: while the resume reads its source's job directory, and
                 # until its own row pins the source (C-8.4 `parent`), retention
                 # may not start retiring the source (review Astra 9). Not
@@ -3249,6 +3264,14 @@ class Daemon:
             if args.review_subject is not None and args.task != "review":
                 raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
             from_policy = args.sandbox == protocol.POLICY_SANDBOX
+            # C-12.12, D-FULL-ACCESS1: `danger-full-access` is how a caller asks; the
+            # job is a writer like any other (`workspace-write`), marked full access.
+            full_access = args.sandbox == FULL_ACCESS
+            if full_access:
+                # A resume was already checked, before fencing its source.
+                if args.kind != "resume":
+                    self._refuse_full_access(args)
+                args = dataclasses.replace(args, sandbox=Sandbox.WORKSPACE_WRITE.value)
             try:
                 ids.request_id(args.request_id)
                 if not isinstance(args.exclusions, list) or any(not isinstance(name, str) for name in args.exclusions):
@@ -3435,7 +3458,7 @@ class Daemon:
                 digest_pin = lane.lane_id if lane else args.pinned_lane
                 digest = ids.payload_digest(prompt, workdir=str(workdir), workdir_head=head,
                     task=args.task, tier=args.tier, pinned_model=digest_model, pinned_lane=digest_pin,
-                    sandbox=sandbox.value, exclusions=args.exclusions, out_path=out,
+                    sandbox=FULL_ACCESS if full_access else sandbox.value, exclusions=args.exclusions, out_path=out,
                     allow_desktop=args.allow_desktop, policy_hash=self.policy_digest,
                     isolated_review=args.isolated_review, review_root=review_root,
                     round_lease=args.round_lease, resume=resume,
@@ -3458,7 +3481,8 @@ class Daemon:
                                                      f"payload by job {existing['job_id']}", reason="different-payload",
                                                      details={"job_id": existing['job_id']})
                     return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
-                            **self._where_it_writes(existing["job_id"], existing["sandbox"])}
+                            **self._where_it_writes(existing["job_id"], existing["sandbox"],
+                                                    bool(existing.get("full_access")))}
                 if args.allow_same_family and args.parent_job_id and args.kind != "resume":
                     # C-6.23: a resume uses its parent field for the source job.
                     message, fix = refusals.HANDLER_MESSAGES["same-family-consent"]
@@ -3551,7 +3575,7 @@ class Daemon:
                           pinned_model=model, pinned_lane=pinned_lane, prompt_path=str(jobdir / "prompt.md"),
                           exclusions=json.dumps(sorted(args.exclusions)), policy_hash=self.policy_digest,
                           max_attempts=max_attempts, max_wall_s=max_wall_s, created_at=utcnow(),
-                          mcp_servers=json.dumps(list(mcp_servers)))
+                          mcp_servers=json.dumps(list(mcp_servers)), full_access=int(full_access))
             values["review_root"] = review_root
             if args.dry_run:
                 return {"dry_run": True, "decision": decision_rows(       # C-9.6 (review r2 of #263, P3-2)
@@ -3736,7 +3760,7 @@ class Daemon:
                 raise
             self._notify()
             return {"job_id": job_id, "request_id": args.request_id, "created": True,
-                    **self._where_it_writes(job_id, sandbox.value)}
+                    **self._where_it_writes(job_id, sandbox.value, full_access)}
 
     def _resolve_pin(self, args: protocol.SubmitArgs, model: str | None, reason: str | None) -> Lane:
         """C-11.2: the lane a submitted pin names, resolved once, as admission would.
@@ -3950,7 +3974,8 @@ class Daemon:
         pinned_model = _resume_pin(self.policy, evidence.get("model_short") if isinstance(evidence, dict) else None,
                                    attempt["model_requested"])
         args = dataclasses.replace(args, workdir=source["worktree"] or source["workdir"],
-            sandbox=source["sandbox"], in_place=source["sandbox"] == "workspace-write",
+            sandbox=FULL_ACCESS if source.get("full_access") else source["sandbox"],
+            in_place=source["sandbox"] == "workspace-write",
             pinned_lane=attempt["lane_id"], pinned_model=pinned_model,
             task=source["task"], tier=source["tier"], allow_desktop=bool(source["allow_desktop"]),
             review_subject=source.get("review_subject"), review_round=source.get("review_round"),
@@ -4601,7 +4626,7 @@ class Daemon:
             for job in jobs:
                 job["review"] = stored_review_result(job, job.pop("_review_evidence_json"))
             batches = self._batches([row["job_id"] for row in jobs])
-            return {"jobs": [{**row, "batch": batches[row["job_id"]]} if row["job_id"] in batches else row
+            return {"jobs": [public_job({**row, "batch": batches[row["job_id"]]} if row["job_id"] in batches else row)
                              for row in jobs]}
         if op == "show":
             a = protocol.coerce_args(protocol.ShowArgs, args)
@@ -4620,7 +4645,7 @@ class Daemon:
                 "SELECT * FROM attempts WHERE job_id=? ORDER BY seq", (a.job_id,))]
             accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
             job["review"] = stored_review_result(job, accepted["evidence_json"] if accepted else None)
-            return {"job": job, "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
+            return {"job": public_job(job), "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
                     **{key: submitted[key] for key in protocol.CALLER_ATTRIBUTION_KEYS if key in submitted},
                     "uncommitted": submitted.get("uncommitted"),
                     "cancel": self._cancel_info(a.job_id),
@@ -4788,7 +4813,8 @@ class Daemon:
             # the count of jobs it keeps waiting over the whole store (C-17.4).
             view["task_holds"] = task_holds.listing(
                 self._task_holds_now(), waiting=task_holds.waiting_counts(self.store.query(task_holds.WAITING_SQL)))
-            return {**view, "status": render.status(view), "pid": os.getpid(), "version": __version__, "state_root": str(self.root),
+            return {**view, "jobs": [public_job(job) for job in view["jobs"]],
+                    "status": render.status(view), "pid": os.getpid(), "version": __version__, "state_root": str(self.root),
                     "timers": self.timers.status(), "alerts": self.timers.alerts.active(),  # C-18.4
                     "claude_cards": self.timers.cards_view(),  # C-9.10
                     "active_attempts": self.store.one("SELECT count(*) n FROM attempts WHERE state IN ('reserved','starting','running','finalizing')")["n"],
@@ -5309,7 +5335,7 @@ class Daemon:
                     "SELECT * FROM attempts WHERE job_id=? ORDER BY seq DESC LIMIT 1", (job["job_id"],))
                 job["attempt"] = shell_flags(attempt) if attempt is not None else None
                 job["notices"] = self.store.query("SELECT * FROM notices WHERE job_id=? ORDER BY notice_id", (job["job_id"],))
-        return {"jobs": jobs, "timeout": False, **_retired_field(retired)}
+        return {"jobs": [public_job(job) for job in jobs], "timeout": False, **_retired_field(retired)}
 
     def _running_s(self, job_id: str, *, finishing_attempt_id: str | None = None) -> float:
         """D-WALL1: counted provider execution, ending at a known exit.
@@ -6941,11 +6967,40 @@ class Daemon:
                     self._notice(tx, current, "as the job ended, " + self._held_line(current, data), again=True)
         return artifact
 
-    def _where_it_writes(self, job_id: str, sandbox: str) -> dict:
+    def _where_it_writes(self, job_id: str, sandbox: str, full_access: bool = False) -> dict:
         """For the caller (review of d261): the sandbox the job got, and for a
-        writable job that is not in place, the worktree it will write in."""
+        writable job that is not in place, the worktree it will write in. A
+        full-access job's is `danger-full-access` (C-12.12): it starts in that
+        worktree and may write anywhere."""
         workspace = (self._read_json(self.root / "jobs" / job_id / "manifest.json") or {}).get("workspace") or {}
-        return {"sandbox": sandbox, "worktree": workspace.get("worktree")}
+        return {"sandbox": FULL_ACCESS if full_access else sandbox, "worktree": workspace.get("worktree")}
+
+    def _refuse_full_access(self, args: protocol.SubmitArgs) -> None:
+        """C-12.12, D-FULL-ACCESS1: full access only for a fresh dispatch, or a resume
+        of one, whose task the policy names in `full_access.tasks`. Never for a
+        review, whose launch must not publish (C-12.4), nor an isolated review or a
+        gate round, which read only (C-23.2), nor a conversation's turn."""
+        if args.kind not in ("dispatch", "resume"):
+            raise AdapterError(f"full access is for dispatched jobs, not a {args.kind} job", code=7,
+                               fix="submit it with -s workspace-write", reason="full-access-kind")
+        if args.isolated_review:
+            raise AdapterError("an isolated review reads only, never with full access", code=7,
+                               fix="pass -s read-only for an isolated review", reason="full-access-isolated")
+        if args.task == "review" or args.review_subject is not None:
+            raise AdapterError("a review never runs with full access: its launch must not publish", code=7,
+                               fix="pass -s workspace-write, or drop -s for the review's own worktree",
+                               reason="full-access-review")
+        self._refuse_full_access_policy(args.task, resume=args.kind == "resume")
+
+    def _refuse_full_access_policy(self, task: str | None, *, resume: bool) -> None:
+        """C-12.12: admission to full access also depends on the current policy
+        at every attempt launch, not just the policy at submission."""
+        if not full_access_permitted(self.policy, task):
+            what = f"{task} jobs" if task else "a job with no task"
+            raise AdapterError(f"the policy does not allow full access for {what}", code=7,
+                               fix=refusals.FULL_ACCESS_RESUME_FIX if resume else refusals.FULL_ACCESS_FIX,
+                               reason="full-access-policy",
+                               details={"task": task, **({refusals.FULL_ACCESS_RESUME: True} if resume else {})})
 
     def _launch_dir(self, job: dict, provider: str | None = None) -> str:
         """Where the provider starts: the caller's directory, or in a worktree the
@@ -7593,7 +7648,7 @@ class Daemon:
         prompt = directory / "prompt.md"
         self._publish("probe-prompt", prompt, b"Reply with exactly OK. Do not use tools.\n")
         spec = self._spec(job, kind="probe", workdir=str(directory), prompt_path=str(prompt),
-                          sandbox=Sandbox.READ_ONLY, out_path=None, mcp_servers=(), mcp_config=None)
+                          sandbox=Sandbox.READ_ONLY, full_access=False, out_path=None, mcp_servers=(), mcp_config=None)
         launch = adapter.build_launch(spec, holder, directory, lane, credential_env,
                                       model["id"], model.get("effort"), prompt,
                                       self._guard_override(adapter, lane, str(directory),
@@ -10672,6 +10727,15 @@ class Daemon:
         if job["cancel_requested_at"]:
             self._unlaunched(a, "cancelled-before-launch")
             return
+        # C-12.12: a queued dispatch/resume, retry or recovered job may have
+        # been accepted under another policy. Refuse before any provider
+        # processes start; never turn the request into a plain writer.
+        if job.get("full_access"):
+            try:
+                self._refuse_full_access_policy(job["task"], resume=True)
+            except AdapterError as exc:
+                self._launch_failure(a, f"{exc.reason}: {self._refused_job(a['job_id'], exc)}", rc=exc.code)
+                return
         adir = attempt_dir(self.root, a["job_id"], a["seq"])
         adir.mkdir(mode=0o700, exist_ok=True)
         lane = self.store.get_lane(a["lane_id"])
