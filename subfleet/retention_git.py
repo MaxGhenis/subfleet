@@ -48,6 +48,12 @@ from . import retention_qos as rqos
 
 GIT_CONFIG = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",
               "-c", "maintenance.auto=false", "-c", "core.untrackedCache=false")
+_GIT_CONFIG_KEYS = frozenset(setting.partition("=")[0].lower() for setting in GIT_CONFIG[1::2])
+#: The per-command settings a guarded caller may pass, as (lower-case key,
+#: exact value). A guard's check never sees `config`, so only a setting that
+#: changes how Git walks objects for a pack, not what it reads or runs, is
+#: admitted; no key here is one GIT_CONFIG sets (C-8.4).
+_GUARDED_CONFIG = frozenset({("pack.usesparse", "false")})
 ANCHOR_IDENTITY = {"GIT_AUTHOR_NAME": "subfleet retention", "GIT_AUTHOR_EMAIL": "retention@subfleet.invalid",
                    "GIT_COMMITTER_NAME": "subfleet retention", "GIT_COMMITTER_EMAIL": "retention@subfleet.invalid",
                    "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000"}
@@ -118,15 +124,24 @@ def environment(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 def run(args: Iterable[str], *, git_dir: Path | None = None, cwd: Path | None = None,
         stdin: bytes | None = None, timeout: float = 120, cancel: threading.Event | None = None,
-        env: dict[str, str] | None = None, ok: Iterable[int] = (0,), stdin_file=None) -> subprocess.CompletedProcess:
+        env: dict[str, str] | None = None, ok: Iterable[int] = (0,), stdin_file=None,
+        config: Iterable[str] = ()) -> subprocess.CompletedProcess:
     """One git command with a wall cap; cancellation kills its process group.
 
     A wrapper or Git child can retain the output pipes after its parent dies.
     Kill the whole session's group and bound the final drain as well.
+    Per-command config may add keys absent from GIT_CONFIG; under a guard,
+    only the pairs in _GUARDED_CONFIG (`pack.useSparse=false`).
     """
     args = tuple(args)
+    config = tuple(config)
     guarded = _COMMAND_GUARD.get()
     if guarded is not None:
+        for setting in config:
+            key, sign, value = setting.partition("=")
+            if not sign or (key.lower(), value) not in _GUARDED_CONFIG:
+                # Name the key only: a refused value is never echoed into a reason.
+                raise ValueError(f"per-command Git config for {key.lower()} is not admitted under a command guard")
         check, forced_environment, default_cwd = guarded
         if cwd is None and git_dir is None:
             cwd = default_cwd
@@ -135,6 +150,11 @@ def run(args: Iterable[str], *, git_dir: Path | None = None, cwd: Path | None = 
         if args and args[0] == "init" and not any(a == "--template" or a.startswith("--template=") for a in args):
             args = ("init", "--template=", *args[1:])
     argv = ["git", *GIT_CONFIG]
+    for setting in config:
+        key = setting.partition("=")[0].lower()
+        if key in _GIT_CONFIG_KEYS:
+            raise ValueError(f"per-command Git config cannot override {key}")
+        argv.extend(("-c", setting))
     if git_dir is not None:
         argv.append(f"--git-dir={git_dir}")
     argv.extend(args)
@@ -165,7 +185,12 @@ def run(args: Iterable[str], *, git_dir: Path | None = None, cwd: Path | None = 
                             pipe.close()
                     process.poll()
                 if cancel is not None and cancel.is_set():
-                    raise Cancelled(f"git {argv[len(GIT_CONFIG) + 1]} cancelled") from None
+                    command_args = iter(args)
+                    command = next(command_args, "command")
+                    while command == "-c":
+                        next(command_args, None)
+                        command = next(command_args, "command")
+                    raise Cancelled(f"git {command} cancelled") from None
                 raise GitError(f"git {' '.join(list(args)[:2])} timed out after {timeout:g} s") from None
     result = subprocess.CompletedProcess(argv, process.returncode, out, err)
     if result.returncode not in tuple(ok):
@@ -930,6 +955,20 @@ def temp_roots() -> set[str]:
                                           checked_override("TMPDIR", os.environ.get("TMPDIR")) or "/tmp")}
 
 
+def partial_clone(git_dir: Path, *, cancel: threading.Event | None = None) -> bool:
+    """Check the config markers for an object store with a promisor remote."""
+    promisor = run(["config", "--type=bool", "--get-regexp", r"^remote\..+\.promisor$"],
+                   git_dir=git_dir, ok=(0, 1), cancel=cancel)
+    if any(line.endswith(b" true") for line in promisor.stdout.splitlines()):
+        return True
+    clone_filter = run(["config", "--get-regexp", r"^remote\..+\.partialclonefilter$"],
+                       git_dir=git_dir, ok=(0, 1), cancel=cancel)
+    if clone_filter.returncode == 0:
+        return True
+    partial = run(["config", "--get", "extensions.partialclone"], git_dir=git_dir, ok=(0, 1), cancel=cancel)
+    return bool(partial.stdout.strip())
+
+
 def scratch_reason(common: Path, state_root: Path, remotes: dict[str, str],
                    cancel: threading.Event | None = None) -> str | None:
     """Why a repository cannot be trusted to keep a blob, or None.
@@ -955,12 +994,10 @@ def scratch_reason(common: Path, state_root: Path, remotes: dict[str, str],
     if (common / "shallow").exists():
         return "shallow clone"
     try:
-        partial = run(["config", "--get", "extensions.partialclone"], git_dir=common, ok=(0, 1), cancel=cancel)
-        promisor = run(["config", "--get-regexp", r"^remote\..+\.promisor$"], git_dir=common, ok=(0, 1), cancel=cancel)
+        if partial_clone(common, cancel=cancel):
+            return "partial clone"
     except GitError as exc:
         return f"config unreadable: {exc}"
-    if partial.stdout.strip() or b"true" in promisor.stdout.lower():
-        return "partial clone"
     if not remotes:
         return "no network remote"
     return None
@@ -1313,9 +1350,19 @@ def resolve(git_dir: Path, ref: str, *, cancel: threading.Event | None = None) -
 def create_bundle(git_dir: Path, path: Path, refs: list[str], held: list[str], *, timeout: float = 3600,
                   cancel: threading.Event | None = None) -> None:
     args = ["bundle", "create", str(path), *refs]
+    config: tuple[str, ...] = ()
     if held:
         args += ["--not", *held]
-    run(args, git_dir=git_dir, timeout=timeout, cancel=cancel)
+        # The sparse walk can repack blobs the anchor names at different paths.
+        # In a partial clone, those blobs may only live at the promisor remote.
+        try:
+            if not partial_clone(git_dir, cancel=cancel):
+                config = ("pack.useSparse=false",)
+        except GitError:
+            # A failed probe, such as a timeout, leaves the bundle attempt on
+            # Git's default walk. Bundle creation can still fail on bad config.
+            pass
+    run(args, git_dir=git_dir, timeout=timeout, cancel=cancel, config=config)
     fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     try:
         rfs.fullsync(fd)
