@@ -737,6 +737,120 @@ def test_spend_limit_codes_are_limited(tmp_path, message):
     assert outcome.closure.reason.value == "provider-limit"
 
 
+def test_spend_limit_code_diagnostic_keeps_its_own_reported_reset(tmp_path):
+    message = "Error code: project_spend_limit_exceeded. Try again at 2026-09-05T17:00:00Z"
+    launch = _events(tmp_path, stderr=f"{message}\n")
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.clock_source == ClockSource.REPORTED
+    assert outcome.closure.until_at == "2026-09-05T17:00:00Z"
+
+
+@pytest.mark.parametrize("quoted", [
+    "ERROR: Your API project has reached its spend limit.",
+    "Error code: project_spend_limit_exceeded",
+])
+def test_quoted_spend_refusal_in_multiline_tool_diagnostic_keeps_disconnect(tmp_path, quoted):
+    stderr = f"ERROR codex_core::tools::router: tool verification failed\n{quoted}\n"
+    launch = _events(tmp_path, {"type": "turn.failed", "error": {
+        "message": "stream disconnected before completion"}}, stderr=stderr)
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.TRANSIENT
+    assert outcome.closure is None
+    assert outcome.evidence["quota"] is None
+
+
+def test_quoted_spend_refusal_in_failure_metadata_keeps_disconnect(tmp_path):
+    launch = _events(tmp_path, {"type": "turn.failed", "error": {
+        "message": "stream disconnected before completion", "metadata": {
+            "message": "Your API project has reached its spend limit.",
+            "code": "project_spend_limit_exceeded",
+        }}})
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.TRANSIENT
+    assert outcome.closure is None
+    assert outcome.evidence["quota"] is None
+
+
+@pytest.mark.parametrize("message", [
+    "Your API project has not reached its spend limit.",
+    "The text 'Your API project has reached its spend limit.' was quoted in a diagnostic.",
+    "Your API project has reached its spend limit. This is an example from the tool manual.",
+    "projectSpendLimitExceeded",
+    "Error code: project_spend_limit_exceeded_v2",
+    "codexErrorInfo: unlisted_projectSpendLimitExceeded_v2",
+])
+@pytest.mark.parametrize("where", ["event", "stderr"])
+def test_spend_mentions_and_unknown_codes_do_not_close_lane(tmp_path, message, where):
+    launch = (_events(tmp_path, {"type": "turn.failed", "error": {"message": message}})
+              if where == "event" else _events(tmp_path, stderr=f"{message}\n"))
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.UNKNOWN
+    assert outcome.closure is None
+
+
+@pytest.mark.parametrize("fields,expected", [
+    ({"code": "api_key_spend_limit_exceeded"}, OutcomeClass.LIMITED),
+    ({"codexErrorInfo": "projectSpendLimitExceeded"}, OutcomeClass.LIMITED),
+    ({"codexErrorInfo": {"organizationSpendLimitExceeded": {}}}, OutcomeClass.LIMITED),
+    ({"code": "project_spend_limit_exceeded_v2"}, OutcomeClass.UNKNOWN),
+    ({"codexErrorInfo": "unlisted_projectSpendLimitExceeded_v2"}, OutcomeClass.UNKNOWN),
+])
+def test_spend_refusal_requires_an_exact_structured_code(tmp_path, fields, expected):
+    launch = _events(tmp_path, {"type": "turn.failed", "error": {
+        "message": "Request failed.", **fields}})
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == expected
+    assert (outcome.closure is not None) is (expected == OutcomeClass.LIMITED)
+
+
+def test_provider_spend_refusal_after_multiline_tool_diagnostic_is_evidence(tmp_path):
+    stderr = (
+        "ERROR codex_core::tools::router: tool verification failed\n"
+        "ERROR: Your API organization has reached its spend limit.\n"
+        "ERROR codex_core::client: Your API project has reached its spend limit.\n"
+    )
+    launch = _events(tmp_path, stderr=stderr)
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.source_event == stderr.splitlines()[-1]
+
+
+@pytest.mark.parametrize("terminal,clock_source,until_at", [
+    ({"message": "Your API project has reached its spend limit.", "model": "incidental-synthetic-model"},
+     ClockSource.REPORTED, "2026-09-05T17:00:00Z"),
+    ({"message": "Your API project has reached its spend limit.", "scope": "another-synthetic-model"},
+     ClockSource.GUESSED, "2026-09-05T13:00:00Z"),
+    ({"message": "Your API organization has reached its spend limit."},
+     ClockSource.GUESSED, "2026-09-05T13:00:00Z"),
+    ({"message": "stream disconnected before completion"}, ClockSource.GUESSED, "2026-09-05T13:00:00Z"),
+])
+def test_paired_spend_errors_use_a_clock_only_for_the_same_refusal(tmp_path, terminal, clock_source, until_at):
+    launch = _events(tmp_path, {"type": "error", "message": "Your API project has reached its spend limit.",
+                               "scope": "synthetic-model"},
+                     {"type": "turn.failed", "message": "The turn failed.",
+                      "error": {**terminal, "resets_at": "2026-09-05T17:00:00Z"}})
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.scope == "synthetic-model"
+    assert outcome.closure.clock_source == clock_source
+    assert outcome.closure.until_at == until_at
+    assert json.loads(outcome.closure.source_event)["type"] == (
+        "turn.failed" if clock_source == ClockSource.REPORTED else "error")
+
+
+def test_spend_refusal_does_not_use_quoted_metadata_clock(tmp_path):
+    launch = _events(tmp_path, {"type": "turn.failed", "error": {
+        "message": "Your API project has reached its spend limit.",
+        "scope": "synthetic-model", "metadata": {"resets_at": "2026-09-05T17:00:00Z"},
+    }})
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.scope == "synthetic-model"
+    assert outcome.closure.clock_source == ClockSource.GUESSED
+    assert outcome.closure.until_at == "2026-09-05T13:00:00Z"
+
+
 def test_quota_exceeded_wording_is_limited(tmp_path):
     """C-9.2 C-9.4 Codex 0.172.0 keeps the quota wording for insufficient quota and exhausted balance."""
     message = "Quota exceeded. Check your plan and billing details."

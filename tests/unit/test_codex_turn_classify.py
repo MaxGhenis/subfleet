@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from subfleet.contracts import ClockSource, ExitInfo, Launch, OutcomeClass
+from subfleet.contracts import ClockSource, ClosureReason, ExitInfo, Launch, OutcomeClass
 from subfleet.conversations import classify, reconcile
 from subfleet.conversations.classify import TurnAdapter
 from subfleet.conversations.codex_turn import CodexTurn
@@ -28,10 +28,13 @@ def classify_recorded_turn(tmp_path, monkeypatch):
     )
     exit_info = ExitInfo(0, None, 0.1, 1234, None)
 
-    def classify_turn(kind, message, stdout=""):
+    def classify_turn(kind, message, stdout="", *, legacy=False, prior_error=None):
         turn = CodexTurn(spec())
-        complete_failed_turn(turn, {"message": message, "codexErrorInfo": kind})
+        complete_failed_turn(turn, {"message": message, "codexErrorInfo": kind}, prior_error=prior_error)
         record = {**dataclasses.asdict(turn.outcome), "native_session_id": "thr-1", "turn_id": "turn-1"}
+        if legacy:
+            record.pop("limited")
+            record.pop("limit_kind", None)
         (tmp_path / "turn.json").write_text(json.dumps(record))
         (tmp_path / "stdout").write_text(stdout)
         return TurnAdapter("codex").classify(tmp_path, launch, exit_info), record
@@ -39,8 +42,24 @@ def classify_recorded_turn(tmp_path, monkeypatch):
     return classify_turn
 
 
+@pytest.mark.parametrize("kind", ["limited", "unlisted_projectSpendLimitExceeded_v2"])
+def test_an_unknown_codex_kind_leaves_the_account_open(classify_recorded_turn, kind):
+    outcome, record = classify_recorded_turn(kind, "A synthetic provider failure.")
+
+    assert record["reason"] == kind
+    assert record["limited"] is False
+    assert outcome.cls is OutcomeClass.UNKNOWN
+    assert outcome.closure is None
+
+    settlement = reconcile.settle(record, provider="codex", turn_seq=1,
+                                  gather=lambda: pytest.fail("a provider-ended turn settles from its record"))
+    assert (settlement.state, settlement.reason, settlement.continue_elsewhere) == ("failed", kind, False)
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
 @pytest.mark.parametrize(("clock_source", "hours"), ((ClockSource.GUESSED, 1), (ClockSource.REPORTED, 2)))
-def test_a_spend_limited_codex_turn_is_limited_with_an_account_closure(classify_recorded_turn, clock_source, hours):
+def test_a_spend_limited_codex_turn_is_limited_with_an_account_closure(classify_recorded_turn,
+                                                                    clock_source, hours, legacy):
     """C-26.7, C-26.8, C-9.4. Recorded spend limits close the account at the reported or guessed time."""
     reset = NOW + timedelta(hours=hours)
     stdout = ""
@@ -52,7 +71,7 @@ def test_a_spend_limited_codex_turn_is_limited_with_an_account_closure(classify_
             }}},
         }) + "\n"
     kind = "projectSpendLimitExceeded"
-    outcome, record = classify_recorded_turn(kind, SPEND[kind], stdout)
+    outcome, record = classify_recorded_turn(kind, SPEND[kind], stdout, legacy=legacy)
     assert outcome.cls is OutcomeClass.LIMITED
     assert outcome.closure.scope == "account"
     assert outcome.closure.lane_id == "codex-4"
@@ -78,3 +97,80 @@ def test_a_policy_refused_codex_turn_is_unknown_without_a_closure(classify_recor
                                   gather=lambda: pytest.fail("a provider-ended turn settles from its record"))
     assert settlement.reason == "bioPolicy"
     assert not settlement.continue_elsewhere
+
+
+def _rate_window(used, hours, minutes=300, **overrides):
+    return {"usedPercent": used, "resetsAt": int((NOW + timedelta(hours=hours)).timestamp()),
+            "windowDurationMins": minutes, **overrides}
+
+
+def _rate_snapshot(snapshot):
+    return json.dumps({"method": "account/rateLimits/updated", "params": {"rateLimits": snapshot}}) + "\n"
+
+
+@pytest.mark.parametrize("snapshot, clock_source, hours", [
+    pytest.param({}, ClockSource.GUESSED, 1, id="empty"),
+    pytest.param({"primary": _rate_window(25, 6)}, ClockSource.GUESSED, 1, id="partial"),
+    pytest.param({"primary": _rate_window(25, 6), "secondary": _rate_window(100, 2, 10080)},
+                 ClockSource.REPORTED, 2, id="mixed"),
+    pytest.param({"primary": _rate_window(100, 2), "secondary": _rate_window(100, 6, 10080)},
+                 ClockSource.REPORTED, 6, id="two-full"),
+    pytest.param({"primary": _rate_window(100, 2, minutes=None)}, ClockSource.REPORTED, 2, id="null-duration"),
+    pytest.param({"primary": {"usedPercent": 100, "resetsAt": int((NOW + timedelta(hours=2)).timestamp())}},
+                 ClockSource.REPORTED, 2, id="absent-duration"),
+    pytest.param({"primary": _rate_window(25, 6), "secondary": _rate_window(100, 2, minutes=True)},
+                 ClockSource.GUESSED, 1, id="malformed-duration"),
+    pytest.param({"primary": _rate_window(101, 6), "secondary": _rate_window(100, 2, 10080)},
+                 ClockSource.REPORTED, 2, id="malformed-percent"),
+    pytest.param({"primary": _rate_window(100, 6, resetsAt=10**25), "secondary": _rate_window(100, 2, 10080)},
+                 ClockSource.REPORTED, 2, id="malformed-reset"),
+    pytest.param({"primary": _rate_window(100, -1)}, ClockSource.GUESSED, 1, id="expired-reset"),
+    pytest.param([_rate_window(100, 6)], ClockSource.GUESSED, 1, id="malformed-snapshot"),
+    pytest.param({"primary": _rate_window(25, 6), "credits": {"hasCredits": False}},
+                 ClockSource.GUESSED, 1, id="credits-are-distinct"),
+])
+def test_spend_refusal_uses_only_a_valid_reached_window(classify_recorded_turn, snapshot, clock_source, hours):
+    kind = "projectSpendLimitExceeded"
+    outcome, _ = classify_recorded_turn(kind, SPEND[kind], _rate_snapshot(snapshot))
+
+    assert outcome.cls is OutcomeClass.LIMITED
+    assert outcome.closure.clock_source is clock_source
+    assert outcome.closure.until_at == (NOW + timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+    assert outcome.closure.scope == "account"
+    assert outcome.closure.reason is ClosureReason.PROVIDER_LIMIT
+
+
+@pytest.mark.parametrize("credits, reason", [
+    pytest.param({}, ClosureReason.PROVIDER_LIMIT, id="usage"),
+    pytest.param({"hasCredits": False}, ClosureReason.CREDITS, id="credits"),
+])
+def test_ordinary_usage_or_credit_limit_keeps_the_partial_window_reset(classify_recorded_turn, credits, reason):
+    stdout = _rate_snapshot({"primary": _rate_window(25, 6), "credits": credits})
+    outcome, record = classify_recorded_turn("usageLimitExceeded", "You've hit your usage limit", stdout)
+
+    assert "limit_kind" not in record
+    assert outcome.cls is OutcomeClass.LIMITED
+    assert outcome.closure.clock_source is ClockSource.REPORTED
+    assert outcome.closure.until_at == (NOW + timedelta(hours=6)).isoformat().replace("+00:00", "Z")
+    assert outcome.closure.reason is reason
+
+
+def test_a_nonretrying_spend_refusal_supplies_the_limit_for_classification_and_settlement(classify_recorded_turn):
+    kind = "organizationSpendLimitExceeded"
+    stdout = _rate_snapshot({"primary": _rate_window(25, 6, 10080)})
+    outcome, record = classify_recorded_turn("someFutureKind", "The turn failed", stdout, prior_error={
+        "willRetry": False, "error": {"message": SPEND[kind], "codexErrorInfo": kind},
+    })
+
+    assert record["limit_kind"] == kind
+    assert outcome.cls is OutcomeClass.LIMITED
+    assert outcome.closure.clock_source is ClockSource.GUESSED
+    assert outcome.closure.until_at == (NOW + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    assert outcome.closure.scope == "account"
+    assert outcome.closure.reason is ClosureReason.PROVIDER_LIMIT
+
+    settlement = reconcile.settle(record, provider="codex", turn_seq=1,
+                                  gather=lambda: pytest.fail("a provider-ended turn settles from its record"))
+    assert settlement.state == "failed"
+    assert settlement.reason == "limited"
+    assert settlement.continue_elsewhere

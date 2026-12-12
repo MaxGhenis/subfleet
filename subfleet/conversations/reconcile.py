@@ -55,7 +55,7 @@ from ..relay import read_log
 from ..sessions import transcripts
 from ..state_files import open_state
 from .store import LEGACY_OWNER
-from .turn import COMPLETE, DELIVERY_UNKNOWN, FAILED, INTERRUPTED, WAITING
+from .turn import COMPLETE, DELIVERY_UNKNOWN, FAILED, INTERRUPTED, WAITING, limit_reported
 
 DELIVERED = "delivered"
 NOT_DELIVERED = "not-delivered"
@@ -138,7 +138,7 @@ def settle(turn: dict, *, provider: str, turn_seq: int, gather: Callable[[], Evi
     if ended_by == "provider":
         if state == INTERRUPTED:
             return Settlement(INTERRUPTED, stop if stop in STOPS else reason, session_known=True)
-        if reason == "limited" or turn.get("limited"):
+        if limit_reported(turn):
             # C-26.7: the closure is recorded at finalization; a continuation, never a resend.
             return Settlement(FAILED, "limited", continue_elsewhere=True, session_known=True)
         return Settlement(FAILED, reason or "failed", session_known=True)

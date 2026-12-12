@@ -58,12 +58,26 @@ CREDITS_RE = re.compile(
 EXEC_APPROVAL_CONFIG = 'approval_policy="never"'
 LIMIT_RE = re.compile(
     r"hit your usage limit|usage limit reached|usage_limit_reached|"
-    r"(?:model|account).{0,60}(?:quota|usage limit)|quota exceeded|"
-    # openai/codex cc7a62e19c: "Your API key has reached its spend limit.",
-    # "Your API project has reached its spend limit.", and
-    # "Your API organization has reached its spend limit."
-    r"reached its spend limit|spend[ _]?limit[ _]?exceeded|" + CREDITS_RE.pattern, re.I,
+    r"(?:model|account).{0,60}(?:quota|usage limit)|quota exceeded|" + CREDITS_RE.pattern, re.I,
 )
+# C-9.4, openai/codex cc7a62e19c: the three spend refusals and their exact codes.
+SPEND_DIAGNOSTIC_END = r"(?:[.;,]?\s+(?:please\s+)?(?:try again at|resets? at)\s+\S.*|\.)?\s*$"
+SPEND_MESSAGE_RE = re.compile(
+    r"^\s*(?:ERROR:\s*)?Your API (?P<scope>key|project|organization) has reached its spend limit"
+    + SPEND_DIAGNOSTIC_END, re.I,
+)
+SPEND_CODE_RE = re.compile(
+    r"^\s*(?:ERROR:\s*)?(?:error code|code|codexErrorInfo)\s*:\s*(?P<code>\w+)"
+    + SPEND_DIAGNOSTIC_END, re.I,
+)
+SPEND_CODES = {
+    "api_key_spend_limit_exceeded": "key",
+    "project_spend_limit_exceeded": "project",
+    "organization_spend_limit_exceeded": "organization",
+    "apiKeySpendLimitExceeded": "key",
+    "projectSpendLimitExceeded": "project",
+    "organizationSpendLimitExceeded": "organization",
+}
 # The provider's safety refusals. "This content was flagged for possible cybersecurity risk
 # ... apply for Daybreak access" is gpt-6.1-sol's wording on 2026-10-09; "trusted access" is
 # the older one. The new phrases need their refusal context, so a CLI diagnostic that merely
@@ -106,28 +120,51 @@ CODEX_RECORD_RE = re.compile(
 TOOL_OUTPUT_PREFIX_RE = re.compile(r"^\s*(?:ERROR:\s*)?(?:Tool\b|Captured\b|Quoted output\b)", re.I)
 
 
-def _capacity_signals(failures: list[dict], stderr: str) -> Iterator[tuple[dict, str]]:
-    """C-9.5: refusal at message start; tool payload stays within its own record."""
-    for event in failures:
-        message = event.get("message")
-        error = event.get("error")
-        if not isinstance(message, str) and isinstance(error, dict):
-            message = error.get("message")
-        if isinstance(message, str) and MODEL_CAPACITY_MESSAGE_RE.match(message):
-            yield event, message
+def _failure_fields(event: dict) -> tuple[dict, ...]:
+    error = event.get("error")
+    return (event, error) if isinstance(error, dict) else (event,)
+
+
+def _failure_message(fields: tuple[dict, ...]) -> str | None:
+    return next((obj["message"] for obj in fields if isinstance(obj.get("message"), str)), None)
+
+
+def _stderr_signals(stderr: str) -> Iterator[tuple[str, str | None]]:
+    """Keep each raw line and expose the diagnostic message outside tool output."""
     tool_diagnostic = False
     for line in stderr.splitlines():
+        if not line.strip():
+            continue
+        message = line
         record = CODEX_RECORD_RE.match(line)
         if record:
-            tool_diagnostic = record["target"].startswith("codex_core::tools::") or bool(
-                TOOL_OUTPUT_PREFIX_RE.match(record["message"]))
-            if not tool_diagnostic and MODEL_CAPACITY_MESSAGE_RE.match(record["message"]):
-                yield {}, line
-            continue
-        if "codex_core::tools::" in line or TOOL_OUTPUT_PREFIX_RE.match(line):
+            target, message = record["target"], record["message"]
+            tool_diagnostic = (target == "codex_core::tools" or target.startswith("codex_core::tools::")
+                               or bool(TOOL_OUTPUT_PREFIX_RE.match(message)))
+        elif "codex_core::tools::" in line or TOOL_OUTPUT_PREFIX_RE.match(line):
             tool_diagnostic = True
-        if not tool_diagnostic and MODEL_CAPACITY_MESSAGE_RE.match(line):
-            yield {}, line
+        yield line, None if tool_diagnostic else message
+
+
+def _spend_refusal(fields: tuple[dict, ...], diagnostic: str | None = None) -> tuple[str, str] | None:
+    for obj in fields:
+        info = obj.get("codexErrorInfo")
+        if isinstance(info, dict) and len(info) == 1:
+            info = next(iter(info))
+        for code in (obj.get("code"), info):
+            if isinstance(code, str) and code in SPEND_CODES:
+                message = obj.get("message")
+                return SPEND_CODES[code], message if isinstance(message, str) else ""
+    messages = (obj.get("message") for obj in fields) if fields else (diagnostic,)
+    for message in messages:
+        if not isinstance(message, str):
+            continue
+        if match := SPEND_MESSAGE_RE.match(message):
+            return match["scope"].lower(), message
+        if match := SPEND_CODE_RE.match(message):
+            if kind := SPEND_CODES.get(match["code"]):
+                return kind, message
+    return None
 
 
 class _NoConsumeRedirect(urllib.request.HTTPRedirectHandler):
@@ -285,8 +322,17 @@ def _objects(value: object) -> Iterator[dict]:
             yield from _objects(child)
 
 
-def _reset(event: dict, text: str, now: datetime) -> str | None:
-    for obj in _objects(event):
+def _limit_scope(objects: tuple[dict, ...]) -> str | None:
+    # Explicit account scope wins over incidental requested-model metadata.
+    scope = next((obj["scope"] for obj in objects if isinstance(obj.get("scope"), str)
+                  and obj["scope"] and obj["scope"] != "model"), None)
+    return scope or next((candidate for obj in objects
+                          for candidate in (obj.get("model_id"), obj.get("model"))
+                          if isinstance(candidate, str) and candidate and candidate not in ("model", "account")), None)
+
+
+def _reset(objects: tuple[dict, ...], text: str, now: datetime) -> str | None:
+    for obj in objects:
         for key in ("resets_at", "reset_at", "resetsAt", "reset_time", "reset_timestamp"):
             if result := _clock(obj.get(key)):
                 return result
@@ -323,6 +369,22 @@ def _reset(event: dict, text: str, now: datetime) -> str | None:
         if result <= local:
             result += timedelta(days=1)
         return _iso(result)
+    return None
+
+
+def _paired_spend_reset(failures: list[dict], kind: str, scope: str,
+                        now: datetime) -> tuple[str, dict] | None:
+    terminal = next((event for event in failures if event.get("type") == "turn.failed"), None)
+    if terminal is None:
+        return None
+    fields = _failure_fields(terminal)
+    refusal = _spend_refusal(fields)
+    # A requested model can accompany an account refusal without changing its scope.
+    scope_reported = any(isinstance(obj.get("scope"), str) and obj["scope"] for obj in fields)
+    if refusal is None or refusal[0] != kind or (scope_reported and _limit_scope(fields) != scope):
+        return None
+    if until := _reset(fields, refusal[1], now):
+        return until, terminal
     return None
 
 
@@ -732,8 +794,9 @@ class CodexAdapter(Adapter):
                 failures.append(event)
             answered = answered or model_answered(event)
         stderr = self.read_text(Path(launch.stderr_path))
-        signals = [(event, json.dumps(event, ensure_ascii=False)) for event in failures]
-        signals.extend(({}, line) for line in stderr.splitlines() if line.strip())
+        signals = [(event, json.dumps(event, ensure_ascii=False), _failure_message(_failure_fields(event)))
+                   for event in failures]
+        signals.extend(({}, line, message) for line, message in _stderr_signals(stderr))
         # C-4.5, C-6.14: whether the model answered at all, whatever the class;
         # None when no event was read, so nobody can say (C-4.5 then takes a
         # writable attempt to have answered).
@@ -754,34 +817,33 @@ class CodexAdapter(Adapter):
                 return result(OutcomeClass.OK, "Codex completed with a deliverable")
         # Agent messages and last.md never enter these patterns. A verified
         # success also supersedes recovered CLI authentication diagnostics.
-        for event, text in signals:
+        for event, text, _ in signals:
             if AUTH_RE.search(text):
                 evidence["authentication"] = event or text
                 return result(OutcomeClass.AUTH_DEAD, "Subscription authentication rejected")
         for regex, cls, detail in ((OLD_CLI_RE, OutcomeClass.CLI_TOO_OLD, "Codex CLI must be upgraded"),
                                    (CONTENT_RE, OutcomeClass.CONTENT_FILTER,
                                     "The provider's content filter refused the prompt; reword it and resubmit (not retried)")):
-            for event, text in signals:
+            for event, text, _ in signals:
                 if regex.search(text):
                     evidence["admission"] = event or text
                     return result(cls, detail)
-        for event, text in signals:
-            if not LIMIT_RE.search(text):
+        for index, (event, text, message) in enumerate(signals):
+            fields = _failure_fields(event) if event else ()
+            spend_refusal = _spend_refusal(fields, message)
+            if spend_refusal is None and not LIMIT_RE.search(text):
                 continue
             evidence["admission"] = event or text
             evidence["quota"] = event or text
-            objects = list(_objects(event))
-            # Explicit account scope wins over incidental requested-model metadata.
-            scope = next((obj["scope"] for obj in objects
-                          if isinstance(obj.get("scope"), str) and obj["scope"]
-                          and obj["scope"] != "model"), None)
-            if scope is None:
-                scope = next((candidate for obj in objects
-                              for candidate in (obj.get("model_id"), obj.get("model"))
-                              if isinstance(candidate, str) and candidate
-                              and candidate not in ("model", "account")), "account")
+            objects = fields if spend_refusal else tuple(_objects(event))
+            scope = _limit_scope(objects) or "account"
             now = self._now()
-            until = _reset(event, text, now)
+            until = _reset(objects, spend_refusal[1] if spend_refusal else text, now)
+            source_event = text
+            if until is None and spend_refusal is not None and event.get("type") == "error":
+                if paired := _paired_spend_reset(failures[index + 1:], spend_refusal[0], scope, now):
+                    until, terminal_event = paired
+                    source_event = json.dumps(terminal_event, ensure_ascii=False)
             source = ClockSource.REPORTED if until else ClockSource.GUESSED
             until = until or _iso(now + timedelta(seconds=GUESSED_CLOSURE_S))
             lane_id = launch.lane_id or launch.env_add.get("SUBFLEET_LANE_ID", "")
@@ -790,15 +852,15 @@ class CodexAdapter(Adapter):
                     lane_id = json.loads(read_regular(attempt_dir / "start.json")).get("lane_id", "")
                 except (OSError, ValueError, AttributeError):
                     pass
-            closure = Closure(lane_id, scope, until,
-                              ClosureReason.CREDITS if CREDITS_RE.search(text) else ClosureReason.PROVIDER_LIMIT,
-                              source, json.dumps(event, ensure_ascii=False) if event else text)
+            reason = (ClosureReason.CREDITS if spend_refusal is None and CREDITS_RE.search(text)
+                      else ClosureReason.PROVIDER_LIMIT)
+            closure = Closure(lane_id, scope, until, reason, source, source_event)
             evidence.update(scope=scope, clock_source=source.value, resets_at=until)
             return result(OutcomeClass.LIMITED, "Codex subscription limit reached", closure)
         # C-9.5, D-CAP1: the model's capacity refusal before any other transient text, so the
         # failure that ended the turn answers admission, not a reconnect it recovered from first.
-        for event, text in _capacity_signals(failures, stderr):
-            if MODEL_CAPACITY_RE.search(text):
+        for event, text, message in signals:
+            if message is not None and MODEL_CAPACITY_MESSAGE_RE.match(message):
                 evidence["admission"] = event or text
                 evidence["model_capacity"] = True
                 return result(OutcomeClass.TRANSIENT, "Codex model at capacity: the provider asked for a different model")
@@ -807,7 +869,7 @@ class CodexAdapter(Adapter):
         if exit_info.rc == 0 and not turn_completed and not terminal and not exit_info.spawn_error:
             evidence["admission"] = failures[-1] if failures else "exit 0 without turn.completed"
             return result(OutcomeClass.TRANSIENT, "Codex exited before its turn completed")
-        for event, text in signals:
+        for event, text, _ in signals:
             if TRANSIENT_RE.search(text):
                 evidence["admission"] = event or text
                 return result(OutcomeClass.TRANSIENT, "Temporary Codex transport or capacity failure")

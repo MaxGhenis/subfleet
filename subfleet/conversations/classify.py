@@ -13,10 +13,9 @@ never from what the model wrote (review F-01, F-02, IR-9, IR-10).
   keeps only an auth-dead or cli-too-old verdict the adapter found in error
   text, and is `unknown` otherwise.
 - Codex: the app-server stream's `account/rateLimits/updated` windows become
-  readings. A limit kind in `codex_turn.LIMIT_ERRORS` (`usageLimitExceeded`,
-  `rateLimitExceeded`, and the three spend-limit kinds from codex-cli 0.172.0)
-  is `limited` with a closure at the reached window's reset when available,
-  or for a guessed hour otherwise. Any other kind, including
+  readings. For the three spend-limit kinds from codex-cli 0.172.0, the closure
+  uses a valid reached window's reset or a guessed hour. Other recognized
+  usage and credit refusals retain their ordinary window fallback. Any other kind, including
   `unauthorized`, is `unknown` (C-9.3 requires a usage-endpoint 401 for
   status-based authentication evidence).
 """
@@ -35,6 +34,8 @@ from ..contracts import (
 )
 from ..sessions import transcripts
 from ..state_files import open_state
+from .codex_turn import SPEND_LIMIT_ERRORS
+from .turn import limit_reported
 
 GUESSED_S = 3600
 CODEX_WINDOWS = {300: "five_hour", 10080: "seven_day"}
@@ -51,8 +52,11 @@ def _iso(value: datetime) -> str:
 def _epoch_iso(value: Any) -> str | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    seconds = value / 1000 if value > 10**11 else value
-    return _iso(datetime.fromtimestamp(seconds, UTC))
+    try:
+        seconds = value / 1000 if value > 10**11 else value
+        return _iso(datetime.fromtimestamp(seconds, UTC))
+    except (ValueError, OSError, OverflowError):
+        return None
 
 
 def read_turn(attempt_dir: Path) -> dict | None:
@@ -87,8 +91,8 @@ class TurnAdapter:
             transcript = base.transcript_path
             evidence["adapter"] = {"class": base.cls.value, "detail": base.detail}
         else:
-            readings, reached = codex_readings(Path(attempt_dir) / "stdout", lane_id=lane_id,
-                                               attempt_id=notes.get("attempt_id"))
+            readings, snapshot = codex_readings(Path(attempt_dir) / "stdout", lane_id=lane_id,
+                                                attempt_id=notes.get("attempt_id"))
             base_closure, base_cls, transcript = None, None, None
         served = (turn.get("served") or {}).get("model") or turn.get("served_model")
 
@@ -100,12 +104,12 @@ class TurnAdapter:
             return outcome(OutcomeClass.UNKNOWN, "turn ended with no recorded outcome")
         if state == "complete":
             return outcome(OutcomeClass.OK, "turn complete" + ("; stop requested too late" if turn.get("stop_too_late") else ""))
-        if reason == "limited" or turn.get("limited"):
+        if limit_reported(turn):
             if self.provider == "claude":
                 closure = base_closure if base_cls == OutcomeClass.LIMITED and base_closure else _guessed(
                     lane_id, "account", "limit reported on the turn")
             else:
-                closure = _codex_closure(lane_id, reached, Path(attempt_dir) / "stdout")
+                closure = _codex_closure(lane_id, snapshot, spend=turn.get("limit_kind") in SPEND_LIMIT_ERRORS)
             return outcome(OutcomeClass.LIMITED, f"limited: {turn.get('detail') or 'the provider refused for quota'}",
                            closure)
         if self.provider == "claude" and base_cls in (OutcomeClass.AUTH_DEAD, OutcomeClass.CLI_TOO_OLD):
@@ -135,6 +139,10 @@ def _guessed(lane_id: str, scope: str, source: str) -> Closure:
                    reason=ClosureReason.PROVIDER_LIMIT, clock_source=ClockSource.GUESSED, source_event=source)
 
 
+def _valid_duration(minutes: Any) -> bool:
+    return isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0
+
+
 def codex_readings(stdout: Path, *, lane_id: str, attempt_id: str | None) -> tuple[list[Reading], dict | None]:
     """`account/rateLimits/updated` windows as provider readings, and the last
     snapshot (whose reached window dates a closure)."""
@@ -153,14 +161,16 @@ def codex_readings(stdout: Path, *, lane_id: str, attempt_id: str | None) -> tup
             continue
         if not isinstance(msg, dict) or msg.get("method") != "account/rateLimits/updated":
             continue
-        snapshot = (msg.get("params") or {}).get("rateLimits") or {}
+        params = msg.get("params")
+        limits = params.get("rateLimits") if isinstance(params, dict) else None
+        snapshot = limits if isinstance(limits, dict) else {}
         last = snapshot
         for slot in ("primary", "secondary"):
             window = snapshot.get(slot)
             if not isinstance(window, dict):
                 continue
             minutes, used = window.get("windowDurationMins"), window.get("usedPercent")
-            if not isinstance(minutes, int) or isinstance(minutes, bool) or minutes <= 0:
+            if not _valid_duration(minutes):
                 continue
             if not isinstance(used, (int, float)) or isinstance(used, bool) or not 0 <= used <= 100:
                 continue
@@ -172,18 +182,28 @@ def codex_readings(stdout: Path, *, lane_id: str, attempt_id: str | None) -> tup
     return list(readings.values()), last
 
 
-def _codex_closure(lane_id: str, snapshot: dict | None, stdout: Path) -> Closure:
-    """The reached window's reset, else a guessed hour (C-9.4)."""
-    windows = [w for w in ((snapshot or {}).get(s) for s in ("primary", "secondary")) if isinstance(w, dict)]
+def _codex_closure(lane_id: str, snapshot: dict | None, *, spend: bool) -> Closure:
+    """Spend refusals use valid reached windows or the guessed hour (C-9.4)."""
+    snapshot = snapshot or {}
+    windows = [w for slot in ("primary", "secondary") if isinstance(w := snapshot.get(slot), dict)]
     full = [w for w in windows if isinstance(w.get("usedPercent"), (int, float)) and w["usedPercent"] >= 100]
     candidates = full or windows
-    resets = [_epoch_iso(w.get("resetsAt")) for w in candidates if _epoch_iso(w.get("resetsAt"))]
-    credits = bool((snapshot or {}).get("credits")) and not full
+    if spend:
+        candidates = [
+            w for w in full if w["usedPercent"] == 100
+            and ((minutes := w.get("windowDurationMins")) is None or _valid_duration(minutes))
+        ]
+    resets = [reset for w in candidates if (reset := _epoch_iso(w.get("resetsAt"))) is not None]
+    if spend:
+        now = _iso(_now())
+        resets = [reset for reset in resets if reset > now]
+    credits = not spend and bool(snapshot.get("credits")) and not full
     if resets:
         return Closure(lane_id=lane_id, scope="account", until_at=max(resets),
                        reason=ClosureReason.CREDITS if credits else ClosureReason.PROVIDER_LIMIT,
                        clock_source=ClockSource.REPORTED, source_event="account/rateLimits/updated")
-    return _guessed(lane_id, "account", "turn/completed usage limit")
+    source = "Codex spend limit" if spend else "turn/completed usage limit"
+    return _guessed(lane_id, "account", source)
 
 
 def codex_attest(home: str | None, thread_id: str | None, turn_id: str | None, model_id: str) -> AttestationResult:

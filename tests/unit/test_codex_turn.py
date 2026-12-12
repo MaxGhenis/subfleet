@@ -109,8 +109,10 @@ def to_running(turn, thread_id="thr-1"):
     return body
 
 
-def complete_failed_turn(turn, error):
+def complete_failed_turn(turn, error, *, prior_error=None):
     to_running(turn)
+    if prior_error is not None:
+        turn.feed(note("error", threadId="thr-1", turnId="turn-1", **prior_error), 39)
     return turn.feed(note("turn/completed", threadId="thr-1", turn={
         "id": "turn-1", "status": "failed", "items": [], "error": error}), 40)
 
@@ -470,11 +472,26 @@ def test_spend_limit_kinds_end_the_turn_as_limited(kind, path):
     assert outcome.state == "failed"
     assert outcome.reason == "limited"
     assert outcome.limited
+    assert outcome.limit_kind == kind
     if path == "completed":
         assert outcome.ended_by == "provider"
         assert outcome.detail == message
     if path == "turn-start":
         assert not outcome.accepted
+
+
+@pytest.mark.parametrize("will_retry", [False, True], ids=["nonretrying", "retrying"])
+def test_only_nonretrying_spend_errors_supply_the_limit_kind(will_retry):
+    turn = CodexTurn(spec())
+    kind = "organizationSpendLimitExceeded"
+    step = complete_failed_turn(turn, {"message": "The turn failed", "codexErrorInfo": "someFutureKind"},
+                                prior_error={"willRetry": will_retry, "error": {
+                                    "message": SPEND[kind], "codexErrorInfo": kind,
+                                }})
+
+    assert step.outcome.reason == ("someFutureKind" if will_retry else "limited")
+    assert step.outcome.limited is not will_retry
+    assert getattr(step.outcome, "limit_kind", None) == (None if will_retry else kind)
 
 
 @pytest.mark.parametrize("path", ERROR_PATHS)
@@ -495,6 +512,8 @@ def test_policy_refusal_kinds_end_failed_and_never_limited(kind, path):
     pytest.param("someFutureKind", "someFutureKind", id="string"),
     pytest.param({"someFutureKind": {"httpStatusCode": 400}}, "someFutureKind", id="object"),
     pytest.param("someFutureLimitExceeded", "someFutureLimitExceeded", id="unlisted-limit"),
+    pytest.param("unlisted_projectSpendLimitExceeded_v2", "unlisted_projectSpendLimitExceeded_v2", id="embedded-limit"),
+    pytest.param("limited", "limited", id="literal-limited"),
 ))
 def test_unknown_error_kinds_pass_through_as_the_reason(kind, reason):
     """C-26.7, ruling 2. Only the listed error kinds classify as limits."""

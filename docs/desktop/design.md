@@ -947,15 +947,21 @@ announces a `status` phase on change: `thinking` for a reasoning item,
 and structured provider evidence only, never from prose (reviews F-01,
 F-02): Claude `result.subtype`, `result.errors`, `api_error_status`,
 synthetic API-error rows, `rate_limit_event`, stderr, and the absence of
-`system/init`; Codex `turn.status`, `turn.error.codexErrorInfo`
-(`usageLimitExceeded`, `rateLimitExceeded`, `apiKeySpendLimitExceeded`,
-`projectSpendLimitExceeded`, `organizationSpendLimitExceeded` → limited
-with a closure; any other kind, `unauthorized`, `cyberPolicy` and `bioPolicy`
-included, → unknown with that kind as the turn's reason, C-9.3, C-26.7),
-JSON-RPC errors, and `account/rateLimits/updated` readings. Attestation:
-Claude as `ClaudeAdapter.attest` over the attempt's transcript range; Codex
-by `turn_context.turn_id` in the rollout. PR #39 (C-9.2, error text only)
-is a prerequisite for the Claude path.
+`system/init`. Codex uses `turn.status`, structured JSON-RPC errors and
+`account/rateLimits/updated` readings. The exact `codexErrorInfo` kinds
+`usageLimitExceeded`, `rateLimitExceeded`, `apiKeySpendLimitExceeded`,
+`projectSpendLimitExceeded` and `organizationSpendLimitExceeded` give a limited
+outcome with a closure. A spend refusal retains its original kind and uses the
+latest valid reached window reset or the guessed hour (C-9.4). Other terminal
+or nonretrying error kinds, including `unauthorized`, `cyberPolicy` and
+`bioPolicy`, give an unknown outcome and preserve the failure reason
+(C-9.3, C-26.7). A `turn/start` error ends the turn before acceptance.
+It records `limited` for a recognized limit and
+`turn-start-failed` for other start errors. Classification and settlement use
+the recorded `limited` flag when present and the reason on legacy records
+that lack it. Claude attests with `ClaudeAdapter.attest` over the attempt's
+transcript range. Codex attests by `turn_context.turn_id` in the rollout.
+PR #39 (C-9.2, error text only) is a prerequisite for the Claude path.
 
 ## 8. Approvals
 
