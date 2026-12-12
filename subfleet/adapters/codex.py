@@ -23,7 +23,7 @@ from ..guardian import atomic_publish
 from ..sessions.transcripts import NotRegularFile, open_regular, read_regular
 from ..contracts import (
     Attestation, AttestationResult, ClockSource, Closure, ClosureReason, Credential,
-    ExitInfo, GUESSED_CLOSURE_S, JobSpec, Lane, LaneInfo, Launch, Outcome,
+    ExitInfo, FULL_ACCESS_JOB_KINDS, GUESSED_CLOSURE_S, JobSpec, Lane, LaneInfo, Launch, Outcome,
     OutcomeClass, Reading, ReadingLabel, Sandbox, WINDOW_KEYS,
 )
 
@@ -579,10 +579,10 @@ class CodexAdapter(Adapter):
                 credential_env: dict[str, str], prompt_path: Path, guard_override: str | None,
                 model_id: str | None, effort: str | None, session_id: str | None) -> Launch:
         sandbox = Sandbox(job.sandbox)
-        if job.full_access and (sandbox != Sandbox.WORKSPACE_WRITE or job.isolated_review or publishing_denied(job)):
-            # C-12.12: submit refuses these; a launch never widens one that got past it.
-            raise AdapterError("full access is only for a writable job that is not a review",
-                               fix="submit it with -s workspace-write", reason="codex-full-access-refused")
+        if job.full_access and (sandbox != Sandbox.WORKSPACE_WRITE or job.isolated_review
+                                or job.kind not in FULL_ACCESS_JOB_KINDS):
+            raise AdapterError("full access requires a writable, non-isolated job of a supported kind",
+                               fix="use the sandbox supported by this job", reason="codex-full-access-refused")
         full_access = job.full_access
         if sandbox == Sandbox.WORKSPACE_WRITE and not guard_override:
             raise AdapterError("Writable Codex jobs require the never-rules guard", fix="Run the guard trust preflight and supply its hooks override.", reason="codex-guard-required")

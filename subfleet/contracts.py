@@ -497,12 +497,16 @@ def hold_source_shown(source_event: Any) -> Any:
 #: conversation dispatcher creates (C-26.1). `runs --kind` names one of them.
 JOB_KINDS = ("dispatch", "resume", "revive", "gate-review", "handoff", "turn")
 
+#: C-12.12: gate rounds require isolation and conversation turns select their
+#: own access. The other job kinds can carry a full-access request.
+FULL_ACCESS_JOB_KINDS = ("dispatch", "resume", "revive", "handoff")
+
 
 @dataclass(frozen=True)
 class JobSpec:
     """What `submit` carries (C-6)."""
     request_id: str
-    kind: str               # "dispatch" | "probe" | "gate-review" | "revive" | "handoff"
+    kind: str  # JOB_KINDS, or "probe" for a capacity probe
     workdir: str
     prompt_path: str
     task: str | None
@@ -532,11 +536,9 @@ class JobSpec:
     # (`network.codex_workspace_write`), not the job row; Claude's writable
     # launch has it already, and read-only and isolated launches never do.
     network: bool = False
-    # C-12.12, D-FULL-ACCESS1: a writable job its caller asked to run with full
-    # access (`run -s danger-full-access`), which the policy allowed for its task
-    # (`full_access.tasks`). From the job row. A Codex launch drops its sandbox;
-    # a Claude launch is unchanged, since a writable Claude launch has no OS
-    # sandbox to drop.
+    # C-12.12: from the job row. An explicit request or inherited resume access
+    # passed the task policy. Codex drops its OS sandbox while keeping the guard
+    # and any review publication restrictions. Claude uses its ordinary writer launch.
     full_access: bool = False
     # C-12.9, d714: the MCP servers a writable Claude launch starts, none unless
     # the job named them (`run --mcp`), and the daemon's copy of their entries

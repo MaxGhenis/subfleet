@@ -13,8 +13,10 @@ import dataclasses
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from hypothesis import given, strategies as st
 
 from subfleet import cli, protocol
 from subfleet.adapters.base import AdapterError
@@ -36,7 +38,7 @@ def _overrides(launch) -> list[str]:
 def _codex(tmp_path: Path, job: JobSpec, guard: str | None = GUARD_OVERRIDE):
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "prompt").write_bytes(b"Caller prompt.\n")
-    return CodexAdapter(codex_bin="/test/bin/codex").build_launch(
+    return CodexAdapter(codex_bin="/nonexistent-fixture/codex").build_launch(
         job, "job/a1", tmp_path / "a1", _lane(tmp_path / "home"), {"CODEX_HOME": str(tmp_path / "home")},
         MODEL, None, tmp_path / "prompt", guard)
 
@@ -140,12 +142,94 @@ def test_full_access_policy_refusal_explains_the_available_repair(resume):
     }
 
 
-def test_an_isolated_review_with_full_access_is_refused_by_the_client(tmp_path, capsys):
-    (tmp_path / "prompt.md").write_text("Review it.\n")
-    args = cli.build_parser().parse_args(["run", "-I", "-D", str(tmp_path), "-m", "astra", "-s", FULL_ACCESS,
-                                          "-C", str(tmp_path), "-p", str(tmp_path / "prompt.md")])
-    _, error = cli._validate_run(args)
-    assert error == 7 and "requires -s read-only" in capsys.readouterr().err
+@pytest.mark.parametrize("sandbox", [FULL_ACCESS, "read-only", "workspace-write"])
+def test_isolated_review_preparation_preserves_the_request_for_the_daemon(tmp_path, monkeypatch, capsys, sandbox):
+    from subfleet.adapters import isolation
+    from subfleet.gate.cli import MANAGED
+
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Review it.\n")
+    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(isolation, "broad_places", lambda root, cwd: [])
+    for name in MANAGED:
+        monkeypatch.delenv(name, raising=False)
+    args = cli.build_parser().parse_args(["run", "-I", "-D", str(tmp_path), "-m", "astra", "-s", sandbox,
+                                          "-C", str(tmp_path), "-p", str(prompt), "--allow-tmp"])
+    submit, error = cli._prepare_submit(args)
+    if sandbox == "workspace-write":
+        assert submit is None and error == 7
+        assert "requires -s read-only" in capsys.readouterr().err
+    else:
+        assert error is None and submit.sandbox == sandbox and submit.isolated_review
+
+
+@pytest.mark.parametrize("command", [["handoff"], ["sessions", "handoff"]], ids=["top-level", "nested"])
+@pytest.mark.parametrize("sandbox", [FULL_ACCESS, "read-only"])
+def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monkeypatch, command, sandbox):
+    from subfleet.sessions import cli as sessions_cli
+    from subfleet.sessions.client import Sessions
+
+    handoff = sessions_cli.handoff_module
+    session = "00000000-0000-4000-8000-000000000012"
+    caller = "nonexistent-review-caller"
+    transcript = tmp_path / "nonexistent-transcript.jsonl"
+    prompt = tmp_path / "nonexistent-staged-prompt.md"
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    policy["full_access"] = {"tasks": ["review"]}
+    seen = []
+
+    class Client:
+        def call(self, op, args):
+            if op == "capabilities":
+                return {"capabilities": [protocol.REVIEW_SUBJECT_CAPABILITY, protocol.REVIEW_FAMILY_CAPABILITY]}
+            assert op == "sessions" and args["action"] == "state" and args["session_ids"] == []
+            return {"conversation_sessions": []}
+
+        def call_settled(self, op, args, *, request_id, minted, on_lost):
+            assert op == "submit" and args["request_id"] == request_id and minted
+            seen.append(protocol.SubmitArgs(**args))
+            return {"job_id": "nonexistent-handoff-job"}
+
+    monkeypatch.setattr(sessions_cli, "_sessions", lambda args: Sessions(Client()))
+    monkeypatch.setattr(sessions_cli, "_policy", lambda args: policy)
+    monkeypatch.setattr(sessions_cli, "_stage", lambda args, request_id: lambda text: prompt)
+    monkeypatch.setattr(cli, "_review_caller_family", lambda task, explicit=None: "claude")
+    monkeypatch.setattr(cli, "session_source", lambda *, family: (caller, family))
+    monkeypatch.setattr(cli, "caller_pid", lambda: None)
+    monkeypatch.setattr(handoff, "resolve_source", lambda *args, **kwargs: (session, transcript))
+    monkeypatch.setattr(handoff.registry, "is_lane_run", lambda *args, **kwargs: False)
+    monkeypatch.setattr(handoff, "resolve_workdir", lambda *args: (tmp_path, str(tmp_path)))
+    monkeypatch.setattr(handoff, "build_brief", lambda *args: SimpleNamespace(
+        text="Review synthetic material.", session_id=session, workdir=tmp_path, transcript=transcript, redactions=0))
+
+    args = cli.build_parser().parse_args([*command, session, "--task", "review", "--tier", "standard",
+                                          "--to", "astra", "-s", sandbox])
+    assert args.handler(args) == 0
+    submit, = seen
+    assert (submit.kind, submit.task, submit.sandbox) == ("handoff", "review", sandbox)
+    assert (submit.caller_session, submit.caller_session_kind, submit.caller_family) == (caller, "claude", "claude")
+
+
+def test_gate_round_preparation_keeps_the_peer_read_only(tmp_path):
+    from subfleet.gate.round import prepare
+
+    state = {"id": "nonexistent-gate", "kind": "plan", "peer": "astra", "caller_family": "claude"}
+    record = {"number": 1, "attempt_id": "nonexistent-round-attempt", "revision": {"sha256": "a" * 64}}
+    args = prepare(tmp_path, state, record, b"Synthetic artifact\n")
+    assert (args.kind, args.task, args.sandbox) == ("gate-review", None, "read-only")
+    assert args.independent and args.isolated_review
+    assert args.round_lease == "gate:nonexistent-gate:round:1"
+    assert "Work read-only. Do not edit, push, merge" in Path(args.prompt_path).read_text()
+
+
+def test_automatic_native_revive_keeps_its_workspace_write_request(tmp_path):
+    from subfleet.sessions.revive import submit_args
+
+    candidate = SimpleNamespace(cwd=tmp_path, session_id="00000000-0000-4000-8000-000000000013")
+    args = submit_args(candidate, model="opus", request_id="nonexistent-request", task="build",
+                       prompt_path=str(tmp_path / "nonexistent-prompt.md"))
+    assert args.kind == "revive" and args.sandbox == "workspace-write"
+    assert args.caller_session == candidate.session_id and args.in_place and args.max_attempts == 1
 
 
 # --- policy ------------------------------------------------------------------
@@ -161,6 +245,7 @@ def test_the_shipped_policy_allows_full_access_for_no_task():
 @pytest.mark.parametrize("tasks,task,expected", [
     ([], "build", False),
     (["build"], "build", True),
+    (["review"], "review", True),
     (["build"], "research", False),
     (["build"], None, False),
     (["*"], "research", True),
@@ -169,6 +254,14 @@ def test_the_shipped_policy_allows_full_access_for_no_task():
 def test_only_the_tasks_the_policy_names_may_ask(tmp_path, policy_data, tasks, task, expected):
     policy_data["full_access"] = {"tasks": tasks}
     assert full_access_permitted(load_policy(write_policy(tmp_path, policy_data)), task) is expected
+
+
+@given(tasks=st.one_of(st.none(), st.sets(st.sampled_from(["build", "review", "research", "*"]))),
+       task=st.sampled_from([None, "", "build", "review", "research", "lookup"]))
+def test_full_access_policy_membership_and_wildcard(tasks, task):
+    policy = {} if tasks is None else {"full_access": {"tasks": sorted(tasks)}}
+    expected = tasks is not None and ("*" in tasks or task in tasks)
+    assert full_access_permitted(policy, task) is expected
 
 
 @pytest.mark.parametrize("value,key", [
@@ -226,19 +319,42 @@ def test_a_plain_writer_launches_exactly_as_before(tmp_path, network):
 
 @pytest.mark.parametrize("changes", [
     {"sandbox": Sandbox.READ_ONLY},
-    {"task": "review"},
     {"kind": "gate-review"},
     {"isolated_review": True},
-], ids=["read-only", "review", "gate-round", "isolated"])
+], ids=["read-only", "gate-round", "isolated"])
 def test_a_launch_never_widens_a_job_submit_would_refuse(tmp_path, changes):
     with pytest.raises(AdapterError) as error:
         _codex(tmp_path, _writer(tmp_path, full_access=True, **changes))
     assert error.value.reason == "codex-full-access-refused"
 
 
+def test_full_access_review_keeps_publication_denials_in_the_inert_launch_record(tmp_path):
+    from subfleet.guard.preflight import override_string
+    from subfleet.review_publish import codex_environment_overrides, installed_publish_hooks, pinned_environment
+
+    publish_command = "/nonexistent-fixture/review-publish-hook"
+    guard = override_string("/nonexistent-fixture/guard", publish_command=publish_command)
+    launch = _codex(tmp_path, _writer(tmp_path, task="review", full_access=True), guard=guard)
+    assert launch.argv[launch.argv.index("--sandbox") + 1] == FULL_ACCESS
+    assert launch.notes["publish_denied"] is True and launch.notes["full_access"] is True
+    assert guard in _overrides(launch)
+    assert installed_publish_hooks(launch.argv) == [publish_command]
+    denied_argv = codex_environment_overrides()
+    assert set(denied_argv[1::2]) <= set(_overrides(launch))
+    assert all(launch.env_add[key] == value for key, value in pinned_environment().items())
+
+
+@pytest.mark.parametrize("guard,reason", [(None, "codex-guard-required"),
+    (GUARD_OVERRIDE, "codex-publish-hook-required")])
+def test_full_access_review_still_requires_each_hook(tmp_path, guard, reason):
+    with pytest.raises(AdapterError) as error:
+        _codex(tmp_path, _writer(tmp_path, task="review", full_access=True), guard=guard)
+    assert error.value.reason == reason
+
+
 def test_a_full_access_resume_launch_keeps_full_access(tmp_path):
     (tmp_path / "prompt").write_bytes(b"Continue.\n")
-    launch = CodexAdapter().resume_launch(
+    launch = CodexAdapter(codex_bin="/nonexistent-fixture/codex").resume_launch(
         _writer(tmp_path, full_access=True), "job/a2", tmp_path / "a2", _lane(tmp_path / "home"),
         {"CODEX_HOME": str(tmp_path / "home")}, "01991c18-2680-7000-8000-000000000001", tmp_path / "prompt",
         GUARD_OVERRIDE)
@@ -287,7 +403,7 @@ def test_a_claude_launch_is_the_same_with_or_without_full_access(adapter, tmp_pa
 
     def argv(job, attempt):
         return adapter.build_launch(job, f"job-1/{attempt}", tmp_path / attempt, _claude_lane(),
-                                    {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-REDACTED"},
+                                    {},
                                     "claude-opus-5", None, prompt, None).argv
     job = make_job(str(tmp_path / "work"), str(prompt), sandbox=Sandbox.WORKSPACE_WRITE)
     plain = argv(job, "a1")

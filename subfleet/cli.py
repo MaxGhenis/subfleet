@@ -994,7 +994,9 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
                           "--task <task> --tier <tier>, or -m <model>, or -a/-H")
     if getattr(args, "isolated_review", False):
         from .gate.cli import MANAGED
-        if args.s != "read-only" or not args.review_root:
+        # C-12.12: the daemon checks explicit full-access requests against
+        # policy before applying the isolation restriction.
+        if args.s not in ("read-only", FULL_ACCESS) or not args.review_root:
             return None, fail(Exit.REFUSED, "run -I requires -s read-only and -D REVIEW_ROOT (C-23.2)")
         for key in MANAGED:
             if key in os.environ:
@@ -4040,9 +4042,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="short label for the job id")
     p_run.add_argument("-s", dest="s", choices=SANDBOX_CHOICES,
                        help="sandbox (default: policy permissions for --task; reviews write in their own git worktree); "
-                            "danger-full-access writes in its own worktree but may write anywhere and reach any "
-                            "socket, with the never-rules guard as the only check, for tasks the policy's "
-                            "full_access.tasks names")
+                            "danger-full-access lets Codex use the OS user's filesystem and network access for tasks "
+                            "named by full_access.tasks, with the guard and review publication controls still required")
     shell = p_run.add_mutually_exclusive_group()
     shell.add_argument("--needs-shell", dest="needs_shell", action="store_true", default=None,
                        help="commands only, no writes; for tests use -s workspace-write (default: policy requires for --task)")
