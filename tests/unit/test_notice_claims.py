@@ -653,6 +653,68 @@ def test_c15_9_a_fold_never_drops_a_corrupt_record(core, monkeypatch):
     assert aggregate.read_text() == folded
 
 
+@pytest.mark.parametrize("failure", [
+    pytest.param("mode-000", marks=pytest.mark.skipif(
+        os.geteuid() == 0, reason="root can read a mode-000 file")),
+    "directory",
+])
+def test_c15_9_a_fold_fences_an_unreadable_record(core, monkeypatch, failure):
+    """#347: a record that becomes unreadable after publication fences delivery,
+    just like a corrupt record, without changing the fold's snapshot or temporaries."""
+    clock = [1800000000.0]
+    wake_engine(core, monkeypatch, clock)
+    assert offline_hook(core) == ""
+    aggregate = notice_claims.activity_path(core.root, SESSION)
+    with notice_claims.delivery_lock(core.root, SESSION) as held:
+        assert held
+        clock[0] += 1
+        assert offline_hook(core) == ""
+    unreadable, = aggregate.with_suffix(".d").glob("*.json")
+    contents = unreadable.read_text()
+    abandoned = aggregate.with_name(f"{aggregate.name}.{'0' * 32}.tmp")
+    abandoned.write_text(aggregate.read_text())
+    add_notice(core)
+    publish = notice_claims.record_offline_activity
+    entries, readable = [], {}
+
+    def publish_then_make_unreadable(*args, **kwargs):
+        publish(*args, **kwargs)
+        if failure == "mode-000":
+            unreadable.chmod(0o000)
+        else:
+            unreadable.unlink()
+            unreadable.mkdir()
+        entries.extend(session_entries(core.root, SESSION))
+        readable.update({path: path.read_bytes() for path in entries
+                         if path != unreadable and path.is_file()})
+
+    monkeypatch.setattr(notice_claims, "record_offline_activity", publish_then_make_unreadable)
+    try:
+        clock[0] += 1
+        assert offline_hook(core) == ""
+        assert not notice_claims.receipt_path(core.root, SESSION).exists()
+        assert core.store.one("SELECT state FROM notices")["state"] == "pending"
+        assert len(activity_records(core.root, SESSION)) == 3  # aggregate, old and new records
+        assert session_entries(core.root, SESSION) == entries
+        assert all(path.read_bytes() == value for path, value in readable.items())
+        with notice_claims.delivery_lock(core.root, SESSION) as held:
+            assert held
+            with pytest.raises(ValueError) as raised:
+                notice_claims.fold_activity(core.root, SESSION)
+        assert isinstance(raised.value.__cause__, OSError)
+        assert session_entries(core.root, SESSION) == entries
+        assert all(path.read_bytes() == value for path, value in readable.items())
+        if failure == "mode-000":
+            assert unreadable.stat().st_mode & 0o777 == 0
+        else:
+            assert unreadable.is_dir() and not list(unreadable.iterdir())
+    finally:
+        if failure == "mode-000":
+            unreadable.chmod(0o600)
+    if failure == "mode-000":
+        assert unreadable.read_text() == contents
+
+
 @pytest.mark.parametrize("when", ["before-replace", "after-replace"])
 def test_c15_9_a_record_published_during_a_fold_survives_it(core, monkeypatch, when):
     """Review r4 of #307, P2: a fold unlinks exactly the records in its snapshot. A record
@@ -830,6 +892,49 @@ def test_c15_9_a_fold_io_failure_still_surfaces_the_notice(core, monkeypatch, fa
     assert notice_claims.read_receipts(core.root, SESSION) == receipts
 
 
+def test_c15_9_a_failed_directory_fsync_leaves_records_until_reconcile(core, monkeypatch):
+    """#347: an undurable aggregate replacement must not authorize record removal."""
+    clock = [1800000000.0]
+    wake_engine(core, monkeypatch, clock)
+    wire_id = add_notice(core)
+    aggregate = notice_claims.activity_path(core.root, SESSION)
+    directory = aggregate.with_suffix(".d")
+    fsync_directory = notice_claims._fsync_directory
+    failures = []
+
+    def fsync_except_spool(path):
+        if path == aggregate.parent:
+            failures.append(path)
+            raise OSError(errno.EINVAL, "fixture filesystem refuses directory fsync")
+        return fsync_directory(path)
+
+    monkeypatch.setattr(notice_claims, "_fsync_directory", fsync_except_spool)
+    for index in range(6):
+        clock[0] += 1
+        output = offline_hook(core)
+        if index == 0:
+            assert TEXT in output
+        else:
+            assert output == ""
+    assert failures == [aggregate.parent] * 6
+    receipts = notice_claims.read_receipts(core.root, SESSION)
+    assert [item["notice_id"] for item in receipts] == [wire_id]
+    assert core.store.one("SELECT state FROM notices")["state"] == "pending"
+    records = sorted(directory.iterdir())
+    assert len(records) == 6 and all(path.suffix == ".json" for path in records)
+    assert activity_records(core.root, SESSION) == [aggregate, *records]
+    assert json.loads(aggregate.read_text()) == {
+        "at": clock[0], "source": None, "human_at": clock[0]}
+    with notice_claims.delivery_lock(core.root, SESSION) as held:
+        assert held
+        notice_claims.reconcile(core, SESSION)
+    assert core.store.one("SELECT state,transport FROM notices") == {
+        "state": "surfaced", "transport": "hook:offline"}
+    assert not notice_claims.receipt_path(core.root, SESSION).exists()
+    assert not list(directory.iterdir())
+    assert activity_records(core.root, SESSION) == []
+
+
 @pytest.mark.parametrize("pending_records", [0, 8])
 def test_c15_9_a_fold_removes_stopped_folds_temporaries(core, monkeypatch, pending_records):
     """A successful fold cleans up stopped folds, even when there is nothing to merge."""
@@ -871,3 +976,25 @@ def test_c15_9_a_fold_removes_stopped_folds_temporaries(core, monkeypatch, pendi
     assert len(session_entries(core.root, SESSION)) == 5
     assert notice_claims.read_activity(core.root, SESSION) == {
         "at": clock[0], "source": None, "human_at": clock[0]}
+
+
+def test_c15_9_an_unremovable_stopped_fold_temporary_does_not_block_folding(core, monkeypatch):
+    """#347: even an abandoned temporary that unlink cannot remove must not block folds."""
+    clock = [1800000000.0]
+    wake_engine(core, monkeypatch, clock)
+    aggregate = notice_claims.activity_path(core.root, SESSION)
+    abandoned = aggregate.with_name(f"{aggregate.name}.{'0' * 32}.tmp")
+    abandoned.mkdir(parents=True)
+    wire_id = add_notice(core)
+    for index in range(6):
+        clock[0] += 1
+        output = offline_hook(core)
+        if index == 0:
+            assert TEXT in output
+        else:
+            assert output == ""
+    receipts = notice_claims.read_receipts(core.root, SESSION)
+    assert [item["notice_id"] for item in receipts] == [wire_id]
+    assert activity_records(core.root, SESSION) == [aggregate]
+    assert len(session_entries(core.root, SESSION)) == 6
+    assert abandoned.is_dir()

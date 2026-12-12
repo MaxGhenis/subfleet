@@ -1568,7 +1568,8 @@ class ClaudeAdapter(Adapter):
             argv += ["--effort", effort]
         if job.isolated_review:
             from .isolation import validate_isolated_review
-            validate_isolated_review(sandbox, job.review_root, os.environ.keys() | credential_env.keys())
+            validate_isolated_review(sandbox, job.review_root, os.environ.keys() | credential_env.keys(),
+                                     workdir=job.workdir)
         argv += list(self.permission_args(sandbox, isolated=job.isolated_review,
                                          review_root=job.review_root,
                                          mcp_config=self.mcp_config_arg(job, sandbox, attempt_dir),

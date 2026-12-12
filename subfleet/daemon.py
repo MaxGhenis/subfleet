@@ -6,8 +6,8 @@ transactions contain only SQL (C-3.3, C-16.4).
 """
 from __future__ import annotations
 
-from .contracts import launch_has_shell, launch_capability
-from .policy import job_needs_shell, resolve_sandbox
+from .contracts import FULL_ACCESS, launch_has_shell, launch_capability
+from .policy import full_access_permitted, job_needs_shell, resolve_sandbox, routing_chain
 
 import argparse
 import contextlib
@@ -92,7 +92,7 @@ from .sessions import registry
 from .sessions.registry import CONVERSATION_FIX
 from .sessions.transcripts import NotRegularFile, open_regular, read_regular
 from .store import (CLOSE_WAIT_S as STORE_CLOSE_WAIT_S, Store, _pin_notice_key, batch_submission_rows, cancel_info,
-                    job_flags, notice_fingerprint, notice_rows, pin_notice_jobs, shell_flags)
+                    job_flags, notice_fingerprint, notice_rows, pin_notice_jobs, public_job, shell_flags)
 from . import uncommitted
 
 
@@ -636,6 +636,25 @@ WORKSPACE_NOTE = (
     "caller's checkout at the same relative path.{place} When the job ends, Subfleet keeps what "
     "you changed here as a git ref under refs/subfleet-salvage/ in that repository.\n\n"
 )
+#: D-REVIEW-CWD1 (C-6.7, C-23.2): what an isolated review that is not a gate round
+#: is told about where the files under review are. A Codex review gets no other
+#: pointer to its root (a Claude one also gets `--add-dir`). Job
+#: 20261208-133116-review, told nothing, hunted for its files with six
+#: `rg --files --hidden` at once over the home and other roots.
+REVIEW_ROOT_NOTE = (
+    "Your review root is {root}: the files under review are there, and you start in {cwd}. "
+    "Read and search only inside the review root and the paths the task names; never search /, "
+    "a home folder or any folder above the review root. If a file the task names is not there, "
+    "say so in your answer instead of searching for it.\n\n"
+)
+
+
+def note_path(path):
+    """A folder as `REVIEW_ROOT_NOTE` names it: on one line (`folders.one_line`), so no
+    newline or other line separator in a name ends the note's sentence."""
+    return folders.one_line(path)
+
+
 #: D-SH1 round 6: a policy review's worktree with the caller's uncommitted copy (`uncommitted`).
 WORKSPACE_NOTE_UNCOMMITTED = (
     "Your workspace is {worktree}: a detached checkout of {top} at commit {head}, made "
@@ -743,6 +762,30 @@ def abandoned_detail(receipt: Any, default: str = "starting-no-receipt") -> str:
     found = receipt.get("abandoned") if isinstance(receipt, dict) else None
     reason = found.get("reason") if isinstance(found, dict) else None
     return reason if isinstance(reason, str) and reason else default
+
+
+def caller_attribution(args: Any) -> dict[str, Any]:
+    """C-6.5, C-6.23: the caller record a submission adds to `job.submitted`."""
+    kind, family = getattr(args, "caller_session_kind", None), getattr(args, "caller_family", None)
+    record: dict[str, Any] = {}
+    if kind:
+        record["caller_session_kind"] = kind
+    if kind and family and kind != family:
+        record["caller_family_disagreement"] = {"declared": family, "session_kind": kind,
+                                                "writer_check": "applied"}
+    if getattr(args, "allow_same_family", False):
+        record["same_family_consent"] = {"session": getattr(args, "caller_session", None),
+                                         "session_kind": kind}
+    return record
+
+
+def codex_writer_exempt(job: dict[str, Any]) -> bool:
+    """C-6.5: skip the writer-instance comparison only for a Codex thread id.
+
+    The kind of session id the submission carried decides; a declared family
+    that contradicts it, or no kind at all (an older client), keeps the check.
+    """
+    return job.get("caller_session_kind") == "codex" and job.get("caller_family") in (None, "codex")
 
 
 def json_bytes(value: Any) -> bytes:
@@ -1159,7 +1202,7 @@ class Daemon:
         # C-23.16 (f): the policy is read once, here; say what it means for resets.
         resets = self.timers.actions.describe()
         self.log.info("reset credits: automatic redemption %s; no-reset marker %s",
-                      "on (only for a job waiting on the lane, one at a time, C-23.16)" if resets["automatic"] else "off",
+                      "on (for a job waiting on the lane, or an expiring credit under C-23.16 (h); one at a time)" if resets["automatic"] else "off",
                       resets["inhibited_by"] or "absent")
         self.timers.desktop_in_use = self._desktop_in_use        # C-10.3: status.json as admission sees it
         self.timers.probe_record = self._probe_record            # C-18.1: the probe holding a lane, by name
@@ -2313,6 +2356,8 @@ class Daemon:
         values = {k: v for k, v in job.items() if k in names}
         values.update(sandbox=Sandbox(job["sandbox"]), exclusions=tuple(json.loads(job["exclusions"])))
         values.update(network=bool((self.policy.get("network") or {}).get("codex_workspace_write", False)))
+        # C-12.12: from the row; a job from before the column asked for none.
+        values.update(full_access=bool(job.get("full_access")))
         # C-12.9: every attempt of the job, its first and each retry, starts the
         # servers its row names, from the copy submit kept beside it.
         servers = tuple(json.loads(job.get("mcp_servers") or "[]"))
@@ -3138,6 +3183,11 @@ class Daemon:
         if args.caller_family is not None and (type(args.caller_family) is not str or
                                                args.caller_family not in ("claude", "codex")):
             raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["caller-family"][0], reason="caller-family")
+        if type(args.allow_same_family) is not bool:
+            raise protocol.ProtocolError("allow_same_family must be true or false", reason="invalid-args")
+        if args.caller_session_kind is not None and (type(args.caller_session_kind) is not str or
+                                                     args.caller_session_kind not in ("claude", "codex")):
+            raise protocol.ProtocolError("caller_session_kind must be claude, codex or null", reason="invalid-args")
         if ((args.review_subject is not None or args.review_round is not None) and args.task != "review"
                 or args.review_round is not None and args.review_subject is None):
             raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
@@ -3170,6 +3220,19 @@ class Daemon:
             resume_workspace = None
             retire_fence = None
             if args.kind == "resume":
+                # C-12.12: decide access refusals before writing a retention
+                # fence. The source's access and task are immutable. This
+                # unfenced read is only for refusal; _resume_submission reads
+                # the source again under the fence before using its artifacts.
+                source = self.store.get_job(args.parent_job_id) if args.parent_job_id else None
+                if source is not None:
+                    if source.get("full_access"):
+                        self._refuse_full_access(dataclasses.replace(
+                            args, task=source["task"] or None, review_subject=source.get("review_subject")))
+                    elif args.sandbox == FULL_ACCESS:
+                        raise AdapterError("a resume keeps its source's access; its source is not a full-access job",
+                                           code=7, fix="submit a new dispatch with -s danger-full-access",
+                                           reason="full-access-resume")
                 # d635: while the resume reads its source's job directory, and
                 # until its own row pins the source (C-8.4 `parent`), retention
                 # may not start retiring the source (review Astra 9). Not
@@ -3201,6 +3264,14 @@ class Daemon:
             if args.review_subject is not None and args.task != "review":
                 raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
             from_policy = args.sandbox == protocol.POLICY_SANDBOX
+            # C-12.12, D-FULL-ACCESS1: `danger-full-access` is how a caller asks; the
+            # job is a writer like any other (`workspace-write`), marked full access.
+            full_access = args.sandbox == FULL_ACCESS
+            if full_access:
+                # A resume was already checked, before fencing its source.
+                if args.kind != "resume":
+                    self._refuse_full_access(args)
+                args = dataclasses.replace(args, sandbox=Sandbox.WORKSPACE_WRITE.value)
             try:
                 ids.request_id(args.request_id)
                 if not isinstance(args.exclusions, list) or any(not isinstance(name, str) for name in args.exclusions):
@@ -3235,6 +3306,14 @@ class Daemon:
                     raise ValueError("round_lease is reserved for gate-review jobs")
                 if any(workdir == p or p in workdir.parents for p in (Path("/tmp"), Path("/private/tmp"))) and not args.allow_tmp:
                     raise AdapterError("workdir is under /tmp", fix="pass --allow-tmp or use a durable workdir", reason="workdir-tmp")
+                if args.isolated_review and not self._accepted_request(args.request_id):
+                    # D-REVIEW-CWD1 (C-23.2): a request the daemon has not accepted is
+                    # refused here, after the gate checks above (a gate round's folder gets
+                    # their hint) and before the prompt read, the git call and the
+                    # dependency record below, so none of them runs for a broad folder. A
+                    # retry of an accepted request goes on to the C-6.2 lookup.
+                    from .adapters.isolation import review_places
+                    review_places(review_root, workdir)
                 # Only a regular file, never waiting in open(): a FIFO (or a device, which
                 # never ends) named here held this submit, `_submit_lock` and every submit after.
                 prompt = read_regular(Path(args.prompt_path).expanduser())
@@ -3361,38 +3440,6 @@ class Daemon:
                 # C-12.9: the MCP servers first, so the pin and the chain below see
                 # a job that runs only where a launch starts them, on Claude.
                 mcp_servers = claude_mcp.validate_names(args.mcp_servers or ())
-                # C-11.2: resolved as admission resolves it (same lanes, and the
-                # job's provider narrows a name two providers share), then kept as
-                # the lane id, so no later roster change can make it ambiguous.
-                lane = self._resolve_pin(args, model, reason) if args.pinned_lane else None
-                pinned_lane = lane.lane_id if lane else None
-                # The request digest keeps the pin as the caller wrote it, so a
-                # retry is compared with what it asked for, also across a roster
-                # change or this upgrade. Operator authorization was always bound
-                # to the enrolled lane's immutable id, and its digest still is.
-                digest_pin = pinned_lane if reason is not None else args.pinned_lane
-                if model:
-                    task_model = model
-                elif args.task:
-                    chain = scheduler.mcp_chain(self.policy, flatten_chain(self.policy["chains"][args.task],
-                        self.policy["tiers"].index(args.tier or "standard")), {"mcp_servers": mcp_servers})
-                    task_model = chain[0] if chain else None
-                else:
-                    task_model = next((k for k, v in self.policy["models"].items() if v["provider"] == lane.provider), None)
-                if mcp_servers:
-                    self._refuse_mcp(mcp_servers, sandbox, task_model, lane, turn)
-                if task_model is None:
-                    raise ValueError(f"pinned_lane: policy has no model for provider {lane.provider}")
-                provider = self.policy["models"][task_model]["provider"]
-                if lane and lane.provider != provider:
-                    raise ValueError("pinned lane and model providers disagree")
-                if needs_shell and (model or lane) and not launch_has_shell(provider, sandbox):
-                    raise AdapterError(f"needs a shell: {task_model} runs {sandbox.value} jobs without one",
-                                       code=7, fix="pass -s workspace-write, or pin a Codex model",
-                                       reason="needs-shell", details={"model": task_model, "sandbox": sandbox.value})
-                if lane:
-                    self._validate_home(lane)
-                mcp_found = self._mcp_entries(args, mcp_servers, workdir, resume) if mcp_servers else None
                 caps = self.policy["caps"]
                 max_attempts = args.max_attempts if args.max_attempts is not None else caps["max_attempts"]
                 max_wall_s = args.max_wall_s if args.max_wall_s is not None else caps["max_wall_s"]
@@ -3405,19 +3452,86 @@ class Daemon:
                 # alias spelled like the source ID. Routing uses the model pinned
                 # above, whose ID has already been checked against the source.
                 digest_model = resolve_model(self.policy, resume["model_id"]) if resume else model
+                # C-6.2: hash ordinary pins as written. Reserve authorization
+                # is bound to an enrolled lane id and always includes a model.
+                lane = self._resolve_pin(args, model, reason) if reason is not None else None
+                digest_pin = lane.lane_id if lane else args.pinned_lane
                 digest = ids.payload_digest(prompt, workdir=str(workdir), workdir_head=head,
                     task=args.task, tier=args.tier, pinned_model=digest_model, pinned_lane=digest_pin,
-                    sandbox=sandbox.value, exclusions=args.exclusions, out_path=out,
+                    sandbox=FULL_ACCESS if full_access else sandbox.value, exclusions=args.exclusions, out_path=out,
                     allow_desktop=args.allow_desktop, policy_hash=self.policy_digest,
                     isolated_review=args.isolated_review, review_root=review_root,
                     round_lease=args.round_lease, resume=resume,
                     unmeasured_reserve_reason=reason, mcp_servers=mcp_servers,
                     push_branch=args.push_branch, push_remote=push_remote, needs_shell=needs_shell,
-                    provider_qos=args.provider_qos, review_subject=args.review_subject, review_round=args.review_round)
+                    provider_qos=args.provider_qos, review_subject=args.review_subject, review_round=args.review_round,
+                    allow_same_family=args.allow_same_family)
                 if turn is not None:
                     # C-6.2 for turns: the message digest, not HEAD or the policy
                     # hash, so a restart can always re-bind the job (review IR-1).
                     digest = turn["digest"]
+                # Caller attribution is outside the digest (C-6.21). Resolve
+                # a replay before applying the family rules for new jobs (C-6.23).
+                existing = self.store.one("SELECT * FROM jobs WHERE request_id=?", (args.request_id,))
+                if existing:
+                    if existing["payload_digest"] != digest:
+                        # Named, so a caller settling a lost answer (C-16.3) learns
+                        # which job holds the id without another round trip.
+                        raise protocol.ProtocolError("request id already used with a different "
+                                                     f"payload by job {existing['job_id']}", reason="different-payload",
+                                                     details={"job_id": existing['job_id']})
+                    return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
+                            **self._where_it_writes(existing["job_id"], existing["sandbox"],
+                                                    bool(existing.get("full_access")))}
+                if args.allow_same_family and args.parent_job_id and args.kind != "resume":
+                    # C-6.23: a resume uses its parent field for the source job.
+                    message, fix = refusals.HANDLER_MESSAGES["same-family-consent"]
+                    raise AdapterError(message, code=7, fix=fix, reason="same-family-consent")
+                if args.task == "review" and args.caller_family is not None:
+                    if model is None:
+                        # A bare lane pin needs a model as well as consent to
+                        # authorize a review in the caller's own family.
+                        same_family = bool(args.pinned_lane) and self._pin_family(args) == args.caller_family
+                    else:
+                        same_family = (self.policy["models"][model]["provider"] == args.caller_family
+                                       and not args.allow_same_family)
+                    if same_family:
+                        message, fix = refusals.HANDLER_MESSAGES["review-same-family"]
+                        raise AdapterError(message, code=7, fix=fix, reason="review-same-family")
+                # C-11.2: resolve new lane pins as admission would, then store
+                # the id so a roster change cannot make the pin ambiguous.
+                if lane is None and args.pinned_lane:
+                    lane = self._resolve_pin(args, model, reason)
+                pinned_lane = lane.lane_id if lane else None
+                if model:
+                    task_model = model
+                elif args.task:
+                    chain = scheduler.mcp_chain(self.policy, routing_chain(self.policy, args.task,
+                        self.policy["tiers"].index(args.tier or "standard"), caller_family=args.caller_family,
+                        allow_same_family=args.allow_same_family), {"mcp_servers": mcp_servers})
+                    task_model = chain[0] if chain else None
+                else:
+                    task_model = next((k for k, v in self.policy["models"].items() if v["provider"] == lane.provider), None)
+                if mcp_servers:
+                    self._refuse_mcp(mcp_servers, sandbox, task_model, lane, turn)
+                # C-6.23: a review whose policy names no other-family reviewer
+                # from its tier up is accepted and waits, naming that family.
+                awaiting_reviewer = task_model is None and not model and scheduler.required_review_family(
+                    {"task": args.task, "caller_family": args.caller_family,
+                     "allow_same_family": args.allow_same_family}) is not None
+                if task_model is None and not awaiting_reviewer:
+                    raise ValueError(f"pinned_lane: policy has no model for provider {lane.provider}")
+                provider = (self.policy["models"][task_model]["provider"] if task_model
+                            else lane.provider if lane else None)
+                if lane and lane.provider != provider:
+                    raise ValueError("pinned lane and model providers disagree")
+                if needs_shell and provider and (model or lane) and not launch_has_shell(provider, sandbox):
+                    raise AdapterError(f"needs a shell: {task_model} runs {sandbox.value} jobs without one",
+                                       code=7, fix="pass -s workspace-write, or pin a Codex model",
+                                       reason="needs-shell", details={"model": task_model, "sandbox": sandbox.value})
+                if lane:
+                    self._validate_home(lane)
+                mcp_found = self._mcp_entries(args, mcp_servers, workdir, resume) if mcp_servers else None
                 # C-8.4, C-6.5: the workdir is recorded in its one spelling, as far as each
                 # name in it can be looked up now (a name that cannot stays as typed). Retention's
                 # `worktree-in-use` pin compares recorded strings in SQL, so a queued job
@@ -3437,16 +3551,14 @@ class Daemon:
                 # An argument refusal: the wire reads its template (C-25.7); the
                 # words stay with the exception for its direct callers.
                 raise protocol.ProtocolError(str(exc), reason="invalid-args") from exc
-            existing = self.store.one("SELECT * FROM jobs WHERE request_id=?", (args.request_id,))
-            if existing:
-                if existing["payload_digest"] != digest:
-                    # Named, so a caller settling a lost answer (C-16.3) learns
-                    # which job holds the id without another round trip.
-                    raise protocol.ProtocolError("request id already used with a different "
-                                                 f"payload by job {existing['job_id']}", reason="different-payload",
-                                                 details={"job_id": existing['job_id']})
-                return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
-                        **self._where_it_writes(existing["job_id"], existing["sandbox"])}
+            if args.isolated_review:
+                # D-REVIEW-CWD1 (C-23.2): again after the C-6.2 lookup, for a request whose
+                # job was there at the first check and is gone now (retention pruned it). A
+                # request accepted before these checks was answered with its job, whose
+                # launch refuses, just above. Before the dry run. `broad_folder` raises
+                # nothing of its own.
+                from .adapters.isolation import review_places
+                review_places(review_root, workdir)
             if fence and accepted:
                 # The accepted job is gone (retention pruned it since the check
                 # above), so this request makes a new job after all.
@@ -3455,7 +3567,7 @@ class Daemon:
                                 existing=[r["job_id"] for r in self.store.query("SELECT job_id FROM jobs")])
             jobdir = self.root / "jobs" / job_id
             values = dataclasses.asdict(args)
-            for k in ("allow_tmp", "no_preamble", "dry_run", "batch", "pinned_provider"):
+            for k in ("allow_tmp", "no_preamble", "dry_run", "batch", "pinned_provider", "caller_session_kind"):
                 values.pop(k)
             values.update(job_id=job_id, state="queued", payload_digest=digest, needs_shell=needs_shell,
                           workdir=recorded_workdir, workdir_head=head, out_path=out,
@@ -3463,7 +3575,7 @@ class Daemon:
                           pinned_model=model, pinned_lane=pinned_lane, prompt_path=str(jobdir / "prompt.md"),
                           exclusions=json.dumps(sorted(args.exclusions)), policy_hash=self.policy_digest,
                           max_attempts=max_attempts, max_wall_s=max_wall_s, created_at=utcnow(),
-                          mcp_servers=json.dumps(list(mcp_servers)))
+                          mcp_servers=json.dumps(list(mcp_servers)), full_access=int(full_access))
             values["review_root"] = review_root
             if args.dry_run:
                 return {"dry_run": True, "decision": decision_rows(       # C-9.6 (review r2 of #263, P3-2)
@@ -3477,7 +3589,8 @@ class Daemon:
             if turn is None:
                 by_policy = from_policy and sandbox == Sandbox.WORKSPACE_WRITE
                 try:
-                    cleared = self._writable_precheck(values, instance, write_target)
+                    cleared = self._writable_precheck({**values, "caller_session_kind": args.caller_session_kind},
+                                                      instance, write_target)
                 except AdapterError as exc:
                     if not by_policy:
                         raise
@@ -3583,6 +3696,12 @@ class Daemon:
                          "refuses .github/ changes, submodules, absolute or '..' or chained symlinks, rewritten "
                          "history, and policy size/count limits; a refusal keeps the job accepted for a human or "
                          "hub push.\n\n").encode()
+            if args.isolated_review and args.kind != "gate-review":
+                # D-REVIEW-CWD1: before any other note, with or without --no-preamble.
+                # Both folders in the one spelling the daemon records (`folders.canonical`).
+                note = REVIEW_ROOT_NOTE.format(root=note_path(folders.canonical(review_root)),
+                                               cwd=note_path(recorded_workdir)).encode() + note
+                manifest["review_root_note"] = True
             # C-12.11: every `--task review` job, whatever its sandbox or
             # `--no-preamble`. Not a gate round (kind `gate-review`, no task):
             # its peer prompt allows no text outside the verdict sentinels.
@@ -3611,6 +3730,7 @@ class Daemon:
                          **({"pin": {"requested": args.pinned_lane, "lane_id": pinned_lane}}
                             if args.pinned_lane and args.pinned_lane != pinned_lane else {}),
                          **({"caller_instance": instance} if instance else {}),
+                         **caller_attribution(args),
                          **({"write_target": write_target} if write_target else {}),
                          **({"folder": folder} if folder else {}),
                          "depends": depends,
@@ -3640,7 +3760,7 @@ class Daemon:
                 raise
             self._notify()
             return {"job_id": job_id, "request_id": args.request_id, "created": True,
-                    **self._where_it_writes(job_id, sandbox.value)}
+                    **self._where_it_writes(job_id, sandbox.value, full_access)}
 
     def _resolve_pin(self, args: protocol.SubmitArgs, model: str | None, reason: str | None) -> Lane:
         """C-11.2: the lane a submitted pin names, resolved once, as admission would.
@@ -3655,7 +3775,9 @@ class Daemon:
         on, and its digest then decides.
         """
         job_provider = scheduler.pin_provider(self.policy, {"pinned_model": model, "task": args.task, "tier": args.tier,
-                                                            "mcp_servers": list(args.mcp_servers or ())})
+                                                            "mcp_servers": list(args.mcp_servers or ()),
+                                                            "caller_family": args.caller_family,
+                                                            "allow_same_family": args.allow_same_family})
         roster = self._pin_roster()
         flag = args.pinned_provider if args.pinned_provider in ("claude", "codex") else None
         if flag and not any(lane["lane_id"] == args.pinned_lane for lane in roster):
@@ -3676,6 +3798,14 @@ class Daemon:
         if not lane:
             raise ValueError(f"unknown lane {args.pinned_lane}")
         return lane
+
+    def _pin_family(self, args: protocol.SubmitArgs) -> str | None:
+        """C-6.23: the provider of the lane a submission pins, when it is known:
+        the enrolled lane of that exact id, else the `-a`/`-H` flag's provider."""
+        lane = next((row for row in self._pin_roster() if row["lane_id"] == args.pinned_lane), None)
+        if lane is not None:
+            return lane["provider"]
+        return args.pinned_provider if args.pinned_provider in ("claude", "codex") else None
 
     def _policy_entry(self, args: protocol.SubmitArgs) -> str | None:
         """C-11.1: the `permissions` entry a submit that named no sandbox reads."""
@@ -3844,7 +3974,8 @@ class Daemon:
         pinned_model = _resume_pin(self.policy, evidence.get("model_short") if isinstance(evidence, dict) else None,
                                    attempt["model_requested"])
         args = dataclasses.replace(args, workdir=source["worktree"] or source["workdir"],
-            sandbox=source["sandbox"], in_place=source["sandbox"] == "workspace-write",
+            sandbox=FULL_ACCESS if source.get("full_access") else source["sandbox"],
+            in_place=source["sandbox"] == "workspace-write",
             pinned_lane=attempt["lane_id"], pinned_model=pinned_model,
             task=source["task"], tier=source["tier"], allow_desktop=bool(source["allow_desktop"]),
             review_subject=source.get("review_subject"), review_round=source.get("review_round"),
@@ -4153,7 +4284,9 @@ class Daemon:
             # A Codex thread has a session id but no Claude writer-process
             # identity. Keep target, revive and policy-cap checks; only the
             # process comparison belongs to callers that supply that identity.
-            if job.get("caller_family") == "codex":
+            # The kind of id decides, never the declared family (C-6.5): a
+            # Claude session that declares codex is still compared.
+            if codex_writer_exempt(job):
                 continue
             theirs = recorded[holder].get("caller_instance")
             if instance is not None and theirs == instance:
@@ -4497,7 +4630,7 @@ class Daemon:
             for job in jobs:
                 job["review"] = stored_review_result(job, job.pop("_review_evidence_json"))
             batches = self._batches([row["job_id"] for row in jobs])
-            return {"jobs": [{**row, "batch": batches[row["job_id"]]} if row["job_id"] in batches else row
+            return {"jobs": [public_job({**row, "batch": batches[row["job_id"]]} if row["job_id"] in batches else row)
                              for row in jobs]}
         if op == "show":
             a = protocol.coerce_args(protocol.ShowArgs, args)
@@ -4516,7 +4649,8 @@ class Daemon:
                 "SELECT * FROM attempts WHERE job_id=? ORDER BY seq", (a.job_id,))]
             accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
             job["review"] = stored_review_result(job, accepted["evidence_json"] if accepted else None)
-            return {"job": job, "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
+            return {"job": public_job(job), "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
+                    **{key: submitted[key] for key in protocol.CALLER_ATTRIBUTION_KEYS if key in submitted},
                     "uncommitted": submitted.get("uncommitted"),
                     "cancel": self._cancel_info(a.job_id),
                     "workspace": ({"at": workspace["ts"], "event": workspace["kind"],
@@ -4564,6 +4698,11 @@ class Daemon:
             a = protocol.coerce_args(protocol.WhyArgs, args)
             if a.job_id:
                 return self._why_job(self._job(a.job_id))
+            if a.caller_family is not None and (type(a.caller_family) is not str
+                                               or a.caller_family not in ("claude", "codex")):
+                raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["caller-family"][0], reason="caller-family")
+            if type(a.allow_same_family) is not bool:
+                raise protocol.ProtocolError("allow_same_family must be true or false", reason="invalid-args")
             # C-9.6 (review r2 of #263, P3-2): a hold's source as every reader shows it.
             decision = decision_rows(dataclasses.asdict(self._pick(dataclasses.asdict(a),
                                                                    desktop=self._desktop_identity())))
@@ -4678,7 +4817,8 @@ class Daemon:
             # the count of jobs it keeps waiting over the whole store (C-17.4).
             view["task_holds"] = task_holds.listing(
                 self._task_holds_now(), waiting=task_holds.waiting_counts(self.store.query(task_holds.WAITING_SQL)))
-            return {**view, "status": render.status(view), "pid": os.getpid(), "version": __version__, "state_root": str(self.root),
+            return {**view, "jobs": [public_job(job) for job in view["jobs"]],
+                    "status": render.status(view), "pid": os.getpid(), "version": __version__, "state_root": str(self.root),
                     "timers": self.timers.status(), "alerts": self.timers.alerts.active(),  # C-18.4
                     "claude_cards": self.timers.cards_view(),  # C-9.10
                     "active_attempts": self.store.one("SELECT count(*) n FROM attempts WHERE state IN ('reserved','starting','running','finalizing')")["n"],
@@ -5199,7 +5339,7 @@ class Daemon:
                     "SELECT * FROM attempts WHERE job_id=? ORDER BY seq DESC LIMIT 1", (job["job_id"],))
                 job["attempt"] = shell_flags(attempt) if attempt is not None else None
                 job["notices"] = self.store.query("SELECT * FROM notices WHERE job_id=? ORDER BY notice_id", (job["job_id"],))
-        return {"jobs": jobs, "timeout": False, **_retired_field(retired)}
+        return {"jobs": [public_job(job) for job in jobs], "timeout": False, **_retired_field(retired)}
 
     def _running_s(self, job_id: str, *, finishing_attempt_id: str | None = None) -> float:
         """D-WALL1: counted provider execution, ending at a known exit.
@@ -6831,11 +6971,40 @@ class Daemon:
                     self._notice(tx, current, "as the job ended, " + self._held_line(current, data), again=True)
         return artifact
 
-    def _where_it_writes(self, job_id: str, sandbox: str) -> dict:
+    def _where_it_writes(self, job_id: str, sandbox: str, full_access: bool = False) -> dict:
         """For the caller (review of d261): the sandbox the job got, and for a
-        writable job that is not in place, the worktree it will write in."""
+        writable job that is not in place, the worktree it will write in. A
+        full-access job's is `danger-full-access` (C-12.12): it starts in that
+        worktree and may write anywhere."""
         workspace = (self._read_json(self.root / "jobs" / job_id / "manifest.json") or {}).get("workspace") or {}
-        return {"sandbox": sandbox, "worktree": workspace.get("worktree")}
+        return {"sandbox": FULL_ACCESS if full_access else sandbox, "worktree": workspace.get("worktree")}
+
+    def _refuse_full_access(self, args: protocol.SubmitArgs) -> None:
+        """C-12.12, D-FULL-ACCESS1: full access only for a fresh dispatch, or a resume
+        of one, whose task the policy names in `full_access.tasks`. Never for a
+        review, whose launch must not publish (C-12.4), nor an isolated review or a
+        gate round, which read only (C-23.2), nor a conversation's turn."""
+        if args.kind not in ("dispatch", "resume"):
+            raise AdapterError(f"full access is for dispatched jobs, not a {args.kind} job", code=7,
+                               fix="submit it with -s workspace-write", reason="full-access-kind")
+        if args.isolated_review:
+            raise AdapterError("an isolated review reads only, never with full access", code=7,
+                               fix="pass -s read-only for an isolated review", reason="full-access-isolated")
+        if args.task == "review" or args.review_subject is not None:
+            raise AdapterError("a review never runs with full access: its launch must not publish", code=7,
+                               fix="pass -s workspace-write, or drop -s for the review's own worktree",
+                               reason="full-access-review")
+        self._refuse_full_access_policy(args.task, resume=args.kind == "resume")
+
+    def _refuse_full_access_policy(self, task: str | None, *, resume: bool) -> None:
+        """C-12.12: admission to full access also depends on the current policy
+        at every attempt launch, not just the policy at submission."""
+        if not full_access_permitted(self.policy, task):
+            what = f"{task} jobs" if task else "a job with no task"
+            raise AdapterError(f"the policy does not allow full access for {what}", code=7,
+                               fix=refusals.FULL_ACCESS_RESUME_FIX if resume else refusals.FULL_ACCESS_FIX,
+                               reason="full-access-policy",
+                               details={"task": task, **({refusals.FULL_ACCESS_RESUME: True} if resume else {})})
 
     def _launch_dir(self, job: dict, provider: str | None = None) -> str:
         """Where the provider starts: the caller's directory, or in a worktree the
@@ -7483,7 +7652,7 @@ class Daemon:
         prompt = directory / "prompt.md"
         self._publish("probe-prompt", prompt, b"Reply with exactly OK. Do not use tools.\n")
         spec = self._spec(job, kind="probe", workdir=str(directory), prompt_path=str(prompt),
-                          sandbox=Sandbox.READ_ONLY, out_path=None, mcp_servers=(), mcp_config=None)
+                          sandbox=Sandbox.READ_ONLY, full_access=False, out_path=None, mcp_servers=(), mcp_config=None)
         launch = adapter.build_launch(spec, holder, directory, lane, credential_env,
                                       model["id"], model.get("effort"), prompt,
                                       self._guard_override(adapter, lane, str(directory),
@@ -10562,6 +10731,15 @@ class Daemon:
         if job["cancel_requested_at"]:
             self._unlaunched(a, "cancelled-before-launch")
             return
+        # C-12.12: a queued dispatch/resume, retry or recovered job may have
+        # been accepted under another policy. Refuse before any provider
+        # processes start; never turn the request into a plain writer.
+        if job.get("full_access"):
+            try:
+                self._refuse_full_access_policy(job["task"], resume=True)
+            except AdapterError as exc:
+                self._launch_failure(a, f"{exc.reason}: {self._refused_job(a['job_id'], exc)}", rc=exc.code)
+                return
         adir = attempt_dir(self.root, a["job_id"], a["seq"])
         adir.mkdir(mode=0o700, exist_ok=True)
         lane = self.store.get_lane(a["lane_id"])
