@@ -33,7 +33,7 @@ from .claude_turn import ClaudeTurn
 from .codex_turn import CodexTurn
 from .reconcile import SETTINGS_FRAME, USER_FRAME
 from .store import ConversationError, ConversationStore, TitleUpdate
-from .turn import COMPLETE, FAILED, RUNNING, Approval, Event, Frame, Image, Outcome, Step, TurnSpec
+from .turn import COMPLETE, FAILED, RUNNING, Approval, Event, Frame, Image, LimitedOutcome, Outcome, Step, TurnSpec
 from .titles import CLAIMED, OPEN, PIPE_FLOOR, SessionTitle, TITLE_CANCEL_FRAME, TITLE_FRAME, request_line
 
 FLUSH_S = 0.25
@@ -328,12 +328,15 @@ class TurnRunner:
                 # first runner may have died after writing it but before closing
                 # stdin, and its hold may since have lifted. Starting the driver
                 # again would let an old initialization answer send the message.
-                self.driver.outcome = Outcome(**{field.name: self.recorded[field.name]
-                                                 for field in fields(Outcome) if field.name in self.recorded})
+                outcome_type = LimitedOutcome if self.recorded.get("limit_kind") else Outcome
+                self.driver.outcome = outcome_type(**{field.name: self.recorded[field.name]
+                                                       for field in fields(outcome_type) if field.name in self.recorded})
                 self.driver.phase = "ended"
                 self.stop_reason = self.recorded.get("stop_reason") or self.stop_reason
                 for name in ("accepted", "answered", "limited", "served_model"):
                     setattr(self.driver, name, getattr(self.driver.outcome, name))
+                if isinstance(self.driver.outcome, LimitedOutcome):
+                    self.driver.limit_kind = self.driver.outcome.limit_kind
                 self._apply(Step(frames=[Frame("close", "close", stops=True)], outcome=self.driver.outcome))
             else:
                 self._apply(self.driver.start())
@@ -453,11 +456,15 @@ class TurnRunner:
             finally:
                 driver = self.driver
                 if driver.outcome is None:          # the driver failed too: the outcome EOF would give
-                    driver.outcome = Outcome(FAILED, "ended-without-result", ended_by="eof",
-                                             accepted=bool(getattr(driver, "accepted", False)),
-                                             answered=bool(getattr(driver, "answered", False)),
-                                             limited=bool(getattr(driver, "limited", False)),
-                                             served_model=getattr(driver, "served_model", None))
+                    limited = bool(getattr(driver, "limited", False))
+                    kind = getattr(driver, "limit_kind", None)
+                    facts = dict(ended_by="eof", accepted=bool(getattr(driver, "accepted", False)),
+                                 answered=bool(getattr(driver, "answered", False)), limited=limited,
+                                 served_model=getattr(driver, "served_model", None))
+                    if limited and kind:
+                        driver.outcome = LimitedOutcome(FAILED, "ended-without-result", **facts, limit_kind=kind)
+                    else:
+                        driver.outcome = Outcome(FAILED, "ended-without-result", **facts)
 
         for step in (lambda: self.end_title("relay-failed"), lambda: self._discard_steers("relay-failed"),
                      contain, end, self._flush, self._report):

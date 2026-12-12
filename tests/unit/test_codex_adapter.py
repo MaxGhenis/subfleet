@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import uuid
 from dataclasses import replace
@@ -26,7 +27,7 @@ REQUIRED_CASES = (
     "success", "limit-with-clock", "limit-no-clock", "credits-rejection",
     "auth-401", "refresh-token-revoked", "cli-too-old", "content-filter", "content-cyber-flag",
     "stream-disconnect", "model-at-capacity", "model-at-capacity-sol", "spawn-fail", "model-scoped-limit",
-    "cut-off-item-completed", "cut-off-item-started", "cut-off-error",
+    "cut-off-item-completed", "cut-off-item-started", "cut-off-error", "api-spend-limit",
 )
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
 THREAD = "01991c18-2680-7000-8000-000000000001"
@@ -252,6 +253,95 @@ def test_resume_keeps_native_model_instead_of_forwarding_policy_alias(tmp_path):
     assert "-m" not in launch.argv
     assert "astra" not in launch.argv
     assert launch.argv[-3:] == ("resume", THREAD, "-")
+
+
+@pytest.mark.parametrize("sandbox", list(Sandbox))
+@pytest.mark.parametrize("network", [False, True])
+def test_resume_launch_names_its_sandbox_once_before_the_resume_subcommand(tmp_path, sandbox, network):
+    """C-12.3 Codex 0.172.0 restores the saved sandbox unless the launch selects one explicitly (89feadf3cc).
+
+    The explicit `--sandbox` before `resume` gives Subfleet control of the resume sandbox.
+    """
+    home = tmp_path / "lane-home"
+    prompt = tmp_path / "continuation.md"
+    prompt.write_bytes(b"Continue the work.\n")
+    job = replace(_job(tmp_path, prompt, sandbox), network=network)
+    launch = CodexAdapter().resume_launch(
+        job, "job/a2", tmp_path / "a2", _lane(home), {"CODEX_HOME": str(home)},
+        THREAD, prompt, GUARD_OVERRIDE,
+    )
+    assert launch is not None
+    argv = launch.argv
+    assert argv.count("--sandbox") == 1
+    assert argv[argv.index("--sandbox") + 1] == sandbox.value
+    assert argv.count("resume") == 1
+    assert argv[-3:] == ("resume", THREAD, "-")
+    assert not {"-C", "--cd", "--remote", "--remote-auth-token-env"}.intersection(argv)
+    if sandbox == Sandbox.WORKSPACE_WRITE and network:
+        assert "sandbox_workspace_write.network_access=true" in argv
+
+
+APPROVAL_NEVER = 'approval_policy="never"'
+
+
+def assert_approvals_off(argv):
+    """`-c approval_policy="never"` once among the options (before any `resume`), and no
+    other `-c`/`--config` or flag that sets the approval policy or its reviewer."""
+    argv = list(argv)
+    stop = argv.index("resume") if "resume" in argv else len(argv)
+    configs = [(at, argv[at + 1]) for at, arg in enumerate(argv[:-1]) if arg in ("-c", "--config")]
+    ours = [at for at, value in configs if value == APPROVAL_NEVER]
+    assert len(ours) == 1, f"{APPROVAL_NEVER} appears {len(ours)} times"
+    assert ours[0] < stop
+    others = [value for _, value in configs if value != APPROVAL_NEVER
+              and value.split("=", 1)[0].strip() in {"approval_policy", "approvals_reviewer"}]
+    assert not others
+    assert not any(arg.startswith(("--config=", "--ask-for-approval", "--dangerously")) for arg in argv)
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+@pytest.mark.parametrize("sandbox,full_access", [
+    (Sandbox.READ_ONLY, False), (Sandbox.WORKSPACE_WRITE, False), (Sandbox.WORKSPACE_WRITE, True),
+], ids=["read-only", "workspace-write", "full-access"])
+@pytest.mark.parametrize("network", [False, True])
+def test_every_exec_launch_turns_approvals_off_before_resume(tmp_path, resume, sandbox, full_access, network):
+    """C-12.3 D-CODEX-0177 codex-cli 0.174.0 (#63515) stopped forcing `never` on exec, and
+    0.175.0 (#65236) routes an eligible OpenAI session's approvals to the automatic
+    reviewer, which can approve a sandbox escape. Every launch, fresh or resumed, sets
+    `never` itself."""
+    home = tmp_path / "lane-home"
+    prompt = tmp_path / "prompt.md"
+    prompt.write_bytes(b"Caller prompt.\n")
+    job = replace(_job(tmp_path, prompt, sandbox), network=network, full_access=full_access)
+    adapter, credential = CodexAdapter(), {"CODEX_HOME": str(home)}
+    if resume:
+        launch = adapter.resume_launch(job, "job/a2", tmp_path / "a2", _lane(home), credential, THREAD, prompt,
+                                       GUARD_OVERRIDE)
+        assert launch.argv[-3:] == ("resume", THREAD, "-")
+    else:
+        launch = adapter.build_launch(job, "job/a1", tmp_path / "a1", _lane(home), credential, MODEL, "high",
+                                      prompt, GUARD_OVERRIDE)
+    assert launch.argv[launch.argv.index("--sandbox") + 1] == ("danger-full-access" if full_access
+                                                                else sandbox.value)
+    assert_approvals_off(launch.argv)
+
+
+def test_an_isolated_review_turns_approvals_off_too(tmp_path, monkeypatch):
+    """C-12.3 C-23.2 D-CODEX-0177 The isolated review's own configuration keeps the key.
+    An isolated review never resumes (`isolation-resume-codex`)."""
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin:/bin"})
+    folder, home = tmp_path / "review", tmp_path / "lane-home"
+    folder.mkdir()
+    home.mkdir()
+    prompt = tmp_path / "prompt.md"
+    prompt.write_bytes(b"Review this.\n")
+    job = replace(_job(folder, prompt), task="review", isolated_review=True, review_root=str(folder))
+    adapter, credential = CodexAdapter(), {"CODEX_HOME": str(home)}
+    adapter.isolation_inspector = lambda *args, **kwargs: (
+        {"requirements": None}, {"layers": [{"name": {"type": "user"}, "config": {}}]}, [])
+    launch = adapter.build_launch(job, "job/a1", tmp_path / "a1", _lane(home), credential, MODEL, None, prompt, None)
+    assert "--ignore-user-config" in launch.argv
+    assert_approvals_off(launch.argv)
 
 
 def test_authentication_precedes_admission_and_quota(tmp_path):
@@ -604,6 +694,313 @@ def test_unreported_limit_clock_is_one_hour_and_marked_guessed(tmp_path):
     assert outcome.closure.clock_source == ClockSource.GUESSED
     until = datetime.fromisoformat(outcome.closure.until_at.replace("Z", "+00:00"))
     assert until == NOW + timedelta(hours=1)
+
+
+@pytest.mark.parametrize("scope", ["key", "project", "organization"])
+@pytest.mark.parametrize("where", ["error", "turn.failed", "stderr", "stderr-429"])
+def test_api_spend_limit_is_limited_with_an_account_closure(tmp_path, scope, where):
+    """C-9.2 C-9.4 The three Codex 0.172.0 spend-limit messages close the account for one guessed hour."""
+    message = f"Your API {scope} has reached its spend limit."
+    if where == "turn.failed":
+        launch = _events(tmp_path, {"type": "turn.failed", "error": {"message": message}})
+    elif where == "stderr":
+        launch = _events(tmp_path, stderr=message + "\n")
+    else:
+        stderr = "ERROR: unexpected status 429 Too Many Requests\n" if where == "stderr-429" else ""
+        launch = _events(tmp_path, {"type": "thread.started", "thread_id": THREAD}, {"type": "turn.started"},
+                         {"type": "error", "message": message}, stderr=stderr)
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure is not None
+    assert outcome.closure.scope == "account"
+    assert outcome.closure.clock_source == ClockSource.GUESSED
+    until = datetime.fromisoformat(outcome.closure.until_at.replace("Z", "+00:00"))
+    assert until == NOW + timedelta(hours=1)
+    assert outcome.closure.reason.value == "provider-limit"
+    assert outcome.closure.lane_id == "codex-4"
+    if where == "stderr-429":
+        assert outcome.cls is not OutcomeClass.TRANSIENT
+
+
+@pytest.mark.parametrize("message", [
+    "Error code: api_key_spend_limit_exceeded",
+    "Error code: project_spend_limit_exceeded",
+    "Error code: organization_spend_limit_exceeded",
+    "codexErrorInfo: organizationSpendLimitExceeded",
+])
+def test_spend_limit_codes_are_limited(tmp_path, message):
+    """C-9.2 C-9.4 Spend-limit codes and kinds in stderr are provider-limit evidence."""
+    launch = _events(tmp_path, stderr=message + "\n")
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit(1))
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure is not None
+    assert outcome.closure.reason.value == "provider-limit"
+
+
+def test_spend_limit_code_diagnostic_keeps_its_own_reported_reset(tmp_path):
+    message = "Error code: project_spend_limit_exceeded. Try again at 2026-09-05T17:00:00Z"
+    launch = _events(tmp_path, stderr=f"{message}\n")
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.clock_source == ClockSource.REPORTED
+    assert outcome.closure.until_at == "2026-09-05T17:00:00Z"
+
+
+@pytest.mark.parametrize("quoted", [
+    "ERROR: Your API project has reached its spend limit.",
+    "Error code: project_spend_limit_exceeded",
+])
+def test_quoted_spend_refusal_in_multiline_tool_diagnostic_keeps_disconnect(tmp_path, quoted):
+    stderr = f"ERROR codex_core::tools::router: tool verification failed\n{quoted}\n"
+    launch = _events(tmp_path, {"type": "turn.failed", "error": {
+        "message": "stream disconnected before completion"}}, stderr=stderr)
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.TRANSIENT
+    assert outcome.closure is None
+    assert outcome.evidence["quota"] is None
+
+
+def test_quoted_spend_refusal_in_failure_metadata_keeps_disconnect(tmp_path):
+    launch = _events(tmp_path, {"type": "turn.failed", "error": {
+        "message": "stream disconnected before completion", "metadata": {
+            "message": "Your API project has reached its spend limit.",
+            "code": "project_spend_limit_exceeded",
+        }}})
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.TRANSIENT
+    assert outcome.closure is None
+    assert outcome.evidence["quota"] is None
+
+
+@pytest.mark.parametrize("message", [
+    "Your API project has not reached its spend limit.",
+    "The text 'Your API project has reached its spend limit.' was quoted in a diagnostic.",
+    "Your API project has reached its spend limit. This is an example from the tool manual.",
+    "projectSpendLimitExceeded",
+    "Error code: project_spend_limit_exceeded_v2",
+    "codexErrorInfo: unlisted_projectSpendLimitExceeded_v2",
+])
+@pytest.mark.parametrize("where", ["event", "stderr"])
+def test_spend_mentions_and_unknown_codes_do_not_close_lane(tmp_path, message, where):
+    launch = (_events(tmp_path, {"type": "turn.failed", "error": {"message": message}})
+              if where == "event" else _events(tmp_path, stderr=f"{message}\n"))
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.UNKNOWN
+    assert outcome.closure is None
+
+
+@pytest.mark.parametrize("fields,expected", [
+    ({"code": "api_key_spend_limit_exceeded"}, OutcomeClass.LIMITED),
+    ({"codexErrorInfo": "projectSpendLimitExceeded"}, OutcomeClass.LIMITED),
+    ({"codexErrorInfo": {"organizationSpendLimitExceeded": {}}}, OutcomeClass.LIMITED),
+    ({"code": "project_spend_limit_exceeded_v2"}, OutcomeClass.UNKNOWN),
+    ({"codexErrorInfo": "unlisted_projectSpendLimitExceeded_v2"}, OutcomeClass.UNKNOWN),
+])
+def test_spend_refusal_requires_an_exact_structured_code(tmp_path, fields, expected):
+    launch = _events(tmp_path, {"type": "turn.failed", "error": {
+        "message": "Request failed.", **fields}})
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == expected
+    assert (outcome.closure is not None) is (expected == OutcomeClass.LIMITED)
+
+
+@pytest.fixture
+def classify_synthetic_failure(monkeypatch):
+    path = Path("/nonexistent-subfleet-quota-attempt")
+    adapter = CodexAdapter(now=lambda: NOW)
+    monkeypatch.setattr(codex_module, "_stream_path", lambda *_: path)
+    monkeypatch.setattr(adapter, "deliverable", lambda *_: b"Synthetic answer")
+
+    def classify(*events, stderr="", rc=1):
+        monkeypatch.setattr(codex_module, "_events", lambda *_, **_kw: iter(events))
+        monkeypatch.setattr(adapter, "read_text", lambda _: stderr)
+        return adapter.classify(path, _launch(path), _exit(rc))
+
+    return classify
+
+
+@pytest.mark.parametrize("quoted", [
+    "Quota exceeded.",
+    "ERROR: Insufficient credits.",
+    "ERROR codex_core::review_nonexistent: Your API project has reached its spend limit.",
+    "ERROR codex_core::client: Quota exceeded.",
+])
+def test_unframed_headers_and_quota_text_inside_tool_stderr_are_payload(classify_synthetic_failure, quoted):
+    stderr = f"ERROR codex_core::tools::router: captured tool output\n{quoted}\n"
+    outcome = classify_synthetic_failure(stderr=stderr)
+    assert outcome.closure is None
+    assert outcome.evidence["quota"] is None
+
+
+@pytest.mark.parametrize("message", [
+    '"Quota exceeded."',
+    "Tool runner captured: Quota exceeded.",
+    "The account has not reached its usage limit.",
+    "The model still has credits available.",
+    "The tool reported that credits are exhausted.",
+])
+@pytest.mark.parametrize("where", ["event", "stderr"])
+def test_ambiguous_quota_and_credit_wording_does_not_close(classify_synthetic_failure, message, where):
+    outcome = (classify_synthetic_failure({"type": "error", "message": message}) if where == "event"
+               else classify_synthetic_failure(stderr=message))
+    assert outcome.cls == OutcomeClass.UNKNOWN
+    assert outcome.closure is None
+
+
+@pytest.mark.parametrize("metadata", [
+    {"metadata": {"error": {"message": "Quota exceeded.", "code": "insufficient_credits"}}},
+    {"error": {"message": "Quota exceeded.", "code": "insufficient_credits"}},
+])
+def test_nonterminal_error_uses_only_its_own_provider_fields(classify_synthetic_failure, metadata):
+    outcome = classify_synthetic_failure({"type": "error", "message": "Connection reset.", **metadata})
+    assert outcome.cls == OutcomeClass.TRANSIENT
+    assert outcome.closure is None
+
+
+def test_legacy_quota_keeps_its_reason_scope_and_guessed_clock_beside_metadata(classify_synthetic_failure):
+    outcome = classify_synthetic_failure({"type": "turn.failed", "error": {
+        "message": "Usage limit reached.",
+        "metadata": {"message": "Insufficient credits.", "scope": "nonexistent-metadata-model",
+                     "resets_at": "2026-09-05T18:00:00Z"},
+    }})
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert (outcome.closure.reason.value, outcome.closure.scope, outcome.closure.clock_source,
+            outcome.closure.until_at) == ("provider-limit", "account", ClockSource.GUESSED, "2026-09-05T13:00:00Z")
+
+
+def test_provider_spend_refusal_after_multiline_tool_diagnostic_is_evidence(classify_synthetic_failure):
+    stderr = (
+        "ERROR codex_core::tools::router: tool verification failed\n"
+        "ERROR: Your API organization has reached its spend limit.\n"
+        "ERROR codex_core::review_nonexistent: Quota exceeded.\n"
+        "2026-09-05T12:00:00Z ERROR codex_core::client: Your API project has reached its spend limit.\n"
+    )
+    outcome = classify_synthetic_failure(stderr=stderr)
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.source_event == stderr.splitlines()[-1]
+
+
+def test_structured_quota_after_tool_output_still_closes_and_recovered_quota_can_succeed(classify_synthetic_failure):
+    stderr = "ERROR codex_core::tools::router: tool output\nQuota exceeded.\n"
+    refusal = {"type": "error", "message": "Insufficient credits."}
+    outcome = classify_synthetic_failure(refusal, stderr=stderr)
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.reason.value == "credits"
+    assert outcome.evidence["quota"] == refusal
+
+    outcome = classify_synthetic_failure(refusal, {"type": "turn.completed"}, stderr=stderr, rc=0)
+    assert outcome.cls == OutcomeClass.OK
+    assert outcome.closure is None
+
+
+@pytest.mark.parametrize("terminal,clock_source,until_at", [
+    ({"message": "Your API project has reached its spend limit.", "model": "incidental-synthetic-model"},
+     ClockSource.REPORTED, "2026-09-05T17:00:00Z"),
+    ({"message": "Your API project has reached its spend limit.", "scope": "another-synthetic-model"},
+     ClockSource.GUESSED, "2026-09-05T13:00:00Z"),
+    ({"message": "Your API organization has reached its spend limit."},
+     ClockSource.GUESSED, "2026-09-05T13:00:00Z"),
+    ({"message": "stream disconnected before completion"}, ClockSource.GUESSED, "2026-09-05T13:00:00Z"),
+])
+def test_paired_spend_errors_use_a_clock_only_for_the_same_refusal(tmp_path, terminal, clock_source, until_at):
+    launch = _events(tmp_path, {"type": "error", "message": "Your API project has reached its spend limit.",
+                               "scope": "synthetic-model"},
+                     {"type": "turn.failed", "message": "The turn failed.",
+                      "error": {**terminal, "resets_at": "2026-09-05T17:00:00Z"}})
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.scope == "synthetic-model"
+    assert outcome.closure.clock_source == clock_source
+    assert outcome.closure.until_at == until_at
+    assert json.loads(outcome.closure.source_event)["type"] == (
+        "turn.failed" if clock_source == ClockSource.REPORTED else "error")
+
+
+def test_spend_refusal_does_not_use_quoted_metadata_clock(tmp_path):
+    launch = _events(tmp_path, {"type": "turn.failed", "error": {
+        "message": "Your API project has reached its spend limit.",
+        "scope": "synthetic-model", "metadata": {"resets_at": "2026-09-05T17:00:00Z"},
+    }})
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.scope == "synthetic-model"
+    assert outcome.closure.clock_source == ClockSource.GUESSED
+    assert outcome.closure.until_at == "2026-09-05T13:00:00Z"
+
+
+@pytest.mark.parametrize("nest_refusal", [False, True], ids=["outer-refusal", "nested-refusal"])
+@pytest.mark.parametrize("paired", [False, True], ids=["one-event", "prior-error"])
+def test_spend_quota_does_not_borrow_scope_or_reset_from_transport(classify_synthetic_failure, nest_refusal, paired):
+    refusal = {"code": "project_spend_limit_exceeded", "model": "nonexistent-requested-model"}
+    transport = {"message": "Connection reset.", "scope": "nonexistent-transport-model",
+                 "resets_at": "2026-09-05T18:00:00Z"}
+    outer, inner = (transport, refusal) if nest_refusal else (refusal, transport)
+    terminal = {"type": "turn.failed", **outer, "error": inner}
+    earlier = [{"type": "error", **refusal}] if paired else []
+
+    outcome = classify_synthetic_failure(*earlier, terminal)
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert (outcome.closure.scope, outcome.closure.clock_source, outcome.closure.until_at) == (
+        "account", ClockSource.GUESSED, "2026-09-05T13:00:00Z")
+
+
+@pytest.mark.parametrize("spend_first", [False, True])
+def test_distinct_failure_events_do_not_share_quota_scope_or_clock(classify_synthetic_failure, spend_first):
+    spend = {"code": "project_spend_limit_exceeded"}
+    transport = {"message": "Connection reset.", "scope": "nonexistent-transport-model",
+                 "resets_at": "2026-09-05T18:00:00Z"}
+    first, last = (spend, transport) if spend_first else (transport, spend)
+    outcome = classify_synthetic_failure({"type": "error", **first}, {"type": "turn.failed", "error": last})
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert (outcome.closure.scope, outcome.closure.clock_source, outcome.closure.until_at) == (
+        "account", ClockSource.GUESSED, "2026-09-05T13:00:00Z")
+
+
+@pytest.mark.parametrize("code, message, reason", [
+    ("project_spend_limit_exceeded", "Your API project has reached its spend limit.", "provider-limit"),
+    ("usage_limit_reached", "Usage limit reached.", "provider-limit"),
+    ("insufficient_credits", "Insufficient credits.", "credits"),
+])
+def test_only_a_reset_field_or_exact_reset_clause_on_the_refusal_can_supply_clock(
+    classify_synthetic_failure, code, message, reason,
+):
+    refusal = {"code": code, "scope": "nonexistent-explicit-model"}
+    for evidence in (
+        {"message": message + " The example resets at 2026-09-05T18:00:00Z."},
+        {"message": message + " Try again at 2026-09-05T18:00:00Z according to the example."},
+        {"message": message, "extra": "Try again at 2026-09-05T18:00:00Z."},
+    ):
+        outcome = classify_synthetic_failure({"type": "turn.failed", "error": {**refusal, **evidence}})
+        assert (outcome.closure.scope, outcome.closure.reason.value, outcome.closure.clock_source,
+                outcome.closure.until_at) == ("nonexistent-explicit-model", reason, ClockSource.GUESSED,
+                                              "2026-09-05T13:00:00Z")
+
+    with_clock = {"type": "turn.failed", "error": {**refusal, "message": message + " Try again at 2026-09-05T14:00:00Z."}}
+    outcome = classify_synthetic_failure(with_clock)
+    assert (outcome.closure.clock_source, outcome.closure.until_at) == (ClockSource.REPORTED, "2026-09-05T14:00:00Z")
+
+
+def test_quota_exceeded_wording_is_limited(tmp_path):
+    """C-9.2 C-9.4 Codex 0.172.0 keeps the quota wording for insufficient quota and exhausted balance."""
+    message = "Quota exceeded. Check your plan and billing details."
+    launch = _events(tmp_path, {"type": "turn.failed", "error": {"message": message}})
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure is not None
+    assert outcome.closure.scope == "account"
+    assert outcome.closure.clock_source == ClockSource.GUESSED
+    assert outcome.closure.reason.value == "provider-limit"
+
+
+def test_spend_limit_words_in_the_answer_are_not_failure_evidence(tmp_path):
+    """C-9.2 A completed answer can discuss spend limits and still succeed."""
+    text = "The API project has reached its spend limit (project_spend_limit_exceeded)."
+    launch = _events(tmp_path, {"type": "thread.started", "thread_id": THREAD},
+                     {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+                     {"type": "turn.completed"})
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit(0))
+    assert outcome.cls == OutcomeClass.OK
+    assert outcome.closure is None
 
 
 def test_success_text_is_not_failure_evidence(tmp_path):

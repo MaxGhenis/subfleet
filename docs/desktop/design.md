@@ -944,15 +944,30 @@ announces a `status` phase on change: `thinking` for a reasoning item,
 `writing` for an agent message, `tool` for any tool item.
 
 **Classification.** A turn attempt is classified from the driver's outcome
-and structured provider evidence only, never from prose (reviews F-01,
-F-02): Claude `result.subtype`, `result.errors`, `api_error_status`,
-synthetic API-error rows, `rate_limit_event`, stderr, and the absence of
-`system/init`; Codex `turn.status`, `turn.error.codexErrorInfo`
-(`usageLimitExceeded`/`rateLimitExceeded` → limited with a closure;
-`unauthorized` → auth-dead), JSON-RPC errors, and `account/rateLimits/updated`
-readings. Attestation: Claude as `ClaudeAdapter.attest` over the attempt's
-transcript range; Codex by `turn_context.turn_id` in the rollout. PR #39
-(C-9.2, error text only) is a prerequisite for the Claude path.
+and provider-marked evidence (reviews F-01, F-02). Claude uses
+`result.errors`, `api_error_status`, synthetic API-error rows,
+`rate_limit_event`, stderr, and the absence of `system/init`. The Claude
+`result.subtype` can supply the failure reason. A lane closure requires
+separate quota evidence. Codex uses `turn.status`, structured JSON-RPC errors and
+`account/rateLimits/updated` readings. The exact `codexErrorInfo` kinds
+`usageLimitExceeded`, `rateLimitExceeded`, `apiKeySpendLimitExceeded`,
+`projectSpendLimitExceeded` and `organizationSpendLimitExceeded` give a limited
+outcome with a closure. The runner records the kind alongside the `limited`
+flag, including when it recovers from a driver crash. Spend refusals use the
+latest valid reached window reset or the guessed hour (C-9.4). Once the active
+Codex turn id is known, `turn/started` and `turn/completed` for another
+nested `turn.id` are ignored. On failure, the completion's explicit kind
+overrides earlier notifications. Failure without a completion kind and idle
+settlement use the most recent nonretrying error. Success and interruption
+clear provisional Codex quota evidence. An unlisted kind, including
+`unauthorized`, `cyberPolicy` or `bioPolicy`, yields an unknown outcome
+with its failure reason (C-9.3, C-26.7). A `turn/start` error ends the turn
+before acceptance with `limited` for a recognized kind and
+`turn-start-failed` for other refusals. Classification and settlement use
+the recorded flag when present and the reason on legacy records that lack it.
+Claude attests with `ClaudeAdapter.attest` over the attempt's
+transcript range. Codex attests by `turn_context.turn_id` in the rollout.
+PR #39 (C-9.2, error text only) is a prerequisite for the Claude path.
 
 ## 8. Approvals
 

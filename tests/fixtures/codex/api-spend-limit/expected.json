@@ -1,0 +1,13 @@
+{
+  "class": "limited",
+  "scope": "account",
+  "clock_source": "guessed",
+  "closure": true,
+  "native_session_id": "00000000-0000-4000-8000-000000000020",
+  "synthetic": true,
+  "provenance": {
+    "source": "synthetic",
+    "reason": "codex-cli 0.172.0 wording for an API project spend limit: openai/codex cc7a62e19c, rust-v0.172.0 codex-rs/protocol/src/error.rs:233-237. No lane has reported one."
+  },
+  "closure_reason": "provider-limit"
+}

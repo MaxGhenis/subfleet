@@ -34,11 +34,20 @@ from typing import Any, Callable
 from ..guard.preflight import HOOK_KEY
 from ..launch_env import codex_shell_args
 from . import redact
-from .turn import COMPLETE, FAILED, INTERRUPTED, Approval, Event, Frame, Image, Outcome, Step, SteerTracking, TurnSpec
+from .turn import (COMPLETE, FAILED, INTERRUPTED, Approval, Event, Frame, Image, LimitedOutcome, Outcome,
+                   Step, SteerTracking, TurnSpec)
 
 ID_INIT, ID_HOOKS, ID_MODELS, ID_THREAD, ID_TURN, ID_INTERRUPT = 1, 2, 3, 4, 5, 6
 FAST_TIER = "priority"
-LIMIT_ERRORS = ("usageLimitExceeded", "rateLimitExceeded")
+# C-26.7: codex-cli 0.172.0 (openai/codex cc7a62e19c) reports API spend limits
+# under the three *SpendLimitExceeded kinds. 0.169.1 sent project and
+# organization spend limits as usageLimitExceeded. Only the exact names below
+# count as limits. Other kinds, including cyberPolicy and bioPolicy, stay the
+# turn's reason and classify as unknown.
+SPEND_LIMIT_ERRORS = (
+    "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded",
+)
+LIMIT_ERRORS = ("usageLimitExceeded", "rateLimitExceeded", *SPEND_LIMIT_ERRORS)
 
 # The thread is always opened read-only: a writable `thread/start` with a cwd
 # writes `[projects."<cwd>"] trust_level = "trusted"` into the lane's
@@ -151,6 +160,7 @@ class CodexTurn(SteerTracking):
         self.accepted = False
         self.answered = False
         self.limited = False
+        self.limit_kind: str | None = None
         self.interrupt_requested = False
         self.served_model: str | None = None
         self.outcome: Outcome | None = None
@@ -283,9 +293,7 @@ class CodexTurn(SteerTracking):
             return self.settle_idle()
         step = self._flush(f"{offset}:eof")
         reason = "stopped" if self.interrupt_requested else "ended-without-result"
-        self.outcome = Outcome(INTERRUPTED if self.interrupt_requested else FAILED, reason,
-                               accepted=self.accepted, answered=self.answered, limited=self.limited,
-                               served_model=self.served_model, ended_by="eof", steers=self.steers)
+        self.outcome = self._make_outcome(INTERRUPTED if self.interrupt_requested else FAILED, reason, ended_by="eof")
         self.phase = "ended"
         # As `_end`: a pending request went with the process (C-27.3); no
         # `turn.completed`, since delivery is reconciliation's to say (C-24.6).
@@ -309,7 +317,9 @@ class CodexTurn(SteerTracking):
             return self._steer_response(msg, source)
         if self.phase == "ended":
             if msg.get("method") == "turn/completed":
-                self.terminal_after_end = True
+                params = msg.get("params") or {}
+                if params.get("threadId") in (None, self.thread_id) and self._matches_turn(params):
+                    self.terminal_after_end = True
             if "method" in msg and "id" not in msg and msg["method"].startswith("item/"):
                 return Step(events=self._notification(msg["method"], msg.get("params") or {}, source).events)
             return Step()
@@ -367,8 +377,7 @@ class CodexTurn(SteerTracking):
             return self._thread(result, error, source)
         if rid == ID_TURN and self.phase == "turn":
             if error:
-                limited = _limit_error(error)
-                self.limited = self.limited or limited
+                limited = self._record_limit_kind(_error_kind(error, rpc=True))
                 return self._end(FAILED, "limited" if limited else "turn-start-failed",
                                  detail=str(error.get("message") if isinstance(error, dict) else error)[:300],
                                  source=source.next(), ended_by="provider")
@@ -481,6 +490,11 @@ class CodexTurn(SteerTracking):
 
     # --- notifications ---------------------------------------------------------
 
+    def _matches_turn(self, params: dict) -> bool:
+        turn = params.get("turn") or {}
+        turn_id = turn.get("id")
+        return self.turn_id is None or turn_id is None or str(turn_id) == self.turn_id
+
     def _notification(self, method: str, params: dict, source: "_Sources") -> Step:
         if params.get("threadId") not in (None, self.thread_id):
             return Step()
@@ -488,7 +502,8 @@ class CodexTurn(SteerTracking):
             # An item or delta notification that names another turn. Before the turn
             # id is known none is dropped, as before steer (design §5, invariant 5):
             # a steer is sent only once it is known, so none of its items come earlier.
-            # (`turn/started` and `turn/completed` name their turn in `turn`, not here.)
+            return Step()
+        if method in ("turn/started", "turn/completed") and not self._matches_turn(params):
             return Step()
         if method == "turn/started":
             turn = params.get("turn") or {}
@@ -511,12 +526,14 @@ class CodexTurn(SteerTracking):
             return Step(events=[Event("diff", {"diff": diff}, source.next())])
         if method == "error":
             error = params.get("error") or {}
+            if not isinstance(error, dict):
+                error = {"message": str(error)}
+            kind = _error_kind(error)
             if not params.get("willRetry"):
-                self.final_error = error if isinstance(error, dict) else {"message": str(error)}
-                if _limit_error(error):
-                    self.limited = True
+                self.final_error = error
+                self._record_limit_kind(kind)
             return Step(events=[Event("error", {"message": redact.bounded_text(str(error.get("message") or ""))[:2000],
-                                                "kind": _error_kind(error), "will_retry": bool(params.get("willRetry"))},
+                                                "kind": kind, "will_retry": bool(params.get("willRetry"))},
                                       source.next())])
         if method == "account/rateLimits/updated":
             return Step(events=[Event("limits", {"rate_limits": params.get("rateLimits") or params}, source.next())])
@@ -666,14 +683,20 @@ class CodexTurn(SteerTracking):
             step.extend(self._accept(str(turn["id"]), source))
         status = turn.get("status")
         error = turn.get("error") or {}
+        if not isinstance(error, dict):
+            error = {"message": str(error)}
         if status == "completed":
             state, reason = COMPLETE, None
         elif status == "interrupted":
             state, reason = INTERRUPTED, "stopped" if self.interrupt_requested else "interrupted-by-provider"
         else:
-            limited = _limit_error(error) or self.limited
-            self.limited = limited
-            state, reason = FAILED, "limited" if limited else (_error_kind(error) or "failed")
+            kind = _error_kind(error)
+            if kind is None and self.final_error is not None:
+                kind = _error_kind(self.final_error)
+                if not error.get("message"):
+                    error = self.final_error
+            self._record_limit_kind(kind)
+            state, reason = FAILED, "limited" if self.limited else (kind or "failed")
         detail = redact.bounded_text(str(error.get("message") or ""))[:1000] if error else None
         return step.extend(self._end(state, reason, detail=detail, source=source.next(),
                                      extra={"duration_ms": turn.get("durationMs")}, ended_by="provider"))
@@ -719,6 +742,20 @@ class CodexTurn(SteerTracking):
 
     # --- end -------------------------------------------------------------------
 
+    def _record_limit_kind(self, kind: str | None) -> bool:
+        self.limit_kind = kind if kind in LIMIT_ERRORS else None
+        self.limited = self.limit_kind is not None
+        return self.limited
+
+    def _make_outcome(self, state: str, reason: str | None, *, ended_by: str, detail: str | None = None) -> Outcome:
+        if state != FAILED:
+            self._record_limit_kind(None)
+        fields = dict(state=state, reason=reason, detail=detail, accepted=self.accepted, answered=self.answered,
+                      limited=self.limited, served_model=self.served_model, ended_by=ended_by, steers=self.steers)
+        if self.limit_kind is not None:
+            return LimitedOutcome(**fields, limit_kind=self.limit_kind)
+        return Outcome(**fields)
+
     def _end(self, state: str, reason: str | None, *, source: str, detail: str | None = None,
              extra: dict | None = None, ended_by: str = "driver") -> Step:
         if self.outcome is not None:
@@ -726,8 +763,7 @@ class CodexTurn(SteerTracking):
         self._interrupted_terminal = state == INTERRUPTED and (
             ended_by == "provider" or (extra or {}).get("ended_by") == "thread-idle")
         self._cancel_accepted_steers()
-        self.outcome = Outcome(state, reason, detail, accepted=self.accepted, answered=self.answered,
-                               limited=self.limited, served_model=self.served_model, ended_by=ended_by, steers=self.steers)
+        self.outcome = self._make_outcome(state, reason, detail=detail, ended_by=ended_by)
         self.phase = "ended"
         withdrawn = sorted(self.pending)
         self.pending.clear()
@@ -758,17 +794,17 @@ def _rpc_id(request_id: str) -> Any:
         return request_id
 
 
-def _error_kind(error: Any) -> str | None:
-    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+def _error_kind(error: Any, *, rpc: bool = False) -> str | None:
+    if not isinstance(error, dict):
+        return None
+    info = error.get("codexErrorInfo")
+    if info is None and rpc and isinstance(data := error.get("data"), dict):
+        info = data.get("codexErrorInfo")
     if isinstance(info, str):
         return info
-    if isinstance(info, dict) and info:
+    if isinstance(info, dict) and len(info) == 1:
         return next(iter(info))
     return None
-
-
-def _limit_error(error: Any) -> bool:
-    return _error_kind(error) in LIMIT_ERRORS
 
 
 def _tool_view(item: dict) -> tuple[str | None, Any]:

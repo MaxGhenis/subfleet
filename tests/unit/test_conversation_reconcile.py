@@ -76,6 +76,16 @@ def test_the_providers_terminal_event_settles_without_reconciliation():
     assert (other.state, other.reason, other.block) == ("failed", "error_during_execution", None)
 
 
+@pytest.mark.parametrize(("flag", "continuation"), [({}, True), ({"limited": True}, True),
+                                                     ({"limited": False}, False)])
+def test_settlement_respects_the_recorded_limited_flag(flag, continuation):
+    record = turn(reason="limited", ended_by="provider", **flag)
+
+    result = settle(record, provider="codex", turn_seq=0, gather=never)
+
+    assert (result.state, result.reason, result.continue_elsewhere) == ("failed", "limited", continuation)
+
+
 def test_a_refusal_before_sending_is_readmitted_a_bounded_number_of_times():
     """IR-23, C-24.6: a refusal another admission may pass carries the same message again,
     at most MAX_READMITS times, and only when the evidence says it was never delivered."""

@@ -49,14 +49,42 @@ AUTH_RE = re.compile(
     r"\b401\b.{0,100}(?:wham/usage|usage endpoint)", re.I,
 )
 CREDITS_RE = re.compile(
-    r"(?:insufficient|not enough|out of|exhausted|no remaining)[ _-]credits|"
-    r"credits?.{0,35}(?:exhausted|depleted|insufficient|required)|"
-    r"credits?[ _-]rejection", re.I,
+    r"(?:(?:you have )?(?:insufficient|not enough|no remaining) credits"
+    r"|(?:you are )?out of credits|exhausted credits"
+    r"|credits? (?:are |were )?(?:exhausted|depleted|insufficient|required|rejection))"
+    r"(?:\. usage limit reached)?", re.I,
 )
+#: Every `codex exec` launch, fresh or resumed, carries this once among its options
+#: (C-12.3, D-CODEX-0177).
+EXEC_APPROVAL_CONFIG = 'approval_policy="never"'
 LIMIT_RE = re.compile(
-    r"hit your usage limit|usage limit reached|usage_limit_reached|"
-    r"(?:model|account).{0,60}(?:quota|usage limit)|quota exceeded|" + CREDITS_RE.pattern, re.I,
+    r"(?:you(?: have|'ve|’ve) )?hit your usage limit|usage limit reached(?: for (?:model|account) [\w.-]+)?|"
+    r"(?:the )?(?:model|account) has reached its (?:quota|usage limit)|"
+    r"quota exceeded(?:[.,] (?:please )?check your plan and billing details)?", re.I,
 )
+# C-9.4, Codex protocol/src/error.rs at rust-v0.177.3: the exact spend messages.
+SPEND_MESSAGE_RE = re.compile(
+    r"Your API (?P<scope>key|project|organization) has reached its spend limit", re.I,
+)
+LIMIT_CODE_RE = re.compile(r"(?:(?P<label>error code|code|codexErrorInfo)[ \t]*:[ \t]*)?(?P<code>\w+)", re.I)
+RESET_CLAUSE_RE = re.compile(
+    r"[.;,]?[^\S\r\n]+(?:please )?(?:try again at|resets?(?: at)?) +(?P<clock>[^\r\n]+)$", re.I,
+)
+USAGE_UPGRADE_RE = re.compile(
+    r"\. Upgrade to [\w ]+ \(https://chatgpt\.com/codex\) or buy credits$", re.I,
+)
+SPEND_CODES = {
+    "api_key_spend_limit_exceeded": "key",
+    "project_spend_limit_exceeded": "project",
+    "organization_spend_limit_exceeded": "organization",
+    "apiKeySpendLimitExceeded": "key",
+    "projectSpendLimitExceeded": "project",
+    "organizationSpendLimitExceeded": "organization",
+}
+LIMIT_CODES = {
+    **SPEND_CODES, "usage_limit_reached": "usage", "quota_exceeded": "usage",
+    "insufficient_quota": "usage", "insufficient_credits": "credits",
+}
 # The provider's safety refusals. "This content was flagged for possible cybersecurity risk
 # ... apply for Daybreak access" is gpt-6.1-sol's wording on 2026-10-09; "trusted access" is
 # the older one. The new phrases need their refusal context, so a CLI diagnostic that merely
@@ -90,37 +118,77 @@ MODEL_CAPACITY_MESSAGE_RE = re.compile(
     r"^\s*(?:ERROR:\s*)?(?:(?:Selected |The )?" + MODEL_CAPACITY_RE.pattern
     + r"|error code:\s*model_at_capacity\b)", re.I,
 )
-# Codex tracing records delimit multiline diagnostic payloads. A plain ERROR:
-# inside a tool record remains quoted; a separate provider record ends it.
+# Inside a multiline tool record, only a timestamped tracing record is treated
+# as a new record. Plain headers can be part of the payload.
 CODEX_RECORD_RE = re.compile(
-    r"^\s*(?:\d{4}-\d{2}-\d{2}T\S+\s+)?(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+"
-    r"(?P<target>codex_core::[\w:]+):\s*(?P<message>.*)$",
+    r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\s+)?"
+    r"(?P<level>TRACE|DEBUG|INFO|WARN|ERROR)\s+(?P<target>codex_core::[\w:]+):\s*(?P<message>.*)$",
 )
 TOOL_OUTPUT_PREFIX_RE = re.compile(r"^\s*(?:ERROR:\s*)?(?:Tool\b|Captured\b|Quoted output\b)", re.I)
 
 
-def _capacity_signals(failures: list[dict], stderr: str) -> Iterator[tuple[dict, str]]:
-    """C-9.5: refusal at message start; tool payload stays within its own record."""
-    for event in failures:
-        message = event.get("message")
-        error = event.get("error")
-        if not isinstance(message, str) and isinstance(error, dict):
-            message = error.get("message")
-        if isinstance(message, str) and MODEL_CAPACITY_MESSAGE_RE.match(message):
-            yield event, message
+def _failure_fields(event: dict) -> tuple[dict, ...]:
+    error = event.get("error") if event.get("type") == "turn.failed" else None
+    return (event, error) if isinstance(error, dict) else (event,)
+
+
+def _failure_message(fields: tuple[dict, ...]) -> str | None:
+    return next((obj["message"] for obj in fields if isinstance(obj.get("message"), str)), None)
+
+
+def _stderr_signals(stderr: str) -> Iterator[tuple[str, str | None]]:
+    """Keep each raw line and expose the diagnostic message outside tool output."""
     tool_diagnostic = False
     for line in stderr.splitlines():
+        if not line.strip():
+            continue
+        message = line
         record = CODEX_RECORD_RE.match(line)
         if record:
-            tool_diagnostic = record["target"].startswith("codex_core::tools::") or bool(
-                TOOL_OUTPUT_PREFIX_RE.match(record["message"]))
-            if not tool_diagnostic and MODEL_CAPACITY_MESSAGE_RE.match(record["message"]):
-                yield {}, line
-            continue
-        if "codex_core::tools::" in line or TOOL_OUTPUT_PREFIX_RE.match(line):
+            target, message = record["target"], record["message"]
+            if record["timestamp"]:
+                tool_diagnostic = False
+            if (target == "codex_core::tools" or target.startswith("codex_core::tools::")
+                    or TOOL_OUTPUT_PREFIX_RE.match(message)):
+                tool_diagnostic = True
+            if record["level"] != "ERROR":
+                message = None
+        elif "codex_core::tools::" in line or TOOL_OUTPUT_PREFIX_RE.match(line):
             tool_diagnostic = True
-        if not tool_diagnostic and MODEL_CAPACITY_MESSAGE_RE.match(line):
-            yield {}, line
+        yield line, None if tool_diagnostic else message
+
+
+def _quota_diagnostic(message: object) -> tuple[str | None, str]:
+    if not isinstance(message, str):
+        return None, ""
+    text = re.sub(r"^ERROR:[ \t]*", "", message.strip(), flags=re.I)
+    reset = RESET_CLAUSE_RE.search(text)
+    head = (text[:reset.start()] if reset else text).removesuffix(".")
+    clock = reset["clock"] if reset else ""
+    if match := SPEND_MESSAGE_RE.fullmatch(head):
+        return match["scope"].lower(), clock
+    if (match := LIMIT_CODE_RE.fullmatch(head)) and (match["label"] or match["code"] not in SPEND_CODES):
+        if kind := LIMIT_CODES.get(match["code"]):
+            return kind, clock
+    if CREDITS_RE.fullmatch(head):
+        return "credits", clock
+    if LIMIT_RE.fullmatch(USAGE_UPGRADE_RE.sub("", head)):
+        return "usage", clock
+    return None, ""
+
+
+def _quota_refusal(fields: tuple[dict, ...]) -> tuple[str, dict, str] | None:
+    for obj in fields:
+        kind, clock = _quota_diagnostic(obj.get("message"))
+        info = obj.get("codexErrorInfo")
+        if isinstance(info, dict) and len(info) == 1:
+            info = next(iter(info))
+        for code in (obj.get("code"), info):
+            if isinstance(code, str) and (coded_kind := LIMIT_CODES.get(code)):
+                return coded_kind, obj, clock if coded_kind == kind else ""
+        if kind:
+            return kind, obj, clock
+    return None
 
 
 class _NoConsumeRedirect(urllib.request.HTTPRedirectHandler):
@@ -268,34 +336,34 @@ def completion_evidence(attempt_dir: Path, launch: Launch) -> dict:
     return {"turn_completed": completed, "turn_failed": failed, "last_event_type": last_type}
 
 
-def _objects(value: object) -> Iterator[dict]:
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from _objects(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _objects(child)
+def _limit_scope(obj: dict, kind: str) -> str | None:
+    scope = obj.get("scope")
+    if isinstance(scope, str) and scope and scope != "model":
+        return scope
+    # Spend refusals remain account-wide unless the refusal explicitly sets scope.
+    if scope == "model" or kind in ("usage", "credits"):
+        return next((value for value in (obj.get("model_id"), obj.get("model"))
+                     if isinstance(value, str) and value and value not in ("model", "account")), None)
+    return None
 
 
-def _reset(event: dict, text: str, now: datetime) -> str | None:
-    for obj in _objects(event):
-        for key in ("resets_at", "reset_at", "resetsAt", "reset_time", "reset_timestamp"):
-            if result := _clock(obj.get(key)):
-                return result
-    # CLI rejection messages include either an absolute ISO clock or a local wall clock.
-    for match in re.finditer(
-        r"(?:try again at|resets?(?: at)?)\s+(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
-        r"(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}| UTC))", text, re.I,
-    ):
-        if result := _clock(match.group(1).replace(" UTC", "+00:00")):
+def _reset(obj: dict, text: str, now: datetime) -> str | None:
+    """Read a clock from the refusal object or parse its matched reset clause."""
+    for key in ("resets_at", "reset_at", "resetsAt", "reset_time", "reset_timestamp"):
+        if result := _clock(obj.get(key)):
             return result
-    match = re.search(
-        r"(?:try again at|resets?(?: at)?)\s+(\d{1,2}):(\d{2})\s*([AP])\.?M\.?"
-        r"(?:\s*\(([A-Za-z_]+/[A-Za-z_/]+)\))?", text, re.I,
+    # CLI rejection messages include either an absolute ISO clock or a local wall clock.
+    text = text.strip().removesuffix(".")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
+                    r"(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}| UTC)", text, re.I):
+        return _clock(text.upper().replace(" UTC", "+00:00"))
+    match = re.fullmatch(
+        r"(\d{1,2}):(\d{2})\s*([AP])\.?M\.?(?:\s*\(([A-Za-z_]+/[A-Za-z_/]+)\))?"
+        r"(?:\s*(?:on\s+(?P<on>\w{3,9}\s+\d{1,2},?\s+\d{4})"
+        r"|\((?P<date>\w{3,9}\s+\d{1,2},?\s+\d{4})\)))?", text, re.I,
     )
     if match:
-        hour, minute, meridian, zone = match.groups()
+        hour, minute, meridian, zone = match.groups()[:4]
         hour, minute = int(hour), int(minute)
         if not (1 <= hour <= 12 and 0 <= minute < 60):
             return None
@@ -305,17 +373,33 @@ def _reset(event: dict, text: str, now: datetime) -> str | None:
             return None
         result = local.replace(hour=hour % 12 + (12 if meridian.upper() == "P" else 0), minute=minute, second=0, microsecond=0)
         # v1 prints an optional date in the process locale after the clock.
-        date_match = re.search(r"(?:on\s+|\()(\w{3,9}\s+\d{1,2},?\s+\d{4})", text[match.end():])
-        if date_match:
+        if date := match["on"] or match["date"]:
             for fmt in ("%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y"):
                 try:
-                    day = datetime.strptime(date_match.group(1), fmt)
+                    day = datetime.strptime(date, fmt)
                     return _iso(result.replace(year=day.year, month=day.month, day=day.day))
                 except ValueError:
                     pass
+            return None
         if result <= local:
             result += timedelta(days=1)
         return _iso(result)
+    return None
+
+
+def _paired_spend_reset(failures: list[dict], kind: str, scope: str,
+                        now: datetime) -> tuple[str, dict] | None:
+    terminal = next((event for event in failures if event.get("type") == "turn.failed"), None)
+    if terminal is None:
+        return None
+    refusal = _quota_refusal(_failure_fields(terminal))
+    if refusal is None or refusal[0] != kind:
+        return None
+    _, obj, clock = refusal
+    if obj.get("scope") and _limit_scope(obj, kind) != scope:
+        return None
+    if until := _reset(obj, clock, now):
+        return until, terminal
     return None
 
 
@@ -628,6 +712,13 @@ class CodexAdapter(Adapter):
         # user can and reaches the network and every local socket; the never-rules
         # guard (required above, as for any writer) is the one layer left.
         argv += ["--sandbox", "danger-full-access" if full_access else sandbox.value]
+        # D-CODEX-0177: codex-cli 0.174.0 (openai/codex #63515) stopped forcing
+        # `approval_policy=never` on exec, and 0.175.0 (#65236) sends an eligible
+        # OpenAI session's approval requests to the automatic reviewer, which can
+        # approve sandbox escalation and network access. Set here, before `resume`,
+        # so a fresh launch and a resume both keep the `never` that every observed
+        # 0.169.1 exec turn recorded.
+        argv += ["-c", EXEC_APPROVAL_CONFIG]
         network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review and not full_access
         if network:
             # d260: gh, curl and git push reach the network, as in a writable
@@ -718,8 +809,9 @@ class CodexAdapter(Adapter):
                 failures.append(event)
             answered = answered or model_answered(event)
         stderr = self.read_text(Path(launch.stderr_path))
-        signals = [(event, json.dumps(event, ensure_ascii=False)) for event in failures]
-        signals.extend(({}, line) for line in stderr.splitlines() if line.strip())
+        signals = [(event, json.dumps(event, ensure_ascii=False), _failure_message(_failure_fields(event)))
+                   for event in failures]
+        signals.extend(({}, line, message) for line, message in _stderr_signals(stderr))
         # C-4.5, C-6.14: whether the model answered at all, whatever the class;
         # None when no event was read, so nobody can say (C-4.5 then takes a
         # writable attempt to have answered).
@@ -740,34 +832,33 @@ class CodexAdapter(Adapter):
                 return result(OutcomeClass.OK, "Codex completed with a deliverable")
         # Agent messages and last.md never enter these patterns. A verified
         # success also supersedes recovered CLI authentication diagnostics.
-        for event, text in signals:
+        for event, text, _ in signals:
             if AUTH_RE.search(text):
                 evidence["authentication"] = event or text
                 return result(OutcomeClass.AUTH_DEAD, "Subscription authentication rejected")
         for regex, cls, detail in ((OLD_CLI_RE, OutcomeClass.CLI_TOO_OLD, "Codex CLI must be upgraded"),
                                    (CONTENT_RE, OutcomeClass.CONTENT_FILTER,
                                     "The provider's content filter refused the prompt; reword it and resubmit (not retried)")):
-            for event, text in signals:
+            for event, text, _ in signals:
                 if regex.search(text):
                     evidence["admission"] = event or text
                     return result(cls, detail)
-        for event, text in signals:
-            if not LIMIT_RE.search(text):
+        for index, (event, text, message) in enumerate(signals):
+            fields = _failure_fields(event) if event else ({"message": message},)
+            refusal = _quota_refusal(fields)
+            if refusal is None:
                 continue
+            kind, obj, clock = refusal
             evidence["admission"] = event or text
             evidence["quota"] = event or text
-            objects = list(_objects(event))
-            # Explicit account scope wins over incidental requested-model metadata.
-            scope = next((obj["scope"] for obj in objects
-                          if isinstance(obj.get("scope"), str) and obj["scope"]
-                          and obj["scope"] != "model"), None)
-            if scope is None:
-                scope = next((candidate for obj in objects
-                              for candidate in (obj.get("model_id"), obj.get("model"))
-                              if isinstance(candidate, str) and candidate
-                              and candidate not in ("model", "account")), "account")
+            scope = _limit_scope(obj, kind) or "account"
             now = self._now()
-            until = _reset(event, text, now)
+            until = _reset(obj, clock, now)
+            source_event = text
+            if until is None and kind in SPEND_CODES.values() and event.get("type") == "error":
+                if paired := _paired_spend_reset(failures[index + 1:], kind, scope, now):
+                    until, terminal_event = paired
+                    source_event = json.dumps(terminal_event, ensure_ascii=False)
             source = ClockSource.REPORTED if until else ClockSource.GUESSED
             until = until or _iso(now + timedelta(seconds=GUESSED_CLOSURE_S))
             lane_id = launch.lane_id or launch.env_add.get("SUBFLEET_LANE_ID", "")
@@ -776,15 +867,14 @@ class CodexAdapter(Adapter):
                     lane_id = json.loads(read_regular(attempt_dir / "start.json")).get("lane_id", "")
                 except (OSError, ValueError, AttributeError):
                     pass
-            closure = Closure(lane_id, scope, until,
-                              ClosureReason.CREDITS if CREDITS_RE.search(text) else ClosureReason.PROVIDER_LIMIT,
-                              source, json.dumps(event, ensure_ascii=False) if event else text)
+            reason = ClosureReason.CREDITS if kind == "credits" else ClosureReason.PROVIDER_LIMIT
+            closure = Closure(lane_id, scope, until, reason, source, source_event)
             evidence.update(scope=scope, clock_source=source.value, resets_at=until)
             return result(OutcomeClass.LIMITED, "Codex subscription limit reached", closure)
         # C-9.5, D-CAP1: the model's capacity refusal before any other transient text, so the
         # failure that ended the turn answers admission, not a reconnect it recovered from first.
-        for event, text in _capacity_signals(failures, stderr):
-            if MODEL_CAPACITY_RE.search(text):
+        for event, text, message in signals:
+            if message is not None and MODEL_CAPACITY_MESSAGE_RE.match(message):
                 evidence["admission"] = event or text
                 evidence["model_capacity"] = True
                 return result(OutcomeClass.TRANSIENT, "Codex model at capacity: the provider asked for a different model")
@@ -793,7 +883,7 @@ class CodexAdapter(Adapter):
         if exit_info.rc == 0 and not turn_completed and not terminal and not exit_info.spawn_error:
             evidence["admission"] = failures[-1] if failures else "exit 0 without turn.completed"
             return result(OutcomeClass.TRANSIENT, "Codex exited before its turn completed")
-        for event, text in signals:
+        for event, text, _ in signals:
             if TRANSIENT_RE.search(text):
                 evidence["admission"] = event or text
                 return result(OutcomeClass.TRANSIENT, "Temporary Codex transport or capacity failure")

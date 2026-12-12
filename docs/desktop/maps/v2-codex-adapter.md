@@ -101,30 +101,36 @@ Real `launch.json` (job `20260923-091247-peus-estate-income/a1`):
 - `_stream_path` prefers `raw_stream_path`, then `stream.jsonl`, then stdout (`codex.py:153-157`).
 - `_events` skips bad or truncated lines (`:138-150`).
 
-**Events v2 consumes** (`codex.py:475-497`):
+**Events v2 consumes** (`adapters/codex.py`):
 - `thread.started.thread_id` becomes `Outcome.native_session_id`.
-- `turn.failed` and `error` are collected as failure signals, and each non-empty stderr line is a signal too (`:498-500`).
+- `turn.completed` contributes completion evidence.
+- `turn.failed`, `error` and stderr contribute failure evidence.
 - `item.completed` with `item.type=="agent_message"` is the fallback deliverable.
 
 **Events v2 ignores.** Real 0.153.3 streams also contain events that nothing maps (type counts from two real attempts):
 - `item.started` / `item.completed` for `command_execution` (fields `command, aggregated_output, exit_code, status`)
 - `file_change` (`changes, status`)
 - `web_search` (`action, query`)
-- `turn.completed` with `usage`
 
 A desktop activity view would need new mapping code for these.
 
-**Classification order** (`codex.py:490-559`, regexes at `:36-64`):
-1. `AUTH_RE` gives `AUTH_DEAD`.
-2. rc 0, no `turn.failed` and a non-empty deliverable give `OK`.
+**Classification order** in `CodexAdapter.classify`
+
+1. Exit 0, `turn.completed`, a non-empty deliverable and no terminal failure or spawn error give `OK`.
+2. `AUTH_RE` gives `AUTH_DEAD`.
 3. `OLD_CLI_RE` gives `CLI_TOO_OLD`; `CONTENT_RE` gives `CONTENT_FILTER`.
-4. `LIMIT_RE` gives `LIMITED` with a `Closure`:
-   - scope: an explicit non-"model" `scope`, else a `model_id`/`model` field, else `account`
-   - `until` parsed from event fields or text (`_reset`, `:170-208`), else `GUESSED_CLOSURE_S` from now
-   - reason `CREDITS` or `PROVIDER_LIMIT`
-   - lane id from `launch.lane_id`, falling back to `start.json`
-5. `TRANSIENT_RE` gives `TRANSIENT`.
+4. Recognized usage, credit and spend refusals in failure fields or a recognized diagnostic give
+   `LIMITED` with a `Closure`. The same refusal supplies any explicit scope and reset field or reset clause.
+   Spend defaults to `account` even when the refusal carries requested model metadata. A matching terminal
+   spend refusal may supply the clock when the earlier refusal has no clock. If there is no usable reset,
+   the clock is guessed at one hour.
+5. A provider model-capacity message gives `TRANSIENT` with `model_capacity`. An incomplete exit 0 or a
+   generic transient signature also gives `TRANSIENT`.
 6. Anything else is `UNKNOWN`.
+
+Quota and capacity diagnostics track multiline stderr tool records. Within a tool record a plain apparent
+header remains payload. A timestamped Codex tracing record can begin the next diagnostic. Standalone
+legacy stderr is matched by known wording. Its producer cannot always be established from the text.
 
 **Deliverable.** Non-empty `last.md` wins, else the last `agent_message` text (`:475-488`).
 
@@ -242,8 +248,8 @@ That probe took 12.1 s, with the first byte at 4.5 s. The last 50 attempts had 4
 
 ## 5. Approvals and sandbox escalation today
 
-- **No approval flag.** v2 passes no approval setting; `codex exec` has no `-a` (`codex-exec-help.txt`). Lane `config.toml`s set no `approval_policy` (grep).
-- **Observed policy is "never".** Every observed `turn_context` shows `approval_policy: "never"` and `approvals_reviewer: "user"`. That is most likely exec's built-in default (unverified; a project-level config could also set it). With "never", Codex does not stop for approval, and a sandbox refusal goes back to the model as a failure.
+- **Approval setting (corrected 2026-12-11, D-CODEX-0177).** At `3f155e5` v2 passed no approval setting; `codex exec` has no `-a` (`codex-exec-help.txt`), and lane `config.toml`s set no `approval_policy` (grep). Since D-CODEX-0177, every exec launch, fresh or resumed, passes `-c approval_policy="never"` once before `resume` (`EXEC_APPROVAL_CONFIG` in `subfleet/adapters/codex.py`, C-12.3). From codex-cli 0.174.0, exec sends the configured policy, which defaults to on-request, instead of forcing `never`. From 0.175.0, an eligible OpenAI session's approval requests go to the automatic reviewer, which can approve them.
+- **Observed policy is "never".** Every observed `turn_context` shows `approval_policy: "never"` and `approvals_reviewer: "user"`. Through codex-cli 0.173 that was exec's own doing: headless exec forced `never` unless the automatic reviewer was selected (`codex-rs/exec/src/lib.rs` at `rust-v0.169.1`, lines 629-632, with the automatic-reviewer rebuild at 853-865, read by the D-CODEX-0177 build). With "never", Codex does not stop for approval, and a sandbox refusal goes back to the model as a failure.
 - **No escalation.** There is no path to widen access: no `danger-full-access`, `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`, `--approve-for-me` or `--add-dir`, and `network_access: false` was observed.
 - **The only interception at run time** is the never-rules PreToolUse deny.
 - **Job-level `approval` is something else.** `wait_reason=approval` (`contracts.py:37-43`, `daemon.py:2421-2423`) is an admission hold waiting on an operator, not a provider tool approval.
@@ -266,8 +272,10 @@ No `thread/*` or `turn/*` method appears anywhere in v2 (grep).
 - API-key scrubbing
 - `override_string` and `PreflightResult.executable`
 - `validate_codex_metadata`, if a warm server ever serves isolated turns
-- the classifier regexes, which can be applied to `turn/completed` failures and `error` notifications
-- `_reset` and `Closure` construction for limits
+
+Conversation quota evidence comes from the active turn's recognized structured error kind. The failure's
+terminal kind takes precedence, with the latest nonretrying error used when the final kind is absent.
+The runner persists the quota flag and recognized kind. See C-26.7 and C-9.4 for settlement and clock rules.
 
 **Seams that do not fit a warm server.**
 - `Adapter` is one launch per attempt (`adapters/base.py:28-80`), and `Launch` is argv, env and file paths (`contracts.py:311-332`).

@@ -19,6 +19,7 @@ quotations were not treated as observed provider failures.
 | `limit-no-clock` | Synthetic usage rejection without a reset. |
 | `model-scoped-limit` | Synthetic explicit model rejection with reset. |
 | `credits-rejection` | Synthetic insufficient-credit rejection. |
+| `api-spend-limit` | Synthetic API project spend-limit rejection using codex-cli 0.172.0 wording (openai/codex cc7a62e19c). No lane has reported one. |
 | `auth-401` | Synthetic HTTP 401 from the wham usage endpoint; account email retained. |
 | `refresh-token-revoked` | Synthetic explicit refresh-token revocation. |
 | `cli-too-old` | Synthetic CLI rejecting the required `--json` flag. |

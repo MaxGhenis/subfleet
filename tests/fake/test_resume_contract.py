@@ -9,7 +9,7 @@ from subfleet import daemon as module, protocol
 from subfleet.adapters.base import AdapterError
 from subfleet.adapters.claude import ClaudeAdapter
 from subfleet.adapters.registry import register
-from subfleet.contracts import Credential, Reading, ReadingLabel
+from subfleet.contracts import Credential, Reading, ReadingLabel, Sandbox
 from subfleet.daemon import Daemon, after, native_session_lease_key, utcnow
 from subfleet.procs import Containment
 from subfleet.policy import load_policy
@@ -389,6 +389,36 @@ def test_c13_resume_reuses_cancelled_source_allocated_worktree(state_daemon):
     daemon._admit()
     assert daemon.store.get_job(resumed_id)["worktree"] == source["worktree"]
     assert daemon.store.list_attempts(resumed_id)[0]["lane_id"] == source_attempt["lane_id"]
+
+
+@pytest.mark.parametrize("writable,requested_sandbox", [(False, "workspace-write"), (True, "read-only")],
+                         ids=["read-only-source", "workspace-write-source"])
+def test_c12_resume_keeps_its_sources_sandbox_whatever_the_request_asks(
+        state_daemon, monkeypatch, writable, requested_sandbox):
+    """C-12.3: a Codex resume launches with the sandbox of its source job."""
+    daemon, harness = state_daemon
+    source_id, _ = finished_source(daemon, harness, writable=writable, pinned_model="astra", pinned_lane="codex-1")
+    source = daemon.store.get_job(source_id)
+    resumed_id = daemon.submit(protocol.SubmitArgs(**harness.submit_args(kind="resume",
+        parent_job_id=source_id, sandbox=requested_sandbox)))["job_id"]
+    assert daemon.store.get_job(resumed_id)["sandbox"] == source["sandbox"]
+
+    daemon._admit()
+    attempt = daemon.store.list_attempts(resumed_id)[0]
+    sandboxes = []
+
+    class ObserveResume(FakeAdapter):
+        def resume_launch(self, spec, aid, adir, lane, env, native, prompt, guard, model_id=None, effort=None):
+            sandboxes.append(spec.sandbox)
+            raise AdapterError("stopped after observing native launch")
+
+        def build_launch(self, *args):
+            raise AssertionError("a resume must not start a fresh provider session")
+
+    monkeypatch.setattr(module, "get_adapter", lambda _: ObserveResume())
+    Daemon._launch(daemon, attempt)
+    assert sandboxes == [Sandbox(source["sandbox"])]
+    assert daemon._children == {}
 
 
 def test_c13_4_resume_protects_source_worktree_from_retention(state_daemon):

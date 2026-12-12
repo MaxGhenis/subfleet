@@ -7,8 +7,13 @@ sent (the relay is never reached), so these check only what each step queues.
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
+from types import SimpleNamespace
+
 import pytest
 
+from subfleet import guardian
+from subfleet.conversations.codex_turn import CodexTurn
 from subfleet.conversations.runner import Clocks, TurnRunner
 from subfleet.conversations.store import ConversationStore
 from subfleet.conversations.turn import TurnSpec
@@ -93,6 +98,55 @@ def test_the_default_clocks_are_the_contract_defaults(make_runner):
     clock.now += 0.2
     runner._timers()
     assert queued(runner) == ["signal:int"]
+
+
+@pytest.mark.parametrize("crash", [False, True])
+@pytest.mark.parametrize("kind", ["projectSpendLimitExceeded", "limited"])
+def test_runner_persists_the_limit_flag_and_kind_with_or_without_terminal_outcome(crash, kind, monkeypatch):
+    spec = TurnSpec(provider="codex", message_id="nonexistent-message", text="Synthetic",
+                    model_id="nonexistent-model", permission="read-only", native_session_id="nonexistent-thread")
+    driver = CodexTurn(spec)
+    driver.phase, driver.turn_id, driver.accepted = "running", "nonexistent-turn", True
+    error = {"codexErrorInfo": kind, "message": "Synthetic error"}
+    params = {"threadId": driver.thread_id, "turnId": driver.turn_id, "willRetry": False, "error": error}
+    driver.feed(json.dumps({"method": "error", "params": params}), 10)
+
+    runner = object.__new__(TurnRunner)
+    runner.driver, runner.spec = driver, spec
+    runner.adir = Path("/nonexistent-subfleet-runner-attempt")
+    runner.store = SimpleNamespace(writing=nullcontext)
+    runner.recorded = runner.stop_reason = runner.final_text = runner.frame_refused = runner.relay_version = None
+    runner.outcome_reported = runner.relay_failed = False
+    runner.served, runner.sent = {}, {}
+    runner.steer_facts = lambda: {}
+    reports = []
+    runner.on_outcome = reports.append
+    records = []
+    monkeypatch.setattr(guardian, "atomic_publish", lambda _, data: records.append(json.loads(data)))
+
+    if crash:
+        def eof_fails(_offset):
+            raise RuntimeError("Synthetic driver crash")
+
+        monkeypatch.setattr(driver, "eof", eof_fails)
+        runner.offset = 11
+        runner.log = None
+        runner.outbox = []
+        runner.contained = True
+        runner._stopping = SimpleNamespace(is_set=lambda: False)
+        runner.end_title = runner._discard_steers = runner._flush = lambda *_: None
+        runner._settle_failed(RuntimeError("Synthetic runner crash"))
+    else:
+        params = {"threadId": driver.thread_id, "turn": {"id": driver.turn_id, "status": "failed", "error": error}}
+        driver.feed(json.dumps({"method": "turn/completed", "params": params}), 11)
+        runner._report()
+
+    assert reports == [runner]
+    record, = records
+    limited = kind == "projectSpendLimitExceeded"
+    assert record["limited"] is limited
+    assert record.get("limit_kind") == (kind if limited else None)
+    assert record["ended_by"] == ("eof" if crash else "provider")
 
 
 def test_a_process_outliving_its_terminal_event_is_stopped_after_the_configured_time(make_runner):

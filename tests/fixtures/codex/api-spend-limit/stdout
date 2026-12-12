@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000020"}
+{"type":"turn.started"}
+{"type":"error","message":"Your API project has reached its spend limit."}
+{"type":"turn.failed","error":{"message":"Your API project has reached its spend limit."}}

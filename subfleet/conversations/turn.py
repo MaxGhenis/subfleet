@@ -115,6 +115,16 @@ class Outcome:
     steers: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, kw_only=True)
+class LimitedOutcome(Outcome):
+    limit_kind: str
+
+
+def limit_reported(turn: dict) -> bool:
+    """Read the driver's verdict, with a reason fallback for older records."""
+    return bool(turn.get("limited", turn.get("reason") == "limited"))
+
+
 @dataclass
 class Step:
     events: list[Event] = field(default_factory=list)
