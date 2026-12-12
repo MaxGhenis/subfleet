@@ -948,11 +948,14 @@ and structured provider evidence only, never from prose (reviews F-01,
 F-02): Claude `result.subtype`, `result.errors`, `api_error_status`,
 synthetic API-error rows, `rate_limit_event`, stderr, and the absence of
 `system/init`; Codex `turn.status`, `turn.error.codexErrorInfo`
-(`usageLimitExceeded`/`rateLimitExceeded` → limited with a closure;
-`unauthorized` → auth-dead), JSON-RPC errors, and `account/rateLimits/updated`
-readings. Attestation: Claude as `ClaudeAdapter.attest` over the attempt's
-transcript range; Codex by `turn_context.turn_id` in the rollout. PR #39
-(C-9.2, error text only) is a prerequisite for the Claude path.
+(`usageLimitExceeded`, `rateLimitExceeded`, `apiKeySpendLimitExceeded`,
+`projectSpendLimitExceeded`, `organizationSpendLimitExceeded` → limited
+with a closure; any other kind, `unauthorized`, `cyberPolicy` and `bioPolicy`
+included, → unknown with that kind as the turn's reason, C-9.3, C-26.7),
+JSON-RPC errors, and `account/rateLimits/updated` readings. Attestation:
+Claude as `ClaudeAdapter.attest` over the attempt's transcript range; Codex
+by `turn_context.turn_id` in the rollout. PR #39 (C-9.2, error text only)
+is a prerequisite for the Claude path.
 
 ## 8. Approvals
 
