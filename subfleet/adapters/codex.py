@@ -53,6 +53,9 @@ CREDITS_RE = re.compile(
     r"credits?.{0,35}(?:exhausted|depleted|insufficient|required)|"
     r"credits?[ _-]rejection", re.I,
 )
+#: Every `codex exec` launch, fresh or resumed, carries this once among its options
+#: (C-12.3, D-CODEX-0177).
+EXEC_APPROVAL_CONFIG = 'approval_policy="never"'
 LIMIT_RE = re.compile(
     r"hit your usage limit|usage limit reached|usage_limit_reached|"
     r"(?:model|account).{0,60}(?:quota|usage limit)|quota exceeded|"
@@ -632,6 +635,13 @@ class CodexAdapter(Adapter):
         # user can and reaches the network and every local socket; the never-rules
         # guard (required above, as for any writer) is the one layer left.
         argv += ["--sandbox", "danger-full-access" if full_access else sandbox.value]
+        # D-CODEX-0177: codex-cli 0.174.0 (openai/codex #63515) stopped forcing
+        # `approval_policy=never` on exec, and 0.175.0 (#65236) sends an eligible
+        # OpenAI session's approval requests to the automatic reviewer, which can
+        # approve sandbox escalation and network access. Set here, before `resume`,
+        # so a fresh launch and a resume both keep the `never` that every observed
+        # 0.169.1 exec turn recorded.
+        argv += ["-c", EXEC_APPROVAL_CONFIG]
         network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review and not full_access
         if network:
             # d260: gh, curl and git push reach the network, as in a writable

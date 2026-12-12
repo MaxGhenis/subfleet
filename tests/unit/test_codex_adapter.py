@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import uuid
 from dataclasses import replace
@@ -278,6 +279,69 @@ def test_resume_launch_names_its_sandbox_once_before_the_resume_subcommand(tmp_p
     assert not {"-C", "--cd", "--remote", "--remote-auth-token-env"}.intersection(argv)
     if sandbox == Sandbox.WORKSPACE_WRITE and network:
         assert "sandbox_workspace_write.network_access=true" in argv
+
+
+APPROVAL_NEVER = 'approval_policy="never"'
+
+
+def assert_approvals_off(argv):
+    """`-c approval_policy="never"` once among the options (before any `resume`), and no
+    other `-c`/`--config` or flag that sets the approval policy or its reviewer."""
+    argv = list(argv)
+    stop = argv.index("resume") if "resume" in argv else len(argv)
+    configs = [(at, argv[at + 1]) for at, arg in enumerate(argv[:-1]) if arg in ("-c", "--config")]
+    ours = [at for at, value in configs if value == APPROVAL_NEVER]
+    assert len(ours) == 1, f"{APPROVAL_NEVER} appears {len(ours)} times"
+    assert ours[0] < stop
+    others = [value for _, value in configs if value != APPROVAL_NEVER
+              and value.split("=", 1)[0].strip() in {"approval_policy", "approvals_reviewer"}]
+    assert not others
+    assert not any(arg.startswith(("--config=", "--ask-for-approval", "--dangerously")) for arg in argv)
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+@pytest.mark.parametrize("sandbox,full_access", [
+    (Sandbox.READ_ONLY, False), (Sandbox.WORKSPACE_WRITE, False), (Sandbox.WORKSPACE_WRITE, True),
+], ids=["read-only", "workspace-write", "full-access"])
+@pytest.mark.parametrize("network", [False, True])
+def test_every_exec_launch_turns_approvals_off_before_resume(tmp_path, resume, sandbox, full_access, network):
+    """C-12.3 D-CODEX-0177 codex-cli 0.174.0 (#63515) stopped forcing `never` on exec, and
+    0.175.0 (#65236) routes an eligible OpenAI session's approvals to the automatic
+    reviewer, which can approve a sandbox escape. Every launch, fresh or resumed, sets
+    `never` itself."""
+    home = tmp_path / "lane-home"
+    prompt = tmp_path / "prompt.md"
+    prompt.write_bytes(b"Caller prompt.\n")
+    job = replace(_job(tmp_path, prompt, sandbox), network=network, full_access=full_access)
+    adapter, credential = CodexAdapter(), {"CODEX_HOME": str(home)}
+    if resume:
+        launch = adapter.resume_launch(job, "job/a2", tmp_path / "a2", _lane(home), credential, THREAD, prompt,
+                                       GUARD_OVERRIDE)
+        assert launch.argv[-3:] == ("resume", THREAD, "-")
+    else:
+        launch = adapter.build_launch(job, "job/a1", tmp_path / "a1", _lane(home), credential, MODEL, "high",
+                                      prompt, GUARD_OVERRIDE)
+    assert launch.argv[launch.argv.index("--sandbox") + 1] == ("danger-full-access" if full_access
+                                                                else sandbox.value)
+    assert_approvals_off(launch.argv)
+
+
+def test_an_isolated_review_turns_approvals_off_too(tmp_path, monkeypatch):
+    """C-12.3 C-23.2 D-CODEX-0177 The isolated review's own configuration keeps the key.
+    An isolated review never resumes (`isolation-resume-codex`)."""
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin:/bin"})
+    folder, home = tmp_path / "review", tmp_path / "lane-home"
+    folder.mkdir()
+    home.mkdir()
+    prompt = tmp_path / "prompt.md"
+    prompt.write_bytes(b"Review this.\n")
+    job = replace(_job(folder, prompt), task="review", isolated_review=True, review_root=str(folder))
+    adapter, credential = CodexAdapter(), {"CODEX_HOME": str(home)}
+    adapter.isolation_inspector = lambda *args, **kwargs: (
+        {"requirements": None}, {"layers": [{"name": {"type": "user"}, "config": {}}]}, [])
+    launch = adapter.build_launch(job, "job/a1", tmp_path / "a1", _lane(home), credential, MODEL, None, prompt, None)
+    assert "--ignore-user-config" in launch.argv
+    assert_approvals_off(launch.argv)
 
 
 def test_authentication_precedes_admission_and_quota(tmp_path):
