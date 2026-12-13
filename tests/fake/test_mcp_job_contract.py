@@ -175,9 +175,10 @@ def test_c12_9_provider_limit_retry_keeps_opt_in_and_original_entries(mcp_daemon
     assert json.loads(Path(retry_spec.mcp_config).read_text()) == {"mcpServers": {"selected": project["selected"]}}
 
 
-def test_c12_9_native_resume_keeps_opt_in_after_sources_disappear(mcp_daemon, monkeypatch):
+@pytest.mark.parametrize("task", [None, "build"])
+def test_c12_9_native_resume_keeps_opt_in_after_sources_disappear(mcp_daemon, monkeypatch, task):
     daemon, harness, project = mcp_daemon
-    source_id, attempt, adir = reserve(daemon, harness, sandbox="workspace-write", task="build",
+    source_id, attempt, adir = reserve(daemon, harness, sandbox="workspace-write", task=task,
         pinned_model="haiku", in_place=True, mcp_servers=["selected"])
     daemon.store.update_attempt(attempt["attempt_id"], native_session_id="fixture-native-session")
     daemon._finalize(receipt_fixture(daemon, attempt, adir))
@@ -193,9 +194,10 @@ def test_c12_9_native_resume_keeps_opt_in_after_sources_disappear(mcp_daemon, mo
 
 
 @pytest.mark.parametrize("snapshot_defect", ["missing", "corrupt"])
-def test_c12_9_accepted_resume_replay_uses_its_copy_and_still_checks_digest(mcp_daemon, snapshot_defect):
+@pytest.mark.parametrize("task", [None, "build"])
+def test_c12_9_accepted_resume_replay_uses_its_copy_and_still_checks_digest(mcp_daemon, snapshot_defect, task):
     daemon, harness, _ = mcp_daemon
-    source_id, attempt, adir = reserve(daemon, harness, sandbox="workspace-write", task="build",
+    source_id, attempt, adir = reserve(daemon, harness, sandbox="workspace-write", task=task,
         pinned_model="haiku", in_place=True, mcp_servers=["selected"])
     daemon.store.update_attempt(attempt["attempt_id"], native_session_id="fixture-native-session")
     daemon._finalize(receipt_fixture(daemon, attempt, adir))

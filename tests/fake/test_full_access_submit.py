@@ -8,6 +8,7 @@ differs (tests/unit/test_full_access.py).
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +17,7 @@ import pytest
 from subfleet import protocol
 from subfleet.adapters.base import AdapterError
 from subfleet.adapters.codex import CodexAdapter
-from subfleet.contracts import FULL_ACCESS, Reading, ReadingLabel
+from subfleet.contracts import FULL_ACCESS, Credential, Reading, ReadingLabel
 from subfleet.daemon import Daemon, after, utcnow
 from tests.conftest import make_lane
 from tests.fake.test_state_contract import state_daemon  # noqa: F401  (fixture)
@@ -111,6 +112,51 @@ def test_full_access_is_part_of_the_request(state_daemon):
     assert _resume_snapshot(daemon) == saved
 
 
+def test_explicit_writer_pin_wins_over_wildcard_full_access(state_daemon):
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    result = daemon.dispatch("submit", harness.submit_args(sandbox="workspace-write"))
+    assert result["sandbox"] == "workspace-write" and result["worktree"]
+    assert not daemon.store.get_job(result["job_id"])["full_access"]
+
+
+@pytest.mark.parametrize("kind,shipped", [("handoff", "read-only"), ("revive", "workspace-write")])
+@pytest.mark.parametrize("full", [False, True])
+def test_daemon_resolves_unpinned_taskless_sessions(state_daemon, monkeypatch, kind, shipped, full):
+    daemon, harness = state_daemon
+    if full:
+        daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    monkeypatch.setattr("subfleet.sessions.revive.recorded_model", lambda _: None)
+    result = daemon.dispatch("submit", harness.submit_args(kind=kind, sandbox=protocol.POLICY_SANDBOX,
+        caller_session="nonexistent-session", in_place=kind == "revive", no_preamble=kind == "revive"))
+    assert result["sandbox"] == (FULL_ACCESS if full else shipped)
+
+
+def test_shipped_isolated_dispatch_still_requires_explicit_read_only(state_daemon):
+    daemon, harness = state_daemon
+    ask = harness.submit_args(sandbox=protocol.ISOLATED_DEFAULT, isolated_review=True, review_root=str(harness.workdir))
+    reply = _submit_on_wire(daemon, ask)
+    assert not reply.ok and reply.error.code == 7 and "-s read-only" in reply.error.fix
+    assert daemon.dispatch("submit", {**ask, "sandbox": "read-only"})["sandbox"] == "read-only"
+    # A direct policy request, including the older gate path, can still resolve read-only.
+    assert daemon.dispatch("submit", {**ask, "sandbox": protocol.POLICY_SANDBOX})["sandbox"] == "read-only"
+
+
+@pytest.mark.parametrize("sandbox,reason", [("read-only", "mcp-read-only"), (FULL_ACCESS, "mcp-isolated")])
+def test_isolated_mcp_refusal_is_specific_on_the_wire(state_daemon, sandbox, reason):
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    ask = harness.submit_args(sandbox=sandbox, isolated_review=True, review_root=str(harness.workdir),
+                              pinned_model="opus", mcp_servers=["no-such-server"])
+    with pytest.raises(AdapterError) as error:
+        daemon.dispatch("submit", ask)
+    assert (error.value.reason, error.value.code) == (reason, 7)
+    reply = _submit_on_wire(daemon, ask)
+    assert not reply.ok and reply.error.code == 7 and reply.error.fix == error.value.fix
+    assert ("read-only" in reply.error.message) == (sandbox == "read-only")
+    assert "MCP" in reply.error.message and "-s " not in reply.error.fix
+
+
 def test_task_default_and_explicit_full_access_have_one_digest(state_daemon):
     daemon, harness = state_daemon
     daemon.policy["permissions"] = {"build": FULL_ACCESS, "*": "read-only"}
@@ -122,60 +168,147 @@ def test_task_default_and_explicit_full_access_have_one_digest(state_daemon):
         daemon.dispatch("submit", {**ask, "sandbox": "workspace-write"})
 
 
-@pytest.mark.parametrize("gate", [False, True])
-def test_isolated_full_access_launch_keeps_the_review_folder_and_hooks(state_daemon, monkeypatch, gate, adapter):
-    """Capture the actual launch record before hook self-test or any child process."""
+@pytest.mark.parametrize("model", ["astra", "opus"])
+def test_taskless_isolated_publication_is_refused_before_host_validation(state_daemon, model):
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    ask = harness.submit_args(pinned_model=model, isolated_review=True, review_root=str(harness.workdir),
+                              sandbox=protocol.POLICY_SANDBOX, push_branch="no-such-branch")
+    with pytest.raises(AdapterError) as error:
+        daemon.dispatch("submit", ask)
+    assert (error.value.reason, error.value.code) == ("review-publish", 7)
+    assert daemon.store.list_jobs() == []
+
+
+@pytest.mark.parametrize("sandbox", ["read-only", FULL_ACCESS])
+@pytest.mark.parametrize("model", ["astra", "opus"])
+def test_host_refuses_an_already_stored_isolated_review(state_daemon, model, sandbox):
+    from subfleet import host_push
+    from subfleet.review_publish import publishing_denied
+
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    answer = daemon.dispatch("submit", harness.submit_args(pinned_model=model, isolated_review=True,
+        review_root=str(harness.workdir), sandbox=sandbox))
+    job = daemon.store.get_job(answer["job_id"])
+    assert not job["task"] and job["kind"] == "dispatch"
+    with pytest.raises(host_push.PushError, match="review publish: denied"):
+        daemon._publish_bundle(job)
+    assert publishing_denied(daemon._spec(job))
+
+
+def _add_claude_lane(daemon):
+    lane = daemon.store.get_lane("codex-1")
+    daemon.store.put_lane(replace(lane, lane_id="claude-1", provider="claude",
+        account_key="claude:no-such-user@example.invalid", credential=Credential("claude", lane.home, "home")))
+    daemon.store.add_reading(Reading("claude-1", "account", "seven_day", .1,
+                                    after(3600), ReadingLabel.PROVIDER, "fixture", utcnow()))
+
+
+@pytest.mark.parametrize("case", ["review", "gate", "taskless"])
+@pytest.mark.parametrize("provider,model", [("codex", "astra"), ("claude", "opus")])
+def test_isolated_full_access_launch_keeps_the_review_folder_and_hooks(
+        state_daemon, monkeypatch, case, provider, model, adapter):
+    """Inspect the assembled provider environment without spawning the guardian or running a hook."""
     from subfleet.guard.preflight import override_string
-    from subfleet.review_publish import installed_publish_hooks
+    from subfleet.review_publish import installed_publish_hooks, pinned_environment
 
     daemon, harness = state_daemon
     daemon.policy["permissions"] = {"*": FULL_ACCESS}
     neutral = daemon.root / "no-such-review"
     neutral.mkdir()
-    ask = harness.submit_args(kind="gate-review" if gate else "dispatch", task=None if gate else "review",
-        workdir=str(neutral), isolated_review=True, review_root=str(harness.workdir), caller_family="claude",
-        round_lease="gate:no-such-gate:round:1" if gate else None, sandbox=protocol.POLICY_SANDBOX)
+    home = str(daemon.root / "home")
+    if provider == "claude":
+        _add_claude_lane(daemon)
+    gate = case == "gate"
+    ask = harness.submit_args(kind="gate-review" if gate else "dispatch", task="review" if case == "review" else None,
+        pinned_model=model, workdir=str(neutral), isolated_review=True, review_root=str(harness.workdir),
+        caller_family="claude" if provider == "codex" else "codex",
+        round_lease="gate:no-such-gate:round:1" if gate else None,
+        sandbox=protocol.POLICY_SANDBOX if gate else protocol.ISOLATED_DEFAULT)
     result = daemon.dispatch("submit", ask)
     daemon._admit()
     attempt, = daemon.store.list_attempts(result["job_id"])
     codex = CodexAdapter(codex_bin=FAKE_CODEX)
     codex.isolation_inspector = lambda *a, **kw: (
         {"requirements": None}, {"layers": [{"name": {"type": "user"}, "config": {}}]}, [])
-    monkeypatch.setattr(daemon, "_adapter", lambda _: codex)
-    monkeypatch.setattr(daemon, "_credential_environment", lambda _: {})
+    monkeypatch.setattr(daemon, "_adapter", lambda name: codex if name == "codex" else adapter)
+    mandatory = {"CODEX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"}
+    if provider == "claude":
+        mandatory |= {"ANTHROPIC_AUTH_TOKEN", "CLAUDE_MEMORY_STORES", "CLAUDE_CODE_REMOTE_MEMORY_DIR",
+                      "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "CLAUDE_COWORK_MEMORY_NONEXISTENT"}
+    foreign = "CLAUDE_CODE_OAUTH_TOKEN" if provider == "codex" else "OPENAI_NONEXISTENT_TOKEN"
+    additions = dict.fromkeys(mandatory | {foreign}, "nonexistent")
+    if provider == "claude":
+        additions["CLAUDE_CONFIG_DIR"] = home
+    monkeypatch.setattr(daemon, "_credential_environment", lambda _: additions)
     guard = "/nonexistent-guard"
     monkeypatch.setattr(daemon, "_guard_override", lambda *a, publish_command, **kw:
-                        override_string(guard, publish_command=publish_command))
+                        override_string(guard, publish_command=publish_command) if provider == "codex" else None)
     captured = []
 
     class LaunchBuilt(Exception):
         pass
 
-    def capture(lane, launch, attempt):
-        captured.append(launch)
+    def capture(lane, launch):
+        captured.append((launch, Daemon._launch_environment(daemon, lane, launch)))
         raise LaunchBuilt
 
-    monkeypatch.setattr(daemon, "_publish_self_test", capture)
+    monkeypatch.setattr(daemon, "_publish_self_test", lambda lane, launch, attempt: (launch, None))
+    monkeypatch.setattr(daemon, "_launch_environment", capture)
     with pytest.raises(LaunchBuilt):
         Daemon._launch(daemon, attempt)
-    launch, = captured
-    assert launch.cwd == str(neutral) and launch.env_add["CODEX_HOME"] == str(daemon.root / "home")
-    assert launch.argv[launch.argv.index("--sandbox") + 1] == FULL_ACCESS
-    assert {"--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
-            "features.hooks=true", "features.unified_exec=false"} <= set(launch.argv)
-    assert "features.hooks=false" not in launch.argv
-    assert installed_publish_hooks(launch.argv) and any(guard in arg for arg in launch.argv)
+    (launch, env), = captured
+    assert launch.cwd == str(neutral) and launch.notes["publish_denied"]
+    assert (mandatory | {foreign}).isdisjoint(env)
+    assert pinned_environment().items() <= env.items()
+    hook, = installed_publish_hooks(launch.argv)
+    assert "review-publish-hook" in hook
+    if provider == "codex":
+        assert env["CODEX_HOME"] == home
+        assert launch.argv[launch.argv.index("--sandbox") + 1] == FULL_ACCESS
+        assert {"--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
+                "features.hooks=true", "features.unified_exec=false"} <= set(launch.argv)
+        assert "features.hooks=false" not in launch.argv and any(guard in arg for arg in launch.argv)
+    else:
+        assert env["CLAUDE_CONFIG_DIR"] == home
+        assert "--dangerously-skip-permissions" in launch.argv and "--permission-mode" not in launch.argv
+        assert launch.argv[launch.argv.index("--add-dir") + 1] == str(harness.workdir)
+        assert json.loads(launch.argv[launch.argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
     job = daemon.store.get_job(result["job_id"])
     assert Daemon._salvage(daemon, job, attempt) == ([], None, {})
 
-    # The same stored sandbox on a Claude lane keeps the review root and empty MCP config.
-    claude = adapter.build_launch(daemon._spec(job), "no-such-job/a1", daemon.root / "claude-attempt",
-        make_lane(account="no-such-user@example.invalid"), {}, "no-such-model", None, Path(job["prompt_path"]), None)
-    assert claude.cwd == str(neutral) and claude.notes["publish_denied"]
-    assert "--dangerously-skip-permissions" in claude.argv and "--permission-mode" not in claude.argv
-    assert claude.argv[claude.argv.index("--add-dir") + 1] == str(harness.workdir)
-    assert json.loads(claude.argv[claude.argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
-    assert "CLAUDE_MEMORY_STORES" in claude.env_remove
+
+def test_isolated_salvage_uses_the_repository_present_at_reservation(state_daemon, monkeypatch):
+    from subfleet import daemon as module
+
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    folder = daemon.root / "no-such-review"
+    folder.mkdir()
+    answer = daemon.dispatch("submit", harness.submit_args(workdir=str(folder), isolated_review=True,
+        review_root=str(harness.workdir), sandbox=protocol.POLICY_SANDBOX))
+    baseline = "b" * 40
+    monkeypatch.setattr(daemon, "_workspace", lambda job: (str(folder), baseline, None, []))
+    daemon._admit()
+    job = daemon.store.get_job(answer["job_id"])
+    attempt, = daemon.store.list_attempts(job["job_id"])
+    assert job["workdir_head"] is None and json.loads(attempt["evidence_json"])["baseline_commit"] == baseline
+
+    class SnapshotRequested(Exception):
+        pass
+
+    def observe(workspace, head, *args, **kwargs):
+        assert workspace == str(folder) and head == baseline
+        raise SnapshotRequested
+
+    monkeypatch.setattr(module, "salvage", observe)
+    no_head = {**attempt, "evidence_json": json.dumps({"baseline_commit": None})}
+    assert Daemon._salvage(daemon, {**job, "workdir_head": baseline}, no_head) == ([], None, {})
+    with pytest.raises(SnapshotRequested):
+        Daemon._salvage(daemon, job, attempt)
+    with pytest.raises(SnapshotRequested):
+        Daemon._salvage(daemon, {**job, "workdir_head": baseline}, {**attempt, "evidence_json": "{}"})
 
 
 @pytest.mark.parametrize("tasks,overrides,allowed", [
@@ -294,14 +427,17 @@ def _finished(daemon, harness, **overrides) -> str:
     result = daemon.dispatch("submit", harness.submit_args(**overrides))
     source = result["job_id"]
     worktree = result["worktree"]
-    if worktree:
+    if overrides.get("kind") == "resume":
+        worktree = None if result["sandbox"] == "read-only" else daemon.store.get_job(source)["workdir"]
+    elif worktree:
         Path(worktree).mkdir()
     attempt_id = f"{source}/a1"
-    model = daemon.policy["models"]["astra"]["id"]
-    daemon.store.add_attempt(attempt_id=attempt_id, job_id=source, seq=1, lane_id="codex-1",
-                             model_requested=model, state="succeeded", rc=0,
+    short = daemon.store.get_job(source)["pinned_model"]
+    model = daemon.policy["models"][short]
+    daemon.store.add_attempt(attempt_id=attempt_id, job_id=source, seq=1, lane_id=model["provider"] + "-1",
+                             model_requested=model["id"], state="succeeded", rc=0,
                              native_session_id=f"nonexistent-session-{source}",
-                             evidence_json=json.dumps({"model_short": "astra"}))
+                             evidence_json=json.dumps({"model_short": short}))
     daemon.store.update_job(source, state="succeeded", rc=0, finished_at=utcnow(),
                             accepted_attempt_id=attempt_id, worktree=worktree)
     return source
@@ -313,30 +449,139 @@ def _finished(daemon, harness, **overrides) -> str:
     ("workspace-write", "read-only"), ("read-only", "workspace-write"),
 ])
 @pytest.mark.parametrize("legacy", [False, True])
-def test_resume_uses_current_source_task_policy_and_same_folder(state_daemon, original, current, legacy):
+def test_resume_keeps_source_access_or_upgrades_to_full(state_daemon, original, current, legacy):
     daemon, harness = state_daemon
     daemon.policy["permissions"] = {"build": original, "*": "read-only"}
     source = _finished(daemon, harness, task="build", sandbox=protocol.POLICY_SANDBOX)
     row = daemon.store.get_job(source)
     daemon.policy["permissions"] = {"build": current, "*": original}
-    result = daemon.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=source,
-        task="research", sandbox=original if legacy else protocol.POLICY_SANDBOX))
+    ask = harness.submit_args(kind="resume", parent_job_id=source,
+                              task="research", sandbox=original if legacy else protocol.POLICY_SANDBOX)
+    if original == FULL_ACCESS:
+        before = _resume_snapshot(daemon)
+        reply = _submit_on_wire(daemon, ask)
+        assert not reply.ok and reply.error.reason == "full-access-policy"
+        assert current in reply.error.message and "-s " not in reply.error.fix
+        assert _resume_snapshot(daemon) == before
+        _allow(daemon, "build")  # still authorized, despite the narrower default
+    result = daemon.dispatch("submit", ask)
     resumed = daemon.store.get_job(result["job_id"])
-    assert result["sandbox"] == current
-    assert resumed["task"] == "build" and resumed["full_access"] is (current == FULL_ACCESS)
+    expected = FULL_ACCESS if FULL_ACCESS in (original, current) else original
+    assert result["sandbox"] == expected
+    assert resumed["task"] == "build" and resumed["full_access"] is (expected == FULL_ACCESS)
     assert resumed["workdir"] == (row["worktree"] or row["workdir"])
-    assert resumed["in_place"] and result["worktree"] is None
+    assert bool(resumed["in_place"]) == (expected != "read-only") and result["worktree"] is None
     from tests.unit.test_codex_adapter import GUARD_OVERRIDE
     launch = CodexAdapter(codex_bin=FAKE_CODEX).resume_launch(daemon._spec(resumed),
         "no-such-resume/a1", daemon.root / "resume-attempt", daemon.store.get_lane("codex-1"), {},
         f"nonexistent-session-{source}", Path(resumed["prompt_path"]), GUARD_OVERRIDE)
     assert launch.argv.count("--sandbox") == 1 and launch.argv.index("--sandbox") < launch.argv.index("resume")
-    assert launch.argv[launch.argv.index("--sandbox") + 1] == current
+    assert launch.argv[launch.argv.index("--sandbox") + 1] == expected
     assert launch.cwd == resumed["workdir"]
 
 
+@pytest.mark.parametrize("no_preamble", [False, True])
+@pytest.mark.parametrize("legacy_reader", [False, True])
+def test_second_resume_keeps_the_subfolder_and_writer_preference(
+        state_daemon, monkeypatch, no_preamble, legacy_reader):
+    from subfleet import daemon as module
+
+    daemon, harness = state_daemon
+    package = harness.workdir / "pkg"
+    package.mkdir()
+    monkeypatch.setattr(module, "git_head", lambda *a, **kw: "a" * 40)
+    monkeypatch.setattr(module, "git_toplevel", lambda *a, **kw: str(harness.workdir))
+    monkeypatch.setattr(module, "_git_prefix", lambda *a: "pkg")
+    monkeypatch.setattr(module, "_commit_holds_dir", lambda *a: True)
+    _add_claude_lane(daemon)
+    source = _finished(daemon, harness, workdir=str(package), sandbox="workspace-write",
+                       pinned_model="opus", no_preamble=no_preamble)
+    root = Path(daemon.store.get_job(source)["worktree"])
+    (root / "pkg").mkdir()
+    with monkeypatch.context() as prior:
+        if legacy_reader:
+            # Reproduce a writer -> reader resume created before the no-downgrade rule.
+            resolve = daemon._resume_submission
+
+            def as_reader(args):
+                inherited, resume = resolve(args)
+                return replace(inherited, sandbox="read-only"), resume
+
+            prior.setattr(daemon, "_resume_submission", as_reader)
+        first = _finished(daemon, harness, kind="resume", parent_job_id=source, sandbox=protocol.POLICY_SANDBOX)
+    row = daemon.store.get_job(first)
+    assert row["sandbox"] == ("read-only" if legacy_reader else "workspace-write")
+    assert (row["worktree"] is None) == legacy_reader
+    cwd = daemon._launch_dir(row, "claude")
+    assert cwd == str(root / "pkg")
+    if legacy_reader:
+        assert not (daemon.root / "jobs" / first / "prompt.prepared.md").exists()
+    attempt = daemon.root / "jobs" / first / "a1"
+    attempt.mkdir(exist_ok=True)
+    (attempt / "launch.json").write_text(json.dumps({"cwd": cwd}))
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    second = daemon.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=first,
+                                                           sandbox=protocol.POLICY_SANDBOX))
+    job = daemon.store.get_job(second["job_id"])
+    assert second["sandbox"] == FULL_ACCESS and daemon._launch_dir(job, "claude") == cwd
+    assert daemon._launch_dir(job, "codex") == str(root)
+    directory = daemon.root / "jobs" / second["job_id"]
+    assert json.loads((directory / "manifest.json").read_text())["preamble"] is (not no_preamble)
+    assert (directory / "prompt.prepared.md").exists() is (not no_preamble)
+
+
+@pytest.mark.parametrize("outside", ["wrong-root", "escaped-cwd", "escaped-prefix", None])
+def test_resume_verifies_the_prior_root_before_reusing_a_subfolder(state_daemon, outside):
+    daemon, harness = state_daemon
+    root = harness.workdir
+    source = {"kind": "resume", "worktree": None, "workdir": str(root)}
+    manifest = {"workspace": {"worktree": None, "prefix": "pkg"},
+                "job": {"workdir": str(daemon.root if outside == "wrong-root" else root)}}
+    attempt = {"attempt_id": "no-such-resume/a1"}
+    if outside == "escaped-cwd":
+        path = daemon.root / "jobs" / attempt["attempt_id"]
+        path.mkdir(parents=True)
+        (path / "launch.json").write_text(json.dumps({"cwd": str(daemon.root)}))
+    if outside == "escaped-prefix":
+        manifest["workspace"]["prefix"] = "pkg/../.."
+    assert daemon._source_launch_prefix(source, attempt, manifest) == (None if outside else "pkg")
+
+
+def test_inherited_mcp_refusal_never_offers_flags_a_resume_cannot_take(state_daemon):
+    daemon, harness = state_daemon
+    _add_claude_lane(daemon)
+    source = _finished(daemon, harness, sandbox="read-only", pinned_model="opus")
+    # A legacy record with inherited servers and no write access.
+    daemon.store.update_job(source, mcp_servers=json.dumps(["no-such-server"]))
+    reply = _submit_on_wire(daemon, harness.submit_args(kind="resume", parent_job_id=source))
+    assert not reply.ok and reply.error.code == 7
+    assert "current policy" in reply.error.message and "read-only" in reply.error.message
+    assert "fresh" in reply.error.fix and "-s " not in reply.error.fix and "--mcp" not in reply.error.fix
+
+
+def test_resume_cannot_change_mcp_servers_through_the_request(state_daemon):
+    daemon, harness = state_daemon
+    source = _finished(daemon, harness, sandbox="workspace-write")
+    reply = _submit_on_wire(daemon, harness.submit_args(kind="resume", parent_job_id=source,
+                                                      mcp_servers=["no-such-server"]))
+    assert not reply.ok and reply.error.code == 7
+    assert "fresh dispatch" in reply.error.fix and "--mcp" not in reply.error.fix
+
+
+def test_resume_upgrade_outside_git_explains_policy_and_a_fresh_dispatch(state_daemon):
+    daemon, harness = state_daemon
+    folder = daemon.root / "no-such-repo"
+    folder.mkdir()
+    source = _finished(daemon, harness, workdir=str(folder), sandbox="read-only")
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    reply = _submit_on_wire(daemon, harness.submit_args(kind="resume", parent_job_id=source))
+    assert not reply.ok and reply.error.code == 7
+    assert FULL_ACCESS in reply.error.message and "repository" in reply.error.message
+    assert "fresh" in reply.error.fix and "-s " not in reply.error.fix
+
+
 RESUME_POLICY_FIX = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
-                     'or submit the work as a new dispatch with -s workspace-write')
+                     'or submit a fresh dispatch under the current policy')
 
 
 def _submit_on_wire(daemon, args):
@@ -359,6 +604,26 @@ def test_a_capacity_probe_is_not_a_submittable_full_access_job(state_daemon):
     with pytest.raises(protocol.ProtocolError, match="requires a job"):
         daemon.submit(protocol.SubmitArgs(**harness.submit_args(kind="probe", sandbox=protocol.POLICY_SANDBOX)))
     assert daemon.store.list_jobs() == []
+
+
+def test_public_conversation_bypass_turn_uses_its_message_digest(state_daemon, monkeypatch, tmp_path):
+    daemon, _ = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    service = daemon.conversations
+    monkeypatch.setattr(service, "_person", lambda *a: None)
+    monkeypatch.setattr("subfleet.salvage.validate_writable_workdir", lambda *a, **kw: None)
+    folder = tmp_path / "nonexistent-conversation"
+    folder.mkdir()
+    opened = service.handle("conversation.create", {
+        "request_id": "no-such-conversation-request", "provider": "claude", "workspace": str(folder),
+        "settings": {"permission": "bypass", "model": "opus", "effort": "high"}, "confirm_widen": True}, None)
+    receipt = service.handle("message.submit", {"conversation_id": opened["conversation"]["conversation_id"],
+        "message_id": "00000000-0000-4000-8000-000000000427", "text": "Synthetic turn"}, None)
+    service._dispatch()
+    message = service.store.message(receipt["message_id"])
+    job = daemon.store.get_job(message["job_id"])
+    assert job["kind"] == "turn" and job["full_access"]
+    assert job["payload_digest"] == message["digest"]
 
 
 @pytest.mark.parametrize("provider,permission", [
@@ -405,8 +670,6 @@ def test_turn_policy_keeps_persons_permission_choice(state_daemon, monkeypatch, 
 @pytest.mark.parametrize("kind", ["dispatch", "resume", "handoff", "revive"])
 def test_queued_full_access_is_refused_if_the_current_policy_withdraws_it(state_daemon, monkeypatch, kind):
     """C-12.12: a queue entry does not confer access under a later policy."""
-    from dataclasses import replace
-
     from subfleet import daemon as module
     from tests.fake.test_resume_contract import reload_policy
     from tests.fake_adapter import FakeAdapter

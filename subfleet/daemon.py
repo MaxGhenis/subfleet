@@ -3301,7 +3301,8 @@ class Daemon:
             args = dataclasses.replace(args, review_subject=review_subject.normalize_subject(args.review_subject))
             if args.review_round is not None and args.review_round > 4:
                 review_subject.refuse_limit(args.review_subject)
-        if args.push_branch is not None and (args.task == "review" or args.kind == "gate-review"):
+        if args.push_branch is not None and (
+                args.isolated_review or args.task == "review" or args.kind == "gate-review"):
             raise AdapterError("reviews cannot publish", code=7, fix="omit --push-branch", reason="review-publish")
         if args.push_branch is not None and args.kind != "dispatch":
             raise AdapterError("host push is supported for dispatch jobs", code=7,
@@ -3324,12 +3325,11 @@ class Daemon:
             resume_workspace = None
             retire_fence = None
             if args.kind == "resume":
-                # C-12.12: check a new opt-in against the source task before
-                # fencing. Older clients echo the source's sandbox on resume.
-                if args.sandbox == FULL_ACCESS and args.parent_job_id:
-                    source = self.store.get_job(args.parent_job_id)
-                    if source and not source.get("full_access"):
-                        self._refuse_full_access_policy(source["task"], resume=True)
+                # Check both inherited full access and an explicit opt-in before
+                # retention fences the source. A revoked grant refuses the resume.
+                source = self.store.get_job(args.parent_job_id) if args.parent_job_id else None
+                if source and (source.get("full_access") or args.sandbox == FULL_ACCESS):
+                    self._refuse_full_access_policy(source["task"], resume=True)
                 # d635: while the resume reads its source's job directory, and
                 # until its own row pins the source (C-8.4 `parent`), retention
                 # may not start retiring the source (review Astra 9). Not
@@ -3343,6 +3343,10 @@ class Daemon:
                 fence = (resume["native_session_id"], "resume")
             elif args.kind == "revive":
                 fence = (args.caller_session, "revive")
+                if args.sandbox == protocol.POLICY_SANDBOX:
+                    # A revive was always a writer. Keep its writer refusals
+                    # even when the client leaves access to the daemon.
+                    args = dataclasses.replace(args, sandbox=self._policy_sandbox(args))
             # C-6.2 before C-26.13: a session can become a conversation's after
             # its resume or revive was accepted (`conversation.open` with
             # `native` binds it at once), so a retry of that request is
@@ -3360,7 +3364,8 @@ class Daemon:
             # claimed above. Review metadata must match that effective task.
             if args.review_subject is not None and args.task != "review":
                 raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
-            from_policy = args.sandbox == protocol.POLICY_SANDBOX
+            isolated_default = args.isolated_review and args.sandbox == protocol.ISOLATED_DEFAULT
+            from_policy = args.sandbox == protocol.POLICY_SANDBOX or isolated_default
             if args.sandbox == FULL_ACCESS:
                 self._refuse_full_access_policy(args.task, resume=args.kind == "resume",
                                                 isolated=args.isolated_review or args.kind == "gate-review")
@@ -3382,6 +3387,10 @@ class Daemon:
                 review_root = None
                 if args.isolated_review:
                     from .adapters.isolation import validate_isolated_review
+                    if isolated_default and not full_access:
+                        # run -I historically requires an explicit read-only pin.
+                        raise AdapterError("isolated review requires explicit read-only access under this policy",
+                                           fix="pass -I -s read-only -D REVIEW_ROOT", reason="isolation-pin")
                     validate_isolated_review(chosen, args.review_root)
                     if full_access:
                         # D-REVIEW-CWD1: keep the exact review folder, including a
@@ -3617,8 +3626,9 @@ class Daemon:
                 else:
                     task_model = next(iter(fresh_models(self.policy, lane.provider)), None)
                 if mcp_servers:
-                    if args.isolated_review:
-                        raise ValueError("isolated reviews start no MCP servers (C-12.9)")
+                    if args.isolated_review and full_access:
+                        raise AdapterError("an isolated review starts no MCP servers (C-12.9)",
+                                           fix="drop --mcp for an isolated review", reason="mcp-isolated")
                     self._refuse_mcp(mcp_servers, sandbox, task_model, lane, turn)
                 # C-6.23: a review whose policy names no other-family reviewer
                 # from its tier up is accepted and waits, naming that family.
@@ -3647,6 +3657,15 @@ class Daemon:
                 # 5253faa2, P2). The digest keeps the path as resolved, so a request
                 # submitted again is the same payload whichever build accepted it first.
                 recorded_workdir = folders.canonical(workdir)
+            except AdapterError as exc:
+                if resume and exc.reason in refusals.RESUME_ACCESS_FIXES:
+                    details = {**(exc.details or {}), "resume_permission": self._policy_entry(args)}
+                elif args.isolated_review and exc.reason == "mcp-read-only":
+                    details = {"isolated_review": True}
+                else:
+                    raise
+                message, fix = refusals.render(exc.reason, details)
+                raise AdapterError(message, code=exc.code, fix=fix, reason=exc.reason, details=details) from exc
             except SalvageError as exc:
                 # C-6.8: nothing was submitted, so the caller retries; a timed-out
                 # `rev-parse` must not read as "not a repository" or "not on main".
@@ -3817,6 +3836,10 @@ class Daemon:
             preamble = review or (sandbox == Sandbox.WORKSPACE_WRITE and not args.no_preamble and not args.isolated_review)
             if review or sandbox == Sandbox.WORKSPACE_WRITE:
                 manifest["preamble"] = preamble
+            elif not args.isolated_review and turn is None:
+                # A read-only job gets no write template. Keep the preference
+                # separately for a later resume with full access.
+                manifest["write_preamble"] = not args.no_preamble
             if preamble or note:
                 # Review B-3: `--no-preamble` drops the template, never the note on
                 # where the job may write.
@@ -3921,6 +3944,8 @@ class Daemon:
     def _policy_sandbox(self, args: protocol.SubmitArgs) -> str:
         """C-11.1: only conditional worktree authority needs a Git check."""
         chosen = self._policy_entry(args)
+        if args.kind == "revive":
+            return FULL_ACCESS if chosen == FULL_ACCESS else Sandbox.WORKSPACE_WRITE.value
         needs_git = chosen == "worktree-write" and not (
             args.in_place or args.isolated_review or args.kind == "gate-review")
         committed = needs_git and git_head(Path(args.workdir).expanduser(),
@@ -3981,7 +4006,7 @@ class Daemon:
                 raise ValueError("an entry is not an object")
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise AdapterError(f"resume: the MCP servers {source_id} named ({', '.join(names)}) cannot be read "
-                               f"from {path}: {exc}", fix="submit a fresh job naming them with --mcp", reason="resume-mcp-unreadable") from None
+                               f"from {path}: {exc}", fix="restore the source's MCP configuration or submit a fresh dispatch naming the servers", reason="resume-mcp-unreadable") from None
         recorded = (self._read_json(self.root / "jobs" / source_id / "manifest.json") or {}).get("mcp")
         recorded = recorded if isinstance(recorded, dict) else {}
         return {"document": claude_mcp.config_document(entries),
@@ -4056,9 +4081,9 @@ class Daemon:
         if asked and asked != recorded:
             raise AdapterError(f"a resume starts its source's MCP servers ({', '.join(recorded) or 'none'}), "
                                f"not {', '.join(asked)} (C-12.9)",
-                               fix="resume without --mcp, or submit a fresh job naming the servers it needs", reason="resume-mcp-mismatch")
+                               fix="submit a fresh dispatch to use different MCP servers", reason="resume-mcp-mismatch")
         source_manifest = self._read_json(self.root / "jobs" / source["job_id"] / "manifest.json") or {}
-        preamble = source_manifest.get("preamble")
+        preamble = source_manifest.get("write_preamble", source_manifest.get("preamble"))
         if preamble is None:
             # A source submitted before the manifest said: its prepared prompt did.
             preamble = (self.root / "jobs" / source["job_id"] / "prompt.prepared.md").is_file()
@@ -4070,10 +4095,13 @@ class Daemon:
         evidence = json.loads(attempt["evidence_json"] or "{}")
         pinned_model = _resume_pin(self.policy, evidence.get("model_short") if isinstance(evidence, dict) else None,
                                    attempt["model_requested"])
+        # A policy default can raise access to full. Ordinary permissions
+        # and an older client's echoed sandbox never change the session.
+        full = (source.get("full_access") or args.sandbox == FULL_ACCESS
+                or task_permission(self.policy, source["task"]) == FULL_ACCESS)
         args = dataclasses.replace(args, workdir=source["worktree"] or source["workdir"],
-            sandbox=(FULL_ACCESS if args.sandbox == FULL_ACCESS and not source.get("full_access")
-                     else protocol.POLICY_SANDBOX),
-            in_place=True,
+            sandbox=FULL_ACCESS if full else source["sandbox"],
+            in_place=full or source["sandbox"] == Sandbox.WORKSPACE_WRITE,
             pinned_lane=attempt["lane_id"], pinned_model=pinned_model,
             task=source["task"], tier=source["tier"], allow_desktop=bool(source["allow_desktop"]),
             review_subject=source.get("review_subject"), review_round=source.get("review_round"),
@@ -4084,23 +4112,31 @@ class Daemon:
                   "native_session_id": native, "lane_id": attempt["lane_id"],
                   "model_id": attempt["model_requested"]}
         prefix = self._source_launch_prefix(source, attempt, source_manifest)
-        if prefix not in (None, "."):
-            # Review B-2: the session was made in the source's place in its
-            # worktree; Claude finds it, and its transcript, from that directory.
-            resume["workspace"] = {"worktree": source["worktree"], "prefix": prefix}
+        if prefix:
+            resume["workspace"] = {"worktree": args.workdir, "prefix": prefix}
         return args, resume
 
     def _source_launch_prefix(self, source: dict, attempt: dict, source_manifest: dict) -> str | None:
-        """Where in its worktree the resumed attempt started: the `cwd` its launch
-        recorded, or, for an attempt launched before that was kept, the place its
-        manifest named. None outside an allocated worktree."""
-        if not source["worktree"]:
+        """Keep the native session's place in an allocated worktree across resumes."""
+        workspace = source_manifest.get("workspace") or {}
+        root = source["worktree"]
+        recorded = workspace.get("worktree")
+        if not root:
+            # A read-only resume has no worktree of its own. Verify its
+            # previous workspace against its recorded working directory.
+            recorded = recorded or (source_manifest.get("job") or {}).get("workdir")
+            if source["kind"] != "resume" or not workspace or not recorded:
+                return None
+            root = source["workdir"]
+        if recorded and folders.canonical(recorded) != folders.canonical(root):
             return None
         launch = self._read_json(self.root / "jobs" / attempt["attempt_id"] / "launch.json") or {}
+        prefix = workspace.get("prefix")
         if isinstance(launch.get("cwd"), str):
-            prefix = os.path.relpath(os.path.realpath(launch["cwd"]), os.path.realpath(source["worktree"]))
-            return None if _outside(prefix) else prefix
-        return (source_manifest.get("workspace") or {}).get("prefix")
+            prefix = os.path.relpath(os.path.realpath(launch["cwd"]), os.path.realpath(root))
+        if not isinstance(prefix, str) or not prefix or prefix == "." or _outside(os.path.normpath(prefix)):
+            return None
+        return prefix
 
     def _legacy_resume_identity(self, attempt: dict) -> str | None:
         """C-23.32: recover old Codex identity in memory, never rewriting imported evidence."""
@@ -7126,9 +7162,12 @@ class Daemon:
         if not full_access_permitted(self.policy, task):
             what = f"{task} jobs" if task else "a job with no task"
             details = {"task": task, refusals.FULL_ACCESS_RESUME: resume, refusals.FULL_ACCESS_ISOLATED: isolated}
-            raise AdapterError(f"the policy does not allow full access for {what}", code=7,
-                               fix=refusals.full_access_policy_fix(details), reason="full-access-policy",
-                               details=details)
+            message = f"the policy does not allow full access for {what}"
+            if resume:
+                details["resume_permission"] = task_permission(self.policy, task)
+                message, _ = refusals.render("full-access-policy", details)
+            raise AdapterError(message, code=7, fix=refusals.full_access_policy_fix(details),
+                               reason="full-access-policy", details=details)
 
     def _launch_dir(self, job: dict, provider: str | None = None) -> str:
         """Where the provider starts: the caller's directory, or in a worktree the
@@ -7152,7 +7191,7 @@ class Daemon:
         if workspace.get("worktree") and folders.canonical(workspace["worktree"]) != folders.canonical(root):
             return root
         target = Path(root) / prefix
-        return str(target) if target.is_dir() else root
+        return str(target) if target.is_dir() and target.resolve().is_relative_to(Path(root).resolve()) else root
 
     def _recorded_common(self, job: dict) -> str | None:
         """C-6.20: the common directory of the repository submit read, while it exists. Submit
@@ -12653,15 +12692,17 @@ class Daemon:
         (C-13.4). A quarantine's release passes `retry=False`: an operator's
         one-shot request is never offered again, so it records at once.
         """
-        if (job["sandbox"] != "workspace-write" or job.get("push_branch") is not None
-                or (job.get("isolated_review") and not job["workdir_head"])):
+        if job["sandbox"] != "workspace-write" or job.get("push_branch") is not None:
             return [], None, {}
         adir = attempt_dir(self.root, a["job_id"], a["seq"])
         receipt_path = adir / "salvage.json"
         receipt = self._read_json(receipt_path)
         if receipt is None:
             workspace = job.get("worktree") or job["workdir"]
-            baseline = json.loads(a["evidence_json"] or "{}").get("baseline_commit") or job["workdir_head"]
+            evidence = json.loads(a["evidence_json"] or "{}")
+            if job.get("isolated_review") and not evidence.get("baseline_commit", job["workdir_head"]):
+                return [], None, {}
+            baseline = evidence.get("baseline_commit") or job["workdir_head"]
             cap = self.policy["caps"]["workspace_git_timeout_s"]
             result = checkpoint = error = None
             skipped: list[str] = []
@@ -13572,7 +13613,7 @@ class Daemon:
 
     def _publish_bundle(self, job: dict) -> str:
         """Intake, verify and publish one accepted job's bundle; the pushed SHA."""
-        if job.get("task") == "review" or job["kind"] == "gate-review":
+        if job.get("isolated_review") or job.get("task") == "review" or job["kind"] == "gate-review":
             raise host_push.PushError("review publish: denied")
         branch, remote = job["push_branch"], job["push_remote"]
         settings = host_push.check_policy(branch, remote, self.policy, job["push_default_branch"])

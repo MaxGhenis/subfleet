@@ -1006,7 +1006,10 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
             validate_names(mcp)
         except ValueError as exc:
             return None, fail(Exit.INVALID_INPUT, f"run --mcp: {exc}")
-        if args.s == "read-only" or getattr(args, "isolated_review", False):
+        if getattr(args, "isolated_review", False):
+            return None, fail(Exit.REFUSED, "run --mcp: an isolated review starts no MCP servers (C-12.9)",
+                              "drop --mcp for an isolated review")
+        if args.s == "read-only":
             return None, fail(Exit.REFUSED, "run --mcp: a read-only job starts no MCP servers (C-12.9)",
                               "pass -s workspace-write for a job that needs them, or drop --mcp")
         if args.H:
@@ -1093,7 +1096,8 @@ def _prepare_submit(args: argparse.Namespace,
         return None, error
     # No -s: the daemon applies the policy's permissions for the task (d261),
     # so a build job writes and a review reads without the caller remembering.
-    sandbox = args.s or protocol.POLICY_SANDBOX
+    sandbox = args.s or (protocol.ISOLATED_DEFAULT if getattr(args, "isolated_review", False)
+                         else protocol.POLICY_SANDBOX)
     return protocol.SubmitArgs(
         request_id=request_id,
         kind="dispatch",
@@ -4029,7 +4033,7 @@ def build_parser() -> argparse.ArgumentParser:
                             "isolated review (-I) may not start in /, the account's home or a folder "
                             "that holds it")
     p_run.add_argument("-I", "--independent-review", dest="isolated_review", action="store_true",
-                       help="isolated review: needs -D and uses read-only or policy-authorized full access")
+                       help="isolated review: needs -D and an explicit -s read-only unless policy grants full access")
     p_run.add_argument("-D", "--review-root", dest="review_root", metavar="DIR",
                        help="the folder an isolated review (-I) reviews; not /, the account's home "
                             "or a folder that holds it")

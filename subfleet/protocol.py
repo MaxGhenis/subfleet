@@ -163,6 +163,9 @@ class Response:
 #: A submit's `sandbox` when the caller named none: the daemon takes the
 #: policy's `permissions` entry for the task, else its `*` entry (C-11.1).
 POLICY_SANDBOX = "policy"
+#: Unlike direct policy submissions and gate rounds, run -I needs an explicit
+#: read-only pin when the daemon has no full-access default for the task.
+ISOLATED_DEFAULT = "isolated-default"
 
 
 #: C-5.1, D-QOS-BOOKED1: what `run --qos` may request. `utility` is the clamp every provider

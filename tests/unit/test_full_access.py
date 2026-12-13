@@ -126,7 +126,7 @@ def test_submit_response_reports_access_and_worktree(tmp_path, capsys, sandbox, 
 @pytest.mark.parametrize("details,fix", [
     ({}, 'add the task to full_access.tasks in policy.json ("*" allows every job), or pass -s workspace-write'),
     ({"full_access_resume": True}, 'add the task to full_access.tasks in policy.json ("*" allows every job), '
-                                   'or submit the work as a new dispatch with -s workspace-write'),
+                                   'or submit a fresh dispatch under the current policy'),
     ({"full_access_isolated": True}, "use read-only access for an isolated review or gate round"),
 ], ids=["dispatch", "resume", "isolated"])
 def test_full_access_policy_refusal_explains_the_available_repair(details, fix):
@@ -166,11 +166,25 @@ def test_isolated_review_preparation_preserves_the_request_for_the_daemon(tmp_pa
         assert submit is None and error == 7
         assert "read-only or full access" in capsys.readouterr().err
     else:
-        assert error is None and submit.sandbox == (sandbox or protocol.POLICY_SANDBOX) and submit.isolated_review
+        assert error is None and submit.sandbox == (sandbox or protocol.ISOLATED_DEFAULT) and submit.isolated_review
+
+
+@pytest.mark.parametrize("sandbox", [None, "read-only", FULL_ACCESS])
+def test_isolated_mcp_cli_never_suggests_an_incompatible_sandbox(tmp_path, monkeypatch, capsys, sandbox):
+    from subfleet.gate.cli import MANAGED
+
+    for name in MANAGED:
+        monkeypatch.delenv(name, raising=False)
+    args = cli.build_parser().parse_args(["run", "-I", "-D", str(tmp_path), "-m", "opus",
+                                          *(["-s", sandbox] if sandbox else []), "--mcp", "no-such-server"])
+    assert cli._validate_run(args) == (None, 7)
+    error = capsys.readouterr().err
+    assert "isolated review" in error and "drop --mcp" in error
+    assert "workspace-write" not in error and "read-only" not in error
 
 
 @pytest.mark.parametrize("command", [["handoff"], ["sessions", "handoff"]], ids=["top-level", "nested"])
-@pytest.mark.parametrize("sandbox", [FULL_ACCESS, "read-only"])
+@pytest.mark.parametrize("sandbox", [None, FULL_ACCESS, "read-only"])
 def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monkeypatch, command, sandbox):
     from subfleet.sessions import cli as sessions_cli
     from subfleet.sessions.client import Sessions
@@ -209,10 +223,10 @@ def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monk
         text="Review synthetic material.", session_id=session, workdir=tmp_path, transcript=transcript, redactions=0))
 
     args = cli.build_parser().parse_args([*command, session, "--task", "review", "--tier", "standard",
-                                          "--to", "astra", "-s", sandbox])
+                                          "--to", "astra", *(["-s", sandbox] if sandbox else [])])
     assert args.handler(args) == 0
     submit, = seen
-    assert (submit.kind, submit.task, submit.sandbox) == ("handoff", "review", sandbox)
+    assert (submit.kind, submit.task, submit.sandbox) == ("handoff", "review", sandbox or protocol.POLICY_SANDBOX)
     assert (submit.caller_session, submit.caller_session_kind, submit.caller_family) == (caller, "claude", "claude")
 
 
@@ -229,13 +243,13 @@ def test_gate_round_preparation_leaves_access_to_policy(tmp_path):
     assert "Work read-only. Do not edit, push, merge" in Path(args.prompt_path).read_text()
 
 
-def test_automatic_native_revive_keeps_its_workspace_write_request(tmp_path):
+def test_automatic_native_revive_leaves_access_to_the_daemon(tmp_path):
     from subfleet.sessions.revive import submit_args
 
     candidate = SimpleNamespace(cwd=tmp_path, session_id="00000000-0000-4000-8000-000000000013")
     args = submit_args(candidate, model="opus", request_id="nonexistent-request", task="build",
                        prompt_path=str(tmp_path / "nonexistent-prompt.md"))
-    assert args.kind == "revive" and args.sandbox == "workspace-write"
+    assert args.kind == "revive" and args.sandbox == protocol.POLICY_SANDBOX
     assert args.caller_session == candidate.session_id and args.in_place and args.max_attempts == 1
 
 

@@ -76,7 +76,14 @@ CLAUDE_REFUSAL_CAUSES = (
 #: C-12.12: the fix for a full-access request the policy does not name.
 FULL_ACCESS_FIX = 'add the task to full_access.tasks in policy.json ("*" allows every job), or pass -s workspace-write'
 FULL_ACCESS_RESUME_FIX = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
-                          'or submit the work as a new dispatch with -s workspace-write')
+                          'or submit a fresh dispatch under the current policy')
+RESUME_ACCESS_FIXES = {
+    "writable-repository": "restore a committed repository in the source folder or submit a fresh read-only dispatch",
+    "needs-shell": "submit a fresh dispatch with a shell-capable model and sandbox",
+    "mcp-read-only": "submit a fresh writable Claude dispatch naming the required MCP servers",
+    "mcp-provider": "submit a fresh writable Claude dispatch naming the required MCP servers",
+    "mcp-chain": "submit a fresh writable Claude dispatch naming the required MCP servers",
+}
 FULL_ACCESS_RESUME = "full_access_resume"
 FULL_ACCESS_ISOLATED = "full_access_isolated"
 
@@ -200,9 +207,9 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "resume-no-session": ("source attempt has no recorded native session", "submit a fresh job"),
     "resume-retention": ("resume refused: {job_id} is being archived by retention", "retry in a minute"),
     "resume-mcp-mismatch": ("a resume starts its source's MCP servers (C-12.9)",
-                            "resume without --mcp, or submit a fresh job naming the servers it needs"),
+                            "submit a fresh dispatch to use different MCP servers"),
     "resume-mcp-unreadable": ("the source job's MCP servers cannot be read",
-                              "submit a fresh job naming them with --mcp"),
+                              "restore the source's MCP configuration or submit a fresh dispatch naming the servers"),
     "resume-identity-missing": ("resume source identity is missing", "resubmit the resume from the original job"),
     "resume-identity-mismatch": ("no policy entry serves the recorded model {model}",
                                  "add a resume_only entry with id {model} to the policy"),
@@ -214,6 +221,7 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "isolation-resume-codex": ("isolated review cannot resume a contextual Codex thread",
                                "submit a fresh isolated review job"),
     # MCP servers (C-12.9).
+    "mcp-isolated": ("an isolated review starts no MCP servers (C-12.9)", "drop --mcp for an isolated review"),
     "mcp-read-only": ("a read-only job starts no MCP servers (C-12.9)",
                       "pass -s workspace-write for a job that needs them, or drop --mcp"),
     "mcp-provider": ("only a Claude launch starts MCP servers, and this job runs on {provider} (C-12.9)",
@@ -225,6 +233,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "claude-mcp-config": ("the job's MCP config cannot give the servers it names",
                           "submit the job again with --mcp naming servers its workdir offers"),
     # Isolated review (C-6.5, C-23.3).
+    "isolation-pin": ("isolated review requires explicit read-only access under this policy",
+                      "pass -I -s read-only -D REVIEW_ROOT"),
     "isolation-sandbox": ("isolated review requires -D REVIEW_ROOT and read-only or full access",
                           "pass -I -s read-only -D REVIEW_ROOT"),
     "isolation-env": ("isolated review inherits {variable}",
@@ -671,6 +681,13 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
         fix = RESUME_PIN_FIX
     if reason == "full-access-policy":
         fix = full_access_policy_fix(details)
+    if reason == "mcp-read-only" and details.get("isolated_review") is True:
+        fix = HANDLER_MESSAGES["mcp-isolated"][1]
+    permission = details.get("resume_permission")
+    if (type(permission) is str
+            and permission in ("read-only", "workspace-write", "worktree-write", "danger-full-access")):
+        message += f" (current policy permission: {permission})"
+        fix = RESUME_ACCESS_FIXES.get(reason, fix)
     if details.get(BY_POLICY) is True:
         # d261: a writer's refusal of a job its caller did not ask to write.
         task = details.get("task") if checked("task", details.get("task")) else "these"

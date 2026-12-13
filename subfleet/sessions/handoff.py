@@ -50,11 +50,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from ..contracts import DEFAULT_CAPS, SCRUB_MAX_CHARS, Exit
+from ..contracts import SCRUB_MAX_CHARS
 from ..launch_env import build_environment
 from ..policy import resolve_sandbox
 from ..protocol import POLICY_SANDBOX, SubmitArgs
-from ..salvage import SalvageError, git_head
 from . import registry, scrub_release, transcripts
 
 REDACTED = "[REDACTED]"
@@ -3838,19 +3837,7 @@ def handoff(sessions, policy: dict[str, Any], *, session_id: str | None, last: b
     target, source_cwd = resolve_workdir(transcript, workdir)
     brief = build_brief(canonical, transcript, target, source_cwd, caps)
     identity = request_id or str(uuid.uuid4())
-    chosen = sandbox_for(policy, task, sandbox)
-    committed_choice = sandbox_for(policy, task, sandbox, git=True)
-    # Only conditional worktree authority needs a committed-repository probe.
-    if chosen != committed_choice:
-        try:
-            committed = git_head(target, timeout_s=policy.get("caps", {}).get(
-                "workspace_git_timeout_s", DEFAULT_CAPS["workspace_git_timeout_s"])) is not None
-        except SalvageError as exc:
-            raise HandoffError("could not check the handoff workdir's Git commit",
-                               code=Exit.OPERATIONAL,
-                               fix="retry the handoff, or pass -s read-only") from exc
-        if committed:
-            chosen = committed_choice
+    chosen = sandbox or POLICY_SANDBOX
     if dry_run:
         return Dispatched(brief=brief, request_id=identity, model=model,
                           task=task, tier=tier, sandbox=chosen,
@@ -3875,7 +3862,7 @@ def handoff(sessions, policy: dict[str, Any], *, session_id: str | None, last: b
     # staged prompt is named after it), so it says so; None infers from `request_id`.
     result = sessions.submit(args, minted=not request_id if minted is None else minted)
     return Dispatched(brief=brief, job_id=result.get("job_id"), request_id=identity,
-                      model=model, task=task, tier=tier, sandbox=chosen,
+                      model=model, task=task, tier=tier, sandbox=result.get("sandbox", chosen),
                       caller_session=caller_session, prompt_path=prompt_path)
 
 

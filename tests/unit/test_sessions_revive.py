@@ -13,7 +13,8 @@ from pathlib import Path
 import hypothesis
 import pytest
 
-from subfleet.contracts import OutcomeClass, Sandbox
+from subfleet.contracts import OutcomeClass
+from subfleet.protocol import POLICY_SANDBOX
 from subfleet.sessions import revive, transcripts
 from tests import sessions_fixtures as fx
 from tests import spellings
@@ -389,7 +390,7 @@ def test_the_revive_job_is_writable_in_place_and_owned_by_its_own_session(
     attempt(daemon, policy, COLD, tmp_path, opt_in=True)
     args = daemon.submits[0]
     assert args.kind == "revive"
-    assert args.sandbox == ("danger-full-access" if full else Sandbox.WORKSPACE_WRITE.value)
+    assert args.sandbox == POLICY_SANDBOX
     assert args.in_place is True
     assert args.no_preamble is True
     assert args.caller_session == COLD, "the job belongs to the session it continues"

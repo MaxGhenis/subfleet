@@ -582,14 +582,15 @@ def test_c13_resume_reuses_cancelled_source_allocated_worktree(state_daemon):
 
 @pytest.mark.parametrize("writable,requested_sandbox", [(False, "workspace-write"), (True, "read-only")],
                          ids=["read-only-source", "workspace-write-source"])
-def test_c12_resume_launch_uses_current_task_policy(
+def test_c12_resume_keeps_its_sources_sandbox_whatever_the_request_asks(
         state_daemon, monkeypatch, writable, requested_sandbox):
-    """C-12.12: the shipped wildcard applies to a taskless source, even a writer."""
+    """C-12.12: the shipped wildcard preserves the native session's access."""
     daemon, harness = state_daemon
     source_id, _ = finished_source(daemon, harness, writable=writable, pinned_model="astra", pinned_lane="codex-1")
     resumed_id = daemon.submit(protocol.SubmitArgs(**harness.submit_args(kind="resume",
         parent_job_id=source_id, sandbox=requested_sandbox)))["job_id"]
-    assert daemon.store.get_job(resumed_id)["sandbox"] == "read-only"
+    source = daemon.store.get_job(source_id)
+    assert daemon.store.get_job(resumed_id)["sandbox"] == source["sandbox"]
 
     daemon._admit()
     attempt = daemon.store.list_attempts(resumed_id)[0]
@@ -605,7 +606,7 @@ def test_c12_resume_launch_uses_current_task_policy(
 
     monkeypatch.setattr(module, "get_adapter", lambda _: ObserveResume())
     Daemon._launch(daemon, attempt)
-    assert sandboxes == [Sandbox.READ_ONLY]
+    assert sandboxes == [Sandbox(source["sandbox"])]
     assert daemon._children == {}
 
 
