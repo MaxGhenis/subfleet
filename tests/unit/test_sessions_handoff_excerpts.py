@@ -978,6 +978,16 @@ def test_every_data_uri_run_on_past_a_reminder_keeps_only_what_the_whole_scrub_k
     assert_keeps_only_what_the_whole_scrub_keeps(text)
 
 
+def test_a_body_can_reach_a_reminder_without_a_data_uri():
+    """C-23.14: an empty run after a removal or a full look-back window suffices."""
+    text = _C + "A" * handoff._SPLIT_WINDOW_MAX
+    prefixes = handoff._PrefixEnds(text)
+    assert handoff._body_reaches(text, len(_C), len(_C), {len(_C)}, prefixes)
+    assert not handoff._body_reaches(text, len(_C), len(_C), set(), prefixes)
+    assert handoff._body_reaches(text, len(text), 0, set(), prefixes)
+    assert not handoff._body_reaches(text, len(text) - 1, 0, set(), prefixes)
+
+
 def test_the_data_uri_step_s_body_matches_are_linear_in_the_blocks():
     """Review r2 of #331, P1 (invariant 4): the data URI step's body matches (`_DATA_BODY_RE.match`)
     grow linearly with the blocks. On review r2's shape, k reminders each running on past release's
@@ -1007,33 +1017,51 @@ def test_the_data_uri_step_s_body_matches_are_linear_in_the_blocks():
 
 
 def test_the_data_uri_step_s_reads_are_linear_in_the_text():
-    """Review r3 of #331, P2 (invariant 4): the characters the data URI step reads grow linearly
-    with the text. The body-match test above counts calls; this one counts what they read, with the
-    repository's read meter (`tests.regex_reads`: each character test, at each position a scan
-    tries): `_PrefixEnds`' one pass for the prefixes' ends, `shift`'s prefix matches and `chain`'s
-    body matches, in one `_split_masks` call. Both patterns' stand-ins share one budget for the call,
-    16 reads per character of the text (on these shapes the step read 1.1 to 2.9 per character when
-    this test was written), so a quadratic mutant stops by count. On the third shape each block has
-    its own data URI, so the pass for the prefixes' ends is asked for once per block and must still
-    run once."""
+    """C-23.14 (#331): one budget for all reads of the input in `_data_uri_run_ons`.
+
+    Count character tests for regexes, the slices copied by `_run_back` and the split step
+    (including each window passed to the quoted-value scrub), indexing and line searches.
+    Only meter this step, since earlier layers also use the split and line readers."""
     expected = {("prefix", "finditer", "__contains__"), ("prefix", "match", "shift"),
-                ("body", "match", "chain")}               # (pattern, call, caller): no other call reaches them
-    reads: dict[tuple[str, str, str], int] = {}
-    budget = [0]
-    queries = [0]
+                ("body", "match", "chain"), ("start", "match", "data_at"),
+                ("line", "search", "end"), ("identifier", "match", "_data_uri_splits"),
+                ("suffix", "search", "_data_uri_splits")}
+    reads: dict[str, int] = {}
+
+    def charge(part, n):
+        reads[part] = reads.get(part, 0) + n
+        if sum(reads.values()) > budget:
+            raise regex_reads.OverBudget
+
+    class Text(str):
+        def __getitem__(self, key):
+            part = super().__getitem__(key)
+            caller = sys._getframe(1).f_code.co_name
+            charge(caller, len(part))
+            return part
+
+        def rfind(self, sub, start, end):
+            found = super().rfind(sub, start, end)
+            charge("line-start", end - max(start, found))
+            return found
 
     class Metered:
-        """A pattern whose `finditer` and `match` count what they read against the shared budget;
-        every other reading method is refused, so no read escapes the count."""
+        """Check the emulated scans against the real pattern under the shared budget."""
 
         def __init__(self, name, pattern):
             self.name, self.pattern, self.emulated = name, pattern, regex_reads.emulated(pattern)
 
         def count(self, kind, text, pos, endpos):
             caller = sys._getframe(2).f_code.co_name
-            read, spans = self.emulated.scan(kind, text, pos, endpos, budget=budget[0] - sum(reads.values()))
+            # The quoted-value scrub works on a copy already charged to _SplitReader.values.
+            if self.name in ("identifier", "suffix", "line") and caller == "_scrub_named_values":
+                return
+            assert (self.name, kind, caller) in expected
+            if isinstance(text, Text):
+                text = source  # the emulator's indexing is already counted by scan
+            read, spans = self.emulated.scan(kind, text, pos, endpos, budget=budget - sum(reads.values()))
             assert spans == regex_reads.real_spans(kind, self.pattern, text, pos, endpos), (self.name, kind)
-            reads[(self.name, kind, caller)] = reads.get((self.name, kind, caller), 0) + read
+            charge(self.name, read)
 
         def match(self, string, pos=0, endpos=sys.maxsize):
             self.count("match", string, pos, endpos)
@@ -1043,45 +1071,67 @@ def test_the_data_uri_step_s_reads_are_linear_in_the_text():
             self.count("finditer", string, pos, endpos)
             return self.pattern.finditer(string, pos, endpos)
 
+        def search(self, string, pos=0, endpos=sys.maxsize):
+            self.count("search", string, pos, endpos)
+            return self.pattern.search(string, pos, endpos)
+
         def __getattr__(self, name):
-            if name in ("search", "fullmatch", "findall", "sub", "subn", "split", "scanner"):
+            if name in ("fullmatch", "findall", "sub", "subn", "split", "scanner"):
                 raise AttributeError(f"{name} is not counted: count it before the step uses it")
             return getattr(self.pattern, name)
 
     contains = handoff._PrefixEnds.__contains__
 
     def asked(self, at):
-        queries[0] += 1
+        nonlocal queries
+        queries += 1
         return contains(self, at)
+
+    step = handoff._data_uri_run_ons
+
+    def metered_step(text, *args):
+        assert text is source
+        with mock.patch.multiple(
+            handoff, _DATA_URI_PREFIX_RE=Metered("prefix", handoff._DATA_URI_PREFIX_RE),
+            _DATA_BODY_RE=Metered("body", handoff._DATA_BODY_RE),
+            _DATA_START_RE=Metered("start", handoff._DATA_START_RE),
+            _LINE_END_RE=Metered("line", handoff._LINE_END_RE),
+            _IDENTIFIER_RE=Metered("identifier", handoff._IDENTIFIER_RE),
+            _SENSITIVE_SUFFIX_RE=Metered("suffix", handoff._SENSITIVE_SUFFIX_RE),
+        ):
+            return step(Text(text), *args)
 
     shapes = {
         "chained-blocks": lambda k: _U + (_R + 'token="' + _C + '"\n' + _C + "Q\n") * k,
         "a-chain-of-data-uris": lambda k: _U + _R + 'passwd="' + _C + "\n" + _C + _U * k + "Zq8x005884",
         "a-data-uri-per-block": lambda k: (_U + _R + 'token="' + _C + '"\n' + _C + "Q\n") * k,
+        # Every failed prefix has 64 parameters and no ;base64, terminator.
+        "failed-prefixes": lambda k: (_U + _R + 'token="' + _C + '"\ndata:x' + ";a" * 64
+                                      + _C + 'password="nonexistent"\n') * k,
+        # Release removes the reminder and consumes the next URI's `data`. The whole-text
+        # scrub may keep it. Each shifted body ends in a key on the same unbroken line.
+        "kept-on-one-line": lambda k: ('password="' + _U + _R + _C + _U + 'password="-') * k,
     }
     for name, build in shapes.items():
         counts: dict[int, dict[str, int]] = {}
         for k in (250, 1_000, 4_000):
-            text = build(k)
+            source = build(k)
             reads.clear()
-            budget[0], queries[0] = 16 * len(text), 0
-            prefix, body = Metered("prefix", handoff._DATA_URI_PREFIX_RE), Metered("body", handoff._DATA_BODY_RE)
+            budget, queries = 16 * len(source), 0
             try:
-                with (mock.patch.object(handoff, "_DATA_URI_PREFIX_RE", prefix),
-                      mock.patch.object(handoff, "_DATA_BODY_RE", body),
+                with (mock.patch.object(handoff, "_data_uri_run_ons", metered_step),
                       mock.patch.object(handoff._PrefixEnds, "__contains__", asked)):
-                    handoff._split_masks(text, True, handoff._Tally())
+                    handoff._split_masks(source, True, handoff._Tally())
             except regex_reads.OverBudget:
-                pytest.fail(f"over the budget: {(name, k, len(text), budget[0], dict(reads))}")
-            assert set(reads) <= expected, (name, k, set(reads) - expected)
-            if name == "a-data-uri-per-block":
-                assert queries[0] >= k, (name, k, queries[0])
-            counts[k] = {part: sum(v for (pattern, _, _), v in reads.items() if pattern == part)
-                         for part in ("prefix", "body")}
-            counts[k]["both"] = counts[k]["prefix"] + counts[k]["body"]
+                pytest.fail(f"over the budget: {(name, k, len(source), budget, reads)}")
+            if name in ("a-data-uri-per-block", "failed-prefixes"):
+                assert queries >= k and reads["prefix"] >= len(source), (name, k, queries, reads)
+            if name == "kept-on-one-line":
+                assert all(reads[part] >= k for part in ("start", "suffix", "line", "_run_back")), reads
+            counts[k] = {**reads, "total": sum(reads.values())}
             if k // 4 in counts:
                 for part, count in counts[k].items():
-                    assert count <= COUNT_GROWTH_MAX * counts[k // 4][part], (name, k, part, counts)
+                    assert count <= COUNT_GROWTH_MAX * counts[k // 4].get(part, 0), (name, k, part, counts)
 
 
 @pytest.mark.parametrize("place", ["alone", "head-edge", "tail-first-line"])

@@ -13,9 +13,9 @@ from subfleet.adapters.claude import (
 from subfleet.adapters.claude_stream import parse_stream
 from subfleet.contracts import OutcomeClass, ReadingLabel
 from subfleet.policy import DEFAULT_POLICY_PATH, load_policy
-from subfleet.scheduler import evaluate
+from subfleet.scheduler import evaluate, reserve_verdict
 from tests.conftest import exit_info, make_launch, profile_opener
-from tests.unit.test_scheduler import NOW, TOMORROW, job, lane, view
+from tests.unit.test_scheduler import NOW, TOMORROW, job, lane, reading, view
 from tests.unit.test_scoped_stream_capacity import stand_in
 
 
@@ -98,7 +98,7 @@ def test_scoped_model_ids_follow_the_loaded_policy(tmp_path, name, overrides):
     assert resolve_scoped_model_ids(stand_in(tmp_path, name, [])) == {**SCOPED_MODEL_IDS, **overrides}
 
 
-def test_scoped_model_ids_prefer_names_then_family_ids_in_policy_order():
+def test_scoped_model_ids_prefer_exact_keys_then_names_then_family_ids_in_policy_order():
     from subfleet.adapters.claude import resolve_scoped_model_ids
 
     policy = {"models": {
@@ -112,10 +112,30 @@ def test_scoped_model_ids_prefer_names_then_family_ids_in_policy_order():
         "haiku": {"provider": "codex", "id": "claude-haiku-other", "scope": "haiku"},
     }}
     assert resolve_scoped_model_ids(policy) == {
-        **SCOPED_MODEL_IDS, "fable": "custom-Fable", "opus": "custom-Opus",
+        **SCOPED_MODEL_IDS, "fable": "later-Fable", "opus": "custom-Opus",
         "sonnet": "claude-sonnet-next[1m]",
     }
+    del policy["models"]["fable"]
+    assert resolve_scoped_model_ids(policy)["fable"] == "custom-Fable"
     assert resolve_scoped_model_ids(None) == SCOPED_MODEL_IDS
+
+
+def test_earlier_fable_scope_does_not_release_the_reserved_week():
+    """C-11.7: the usage sensor and reserve check share the exact family key."""
+    from subfleet.adapters.claude import resolve_scoped_model_ids
+
+    policy = {"models": {
+        "fable51": {"provider": "claude", "id": "claude-fable-nonexistent-5-1", "scope": "fable"},
+        "fable": {"provider": "claude", "id": "claude-fable-nonexistent-5-2"},
+    }, "reserve": {"models": ["fable"]}}
+    reserved, = policy["reserve"]["models"]
+    reserved_id = policy["models"][reserved]["id"]
+    scope = resolve_scoped_model_ids(policy)["fable"]
+    rows = [reading("nonexistent-lane", .6, source="oauth-usage"),
+            reading("nonexistent-lane", .2, source="oauth-usage", scope=scope)]
+    verdict = reserve_verdict("nonexistent-lane", reserved_id, rows, now=datetime.fromisoformat(NOW),
+                              reading_ttl_s=60, reserve=policy["reserve"])
+    assert (scope, verdict["state"]) == (reserved_id, "reserved")
 
 
 def test_scoped_window_scope_matches_the_family_even_with_an_opaque_default(tmp_path):

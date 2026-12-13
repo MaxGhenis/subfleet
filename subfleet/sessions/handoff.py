@@ -2563,14 +2563,16 @@ class _SplitReader:
         return [(start + a, start + b) for a, b, _ in spans]
 
 
-def _data_uri_splits(text: str, spans: list[tuple[int, int, int]], reader: _SplitReader) -> list[tuple[int, int]]:
+def _data_uri_splits(text: str, spans: list[tuple[int, int, int]], reader: _SplitReader,
+                     *, lines: _Lines | None = None) -> list[tuple[int, int]]:
     """The rest of each quoted value whose key a data URI's body ends in (`password = ` before
     the value's quote, `password` before its `:`, `api` before `_key`): from the body's end to
     the value's end. Each look-back reads at most `_SPLIT_WINDOW_MAX` characters: a run of
-    spaces and `=` longer than that, or a key word whose line starts further back than the read
+    spaces and `=` filling a window before the body's start, or a key whose line starts beyond the read
     budget allows, is a window too long to read, and the rest of the line goes (fail closed)."""
     masks: list[tuple[int, int]] = []
-    lines = _Lines(text)
+    if lines is None:
+        lines = _Lines(text)
     for start, end, _ in spans:
         low = max(start, end - _SPLIT_WINDOW_MAX)
         gap = _run_back(text, end, _BODY_GAP, low)
@@ -2588,7 +2590,9 @@ def _data_uri_splits(text: str, spans: list[tuple[int, int, int]], reader: _Spli
             continue                                   # no key: no quoted value starts here
         stop = lines.end(end)
         room = reader.room()                           # the read budget, before any window is found
-        line = (None if word_start == low > start or stop - word_start > room
+        # A previous body on this line can already prove the window is too long.
+        earliest = min(word_start, lines.froms[stop])
+        line = (None if word_start == low > start or stop - earliest > room
                 else lines.start(word_start, 0, room - (stop - word_start)))
         values = None if line is None else reader.values(text, line, stop)
         if values is None:
@@ -2972,7 +2976,7 @@ def _body_reaches(text: str, at: int, floor: int, ends: set[int], prefixes: _Pre
     """Whether a data URI's body may run up to `at`: the run of body characters before `at` (read
     back no further than `floor` and one window) starts where a data URI's prefix ends, of any
     length (`prefixes`), or at the end of a reminder block in `ends`, past which the body may go on;
-    or is longer than a window (fail closed)."""
+    or fills a whole window before reaching `floor` (fail closed)."""
     low = max(floor, at - _SPLIT_WINDOW_MAX)
     run = _run_back(text, at, _BODY_CHARS, low)
     return (run == low and low > floor) or run in ends or (run > 0 and text[run - 1] == "," and run in prefixes)
@@ -2984,22 +2988,23 @@ def _data_uri_run_ons(text: str, spans: list[tuple[int, int, int]], layers: list
     """At least what the whole-text scrub's data URIs hide and release's text shows where a data
     URI's body runs on past a reminder in one text and not in the other, in `text`'s positions
     (review r1 of #331, P0-5; review r2 of #331). A run of body characters, even an empty one, that
-    starts at an earlier removed block's end, or one longer than a window, counts as a body even
-    with no data URI before it, so the masks can also cover text the whole-text scrub shows (review
-    r3 of #331, P1); they only add to the other masks. `spans` are release's reminder blocks in
-    `text`, `layers` its private key and data URI blocks in the texts they read, `runs` each
-    reminder block the whole-text scrub may remove (where it opens, the end of release's reminder it
-    opens in, where it ends), `removals` the same by where each opens, and `kept` each release
-    reminder whose opener the whole-text scrub may keep (`_erased_keys`).
+    starts at an earlier removed block's end, or fills a window before reaching the look-back
+    floor, counts as a body even with no data URI before it. The masks can therefore cover text
+    the whole-text scrub shows (review r3 of #331, P1). They only add to the other masks.
+    `spans` are release's reminder blocks in `text`, `layers` its private key and data URI blocks
+    in the texts they read, `runs` each reminder block the whole-text scrub may remove (where it
+    opens, the end of release's reminder it opens in, where it ends), `removals` the same by where
+    each opens, and `kept` each release reminder whose opener the whole-text scrub may keep
+    (`_erased_keys`).
 
     Both remove reminders before they read data URIs, each its own, so a body that reaches an opener
     goes on from the end of the block its side removes there. Where the blocks differ, one side's
     body can go on from a point where the other's doesn't:
     - A block the whole-text scrub removes that runs on past release's reminder, or opens at an
       opener inside it, which a data URI's body may reach (`_body_reaches`: a prefix of any length,
-      or an earlier such block's end) while release's own data URI doesn't run past the block's end:
-      the whole-text body goes on from the block's end. That run is masked, with the rest of a quoted
-      value whose key it ends in (`_data_uri_splits`).
+      an earlier removed block's end or a full look-back window) while release's own data URI
+      doesn't run past the block's end. The whole-text body goes on from the block's end. That run
+      is masked, with the rest of a quoted value whose key it ends in (`_data_uri_splits`).
     - The same block, where release's data URI runs past its end (one that opens in the block's
       text, which the whole-text scrub removes) and no whole-text body may reach it: release's body
       goes on from there.
@@ -3013,11 +3018,11 @@ def _data_uri_run_ons(text: str, spans: list[tuple[int, int, int]], layers: list
     which both read on alike. A body's run (`chain`) goes on past each block its side removes that
     opens where it stops.
 
-    The work is linear in the text: each body's run is kept by where it starts, once per side, so a
-    block's chain is followed once; each data URI is walked at most once per side (`walked`);
-    `_data_uri_splits` reads one window per masked body, from the shared budget; each look-back for a
-    body reads back no further than the previous block's end and one window; and the prefixes'
-    ends are found in one pass (`_PrefixEnds`)."""
+    Each body's run is kept by where it starts, once per side, so a block's chain is followed
+    once. Each data URI is walked at most once per side (`walked`).
+    `_data_uri_splits` shares one line-end cache across all masked bodies and reads at most one
+    window per body from the shared budget. Each look-back for a body stops at the previous
+    block's end or after one window. One pass finds the prefixes' ends (`_PrefixEnds`)."""
     if not runs and not kept:
         return []
     pem, uris = layers
@@ -3027,6 +3032,7 @@ def _data_uri_run_ons(text: str, spans: list[tuple[int, int, int]], layers: list
     kept_places = [a for a, _ in _carried(_carried([(a, a) for a, _ in kept], spans), pem)]
     uri_starts = [start for start, _, _ in uris]
     prefixes = _PrefixEnds(text)
+    lines = _Lines(text)
     masks: list[tuple[int, int]] = []
     chains: tuple[dict[int, tuple[int, int, int]], dict[int, tuple[int, int, int]]] = ({}, {})
     walked: set[tuple[int, bool]] = set()             # each data URI's start, for each side
@@ -3063,7 +3069,7 @@ def _data_uri_run_ons(text: str, spans: list[tuple[int, int, int]], layers: list
         masks.append((start, end))
         if (segment, end) not in split:
             split.add((segment, end))
-            masks.extend(_data_uri_splits(text, [(segment, end, 0)], reader))
+            masks.extend(_data_uri_splits(text, [(segment, end, 0)], reader, lines=lines))
 
     def shift(at: int, whole: bool) -> None:
         """Down the chain of data URIs from the one at `at`, whose `data` one side's body took: the

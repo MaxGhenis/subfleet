@@ -227,7 +227,7 @@ All five guarded basetemp removals completed. The job removed the corresponding 
 
 ## Fix round 2
 
-Started `2026-11-28T06:02:20Z` on detached `944a68b273000623850d7528e867b0f2ed0989bb`, the hub's commit of round 1, with a clean index and no untracked files. The job used Git 2.55.0 (`/opt/homebrew/bin/git`, the only `git` on `PATH`) and the lane checkout's venv (Python 3.15.2, a GIL build). Line numbers below are at the base unless marked "head".
+Started `2026-11-28T06:02:20Z` on detached `944a68b273000623850d7528e867b0f2ed0989bb`, the hub's commit of round 1, with a clean index and no untracked files. The job used Git 2.55.0 (`/opt/homebrew/bin/git`, the only `git` on `PATH`) and the lane checkout's venv (Python 3.15.2, a GIL build). Line numbers below refer to the base of this round.
 
 ### The failing node and its cause
 
@@ -244,7 +244,7 @@ A pytest plugin under the job's scratch folder wrapped `retention._Pass._rollbac
 
 ### The fix
 
-`subfleet/retention_git.py` gains `_GUARDED_CONFIG = frozenset({("pack.usesparse", "false")})` beside `_GIT_CONFIG_KEYS` (head `:55`). Under a guard, `run` admits a pair only if it contains `=` and its lower-cased key with its exact value is in that set (head `:139–143`). Any other pair raises `ValueError("per-command Git config for <key> is not admitted under a command guard")` before the guard's `check` runs and before Git starts. The message names only the key, so a refused value never reaches a rollback reason or a log.
+`subfleet/retention_git.py` gains `_GUARDED_CONFIG = frozenset({("pack.usesparse", "false")})` beside `_GIT_CONFIG_KEYS`. Under a guard, `run` admits a pair only if it contains `=` and its lower-cased key with its exact value is in that set. Any other pair raises `ValueError("per-command Git config for <key> is not admitted under a command guard")` before the guard's `check` runs and before Git starts. The message names only the key, so a refused value never reaches a rollback reason or a log.
 
 Why an allowlist:
 - It is the narrowest rule that keeps review r1's intent. A guard's `check(args, git_dir, cwd)` never sees `config`, so the guard admits only a setting that changes how `pack-objects` walks objects, not what Git reads, runs or contacts.
@@ -254,10 +254,10 @@ Why an allowlist:
 The key is compared without regard to case, as Git reads keys, so `PACK.USESPARSE=false` is admitted. The value must be exactly `false`. A value-less `pack.useSparse` (Git reads it as true), `pack.useSparse=true` and `pack.useSparse=no` are refused. An exact value avoids reimplementing Git's boolean parser, and no caller passes another spelling of false.
 
 Unchanged by the fix:
-- The hardening-key refusal (head `:152–155`) is byte for byte the same and applies inside and outside a guard.
+- The hardening-key refusal in `run` is byte for byte the same and applies inside and outside a guard.
 - The guard's `check` still runs for every guarded command, the bundle included: the guarded-bundle test asserts that the check saw `bundle create`.
 - No allowlisted key is a `GIT_CONFIG` key, and a test pins that.
-- The docstring line at the base's `:127` now states the rule (head `:132–133`).
+- The `run` docstring now states the rule.
 
 `retention_delete.py`, `retention_archive.py` and `retention_delete_guard.py` are unchanged.
 
@@ -292,14 +292,14 @@ Each mutant was a one-run edit of `subfleet/retention_git.py` at head, run on bo
 
 ### Callers that pass Git config (ruling 3)
 
-- `git grep -n -F 'config=' HEAD -- subfleet/`: the only `rgit.run` caller that passes `config` is `create_bundle` (base `retention_git.py:1284`, head `:1293`). Its pair runs under a guard only when a guarded caller passes held refs. The delete path passes none (point 3 above), so in production it never does; the `on_step` seam is the one way in. The other hits are `mcp_config=` keywords (`adapters/claude.py:1526`, `:1576`; `daemon.py:2256`, `:7128`).
+- `git grep -n -F 'config=' HEAD -- subfleet/`: the only `rgit.run` caller that passes `config` is `create_bundle` in `retention_git.py`. Its pair runs under a guard only when a guarded caller passes held refs. The delete path passes none (point 3 above), so in production it never does; the `on_step` seam is the one way in. The other hits are `mcp_config=` keywords (`adapters/claude.py:1526`, `:1576`; `daemon.py:2256`, `:7128`).
 - `git grep -n -F '"-c"' HEAD -- subfleet/` (and `-F "'-c'"`, which found nothing): the only `rgit.run` call whose `args` start with `-c` is `_verify_bundle`'s `-c fetch.fsckObjects=true fetch …` (`retention_delete.py:2060`). It runs under the delete path's guard, reached from `_bundle` (`:2110`) in the guarded `_one`. The guard's `check` sees that pair, because it is in `args`, but `GitReadGuard.__call__` only resolves absolute paths in `args` and checks the repository. Neither the allowlist nor the hardening refusal looks at pairs inside `args`. `fetch.fsckobjects` is not a `GIT_CONFIG` key. The other hits are not `rgit.run` calls: `conversations/diff.py:169`, `:174` (its own `_bounded` runner), `salvage.py:685` (`_git`), `host_push.py` (`SAFE_CONFIG` and its own settings), the Codex adapters and launch arguments, `taskpolicy -c` in `guardian.py:84` and `retention_qos.py:67`, `/bin/sh -c` in `review_publish.py:319`, and argument parsers in `credentials.py` and `publish_rule.py`. This round lists the inline pair and leaves it for the hub.
 
 ### Contract and docs
 
 - C-8.4 and its change log are unchanged. At the base, `git grep -n -i -F -e 'per-command' -e 'command guard' 944a68b27 -- docs/` finds only this report and `docs/reports/G-review.md`, so no contract or guide sentence describes the guard refusal. C-8.4's sentence that a held-refs archive bundle from a full repository is packed without the sparse walk now holds under a guard too.
 - `docs/desktop/retention-archive.md:1466–1468` is unchanged and still true. The delete path's command context still forces `ISOLATED_CONFIG` into each subprocess's environment and an empty init template. A per-command `-c pack.useSparse=false` is the caller's explicit setting, not ambient config, and the delete path's own commands pass none.
-- The docstring at `retention_git.py:127` states the new rule (head `:132–133`).
+- The `retention_git.run` docstring states the new rule.
 
 ### Validation
 

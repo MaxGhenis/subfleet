@@ -162,12 +162,15 @@ def test_the_guard_allowlist_names_no_hardening_key():
     assert allowed.isdisjoint(rgit._GIT_CONFIG_KEYS)
 
 
+_INLINE_CONFIG = ["-c", "nonexistent.first=one", "-c", "nonexistent.second=two", "config", "--list"]
+
+
 @pytest.mark.parametrize("args,config,cancelled,message", [
     (["for-each-ref"], (), False, "timed out"),
     (["for-each-ref"], ("pack.useSparse=false",), True, "^git for-each-ref cancelled$"),
-    (["-c", "fetch.fsckObjects=true", "-c", "fetch.prune=false", "fetch"], (), True,
-     "^git fetch cancelled$"),
-], ids=["timeout", "cancel-with-git-dir-and-config", "cancel-with-inline-config"])
+    (_INLINE_CONFIG, (), True, "^git config cancelled$"),
+    (_INLINE_CONFIG, (), False, "^git config timed out after 0 s$"),
+], ids=["timeout", "cancel-with-git-dir-and-config", "cancel-with-inline-config", "timeout-with-inline-config"])
 @pytest.mark.parametrize("drain_finishes", [False, True])
 def test_timeout_or_cancel_kills_group_and_bounds_drain(monkeypatch, tmp_path, args, config, cancelled, message,
                                                       drain_finishes):

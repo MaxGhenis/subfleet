@@ -93,20 +93,23 @@ SCOPED_MODEL_IDS = {"fable": "claude-fable-5-2", "opus": "claude-opus-5-5",
 
 
 def resolve_scoped_model_ids(policy: Mapping[str, Any] | None = None) -> dict[str, str]:
-    """Use the first Claude model named for each family, then the first id in it."""
+    """Prefer the reserve check's exact family key, then a name or scope, then an id prefix."""
     if policy is None:
         return dict(SCOPED_MODEL_IDS)
-    models = [(short, model) for short, model in (policy.get("models") or {}).items()
-              if model.get("provider") == PROVIDER]
+    models = {short: model for short, model in (policy.get("models") or {}).items()
+              if model.get("provider") == PROVIDER}
     resolved = dict(SCOPED_MODEL_IDS)
     for family in resolved:
-        named = next((model["id"] for short, model in models
+        if family in models:
+            resolved[family] = models[family]["id"]
+            continue
+        named = next((model["id"] for short, model in models.items()
                       if family in (short.lower(), (model.get("scope") or "").lower())), None)
         if named is not None:
             resolved[family] = named
             continue
         prefix = f"claude-{family}-"
-        resolved[family] = next((model["id"] for _, model in models
+        resolved[family] = next((model["id"] for model in models.values()
                                  if model["id"].startswith(prefix) and len(model["id"]) > len(prefix)),
                                 resolved[family])
     return resolved

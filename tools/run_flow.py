@@ -1,11 +1,17 @@
 """Measure retained jobs in one existing runs --json export, one object per line.
 
-    python tools/run_flow.py --as-of 2026-01-02T00:00:00Z < snapshot.jsonl
+    subfleet runs --json --last 0 --include-turns > snapshot.jsonl &&
+        date -u +%Y-%m-%dT%H:%M:%SZ > snapshot.as-of
+    python tools/run_flow.py --as-of "$(cat snapshot.as-of)" < snapshot.jsonl
 
-Give the snapshot time with an offset. Each 24 h count uses its own event
-time in (as_of - 24 h, as_of]. Jobs started_at is first reservation, even
-when a provider never launched. Waits use nearest-rank percentiles for first
-reservations in the window. Pending ages include older jobs still waiting.
+The rows have no export timestamp. Record UTC immediately after the export
+as above. The last job event can precede the snapshot by hours. A later
+guess can inflate pending ages and shift the counts without detection.
+
+Each 24 h count uses its own event time in (as_of - 24 h, as_of]. A job's
+started_at records its first reservation, even when a provider never launched.
+Waits use nearest-rank percentiles for first reservations in the window.
+Pending ages include older jobs still waiting.
 
 A listing can be filtered, truncated (default 20), omit turns (include them
 with --include-turns), or lose retired jobs even with --last 0. Use a single
@@ -28,10 +34,15 @@ ACTIVE = ("running", "queued", "waiting")
 
 
 def instant(value: str) -> datetime:
+    # Python 3.12+ accepts both the store's trailing Z and numeric offsets.
     stamp = datetime.fromisoformat(value)
     if stamp.tzinfo is None:
         raise ValueError("timestamp needs an offset")
     return stamp.astimezone(timezone.utc)
+
+
+class _AfterSnapshot(Exception):
+    """A job event is newer than the supplied snapshot time."""
 
 
 @dataclass
@@ -54,7 +65,9 @@ class Group:
             raise ValueError("inconsistent state")
         if state == "running" and not start:
             raise ValueError("missing reservation")
-        if not created <= (start or created) <= (finish or end) <= end:
+        if any(stamp > end for stamp in (created, start, finish) if stamp is not None):
+            raise _AfterSnapshot
+        if not created <= (start or created) <= (finish or end):
             raise ValueError("inconsistent clocks")
 
         self.retained += 1
@@ -93,8 +106,11 @@ class Group:
 
 
 def summarize(lines: Iterable[str], as_of: str) -> dict:
-    end = instant(as_of)
-    since = end - timedelta(days=1)
+    try:
+        end = instant(as_of)
+        since = end - timedelta(days=1)
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError("invalid --as-of, expected an ISO 8601 timestamp with a UTC offset") from None
     groups = {key: Group() for key in ("turn", "gate-review", "review", "other")}
     seen = set()
     for number, line in enumerate(lines, 1):
@@ -108,6 +124,8 @@ def summarize(lines: Iterable[str], as_of: str) -> dict:
             seen.add(job_id)
             group = kind if kind in ("turn", "gate-review") else "review" if task == "review" else "other"
             groups[group].record(row, since, end)
+        except _AfterSnapshot:
+            raise ValueError(f"row later than --as-of at line {number}") from None
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
             raise ValueError(f"invalid or duplicate job at line {number}") from None
     return {"coverage": "input rows only, subject to filtering and retirement",
@@ -117,13 +135,14 @@ def summarize(lines: Iterable[str], as_of: str) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--as-of", required=True)
+    parser.add_argument("--as-of", required=True, help="export time with Z or a numeric UTC offset")
     args = parser.parse_args()
     try:
         report = summarize(sys.stdin, args.as_of)
-    except (ValueError, OverflowError) as exc:
-        message = str(exc)
-        parser.error(message if message.startswith("invalid or duplicate job at line ") else "invalid snapshot time or encoding")
+    except UnicodeDecodeError:
+        parser.error("invalid snapshot encoding")
+    except ValueError as exc:
+        parser.error(str(exc))
     print(json.dumps(report, sort_keys=True))
 
 

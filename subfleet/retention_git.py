@@ -184,14 +184,14 @@ def run(args: Iterable[str], *, git_dir: Path | None = None, cwd: Path | None = 
                         if pipe is not None:
                             pipe.close()
                     process.poll()
-                if cancel is not None and cancel.is_set():
-                    command_args = iter(args)
+                command_args = iter(args)
+                command = next(command_args, "command")
+                while command == "-c":
+                    next(command_args, None)
                     command = next(command_args, "command")
-                    while command == "-c":
-                        next(command_args, None)
-                        command = next(command_args, "command")
+                if cancel is not None and cancel.is_set():
                     raise Cancelled(f"git {command} cancelled") from None
-                raise GitError(f"git {' '.join(list(args)[:2])} timed out after {timeout:g} s") from None
+                raise GitError(f"git {command} timed out after {timeout:g} s") from None
     result = subprocess.CompletedProcess(argv, process.returncode, out, err)
     if result.returncode not in tuple(ok):
         tail = err.decode("utf-8", "replace").strip()[-400:]

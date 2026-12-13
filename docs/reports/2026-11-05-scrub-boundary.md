@@ -1242,7 +1242,7 @@ cores; free disk stayed at 67.7–69.9 GiB. Commits: `1147a1784` (the read test)
     what is left, so a quadratic mutant stops by count (`regex_reads.OverBudget`, turned into a
     failure that names the shape, k and the reads so far). The budget is the per-character bound;
     I added no separate one. On these shapes the base reads at most 2.92 per character.
-  - **No read escapes.** Every other reading method raises (`search`, `fullmatch`, `findall`,
+  - **All reads of these two patterns are counted.** Every other reading method raises (`search`, `fullmatch`, `findall`,
     `sub`, `subn`, `split`, `scanner`). Each read is keyed by pattern, call and caller, and the test
     asserts the only keys are `_PrefixEnds.__contains__`'s `finditer`, `shift`'s prefix `match` and
     `chain`'s body `match`, so no other call reaches the stand-ins.
@@ -1536,3 +1536,25 @@ These are in the hub's draft (`body-r3-draft.md`), by its line; the body on the 
   m-pass and m-cache), each killed by the read test.
 
 Built head: see the final answer.
+
+## Follow-up to #331 (2026-12-13)
+
+The input read test now counts the backward slices, `data:` checks, split-key
+matches, line searches and windows copied to the quoted-value scrub as well
+as the prefix and body scans. Two more shapes exercise prefixes with 64
+parameters and no `;base64,`, and kept reminders on a single long line.
+
+On that line each shifted body ends in a key. At `5d844e7a69bf` every call to
+`_data_uri_splits` created a fresh `_Lines` and searched the remaining line
+again. The total grew quadratically. Now `_data_uri_run_ons` shares a single
+cache across those calls. The earliest position already known to be on the
+line can also prove it is too long for a backward search.
+
+The following counts cover just the line-end searches on the original text
+in `kept-on-one-line`. The resolved text and mask ranges matched at each size.
+
+| Reminders | Characters | Previous reads | Reads with shared cache |
+| ---: | ---: | ---: | ---: |
+| 250 | 45,000 | 5,603,000 | 44,822 |
+| 1,000 | 180,000 | 89,912,000 | 179,822 |
+| 4,000 | 720,000 | 1,439,648,000 | 719,822 |
