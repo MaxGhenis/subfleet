@@ -457,31 +457,77 @@ def test_a_divergent_title_prefers_a_manual_rename(world):
     assert {item["title"] for item in copies(store, ONE).values()} == {"what Max called it"}
 
 
-def test_an_entry_without_the_ultracode_key_gets_the_default(world):
-    """2026-08-26: the app's spawn path never passes sessionSettings, so a
-    spawned session silently missed the ultracode ruling."""
+def test_ultracode_true_only_fills_missing_keys(world):
+    """C-23.28: a spawned session can lack settings, but an explicit value wins."""
     home, store, _root = world
-    openable(home, store, ONE, ACCOUNT_A, ORG_A)
-    engine(world).run_once(mirror.Options())
-    assert all(item["sessionSettings"]["ultracode"] is True
-               for item in copies(store, ONE).values())
+    missing = openable(home, store, ONE, ACCOUNT_A, ORG_A)
+    other = fx.index_entry(store, ACCOUNT_B, ORG_B, ONE, settings={"keep": 1})
+    explicit = fx.index_entry(store, ACCOUNT_A, ORG_B, ONE, settings={"ultracode": False})
+    running = engine(world, mirror_ultracode_default=True)
+    result = running.run_once()
+    assert result.state == "ok" and result.flag_synced == 1
+    records = copies(store, ONE)
+    assert records[missing]["sessionSettings"]["ultracode"] is True
+    assert records[other]["sessionSettings"] == {"keep": 1, "ultracode": True}
+    assert records[explicit]["sessionSettings"]["ultracode"] is False
 
 
-def test_an_explicit_ultracode_false_is_respected(world):
-    """The same rule's other half: it is a default, not a sync."""
+def test_ultracode_false_leaves_records_byte_for_byte_unchanged(world):
+    """C-23.28: false leaves even conflicting settings alone."""
     home, store, _root = world
-    openable(home, store, ONE, ACCOUNT_A, ORG_A,
-             settings={"ultracode": False})
-    engine(world).run_once(mirror.Options())
-    assert all(item["sessionSettings"]["ultracode"] is False
-               for item in copies(store, ONE).values())
+    paths = [openable(home, store, ONE, ACCOUNT_A, ORG_A),
+             fx.index_entry(store, ACCOUNT_A, ORG_B, ONE, settings={"keep": 1}),
+             fx.index_entry(store, ACCOUNT_B, ORG_A, ONE, settings={"ultracode": True}),
+             fx.index_entry(store, ACCOUNT_B, ORG_B, ONE, settings={"ultracode": False})]
+    before = {path: path.read_bytes() for path in paths}
+    running = engine(world, mirror_ultracode_default=False)
+    result = running.run_once(mirror.options_from(running.policy))
+    assert result.state == "ok" and not result.changed
+    assert {path: path.read_bytes() for path in paths} == before
+    assert mirror.Options().ultracode_default is False
+    assert mirror.options_from({}).ultracode_default is False
+
+
+def test_ultracode_off_enforces_false_on_every_copy_only_when_needed(world):
+    """C-23.28: repair a missing or changed setting once, and again after an app save."""
+    home, store, _root = world
+    missing = openable(home, store, ONE, ACCOUNT_A, ORG_A)
+    fx.index_entry(store, ACCOUNT_A, ORG_B, ONE, settings={"keep": 1})
+    fx.index_entry(store, ACCOUNT_B, ORG_A, ONE, metadata={"other": 2},
+                   settings={"ultracode": True, "keep": {"nested": 3}})
+    settled = fx.index_entry(store, ACCOUNT_B, ORG_B, ONE, settings={"ultracode": False})
+    fx.index_entry(store, ACCOUNT_B, "org-zero", ONE, settings={"ultracode": 0})
+    settled_inode = settled.stat().st_ino
+    expected = copies(store, ONE)
+    assert len(expected) == 5
+    for record in expected.values():
+        record.setdefault("sessionSettings", {})["ultracode"] = False
+
+    running = engine(world, mirror_ultracode_default="off")
+    options = mirror.options_from(running.policy)
+    result = running.run_once(options)
+    assert result.state == "ok" and result.flag_synced == 1
+    actual = copies(store, ONE)
+    assert actual == expected
+    assert all(record["sessionSettings"]["ultracode"] is False for record in actual.values())
+    assert settled.stat().st_ino == settled_inode
+
+    # The mirror preserves mtimes but replaces the inode on every write.
+    inodes = {path: path.stat().st_ino for path in expected}
+    again = running.run_once(options)
+    assert again.state == "ok" and not again.changed
+    assert {path: path.stat().st_ino for path in expected} == inodes
+
+    rewrite(missing, {**expected[missing], "sessionSettings": {"ultracode": True}})
+    assert running.run_hot().flag_synced == 1
+    assert copies(store, ONE) == expected
 
 
 def test_flag_sync_can_be_switched_off(world):
     """v1's `--no-flag-sync`, kept."""
     home, store, _root = world
     openable(home, store, ONE, ACCOUNT_A, ORG_A)
-    engine(world).run_once(mirror.Options(flag_sync=False))
+    engine(world).run_once(mirror.Options(flag_sync=False, ultracode_default=True))
     for item in copies(store, ONE).values():
         assert "sessionSettings" not in item
 

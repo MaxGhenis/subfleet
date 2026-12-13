@@ -1442,8 +1442,8 @@ def test_the_mirror_syncs_what_it_writes_before_the_rename(world, monkeypatch):
     synced = []
     fsync = os.fsync
     monkeypatch.setattr(mirror.os, "fsync", lambda fd: synced.append(fd) or fsync(fd))
-    result = engine(world).run_once()
-    assert result.added == 1 and result.flag_synced == 0
+    result = engine(world).run_once(mirror.Options(ultracode_default=True))
+    assert result.added == 1 and result.flag_synced == 1
     assert len(synced) == 4, "the copy, the ultracode rewrites of both copies, and the " \
         "merge base; the journal and the sidecar only feed reports and are not synced"
 

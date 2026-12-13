@@ -113,7 +113,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Literal
 
 from . import transcripts
 from .desktop import AppState, DesktopLog
@@ -596,7 +596,14 @@ class Options:
     flag_sync: bool = True
     restore: bool = True
     archive: str = ""
-    ultracode_default: bool = True
+    ultracode_default: bool | Literal["off"] = False
+
+
+def _policy_options(policy: dict[str, Any], **values: Any) -> Options:
+    settings = policy.get("sessions", {})
+    if "mirror_ultracode_default" in settings:
+        values.setdefault("ultracode_default", settings["mirror_ultracode_default"])
+    return Options(**values)
 
 
 def load_config(path: Path | None = None) -> dict[str, Any]:
@@ -615,10 +622,8 @@ def transcripts_dir() -> Path:
 
 def options_from(policy: dict[str, Any], **overrides: Any) -> Options:
     """Policy, then v1's saved defaults and caller flags; exclusions accumulate."""
-    settings = policy.get("sessions", {})
     config = load_config()
-    values: dict[str, Any] = {
-        "ultracode_default": bool(settings.get("mirror_ultracode_default", True))}
+    values: dict[str, Any] = {}
     if isinstance(config.get("dead_home"), str):
         values["dead_home"] = config["dead_home"]
     if isinstance(config.get("archive"), str):
@@ -631,7 +636,7 @@ def options_from(policy: dict[str, Any], **overrides: Any) -> Options:
     values["exclude"] = tuple(overrides.get("exclude") or ()) + excluded
     values.update({key: value for key, value in overrides.items()
                    if key != "exclude" and value is not None})
-    return Options(**values)
+    return _policy_options(policy, **values)
 
 
 def _iso(value: datetime) -> str:
@@ -1686,17 +1691,21 @@ class Mirror:
                     current.flag_synced += 1
                 base[flag] = resolved
 
-            if options.ultracode_default:
-                # The app's spawn path never passes sessionSettings, so a spawned
-                # session silently misses the ultracode ruling. An entry whose
-                # settings lack the KEY gets `true`; an explicit value — including
-                # a deliberate false — is respected and synced nowhere.
+            mode = options.ultracode_default
+            if mode is not False:
+                # True fills gaps. "off" also corrects later saves by the app.
+                changed = False
                 for path, name, data in copies:
                     settings = data.get("sessionSettings")
                     if not isinstance(settings, dict):
-                        writable(path, name)["sessionSettings"] = {"ultracode": True}
-                    elif "ultracode" not in settings:
-                        writable(path, name)["sessionSettings"] = {**settings, "ultracode": True}
+                        settings = {}
+                    if ((mode is True and "ultracode" not in settings)
+                            or (mode == "off" and settings.get("ultracode") is not False)):
+                        writable(path, name)["sessionSettings"] = {
+                            **settings, "ultracode": mode is True}
+                        changed = True
+                if changed:
+                    current.flag_synced += 1
 
             title: str | None = None
             voices = copies
@@ -1880,7 +1889,7 @@ class Mirror:
         `health` tolerates it for thirty minutes instead of guessing from a
         process listing.
         """
-        options = options or Options()
+        options = options or _policy_options(self.policy)
         current = Pass(started_at=_iso(self.now()), dry_run=options.dry_run)
         lock = None
         try:
@@ -1936,7 +1945,7 @@ class Mirror:
         It shares the full pass's lock and never touches the full pass's
         record in the sidecar, so C-23.28's heartbeat still means a full pass.
         """
-        options = options or Options()
+        options = options or _policy_options(self.policy)
         if not self._inventoried:
             return self.run_once(options)
         current = Pass(started_at=_iso(self.now()), dry_run=options.dry_run, kind="hot")
