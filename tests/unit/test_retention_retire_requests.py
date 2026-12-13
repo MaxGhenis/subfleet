@@ -25,8 +25,9 @@ from tempfile import TemporaryDirectory
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
-from subfleet import retention
+from subfleet import protocol, retention, retention_marks
 from subfleet import retention_archive as rarch
+from subfleet.daemon import Daemon
 from subfleet.retention_survey import survey
 from subfleet.store import Store, utc_now
 from tests.unit.retention_world import Clock
@@ -150,6 +151,97 @@ def test_a_deferred_request_waits_out_its_deferral(root):
     assert result["pruned"] == [] and result["deferred"] == {"busy": "holder: pid 123"}
     clock.advance(601)
     assert run(root, max_jobs=10, state=state, clock=clock)["pruned"] == ["busy"]
+
+
+@pytest.mark.parametrize("check", ["first", "second"])
+def test_a_requested_job_with_a_holder_is_put_back(root, check):
+    job_id = "sf290-test-nonexistent-held"
+    root.job(job_id)
+    root.request(job_id)
+    state = retention.RetentionState()
+
+    def held(watches, **_):
+        assert set(watches) == {job_id}
+        return {job_id: ["pid 2147483647: synthetic holder"]}
+
+    if check == "second":
+        first = retention.maintenance(root.store, root.root, max_jobs=10, state=state,
+                                      holders=lambda watches, **_: {})
+        assert first["awaiting_check2"] == [job_id]
+
+    result = retention.maintenance(root.store, root.root, max_jobs=10, state=state, holders=held)
+    assert job_id in result["listing"][check]
+    assert result["pruned"] == []
+    assert result["deferred"] == {job_id: "busy: pid 2147483647: synthetic holder"}
+    assert root.ids() == {job_id}
+    assert (root.root / "jobs" / job_id / "stdout").read_bytes() == b"output of " + job_id.encode()
+    assert not root.store.query("SELECT 1 FROM leases WHERE lease_key=?", (f"retire:{job_id}",))
+
+
+def test_a_requested_job_with_missing_archive_bytes_is_put_back(root):
+    job_id = "sf290-test-nonexistent-unarchived"
+    root.job(job_id)
+    root.request(job_id)
+    state = retention.RetentionState()
+
+    def maintain():
+        return retention.maintenance(root.store, root.root, max_jobs=10, state=state,
+                                     holders=lambda watches, **_: {})
+
+    assert maintain()["awaiting_check2"] == [job_id]
+    archive = root.root / "retention" / job_id / "archive"
+    manifest = json.loads((archive / "manifest.json").read_text())
+    stored, = (entry["store"] for entry in manifest["trees"]["job"]["entries"] if entry["p"] == "stdout")
+    (archive / "files" / stored).unlink()
+
+    result = maintain()
+    assert result["pruned"] == []
+    assert result["deferred"] == {job_id: "archive did not read back: job/stdout"}
+    assert root.ids() == {job_id}
+    assert (root.root / "jobs" / job_id / "stdout").read_bytes() == b"output of " + job_id.encode()
+    assert not root.store.query("SELECT 1 FROM events WHERE kind='retention.pruned'")
+
+
+@pytest.mark.parametrize("mark", [retention_marks.DELETED, retention_marks.IN_FLIGHT])
+def test_a_request_respects_the_delete_paths_claim(root, mark):
+    job_id = "sf290-test-nonexistent-delete-claim"
+    root.job(job_id)
+    root.request(job_id)
+    lease = f"retire:{job_id}"
+    if mark == retention_marks.IN_FLIGHT:
+        path = retention_marks.journal_dir(root.root, job_id) / retention_marks.JOURNAL
+        path.parent.mkdir(parents=True)
+        root.store.conn.execute("INSERT INTO leases(lease_key,holder,acquired_at) VALUES(?,?,?)",
+                                (lease, f"retention:{job_id}", utc_now()))
+    else:
+        path = retention_marks.marker_path(root.root, job_id)
+    path.write_text("{}")
+
+    result = run(root, max_jobs=10)
+    assert result["pruned"] == [] and result["pin_reasons"][job_id] == mark
+    assert root.ids() == {job_id} and path.read_text() == "{}"
+    if mark == retention_marks.IN_FLIGHT:
+        assert root.store.one("SELECT holder FROM leases WHERE lease_key=?", (lease,)) == {
+            "holder": f"retention:{job_id}"}
+
+
+def test_a_malformed_request_with_a_valid_job_changes_nothing(root):
+    job_id = "sf290-test-nonexistent-refusal"
+    root.job(job_id)
+    daemon = object.__new__(Daemon)
+    daemon.store = root.store
+    daemon._last_maintenance = 123.0
+    daemon._retire_asked = 2
+    before = list(root.store.conn.iterdump())
+    generation = root.store.generation
+
+    with pytest.raises(protocol.ProtocolError) as refused:
+        daemon._retire(protocol.RetireArgs(job_ids=[job_id, ""]))
+
+    assert refused.value.reason == "retire-ids"
+    assert list(root.store.conn.iterdump()) == before
+    assert root.store.generation == generation
+    assert daemon._last_maintenance == 123.0 and daemon._retire_asked == 2
 
 
 def test_requested_jobs_go_after_leftovers_and_before_the_rest(root):

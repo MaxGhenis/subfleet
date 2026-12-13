@@ -52,6 +52,14 @@ def resolve_sandbox(policy: Mapping[str, Any], source: str, *, task: str | None,
     return chosen if chosen in ("workspace-write", "read-only") else "read-only"
 
 
+def full_access_permitted(policy: Mapping[str, Any], task: str | None) -> bool:
+    """C-11.1, C-12.12 (D-FULL-ACCESS1): whether a job of this task may ask for full
+    access. Only the tasks `full_access.tasks` names may, and `*` names every job,
+    one with no task included. An omitted section names none."""
+    tasks = (policy.get("full_access") or {}).get("tasks") or ()
+    return "*" in tasks or (task is not None and task in tasks)
+
+
 def job_needs_shell(policy: Mapping[str, Any], job: Mapping[str, Any]) -> bool:
     """C-11.1–2: an explicit job choice overrides the task's requirements."""
     value = job.get("needs_shell")
@@ -66,6 +74,91 @@ def flatten_chain(chain: Sequence[str | list[str]], tier_index: int = 0) -> list
     """
     return list(dict.fromkeys(name for entry in chain[tier_index:]
                              for name in (entry if isinstance(entry, list) else [entry])))
+
+
+#: C-6.23: each caller family's first reviewer, from the other family, at every
+#: tier (Max, d2937 item 3: "a Claude caller gets Sol first"). Older operator
+#: policies need no new key; `load_policy` checks these as it checks the key.
+REVIEW_FAMILY_DEFAULTS = {"claude": "sol62", "codex": "opus"}
+OTHER_FAMILY = {"claude": "codex", "codex": "claude"}
+
+
+def _usable_review_default(models: Mapping[str, Any], family: str, name: Any) -> str | None:
+    """Why `name` cannot be `family`'s default reviewer, or None when it can."""
+    if not isinstance(name, str) or name not in models:
+        return f"unknown model {name!r}; expected a models key"
+    if models[name].get("provider") == family:
+        return "reviewer must be from the other model family"
+    return None
+
+
+def review_family_defaults(policy: Mapping[str, Any]) -> dict[str, str | None]:
+    """C-6.23: each caller family's default reviewer, None when the policy has none.
+
+    An explicit `review_family_defaults` entry was checked at load; a code
+    default the policy cannot serve (no such model, or a same-family one) is
+    dropped, as `load_policy` warns, so routing never pins an unknown model.
+    """
+    explicit = policy.get("review_family_defaults", {})
+    explicit = explicit if isinstance(explicit, Mapping) else {}
+    chosen: dict[str, str | None] = {}
+    for family, code_default in REVIEW_FAMILY_DEFAULTS.items():
+        name = explicit.get(family, code_default)
+        chosen[family] = None if _usable_review_default(policy["models"], family, name) else name
+    return chosen
+
+
+def review_family_warnings(policy: Mapping[str, Any]) -> list[str]:
+    """C-6.23: the families for which this policy can name no other-family reviewer.
+
+    A family whose default is unusable still has its review chain's other-family
+    models; only a tier with neither leaves that family's reviews waiting.
+    """
+    warnings: list[str] = []
+    defaults = review_family_defaults(policy)
+    explicit = policy.get("review_family_defaults", {})
+    chain = policy.get("chains", {}).get("review")
+    for family, name in defaults.items():
+        if name is not None:
+            continue
+        other = OTHER_FAMILY[family]
+        code_default = REVIEW_FAMILY_DEFAULTS[family]
+        why = (f"review_family_defaults.{family}: code default {code_default!r} is unusable "
+               f"({_usable_review_default(policy['models'], family, code_default)})")
+        if isinstance(explicit, Mapping) and family in explicit:
+            why = f"review_family_defaults.{family}: {explicit[family]!r} is unusable"
+        if not isinstance(chain, list):
+            warnings.append(f"{why}; {family}-caller reviews have no {other} reviewer and wait")
+            continue
+        tiers = list(policy.get("tiers", ()))
+        bare = [tiers[index] if index < len(tiers) else str(index) for index in range(len(chain))
+                if not any(policy["models"][model]["provider"] == other
+                           for model in flatten_chain(chain, index))]
+        if bare:
+            warnings.append(f"{why}, and chains.review has no {other} model from tier "
+                            f"{bare[0]!r} upward; {family}-caller reviews at {', '.join(map(repr, bare))} "
+                            f"have no {other} reviewer and wait")
+    return warnings
+
+
+def routing_chain(policy: Mapping[str, Any], task: str, tier_index: int = 0, *,
+                  caller_family: str | None = None, allow_same_family: bool = False) -> list[str]:
+    """C-6.23: an independent review walks only models of the other family.
+
+    The family's default reviewer comes first at every tier, then the review
+    chain's other models of that family in chain order from the job's tier
+    upward. With no default and no such model the chain is empty and the
+    review waits for a reviewer the policy names. Ordinary tasks and
+    unattributed reviews keep exactly their old chain. Explicit permission
+    appends today's chain after the independent choices.
+    """
+    chain = flatten_chain(policy["chains"][task], tier_index)
+    if task != "review" or caller_family not in REVIEW_FAMILY_DEFAULTS:
+        return chain
+    default = review_family_defaults(policy)[caller_family]
+    independent = [*([default] if default else ()),
+                   *(name for name in chain if policy["models"][name]["provider"] != caller_family)]
+    return list(dict.fromkeys([*independent, *(chain if allow_same_family else ())]))
 
 
 #: `sessions.handoff_caps` (C-23.36): a character cap per brief section, carried
@@ -531,6 +624,18 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         if "priority" in model and (type(model["priority"]) is not int or model["priority"] < 0):
             fail(f"{key}.priority", "must be a nonnegative integer when provided")
 
+    if "review_family_defaults" in value:
+        defaults = value["review_family_defaults"]
+        if not isinstance(defaults, dict):
+            fail("review_family_defaults", "must map caller families to other-family model short names")
+        for family, name in defaults.items():
+            key = f"review_family_defaults.{family}"
+            if family not in REVIEW_FAMILY_DEFAULTS:
+                fail(key, "must name a caller family: claude or codex")
+            problem = _usable_review_default(models, family, name)
+            if problem:
+                fail(key, problem)
+
     chains = value["chains"]
     if not isinstance(chains, dict) or not chains:
         fail("chains", "must map task names to one model per tier")
@@ -773,6 +878,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     if (not isinstance(interval, (int, float)) or isinstance(interval, bool)
             or not math.isfinite(interval) or interval <= 0):
         fail("reset_credits.min_interval_min", "must be a positive number of minutes")
+    if not _fraction(reset.setdefault("expiry_window_h", 6), 24):
+        fail("reset_credits.expiry_window_h", "must be a finite number between 0 and 24")
 
     for section, defaults in (("timers", {"probe_interval_s": 60, "keepalive_interval_s": 18300}),
                               ("alerts", {"realert_hours": 6, "expiring_capacity_daily": True})):
@@ -789,6 +896,10 @@ def load_policy(path: str | Path) -> dict[str, Any]:
                   or not math.isfinite(item) or item <= 0):
                 fail(f"{section}.{key}", "must be a positive finite number")
         value[section] = settings
+    listing_interval = value["timers"].setdefault("reset_credit_listing_interval_s", 600)
+    if (not isinstance(listing_interval, (int, float)) or isinstance(listing_interval, bool)
+            or not 0 <= listing_interval < math.inf):
+        fail("timers.reset_credit_listing_interval_s", "must be a non-negative finite number")
 
     # C-9.10: on as shipped; a policy without the section reads with the defaults.
     supplied = value.get("claude_cards", {})
@@ -864,6 +975,24 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         fail("providers.codex.ca_bundle", "must be an absolute PEM bundle path or null")
     value["providers"] = {**providers, "codex": {**codex, "ca_bundle": bundle}}
 
+    # `full_access` (C-12.12, D-FULL-ACCESS1): the tasks whose jobs may ask for full
+    # access with `run -s danger-full-access`. Omitted, or an empty list, is none.
+    full_access = value.get("full_access", {})
+    if not isinstance(full_access, dict):
+        fail("full_access", "must be an object")
+    for key in full_access:
+        if key != "tasks":
+            fail(f"full_access.{key}", "is not a full access setting (tasks)")
+    full_access_tasks = full_access.get("tasks", [])
+    if not isinstance(full_access_tasks, list):
+        fail("full_access.tasks", "must be a list of task names or *")
+    for index, task in enumerate(full_access_tasks):
+        key = f"full_access.tasks[{index}]"
+        if not isinstance(task, str) or (task != "*" and task not in chains):
+            fail(key, "unknown task; expected a chains key or *")
+        if task in full_access_tasks[:index]:
+            fail(key, f"duplicate task {task!r}")
+
     # `network` (d260): whether a writable Codex job's shell reaches the network.
     network = value.get("network", {})
     if not isinstance(network, dict):
@@ -934,6 +1063,18 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         if not isinstance(item, int) or isinstance(item, bool) or item <= 0:
             fail(f"push.{key}", "must be a positive whole number")
     value["push"] = settings
+
+    # C-6.23: the code defaults get the explicit key's checks. One the policy
+    # cannot serve is dropped, not fatal: an operator's policy without `sol62`
+    # still loads, and the families it leaves without a reviewer are named.
+    value["_review_family_warnings"] = review_family_warnings(value)
+    if value["_review_family_warnings"]:
+        try:
+            from . import daemon_log
+            for warning in value["_review_family_warnings"]:
+                daemon_log.write_scrubbed(f"subfleet: policy warning: {warning}", logging.WARNING)
+        except Exception:       # a warning never stops a policy from loading
+            pass
 
     # Metadata is replaced even when a caller serializes a previously loaded map.
     value["_policy_hash"] = hashlib.sha256(raw).hexdigest()

@@ -113,6 +113,13 @@ def canonical(path: str | os.PathLike[str]) -> str:
     return spelling(path)[0]
 
 
+def one_line(path: str | os.PathLike[str]) -> str:
+    """`path` for a message or a prompt note: on one line, and readable back. Each
+    character `str.isprintable` rejects (a newline, a tab, U+0085, U+2028, a no-break
+    space, an undecodable byte) and each backslash is written as `repr` writes it."""
+    return "".join(repr(ch)[1:-1] if ch == "\\" or not ch.isprintable() else ch for ch in os.fspath(path))
+
+
 def identity(path: str | os.PathLike[str]) -> str:
     """A comparison key, including names that have not been created yet.
 

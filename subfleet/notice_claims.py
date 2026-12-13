@@ -223,21 +223,27 @@ def fold_activity(root: Path, session: str) -> int:
     replacement still merge with the aggregate. Holding both locks lets it
     remove abandoned aggregate temporaries even with no records to fold.
 
-    A corrupt record raises ValueError before any files are written or removed
-    and fences delivery. The hook can still deliver after an OSError from this
-    housekeeping. Returns the number of published records folded, or zero if
-    the activity lock stays taken past `ACTIVITY_LOCK_WAIT_S`.
+    A corrupt or unreadable record raises ValueError before any files are written
+    or removed and fences delivery. The hook can still deliver after an OSError
+    from the fold's writes and removals. Returns the number of published records
+    folded, or zero if the activity lock stays taken past `ACTIVITY_LOCK_WAIT_S`.
     """
     aggregate = activity_path(root, session)
     with activity_lock(root, session, wait_s=ACTIVITY_LOCK_WAIT_S) as held:
         if not held:
             return 0
-        records = _activity_records(root, session)
+        try:
+            records = _activity_records(root, session)
+        except OSError as exc:
+            raise ValueError("unreadable notice activity") from exc
         # Aggregate temporaries are written only while holding both locks.
         # A temporary still present here belongs to a fold that has stopped.
         temporary_pattern = f"{aggregate.name}." + "[0-9a-f]" * 32 + ".tmp"
         for abandoned in aggregate.parent.glob(temporary_pattern):
-            abandoned.unlink(missing_ok=True)
+            try:
+                abandoned.unlink(missing_ok=True)
+            except OSError:
+                pass
         folded = [path for path, _value in records if path != aggregate]
         if not folded:
             return 0

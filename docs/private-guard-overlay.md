@@ -31,11 +31,15 @@ uv run python -m tools.stage_guard_overlay --source private/guard --state-root "
 
 The helper verifies the source pins, copies exact bytes into a fresh directory,
 validates the copied pair, then renames the directory into `<state root>/guard`.
-Its directory is mode 700, hook 755, and TRUST 600. It is idempotent only for an
-already-valid, byte-identical pair and refuses a different or damaged existing
-overlay. It does not generate TRUST, call Codex, alter releases, restart the
-daemon, or rewrite active launches. A refused stage is an installation blocker;
-do not deploy a core-only release and assume it will fall back to the old hook.
+Its directory is mode 700, hook 755, and TRUST 600. With this same-user
+installation, a full-access shell can rewrite the hook and TRUST files because
+that user owns them. The guard limits a full-access job only while the job leaves
+those files alone; separate OS-user launches would close that residual, but are
+not built (C-12.12). The helper is idempotent only for an already-valid,
+byte-identical pair and refuses a different or damaged existing overlay. It does
+not generate TRUST, call Codex, alter releases, restart the daemon, or rewrite
+active launches. A refused stage is an installation blocker; do not deploy a
+core-only release and assume it will fall back to the old hook.
 
 After staging, compare both installed files with the reviewed source and run
 offline validation using the new source or staged release:

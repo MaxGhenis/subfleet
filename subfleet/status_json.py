@@ -13,7 +13,7 @@ from .capacity import desktop_excluded, identity_blocked
 from .contracts import hold_note_of, hold_source_shown
 from .guardian import atomic_publish
 from .quota_projection import weekly_projections
-from .store import batch_submission_rows
+from .store import batch_submission_rows, public_job
 
 
 def instant(value: str | datetime | None = None) -> datetime:
@@ -335,7 +335,7 @@ def _job_row(job: Mapping[str, Any], latest: Mapping[str, Mapping[str, Any]],
     return {"job_id": job["job_id"], "kind": job.get("kind"), "name": job.get("name"), "state": job["state"],
             "wait_reason": job.get("wait_reason") if job["state"] == "waiting" else None,
             "next_check_at": job.get("next_check_at") if job["state"] == "waiting" else None,
-            "sandbox": job.get("sandbox"), "workdir": job.get("worktree") or job.get("workdir"),
+            "sandbox": public_job(job).get("sandbox"), "workdir": job.get("worktree") or job.get("workdir"),
             "model": attempt.get("model_requested") or job.get("pinned_model"),
             "lane_id": attempt.get("lane_id"), "attempts": attempt.get("seq") or 0,
             "created_at": job.get("created_at"), "started_at": job.get("started_at"),
@@ -427,6 +427,7 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
     """
     at = instant(now or snapshot.get("now"))
     model_names = snapshot.get("model_names") or {}
+    expiry_status = snapshot.get("credit_expiry_status") or {}
     codex, claude = [], []
     for lane in snapshot.get("lanes", ()):
         if lane.get("superseded_by"):
@@ -442,6 +443,7 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
             common["identity_status"] = lane["identity_status"]
         email = lane.get("email") or str(lane.get("account_key", "unknown")).partition(":")[2] or lane.get("account_key", "unknown")
         if lane["provider"] == "codex":
+            common.update(expiry_status.get(lane["lane_id"], {}))
             if verdict == "auth-dead":
                 # Swift's existing auth warning recognizes auth-revoked; keep
                 # the daemon's stronger outcome alongside that display alias.

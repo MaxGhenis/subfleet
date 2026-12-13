@@ -21,6 +21,9 @@ from . import ids
 from .contracts import HOLD_NOTE_CREDENTIAL_RULE, HOLD_NOTE_RULE, JOB_ID_SLUG_MAX, Sandbox
 from .sessions.registry import CONVERSATION_FIX
 
+PUBLIC_REVIEW_REFUSALS = frozenset({"review-round-limit", "review-same-family", "same-family-consent"})
+RESUME_SAME_FAMILY_FIX = "resume from a session of the other family, or submit a fresh review with consent"
+
 # Checkout checks select these fixed diagnostics and repairs at their raise
 # sites. Neither exception text nor a path is used to select a public message.
 CHECKOUT_REFUSALS = {
@@ -70,6 +73,12 @@ CLAUDE_REFUSAL_CAUSES = (
 )
 
 # reason -> (message, fix), the most specific form. `{name}` is a checked value.
+#: C-12.12: the fix for a full-access request the policy does not name.
+FULL_ACCESS_FIX = 'add the task to full_access.tasks in policy.json ("*" allows every job), or pass -s workspace-write'
+FULL_ACCESS_RESUME_FIX = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
+                          'or submit the work as a new dispatch with -s workspace-write')
+FULL_ACCESS_RESUME = "full_access_resume"
+
 HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     # Jobs, requests and lists.
     "unknown-job": ("unknown job {job_id}", None),
@@ -94,8 +103,26 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "reserve-reason": ("unmeasured_reserve_reason must contain 1 to 2000 characters of reason/evidence", None),
     "reserve-dispatch": ("unmeasured reserve authorization requires a fresh dispatch with explicit "
                          "pinned_lane and pinned_model", None),
+    "caller-family": ("caller_family must be claude, codex or null", None),
+    "review-same-family": ("review: the pinned model or lane belongs to the caller's family",
+                           "pin a model or lane of the other family, or pass -m naming a same-family "
+                           "model with --allow-same-family"),
+    "same-family-consent": ("review: --allow-same-family is refused inside a Subfleet job",
+                            "submit without --allow-same-family, or give consent from outside the job"),
+    "review-fields": ("--subject and --round require --task review; --round also requires --subject", None),
+    "review-subject": ("review_subject must contain 1 to 2000 printable characters", None),
+    "review-round": ("review_round must be a positive whole number from 1 to 4", None),
+    "review-round-limit": ("review: {review_subject} has had 4 rounds; a fifth needs a person. "
+                           "Hand the PR to its hub (~/reviews/hubs.md) or queue a decision for Max.", None),
+    "review-round-held": ("review: the next round is held by active job {job_id}",
+                           "wait for that review to finish, then submit again"),
     # Where a job writes (C-6.5, C-11.1, C-13.2).
     "workdir-tmp": ("workdir is under /tmp", "pass --allow-tmp or use a durable workdir"),
+    "isolated-review-root": ("an isolated review's root cannot be /, the account's home folder or a folder "
+                             "that holds it", "pass -D with the folder under review"),
+    "isolated-review-cwd": ("an isolated review cannot start in /, the account's home folder or a folder that "
+                            "holds it", "pass -C with a neutral folder: an empty one outside any repository "
+                                        "and outside /tmp"),
     "policy-workdir": ("{task} jobs write by policy, and {repository}",
                        "commit a baseline or run it from a repository, or pass -s read-only "
                        "to run it here without writing"),
@@ -242,6 +269,18 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
                                 "model (for example -m opus)."),
     "codex-guard-required": ("Writable Codex jobs require the never-rules guard",
                              "Run the guard trust preflight and supply its hooks override."),
+    # C-12.12, D-FULL-ACCESS1: a full-access request the daemon or the Codex launch refuses.
+    "codex-full-access-refused": ("full access is only for a writable job that is not a review",
+                                  "submit it with -s workspace-write"),
+    "full-access-kind": ("full access is for a dispatched job or its resume only",
+                         "submit it with -s workspace-write"),
+    "full-access-isolated": ("an isolated review reads only, never with full access",
+                             "pass -s read-only for an isolated review"),
+    "full-access-review": ("a review never runs with full access: its launch must not publish",
+                           "pass -s workspace-write, or drop -s for the review's own worktree"),
+    "full-access-policy": ("the policy does not allow full access for {task} jobs", FULL_ACCESS_FIX),
+    "full-access-resume": ("a resume keeps its source's access; its source is not a full-access job",
+                           "submit a new dispatch with -s danger-full-access"),
     "codex-publish-hook-required": ("Writable Codex reviews require the review publish hook",
                                     "Run the guard trust preflight with the publish hook and supply its hooks override."),
     # C-12.4, #221 review r2 P3-7: the installed hook is run once before launch.
@@ -397,6 +436,10 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
 # reason -> less specific forms, tried in order when a value fails its check.
 # The last form of every reason that names a value names none.
 LESS_SPECIFIC: dict[str, tuple[tuple[str, str | None], ...]] = {
+    "review-round-held": (("review: the next round is held by an active job",
+                            "wait for that review to finish, then submit again"),),
+    "review-round-limit": (("review: this subject has had 4 rounds; a fifth needs a person. "
+                            "Hand the PR to its hub (~/reviews/hubs.md) or queue a decision for Max.", None),),
     "conversation-session": (("session belongs to a conversation and continues only in its conversation", CONVERSATION_FIX),),
     "push-location": (("workspace refused: {checkout_problem}", "{checkout_fix}"),
                       ("workspace refused; the daemon log names the check", "choose a committed feature branch in a full clone")),
@@ -408,6 +451,7 @@ LESS_SPECIFIC: dict[str, tuple[tuple[str, str | None], ...]] = {
     "different-payload": (("request id already used with a different payload", None),),
     "unknown-pinned-model": (("unknown pinned model", HANDLER_MESSAGES["unknown-pinned-model"][1]),),
     "needs-shell": (("needs a shell: the pinned launch runs without one", HANDLER_MESSAGES["needs-shell"][1]),),
+    "full-access-policy": (("the policy does not allow full access for this job", FULL_ACCESS_FIX),),
     "policy-workdir": (("these jobs write by policy, and {repository}", HANDLER_MESSAGES["policy-workdir"][1]),
                        ("these jobs write by policy, outside a committed repository",
                         HANDLER_MESSAGES["policy-workdir"][1])),
@@ -470,6 +514,7 @@ RESUME_PIN = "resume_pin"
 RESUME_PIN_FIX = "submit a fresh job: a resume always runs on its source's model"
 
 _SHAPES = {
+    "review_subject": re.compile(r"[^\x00-\x1f\x7f]{1,2000}\Z"),
     "job_id": re.compile(r"[0-9]{8}-[0-9]{6}-[a-z0-9-]{1," + str(JOB_ID_SLUG_MAX) + r"}\Z"),
     "lane_id": re.compile(r"(?:codex|claude)-[1-9][0-9]{0,8}\Z"),
     # A policy task name; the policy file is the operator's, the value still has a shape.
@@ -541,6 +586,8 @@ def checked(name: str, value: Any) -> bool:
     if name in _COUNTS:
         return type(value) is int and 0 <= value < 10 ** 9
     if type(value) is not str:
+        return False
+    if name == "review_subject" and not value.isprintable():
         return False
     choices = _choices()
     if name in choices:
@@ -619,6 +666,8 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
         fix = GUARD_REPAIRS.get(kind, HANDLER_MESSAGES["guard-preflight"][1])
     if reason == "unknown-pinned-model" and details.get(RESUME_PIN) is True:
         fix = RESUME_PIN_FIX
+    if reason == "full-access-policy" and details.get(FULL_ACCESS_RESUME) is True:
+        fix = FULL_ACCESS_RESUME_FIX
     if details.get(BY_POLICY) is True:
         # d261: a writer's refusal of a job its caller did not ask to write.
         task = details.get("task") if checked("task", details.get("task")) else "these"

@@ -33,6 +33,7 @@ REFUSAL_TYPES = ("ProtocolError", "AdapterError", "TransferError")
 CLIENT_SIDE = ("client.py",)                # the CLI's own errors never cross the wire from the daemon
 SENTINEL = "SECRET7-left"
 VALID = {
+    "review_subject": ("review-key", "https://github.com/maxghenis/subfleet-v2/pull/307"),
     "job_id": ("20261013-014534-astra", "20260925-000000-none", "20261013-014534-gate-review-2"),
     "lane_id": ("codex-1", "claude-12", "codex-999999999"),
     "task": ("build", "review", "authored-prose"),
@@ -138,6 +139,7 @@ details_strategy = st.fixed_dictionaries({}, optional={
     **{name: _values(name) for name in sorted(refusals.value_names())},
     refusals.BY_POLICY: st.sampled_from((True, False, 1, "yes", None)),
     "resume_pin": st.sampled_from((True, False, 1, "yes", None)),
+    "full_access_resume": st.sampled_from((True, False, 1, "yes", None)),
     "other": st.text(max_size=10),
 })
 reasons = st.one_of(st.sampled_from(sorted(refusals.HANDLER_MESSAGES)), st.text(max_size=30),
@@ -166,6 +168,9 @@ def expected(reason, details) -> tuple[str, str | None]:
         }[kind]
     if reason == "unknown-pinned-model" and details.get("resume_pin") is True:
         fix = RESUME_MODEL_FIX
+    if reason == "full-access-policy" and details.get("full_access_resume") is True:
+        fix = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
+               'or submit the work as a new dispatch with -s workspace-write')
     if details.get(refusals.BY_POLICY) is True:
         task = details.get("task") if refusals.checked("task", details.get("task")) else "these"
         message, fix = f"{message} ({task} jobs write by policy)", (fix + "; or " if fix else "") + "pass -s read-only"
@@ -181,18 +186,27 @@ def expected(reason, details) -> tuple[str, str | None]:
          prose="", kind=AdapterError)
 @example(reason="unknown-pinned-model", details={"model": "claude-haiku-4-5-20251001", "resume_pin": True},
          prose="", kind=AdapterError)
+@example(reason="full-access-policy", details={"task": "build", "full_access_resume": True},
+         prose="", kind=AdapterError)
 @settings(max_examples=400, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_a_refusal_reads_its_most_specific_checked_form_and_never_its_exception(reason, details, prose, kind):
     error = kind(SENTINEL + prose, fix=SENTINEL + prose, reason=reason, details=details)
     shown = refusals.handler_refusal(error)
     assert shown == refusals.handler_refusal(error) == expected(reason, details)
     message, fix = shown
+    if reason == "review-round-limit" and refusals.checked("review_subject", details.get("review_subject")):
+        # C-6.22 deliberately names the caller's printable subject. That checked
+        # detail may contain the sentinel; the exception's prose still cannot.
+        subject = details["review_subject"]
+        assert message.startswith(f"review: {subject} has had 4 rounds;")
+        message = message[len("review: ") + len(subject):]
     assert SENTINEL not in message and SENTINEL not in (fix or "")
     assert (shown == refusals.FALLBACK) == (not isinstance(reason, str) or reason not in refusals.HANDLER_MESSAGES)
 
 
 # Each value's shape, stated apart from the module's own patterns.
 SHAPES = {
+    "review_subject": r"[^\x00-\x1f\x7f]{1,2000}",
     "job_id": r"[0-9]{8}-[0-9]{6}-[a-z0-9-]{1,40}",
     "lane_id": r"(codex|claude)-[1-9][0-9]{0,8}",
     "task": r"[a-z][a-z0-9-]{0,39}",

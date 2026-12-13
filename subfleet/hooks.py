@@ -519,7 +519,7 @@ def session_event(event: str, payload: dict[str, Any], root: Path,
                     try:
                         fold_activity(root, session)
                     except OSError:
-                        pass  # The receipt still fences delivery after a fold I/O error.
+                        pass  # The receipt still fences delivery after a fold write or removal error.
                     pending = _offline_pending(root, session)
                     if launched:
                         pending = [row for row in pending if names_a_job(row)]
