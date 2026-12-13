@@ -1,6 +1,7 @@
 """Native resume uses durable provider identity, without launching any processes."""
 
 import json
+import uuid
 from dataclasses import replace
 
 import pytest
@@ -335,6 +336,74 @@ def test_shared_id_pins_and_retries_prefer_the_ordinary_entry(
     assert_two_attempts(daemon, monkeypatch, job_id, "nonexistent-current", model_id)
 
 
+def test_fresh_retry_drops_a_resume_only_pair_and_routes_through_chain(state_daemon, monkeypatch):
+    """C-4.5, C-11.11: the daemon's retry pin may expire while the job waits."""
+    daemon, harness = state_daemon
+    job_id, first, adir = reserve(daemon, harness, pinned_model=None, task="sweep", tier="standard")
+    monkeypatch.setattr(FakeAdapter, "classify", lambda *_: Outcome(OutcomeClass.TRANSIENT, "fixture"))
+    daemon._finalize(receipt_fixture(daemon, first, adir, rc=1))
+    models = daemon.policy["models"]
+    models["nonexistent-previous"] = {**models["terra"], "resume_only": True}
+    models["terra"]["id"] = "nonexistent-next-id"
+    reload_policy(daemon)
+    job = daemon.store.get_job(job_id)
+    assert first["model_requested"] == models["nonexistent-previous"]["id"]
+    assert daemon._retry_pin(job)[2] is None
+    daemon.store.update_job(job_id, next_check_at=None)
+    daemon._admit()
+    _, retry = daemon.store.list_attempts(job_id)
+    assert retry["model_requested"] == "nonexistent-next-id"
+
+
+@pytest.mark.parametrize("reason", ["approval", "uncertain"])
+def test_person_hold_precedes_resume_identity_check(state_daemon, reason):
+    """C-5.7: a probe may still be running, even if the model has disappeared."""
+    daemon, harness = state_daemon
+    source, _ = finished_source(daemon, harness)
+    job_id = resume_job(daemon, harness, source)
+    daemon.store.update_job(job_id, state="waiting", wait_reason=reason)
+    (daemon.root / "jobs" / job_id / "manifest.json").unlink()
+    daemon._admit()
+    assert daemon.store.get_job(job_id)["state"] == "waiting"
+    assert daemon._holds[job_id]["reason"] == reason
+    assert not daemon.store.list_attempts(job_id)
+
+
+@pytest.mark.parametrize("kind", ["resume", "revive"])
+@pytest.mark.parametrize("demand", [False, True])
+def test_unreadable_manifest_does_not_stop_other_jobs(state_daemon, monkeypatch, kind, demand):
+    """C-6.12, C-23.16: EIO is local to this continuation in both scans."""
+    daemon, harness = state_daemon
+    if kind == "resume":
+        source, _ = finished_source(daemon, harness)
+        bad = resume_job(daemon, harness, source)
+    else:
+        bad = daemon.dispatch("submit", harness.submit_args(kind=kind, caller_session="nonexistent-session"))["job_id"]
+    good = daemon.dispatch("submit", harness.submit_args())["job_id"]
+    manifest = daemon.root / "jobs" / bad / "manifest.json"
+    read = daemon._read_json
+
+    def unreadable(path):
+        if path == manifest:
+            raise OSError(5, "synthetic I/O error")
+        return read(path)
+
+    monkeypatch.setattr(daemon, "_read_json", unreadable)
+    if demand:
+        for job_id in (bad, good):
+            daemon.store.update_job(job_id, state="waiting", wait_reason="capacity")
+            daemon._holds[job_id] = {"reason": "no-slot"}
+            daemon._capacity_waits[job_id] = {"lane_wait": True, "label": "no-slot"}
+        assert [row["job_id"] for row in daemon._reset_demand()] == [good]
+        assert daemon.store.get_job(bad)["state"] == "waiting"  # read-only scan
+    else:
+        daemon._admit()
+        assert daemon.store.get_job(bad)["state"] == "failed"
+        notice = daemon.store.one("SELECT text FROM notices WHERE job_id=?", (bad,))["text"]
+        assert "manifest" in notice and "could not be read" in notice
+        assert daemon.store.list_attempts(good)
+
+
 def test_replay_precedes_resume_only_refusal_but_admission_checks_again(state_daemon):
     daemon, harness = state_daemon
     name = "nonexistent-legacy"
@@ -391,6 +460,157 @@ def test_revive_runs_on_verified_session_model_even_when_retired(state_daemon, m
     job_id = daemon.dispatch("submit", harness.submit_args(kind="revive", caller_session="nonexistent-session",
                                                           pinned_model=pin))["job_id"]
     assert launch_resume(daemon, monkeypatch, job_id) == [("codex-1", "nonexistent-session", old_id, None)]
+
+
+@pytest.mark.parametrize("recorded", ["nonexistent-old-id[1m]", "nonexistent-legacy", "nonexistent-retired"])
+def test_revive_resolves_recorded_spelling_and_retries_by_id(state_daemon, monkeypatch, recorded):
+    """C-23.39: a catalog value, short name or retired-only ID selects a durable ID."""
+    from subfleet.sessions import revive
+
+    daemon, harness = state_daemon
+    models = daemon.policy["models"]
+    models["nonexistent-legacy"] = {"provider": "codex", "id": "nonexistent-old-id", "resume_only": True}
+    daemon.policy["retired"].update({"nonexistent-old-id": "astra", "nonexistent-retired": "astra"})
+    reload_policy(daemon)
+    expected = "astra" if recorded == "nonexistent-retired" else "nonexistent-legacy"
+    monkeypatch.setattr(revive, "recorded_model", lambda _: recorded)
+    monkeypatch.setattr(daemon, "_prepare_route", lambda *_: ({("codex-1", expected)}, daemon._desktop_identity()))
+    measured_lane(daemon)
+    result = daemon.dispatch("submit", harness.submit_args(kind="revive", caller_session="nonexistent-session",
+                                                          pinned_model=recorded, max_attempts=2))
+    job_id = result["job_id"]
+    assert daemon.store.get_job(job_id)["pinned_model"] == expected
+    if recorded == "nonexistent-retired":
+        assert result["revive_model"] == expected and "retired" in result["revive_reason"]
+    assert_two_attempts(daemon, monkeypatch, job_id, expected, models[expected]["id"])
+
+
+def test_queued_revive_follows_retirement_after_submit(state_daemon, monkeypatch):
+    """C-23.39: a queued revive can outlive the entry holding its recorded ID."""
+    from subfleet.sessions import revive
+
+    daemon, harness = state_daemon
+    old = "nonexistent-previous-id"
+    daemon.policy["models"]["nonexistent-previous"] = {"provider": "codex", "id": old}
+    monkeypatch.setattr(revive, "recorded_model", lambda _: old)
+    job_id = daemon.dispatch("submit", harness.submit_args(kind="revive", caller_session="nonexistent-session",
+                                                          pinned_model=old))["job_id"]
+    del daemon.policy["models"]["nonexistent-previous"]
+    daemon.policy["retired"][old] = "astra"
+    reload_policy(daemon)
+    measured_lane(daemon)
+    monkeypatch.setattr(daemon, "_prepare_route", lambda *_: ({("codex-1", "astra")}, daemon._desktop_identity()))
+    current = daemon.policy["models"]["astra"]
+    assert launch_resume(daemon, monkeypatch, job_id) == [
+        ("codex-1", "nonexistent-session", current["id"], current.get("effort"))]
+
+
+@pytest.mark.parametrize("unreadable", [None, OSError("synthetic I/O error")])
+def test_revive_reports_unreadable_model_and_actual_route(state_daemon, monkeypatch, unreadable):
+    """C-23.39: report the daemon's route even on a repeated request."""
+    from subfleet.sessions import revive
+
+    daemon, harness = state_daemon
+    def read(_):
+        if unreadable:
+            raise unreadable
+        return None
+
+    monkeypatch.setattr(revive, "recorded_model", read)
+    daemon.policy["retired"]["nonexistent-old-id"] = "astra"
+    args = harness.submit_args(kind="revive", caller_session="nonexistent-session",
+                               pinned_model="nonexistent-old-id[1m]")
+    for created in (True, False):
+        result = daemon.dispatch("submit", args)
+        assert result["created"] == created
+        assert daemon.store.get_job(result["job_id"])["pinned_model"] == result["revive_model"] == "astra"
+        assert "could not be read" in result["revive_reason"] and "astra" in result["revive_reason"]
+
+
+@pytest.mark.parametrize("suffix", ["", "[1m]"])
+@pytest.mark.parametrize("case", ["held", "ordinary", "alias-only", "new", "queued-held", "queued-retired"])
+def test_turn_launch_matches_accounted_model(state_daemon, suffix, case):
+    """C-11.11, C-26.8: reserve the same ID that Claude receives, even across retirement."""
+    daemon, harness = state_daemon
+    claude_lane(daemon)
+    measured_lane(daemon, "claude-1")
+    service = daemon.conversations
+    old, current = "nonexistent-old-id", "nonexistent-current-id"
+    models = daemon.policy["models"]
+    queued = case.startswith("queued-")
+    models["nonexistent-current"] = {"provider": "claude", "id": old if queued else current}
+    if not queued and case != "alias-only":
+        models["nonexistent-old"] = {"provider": "claude", "id": old, "resume_only": case != "ordinary"}
+    daemon.policy["retired"][old] = "nonexistent-current"
+    reload_policy(daemon)
+    service._on_catalog("claude", "claude-1", [{"value": current + "[1m]", "model": current}])
+    settings = {"model": old + suffix, "permission": "read-only"}
+    args = dict(provider="claude", workspace=str(harness.workdir), settings=settings)
+    if case == "new":
+        result = service.handle("conversation.create", dict(args, request_id="nonexistent-create"), None)
+        conversation = result["conversation"]
+        assert conversation["settings"]["model"] == current + "[1m]"
+    else:
+        conversation, _ = service.store.create_conversation(**args, workspace_kind="in-place", origin="new")
+    cid = conversation["conversation_id"]
+    mid = str(uuid.uuid4())
+    service.handle("message.submit", {"conversation_id": cid, "message_id": mid, "text": "fixture"}, None)
+    service._dispatch()
+    job = daemon.store.get_job(service.store.message(mid)["job_id"])
+    if queued:
+        daemon.policy["models"]["nonexistent-current"]["id"] = current
+        if case == "queued-held":
+            daemon.policy["models"]["nonexistent-old"] = {"provider": "claude", "id": old, "resume_only": True}
+        reload_policy(daemon)
+    daemon._admit()
+    attempt, = daemon.store.list_attempts(job["job_id"])
+    short = "nonexistent-current" if case in ("alias-only", "new", "queued-retired") else "nonexistent-old"
+    assert json.loads(attempt["evidence_json"])["model_short"] == short
+    if not queued:
+        assert job["pinned_model"] == short
+    lane = daemon.store.get_lane(attempt["lane_id"])
+    launch = service.launch(job, attempt, lane, {}, harness.root / "nonexistent-attempt", attempt["model_requested"])
+    requested = launch.argv[launch.argv.index("--model") + 1]
+    assert requested.removesuffix("[1m]") == attempt["model_requested"] == daemon.policy["models"][short]["id"]
+    assert service.store.conversation(cid)["settings"]["model"] == requested
+    if case == "queued-retired":
+        assert launch.notes["routed_model"] == current + "[1m]"
+    events = service.store.query("SELECT data_json FROM events WHERE kind='conversation.model_changed'")
+    assert [json.loads(row["data_json"]) for row in events] == (
+        [{"from": old + suffix, "to": requested, "reason": "retired"}]
+        if case in ("alias-only", "queued-retired") else [])
+
+
+@pytest.mark.parametrize("kind", ["resume", "conversation"])
+def test_doctor_checks_recorded_ids_against_root_policy(state_daemon, kind):
+    """C-11.11: only an unrouted ID warns, and the fix works with any policy key."""
+    from subfleet import doctor
+
+    daemon, harness = state_daemon
+    policy = daemon.policy
+    old = "nonexistent-previous-id"
+    if kind == "resume":
+        policy["models"]["nonexistent-source"] = {"provider": "codex", "id": old}
+        source, _ = finished_source(daemon, harness, pinned_model="nonexistent-source")
+        identifier = resume_job(daemon, harness, source)
+        del policy["models"]["nonexistent-source"]
+    else:
+        item, _ = daemon.conversations.store.create_conversation(
+            provider="codex", workspace=str(harness.workdir), workspace_kind="in-place", origin="new",
+            settings={"model": old + "[1m]", "permission": "read-only"})
+        identifier = item["conversation_id"]
+    reload_policy(daemon)
+    result = doctor.check_continuation_models(daemon.root)
+    assert result["status"] == doctor.WARN and doctor.exit_code([result]) == 0
+    assert old in result["detail"] and identifier in result["detail"]
+    assert "resume_only" in result["fix"] and "policy.json" in result["fix"]
+    daemon.policy["retired"][old] = "astra"
+    reload_policy(daemon)
+    assert doctor.check_continuation_models(daemon.root)["status"] == doctor.PASS
+    del daemon.policy["retired"][old]
+    daemon.policy["models"]["nonexistent-held"] = {"id": old, "provider": "codex", "resume_only": True}
+    reload_policy(daemon)
+    assert doctor.check_continuation_models(daemon.root)["status"] == doctor.PASS
 
 
 def test_implicit_submit_lane_requires_an_ordinary_model(state_daemon):

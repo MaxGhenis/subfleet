@@ -1170,19 +1170,33 @@ def test_a_permanent_refusal_fails_the_message_with_its_reason(svc, refusal, rea
 
 
 @pytest.mark.parametrize("pin", ["nonexistent-legacy", "nonexistent-model-id", "nonexistent-model-id[1m]"])
-def test_resume_only_model_is_hidden_and_refused_before_turn_submit(svc, pin):
+def test_resume_only_model_is_hidden_and_refused_for_new_conversations(svc, pin):
+    """C-11.11: neither a new conversation nor a model switch is a continuation."""
     svc.daemon.policy["models"]["nonexistent-legacy"] = {
         "provider": "claude", "id": "nonexistent-model-id", "resume_only": True}
+    settings = {**SETTINGS, "model": pin}
+    with pytest.raises(AdapterError, match="resume-only"):
+        svc.handle("conversation.create", {"request_id": "nonexistent-request", "settings": settings,
+                                            "workspace": svc.test_workspace}, None)
     cid = conversation(svc)
-    mid = str(uuid.uuid4())
-    svc.store.submit_message(conversation_id=cid, message_id=mid, after_message_id=None, text="x", attachments=[],
-                             settings={**SETTINGS, "model": pin})
-    svc._dispatch()
-    message = svc.store.message(mid)
-    assert message["state"] == "failed" and not svc.daemon.submits
-    assert "resume-only" in message["state_reason"] and "opus" in message["state_reason"]
+    with pytest.raises(AdapterError, match="resume-only"):
+        svc.handle("conversation.settings", {"conversation_id": cid, "settings": settings}, None)
+    with pytest.raises(AdapterError, match="resume-only"):
+        svc.handle("message.submit", {"conversation_id": cid, "message_id": str(uuid.uuid4()),
+                                      "text": "x", "settings": settings}, None)
     listed = svc.handle("models.list", {}, None)
     assert [model["short"] for model in listed["models"]] == ["opus"]
+
+
+def test_handoff_creates_a_fresh_conversation_on_the_routed_entry(world):
+    """C-11.11: a handoff's first turn must inherit the new model."""
+    cid, _ = handoff_source(world)
+    world.daemon.policy["retired"]["nonexistent-old"] = "astra"
+    result = handoff(world, cid, to={"provider": "codex", "settings": {
+        "model": "nonexistent-old", "permission": "read-only"}})
+    current = world.daemon.policy["models"]["astra"]["id"]
+    assert result["conversation"]["settings"]["model"] == current
+    assert world.store.message(result["brief"]["message_id"])["settings"]["model"] == current
 
 
 def test_an_unknown_model_fails_before_submit(svc):

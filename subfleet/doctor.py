@@ -23,6 +23,7 @@ on.
 
 from __future__ import annotations
 
+from contextlib import closing
 import os
 import json
 import sys
@@ -35,8 +36,9 @@ from typing import Any
 from .client import (Client, DaemonError, DaemonStopped, DaemonUnavailable,
                      LOCK_NAME, SOCKET_NAME, is_stopped)
 from .offline import Offline, OfflineUnavailable, SchemaTooNew
-from .policy import DEFAULT_POLICY_PATH, PolicyError, load_policy
+from .policy import DEFAULT_POLICY_PATH, PolicyError, continuation_model, load_policy, model_by_id
 from .protocol import ProtocolError
+from .state_files import read_state
 from .provider_env import ProviderEnvironment
 from .launch_env import build_environment
 from .home_paths import checked_override
@@ -345,6 +347,58 @@ def check_queued_pins(root: Path) -> dict[str, Any]:
                "`subfleet daemon stop` then `subfleet daemon start`: a start rewrites each pin that "
                "names one lane; for one that names several or none, `subfleet kill <job>` and "
                "resubmit with `-a <lane id>` (`subfleet lanes list` shows the ids)")
+
+
+def check_continuation_models(root: Path) -> dict[str, Any]:
+    """C-11.11: compare recorded identities to this root's policy without migrating either store."""
+    check = "continuation models"
+    path = root / "policy.json"
+    try:
+        policy = load_policy(path if path.exists() else DEFAULT_POLICY_PATH)
+    except (PolicyError, OSError) as exc:
+        return row(check, FAIL, str(exc), "correct policy.json, then rerun doctor")
+
+    missing = set()
+    unreadable = []
+
+    try:
+        if (root / "state.sqlite3").is_file():
+            with Offline(root).reading() as conn:
+                jobs = conn.execute("SELECT job_id FROM jobs WHERE kind='resume' AND state IN ('queued','waiting')").fetchall()
+            for job in jobs:
+                job_id = job["job_id"]
+                try:
+                    manifest = json.loads(read_state(root / "jobs" / job_id / "manifest.json", limit=16 * 1024 * 1024))
+                    model_id = manifest["resume"]["model_id"]
+                except (OSError, ValueError, KeyError, TypeError):
+                    unreadable.append(job_id)
+                    continue
+                if not isinstance(model_id, str) or not model_id:
+                    unreadable.append(job_id)
+                elif model_by_id(policy, model_id) is None and model_id not in policy["retired"]:
+                    missing.add(f"resume {job_id} ({model_id!r})")
+        conversations = root / "conversations.sqlite3"
+        if conversations.is_file():
+            with closing(sqlite3.connect(conversations.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                for cid, provider, model in conn.execute(
+                        "SELECT conversation_id,provider,json_extract(settings_json,'$.model') FROM conversations"):
+                    if not isinstance(model, str) or not model:
+                        unreadable.append(cid)
+                        continue
+                    try:
+                        continuation_model(policy, model, provider=provider)
+                    except PolicyError:
+                        missing.add(f"conversation {cid} ({model!r})")
+    except (OfflineUnavailable, SchemaTooNew, OSError, sqlite3.Error) as exc:
+        unreadable.append(type(exc).__name__)
+    if missing:
+        return row(check, WARN, "no model entry or retired alias for " + ", ".join(sorted(missing)),
+                   "add a resume_only entry with the recorded ID and provider in policy.json, "
+                   "or route a retired conversation model with a retired alias")
+    if unreadable:
+        return row(check, UNKNOWN, "could not read model for " + ", ".join(unreadable),
+                   "check the stores and resume manifests, then rerun doctor")
+    return row(check, PASS, "no unroutable recorded models found", "nothing to do while this passes")
 
 
 def check_provider(binary: str, *, root: Path | None = None) -> dict[str, Any]:
@@ -788,6 +842,7 @@ def checks(root: Path, *, live: bool = False,
         check_daemon_lane_credentials(root),
         check_launchd_limit(),
         check_queued_pins(root),
+        check_continuation_models(root),
         check_mirror(root),
         check_sidebar_load(root),
         *(check_module(name) for name in ("store", "procs", "compat", "hooks",

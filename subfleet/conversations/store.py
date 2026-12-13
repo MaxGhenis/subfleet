@@ -882,6 +882,20 @@ class ConversationStore:
                 self._change(tx, conversation_id, None, None)
         return restored
 
+    def move_retired_model(self, conversation_id: str, message_id: str, old: str, new: str) -> None:
+        """C-11.11: move the stored default and record it once, preserving newer settings."""
+        with self.transaction() as tx:
+            changed = tx.execute(
+                "UPDATE conversations SET settings_json=json_set(settings_json,'$.model',?),updated_at=? "
+                "WHERE conversation_id=? AND json_extract(settings_json,'$.model')=?",
+                (new, utcnow(), conversation_id, old)).rowcount
+            if changed:
+                tx.execute("INSERT INTO events(conversation_id,message_id,attempt_id,source,position,ordinal,kind,data_json,ts) "
+                           "VALUES(?,?,?,'system',?,0,'conversation.model_changed',?,?)",
+                           (conversation_id, message_id, f"system:{conversation_id}", str(uuid.uuid4()),
+                            json.dumps({"from": old, "to": new, "reason": "retired"}), utcnow()))
+                self._change(tx, conversation_id, None, None)
+
     def update_conversation(self, conversation_id: str, **fields: Any) -> dict:
         allowed = {"native_session_id", "title", "lane_id", "settings", "blocked_by", "allow_main", "archived_at",
                    "workspace", "worktree"}

@@ -305,6 +305,35 @@ def test_current_schema_reached_by_migration_can_be_compacted(tmp_path):
     assert _pragma(database, "auto_vacuum") == [(2,)]
 
 
+def test_compact_after_daemon_upgrades_release_store(tmp_path, monkeypatch):
+    """C-3.10: the v12 release DDL, then the new daemon's startup, then offline compaction."""
+    from subfleet import daemon
+
+    database = tmp_path / "state.sqlite3"
+    schema = Path(__file__).parents[1] / "fixtures/store/14b0b432b.sql"
+    with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+        conn.executescript(schema.read_text())
+        conn.execute("INSERT INTO schema_version VALUES (12, 'now')")
+        conn.execute("INSERT INTO jobs(job_id,request_id,payload_digest,kind,state,workdir,prompt_path,sandbox,created_at) "
+                     "VALUES ('nonexistent-job','nonexistent-request','digest','dispatch','succeeded',"
+                     "'/nonexistent-work','/nonexistent-prompt','read-only','now')")
+    with pytest.raises(compact_store.CompactRefused, match="schema"):
+        compact_store.compact(tmp_path)
+    monkeypatch.setattr(daemon.procs, "boot_id", lambda: "nonexistent-boot")
+    monkeypatch.setattr(daemon.procs, "proc_start", lambda _: "nonexistent-start")
+    service = daemon.Daemon(tmp_path)
+    try:
+        assert service.store.one("SELECT MAX(version) AS v FROM schema_version")["v"] == SCHEMA_VERSION
+        job = service.store.get_job("nonexistent-job")
+        assert not job["allow_same_family"] and not job["full_access"]
+    finally:
+        service.close()
+    before = _contents(database)
+    compact_store.compact(tmp_path, apply=True)
+    assert _contents(database) == before
+    assert _pragma(database, "auto_vacuum") == [(2,)]
+
+
 def test_compact_after_store_migrates_through_12_13_and_14(tmp_path, monkeypatch):
     """#306: exercise the actual ADD COLUMN paths, including the shared slots."""
     from subfleet import store

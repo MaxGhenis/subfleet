@@ -261,6 +261,29 @@ def test_c25_6_only_a_person_starts_or_dismisses(people):
     assert conversation_ids(svc) == made and svc.suggestions.get(sid)["started_conversation_id"] is None
 
 
+@pytest.mark.parametrize("when", ["before-suggestion", "before-start"])
+def test_suggestion_resolves_retired_model_for_new_conversation(people, when):
+    """C-11.11: a suggestion may predate the retirement of its model."""
+    svc = people
+    policy = svc.daemon.policy
+    old = "nonexistent-old-id"
+    policy["models"]["nonexistent-previous"] = {"id": old, "provider": "claude"}
+
+    def retire():
+        policy.setdefault("retired", {})[old] = "opus"
+        policy["models"]["nonexistent-previous"]["resume_only"] = True
+
+    if when == "before-suggestion":
+        retire()
+    row = suggest(svc, model=old, workspace=svc.test_workspace)["suggestion"]
+    if when == "before-start":
+        retire()
+    else:
+        assert row["model"] == policy["models"]["opus"]["id"]
+    view = svc.handle("suggestion.start", {"suggestion_id": row["suggestion_id"]}, PERSON)["conversation"]
+    assert view["settings"]["model"] == policy["models"]["opus"]["id"]
+
+
 def test_c25_7_a_start_makes_one_conversation_whose_first_message_is_the_brief(people):
     svc = people
     origin = conversation(svc)

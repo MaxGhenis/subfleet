@@ -78,8 +78,8 @@ from .frozen_stream import InvalidFrozenStream, freeze_stream, read_freeze_recei
 from .lockwatch import LockWatch
 from .waits import WaitHub
 from .policy import (RETENTION_DEFAULTS, PolicyError, admission_settings, cap as policy_cap, check_lane_credentials,
-                     disk_settings, flatten_chain, fresh_models, load_policy, model_by_id, policy_hash,
-                     ramp_settings, resolve_model, startup_notes, turn_cap)
+                     continuation_model, disk_settings, flatten_chain, fresh_models, load_policy,
+                     model_by_id, policy_hash, ramp_settings, resolve_model, startup_notes, turn_cap)
 from .retention import RetentionState, maintenance
 from .retention_notices import expire_outcomes
 from . import retention_delete
@@ -561,9 +561,11 @@ def native_session_lease_key(lane_id: str, session_id: str) -> str:
     return f"native-session:{lane_id}:{canonical_native(session_id)}"
 
 
-def _resume_pin(policy: dict, recorded: Any, model_id: str) -> str:
-    """C-12.4: the recorded short name can select an effort, never a different ID."""
+def _resume_pin(policy: dict, recorded: Any, model_id: str, *, revive: bool = False) -> str:
+    """C-12.4: an effort hint cannot change identity. Only revives may follow retirement."""
     short = model_by_id(policy, model_id, hint=recorded)
+    if short is None and revive and isinstance(model_id, str):
+        short = policy.get("retired", {}).get(model_id)
     if short is None:
         details = {"model": model_id}
         message, fix = refusals.render("resume-identity-mismatch", details)
@@ -3112,9 +3114,23 @@ class Daemon:
     def _admission_model(self, job: dict) -> dict:
         """C-11.11: rebind a continuation before checking its lane, demand or retry."""
         pin = job["pinned_model"]
+        if job["kind"] == "turn":
+            if job.get("turn_model"):
+                provider, value = job["turn_model"]
+                try:
+                    short = continuation_model(self.policy, value, provider=provider)
+                except PolicyError:
+                    details = {"model": value}
+                    message, fix = refusals.render("resume-identity-mismatch", details)
+                    raise AdapterError(message, fix=fix, reason="resume-identity-mismatch", details=details) from None
+                return {**job, "pinned_model": short}
+            return job
         if job["kind"] in ("resume", "revive"):
             try:
                 manifest = self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json")
+            except OSError as exc:
+                message, fix = refusals.render("continuation-manifest-unreadable")
+                raise AdapterError(message, fix=fix, reason="continuation-manifest-unreadable") from exc
             except ValueError:
                 manifest = None
             if not isinstance(manifest, dict):
@@ -3129,7 +3145,8 @@ class Daemon:
             else:
                 model_id = manifest.get("revive_model_id")
             if model_id:
-                return {**job, "pinned_model": _resume_pin(self.policy, pin, model_id), "continuation_id": model_id}
+                short = _resume_pin(self.policy, pin, model_id, revive=job["kind"] == "revive")
+                return {**job, "pinned_model": short, "continuation_id": self.policy["models"][short]["id"]}
         if pin:
             try:
                 short = resolve_model(self.policy, pin, note=False)
@@ -3168,10 +3185,11 @@ class Daemon:
         if (last and last["outcome_class"] == "transient" and transient[lane_of[last["lane_id"]]] == 1
                 and not _capacity_steer_of(last["evidence_json"])):
             model = last["model_requested"]
-            if job.get("kind") == "resume" or job.get("continuation_id"):
+            continuation = job.get("kind") == "resume" or bool(job.get("continuation_id"))
+            if continuation:
                 # A retired spelling can shadow an ordinary or a resume-only ID.
                 model = _resume_pin(self.policy, job["pinned_model"], job.get("continuation_id", model))
-            if self._retry_pair_routable(last, model):
+            if self._retry_pair_routable(last, model, continuation=continuation):
                 pin = {**job, "pinned_lane": last["lane_id"], "pinned_model": model}
         return previous, exclusions, pin
 
@@ -3231,7 +3249,7 @@ class Daemon:
             "SELECT lane_id FROM attempts WHERE job_id=? AND outcome_class='transient' AND attempt_id!=?",
             (job_id, attempt["attempt_id"])) if scheduler.current_lane_id(roster, lane_id) == here)
 
-    def _retry_pair_routable(self, attempt: dict, model: str) -> bool:
+    def _retry_pair_routable(self, attempt: dict, model: str, *, continuation: bool = False) -> bool:
         """C-4.5, C-6.12: could a transient attempt's lane and model be tried once more at all?
 
         A cheap roster and policy check, made on every pass because the pin sets
@@ -3247,6 +3265,8 @@ class Daemon:
         """
         try:
             short = resolve_model(self.policy, model, note=False)
+            if not continuation and self.policy["models"][short].get("resume_only"):
+                return False
             lane = scheduler.resolve_lane(self._pin_roster(), attempt["lane_id"])
         except ROUTE_ERRORS:                    # a PolicyError is a ValueError; the pass must not end here
             return False
@@ -3515,23 +3535,38 @@ class Daemon:
                 pin = args.pinned_model
                 model = None
                 revive_id = None
+                revive_route = {}
                 if pin is not None:
+                    recorded = None
                     if args.kind == "revive" and args.caller_session:
                         from .sessions.revive import recorded_model
-                        revive_id = recorded_model(args.caller_session)
+                        try:
+                            recorded = recorded_model(args.caller_session)
+                        except OSError:
+                            recorded = None
+                        pin = pin.removesuffix("[1m]")
+                        if recorded:
+                            recorded = recorded.removesuffix("[1m]")
                     try:
-                        model = (_resume_pin(self.policy, None, revive_id) if pin == revive_id
+                        model = (continuation_model(self.policy, pin) if pin == recorded
                                  else resolve_model(self.policy, pin))
                     except PolicyError as exc:
                         raise AdapterError(f"unknown pinned model {pin!r}; policy models: "
                                            + ", ".join(fresh_models(self.policy)), code=7,
                                            fix="pin a model from the live policy",
                                            reason="unknown-pinned-model", details={"model": pin}) from exc
-                    if revive_id and pin != revive_id:
-                        if self.policy["models"][model]["id"] == revive_id:
-                            model = _resume_pin(self.policy, model, revive_id)
-                        else:
-                            revive_id = None  # An explicit substitution is fresh work.
+                    if args.kind == "revive":
+                        routed_id = self.policy["models"][model]["id"]
+                        if not recorded:
+                            revive_route = {"revive_model": model, "revive_reason":
+                                            f"the session model could not be read, routed to {model}"}
+                        elif pin == recorded or routed_id == recorded:
+                            # Store an ID even when the desktop recorded a short name.
+                            revive_id = routed_id
+                            if recorded in self.policy["retired"] and recorded != routed_id:
+                                revive_route = {"revive_model": model, "revive_reason":
+                                                f"the recorded model is retired, routed to {model}"}
+                        # A different explicit pin follows the fresh-work rules.
                 if args.needs_shell is not None and type(args.needs_shell) is not bool:
                     raise ValueError("needs_shell must be true or false")
                 if args.provider_qos is not None and (type(args.provider_qos) is not str
@@ -3590,9 +3625,10 @@ class Daemon:
                                                      f"payload by job {existing['job_id']}", reason="different-payload",
                                                      details={"job_id": existing['job_id']})
                     return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
+                            **revive_route,
                             **self._where_it_writes(existing["job_id"], existing["sandbox"],
                                                     bool(existing.get("full_access")))}
-                if model and resume is None and not revive_id:
+                if model and resume is None and not revive_id and turn is None:
                     refusals.check_fresh_model(self.policy, model)
                 if args.allow_same_family and args.parent_job_id and args.kind != "resume":
                     # C-6.23: a resume uses its parent field for the source job.
@@ -3873,7 +3909,7 @@ class Daemon:
                 raise
             self._notify()
             return {"job_id": job_id, "request_id": args.request_id, "created": True,
-                    **self._where_it_writes(job_id, sandbox.value, full_access)}
+                    **revive_route, **self._where_it_writes(job_id, sandbox.value, full_access)}
 
     def _resolve_pin(self, args: protocol.SubmitArgs, model: str | None, reason: str | None) -> Lane:
         """C-11.2: the lane a submitted pin names, resolved once, as admission would.
@@ -8926,12 +8962,17 @@ class Daemon:
                 if hold:
                     holds[job["job_id"]] = hold
                     continue
+            # A quarantined probe may still have live processes. Never fail
+            # its job and release its leases while a person must resolve it.
+            if job["wait_reason"] in ("approval", "uncertain"):
+                holds[job["job_id"]] = {"reason": job["wait_reason"]}
+                continue
             try:
                 job = self._admission_model(job)
             except AdapterError as exc:
                 self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
                 continue
-            if job["pinned_lane"] and job["wait_reason"] not in ("approval", "uncertain"):
+            if job["pinned_lane"]:
                 # C-11.8: a job pinned to a lane that can never admit it is held here,
                 # every pass, before it could wait behind or ahead of anyone (C-6.9):
                 # it holds no other job back, its caller is told once, and it fails
@@ -8944,7 +8985,6 @@ class Daemon:
                 if job is None:
                     continue                    # C-11.10: held since the door's look
             if (not job["pinned_lane"] and job["kind"] != "turn"
-                    and job["wait_reason"] not in ("approval", "uncertain")
                     and self.store.one("SELECT 1 FROM attempts WHERE job_id=? LIMIT 1", (job["job_id"],))):
                 # D-WALL1 leaves admission waits uncharged. A retry that no
                 # candidate can ever take instead has C-11.8's durable grace.
@@ -8964,8 +9004,7 @@ class Daemon:
                 if job is None:
                     continue                    # C-11.10: held since the door's look
             due = not (job["next_check_at"] and job["next_check_at"] > utcnow())
-            if (job["kind"] != "turn" and job["wait_reason"] not in ("approval", "uncertain")
-                    and (due or job["wait_reason"] != "workspace")):
+            if job["kind"] != "turn" and (due or job["wait_reason"] != "workspace"):
                 # C-6.13: at the door, before any git: a saturated machine holds the
                 # detached jobs of the classes its guard names. Never a turn or
                 # priority job. A due workspace retry is held too, before its git
@@ -8986,13 +9025,6 @@ class Daemon:
             # C-4.5, C-6.9: while a transient retry is pinned to its last pair, the
             # job can run only there, and its demand is that one model on that lane.
             previous, extra_exclusions, retry = self._retry_pin(job)
-            if retry and not job.get("continuation_id"):
-                try:
-                    short = resolve_model(self.policy, retry["pinned_model"], note=False)
-                    refusals.check_fresh_model(self.policy, short)
-                except AdapterError as exc:
-                    self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
-                    continue
             verdict = self._retry_verdicts.get(job["job_id"])
             let_go = bool(retry and verdict and verdict[0] == previous[-1]["attempt_id"] and not verdict[1]
                           and job["next_check_at"] and job["next_check_at"] > utcnow())
@@ -9112,9 +9144,6 @@ class Daemon:
                 if older_hold.get("key", "").startswith("providers."):
                     holds[job["job_id"]].update({key: older_hold[key] for key in
                                                 ("provider", "live", "max_active_attempts", "key")})
-                continue
-            if job["wait_reason"] in ("approval", "uncertain"):
-                holds[job["job_id"]] = {"reason": job["wait_reason"]}
                 continue
             known = self._capacity_waits.get(job["job_id"])
             if known and job["wait_reason"] != "capacity":
