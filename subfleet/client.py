@@ -955,7 +955,8 @@ class Client:
                     *reasons, f"its request id could not be looked up: {exc}")) from exc
             if job is not None and minted:
                 return {"job_id": job.get("job_id"), "request_id": request_id, "created": False,
-                        "state": job.get("state"), "requeried": True, "busy": str(busy)}
+                        "state": job.get("state"), "sandbox": job.get("sandbox"),
+                        "requeried": True, "busy": str(busy)}
             if job is not None:
                 reasons.append(f"job {job.get('job_id')} carries request id {request_id}")
         raise OutcomeUnknown(op, request_id, reasons) from busy
@@ -974,7 +975,8 @@ class Client:
         job_id = job.get("job_id")
         if minted:
             return {"job_id": job_id, "request_id": request_id, "created": False,
-                    "state": job.get("state"), "requeried": True, "refused": str(refusal)}
+                    "state": job.get("state"), "sandbox": job.get("sandbox"),
+                    "requeried": True, "refused": str(refusal)}
         message = str(refusal)
         if not job_id or str(job_id) not in message:
             message = f"{message}; job {job_id} carries request id {request_id}"

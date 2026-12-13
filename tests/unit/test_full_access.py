@@ -154,7 +154,10 @@ def test_isolated_review_preparation_preserves_the_request_for_the_daemon(tmp_pa
 
     prompt = tmp_path / "prompt.md"
     prompt.write_text("Review it.\n")
-    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
+    policy = json.loads(DEFAULT_POLICY_PATH.read_text())
+    policy["permissions"] = {"*": FULL_ACCESS}
+    (tmp_path / "policy.json").write_text(json.dumps(policy))
     monkeypatch.setattr(isolation, "broad_places", lambda root, cwd: [])
     for name in MANAGED:
         monkeypatch.delenv(name, raising=False)
@@ -164,15 +167,19 @@ def test_isolated_review_preparation_preserves_the_request_for_the_daemon(tmp_pa
     submit, error = cli._prepare_submit(args)
     if sandbox == "workspace-write":
         assert submit is None and error == 7
-        assert "read-only or full access" in capsys.readouterr().err
+        assert "requires -s read-only" in capsys.readouterr().err
     else:
         assert error is None and submit.sandbox == (sandbox or protocol.ISOLATED_DEFAULT) and submit.isolated_review
 
 
 @pytest.mark.parametrize("sandbox", [None, "read-only", FULL_ACCESS])
-def test_isolated_mcp_cli_never_suggests_an_incompatible_sandbox(tmp_path, monkeypatch, capsys, sandbox):
+def test_full_isolated_mcp_cli_never_suggests_an_incompatible_sandbox(tmp_path, monkeypatch, capsys, sandbox):
     from subfleet.gate.cli import MANAGED
 
+    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
+    policy = json.loads(DEFAULT_POLICY_PATH.read_text())
+    policy["permissions"] = {"*": FULL_ACCESS}
+    (tmp_path / "policy.json").write_text(json.dumps(policy))
     for name in MANAGED:
         monkeypatch.delenv(name, raising=False)
     args = cli.build_parser().parse_args(["run", "-I", "-D", str(tmp_path), "-m", "opus",
@@ -185,7 +192,8 @@ def test_isolated_mcp_cli_never_suggests_an_incompatible_sandbox(tmp_path, monke
 
 @pytest.mark.parametrize("command", [["handoff"], ["sessions", "handoff"]], ids=["top-level", "nested"])
 @pytest.mark.parametrize("sandbox", [None, FULL_ACCESS, "read-only"])
-def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monkeypatch, command, sandbox):
+@pytest.mark.parametrize("modern", [True, False])
+def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monkeypatch, command, sandbox, modern):
     from subfleet.sessions import cli as sessions_cli
     from subfleet.sessions.client import Sessions
 
@@ -201,7 +209,10 @@ def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monk
     class Client:
         def call(self, op, args):
             if op == "capabilities":
-                return {"capabilities": [protocol.REVIEW_SUBJECT_CAPABILITY, protocol.REVIEW_FAMILY_CAPABILITY]}
+                capabilities = [protocol.REVIEW_SUBJECT_CAPABILITY, protocol.REVIEW_FAMILY_CAPABILITY]
+                if modern:
+                    capabilities.append(protocol.SESSION_SANDBOX_CAPABILITY)
+                return {"capabilities": capabilities}
             assert op == "sessions" and args["action"] == "state" and args["session_ids"] == []
             return {"conversation_sessions": []}
 
@@ -219,6 +230,10 @@ def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monk
     monkeypatch.setattr(handoff, "resolve_source", lambda *args, **kwargs: (session, transcript))
     monkeypatch.setattr(handoff.registry, "is_lane_run", lambda *args, **kwargs: False)
     monkeypatch.setattr(handoff, "resolve_workdir", lambda *args: (tmp_path, str(tmp_path)))
+    def probe(*a, **kw):
+        assert not modern and not sandbox
+        return "a" * 40
+    monkeypatch.setattr(handoff, "git_head", probe)
     monkeypatch.setattr(handoff, "build_brief", lambda *args: SimpleNamespace(
         text="Review synthetic material.", session_id=session, workdir=tmp_path, transcript=transcript, redactions=0))
 
@@ -226,7 +241,8 @@ def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monk
                                           "--to", "astra", *(["-s", sandbox] if sandbox else [])])
     assert args.handler(args) == 0
     submit, = seen
-    assert (submit.kind, submit.task, submit.sandbox) == ("handoff", "review", sandbox or protocol.POLICY_SANDBOX)
+    default = protocol.POLICY_SANDBOX if modern else "workspace-write"
+    assert (submit.kind, submit.task, submit.sandbox) == ("handoff", "review", sandbox or default)
     assert (submit.caller_session, submit.caller_session_kind, submit.caller_family) == (caller, "claude", "claude")
 
 
@@ -251,6 +267,51 @@ def test_automatic_native_revive_leaves_access_to_the_daemon(tmp_path):
                        prompt_path=str(tmp_path / "nonexistent-prompt.md"))
     assert args.kind == "revive" and args.sandbox == protocol.POLICY_SANDBOX
     assert args.caller_session == candidate.session_id and args.in_place and args.max_attempts == 1
+
+
+@pytest.mark.parametrize("modern", [True, False])
+@pytest.mark.parametrize("kind", ["revive", "handoff"])
+def test_kit_negotiates_resolution_before_sending(tmp_path, monkeypatch, modern, kind):
+    from subfleet.sessions.client import Sessions
+    from subfleet.sessions.revive import Candidate, submit_args
+
+    class Client:
+        root = tmp_path
+
+        def call(self, op, args):
+            assert op == "capabilities"
+            return {"capabilities": [protocol.SESSION_SANDBOX_CAPABILITY] if modern else []}
+
+        def call_settled(self, op, args, **kwargs):
+            assert op == "submit" and args["kind"] == kind
+            if kind == "revive":
+                assert args["in_place"] and args["no_preamble"]
+            legacy = "workspace-write" if kind == "revive" else "read-only"
+            assert args["sandbox"] == (protocol.POLICY_SANDBOX if modern else legacy)
+            return {"job_id": "no-such-job"}
+
+    monkeypatch.setattr(cli, "_review_caller_family", lambda *a: None)
+    ask = submit_args(Candidate("no-such-session", cwd=str(tmp_path)), model="astra",
+                      request_id="no-such-request", prompt_path=str(tmp_path / "no-such-prompt"))
+    if kind == "handoff":
+        ask = dataclasses.replace(ask, kind=kind, in_place=False, no_preamble=False)
+    Sessions(Client()).submit(ask)
+
+
+@pytest.mark.parametrize("code", [7, 69], ids=["refused", "busy"])
+def test_lost_submit_recovers_the_accepted_sandbox(tmp_path, monkeypatch, code):
+    from subfleet.client import Client, DaemonError, ResponseLost
+
+    client = Client(tmp_path)
+    errors = iter([ResponseLost("no-such-reply"), DaemonError(code, "no-such-resend")])
+
+    def call(*a, **kw):
+        raise next(errors)
+
+    monkeypatch.setattr(client, "call", call)
+    monkeypatch.setattr(client, "find_request", lambda _: {"job_id": "no-such-job", "sandbox": FULL_ACCESS})
+    reply = client.call_settled("submit", {}, request_id="no-such-request", minted=True)
+    assert reply["requeried"] and reply["sandbox"] == FULL_ACCESS
 
 
 # --- policy ------------------------------------------------------------------

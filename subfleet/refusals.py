@@ -78,11 +78,17 @@ FULL_ACCESS_FIX = 'add the task to full_access.tasks in policy.json ("*" allows 
 FULL_ACCESS_RESUME_FIX = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
                           'or submit a fresh dispatch under the current policy')
 RESUME_ACCESS_FIXES = {
+    **dict.fromkeys(("worktree-writer", "path-lease", "worktree-lease", "conversation-writer",
+                     "revive-writer", "unidentified-writer", "other-writer", "writer-cap", "writer-changed"),
+                    "wait for the current writer to finish, then retry the resume"),
+    "parent-child-cap": "submit a fresh dispatch",
+    "writable-branch": "restore the source's feature branch or submit a fresh dispatch",
     "writable-repository": "restore a committed repository in the source folder or submit a fresh read-only dispatch",
     "needs-shell": "submit a fresh dispatch with a shell-capable model and sandbox",
     "mcp-read-only": "submit a fresh writable Claude dispatch naming the required MCP servers",
     "mcp-provider": "submit a fresh writable Claude dispatch naming the required MCP servers",
     "mcp-chain": "submit a fresh writable Claude dispatch naming the required MCP servers",
+    "claude-mcp-config": "restore the job's saved MCP configuration for the named servers or submit a fresh dispatch",
 }
 FULL_ACCESS_RESUME = "full_access_resume"
 FULL_ACCESS_ISOLATED = "full_access_isolated"
@@ -146,6 +152,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
                         "Check out a task branch before submitting a writable job."),
     "inspect-workdir": ("could not inspect the workdir",
                         "submit again; raise caps.workspace_git_timeout_s if this repository is slow"),
+    "handoff-git": ("handoff: could not check the handoff workdir's Git commit",
+                    "retry the handoff, or pass -s read-only"),
     "inspect-writer": ("could not inspect the worktree of {job_id}", "submit again"),
     "output-path": ("cannot resolve output path", "remove the symlink loop or choose a different -o path"),
     "out-path-held": ("output path is held by another job", "use a different -o path or resolve quarantine"),
@@ -174,6 +182,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "uncommitted-apply": ("the caller's uncommitted changes could not be copied into the worktree",
                           "submit again, or pass -s read-only to review the checkout in place"),
     # One session's writers (C-6.4, C-6.5, C-23.54).
+    "revive-no-session": ("revive requires a native session", "name the session to revive"),
+    "revive-lane-session": ("revive refused: a headless lane run cannot be revived", "submit a fresh dispatch"),
     "revive-writer": ("session has a live writable job ({job_id}) and a revive is a second instance of it",
                       "wait for {job_id}, or kill it before reviving or dispatching"),
     "unidentified-writer": ("session has a live writable job ({job_id}) and the submitting instance "
@@ -235,7 +245,7 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     # Isolated review (C-6.5, C-23.3).
     "isolation-pin": ("isolated review requires explicit read-only access under this policy",
                       "pass -I -s read-only -D REVIEW_ROOT"),
-    "isolation-sandbox": ("isolated review requires -D REVIEW_ROOT and read-only or full access",
+    "isolation-sandbox": ("isolated review requires -s read-only and -D REVIEW_ROOT",
                           "pass -I -s read-only -D REVIEW_ROOT"),
     "isolation-env": ("isolated review inherits {variable}",
                       "use an unmanaged review environment without {variable}"),
@@ -683,6 +693,8 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
         fix = full_access_policy_fix(details)
     if reason == "mcp-read-only" and details.get("isolated_review") is True:
         fix = HANDLER_MESSAGES["mcp-isolated"][1]
+    if reason == "needs-shell" and details.get("isolated_review") is True:
+        fix = "pin a shell-capable provider or drop the shell requirement"
     permission = details.get("resume_permission")
     if (type(permission) is str
             and permission in ("read-only", "workspace-write", "worktree-write", "danger-full-access")):

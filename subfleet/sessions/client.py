@@ -14,10 +14,12 @@ against a recording double instead of a live daemon.
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 from typing import Any, Callable
 
 from ..client import Client, DaemonError, DaemonUnavailable, OutcomeUnknown, ResponseLost
-from ..protocol import UNKNOWN_OP, PingArgs, ProtocolError, SessionsArgs, SubmitArgs
+from ..protocol import (POLICY_SANDBOX, SESSION_SANDBOX_CAPABILITY, UNKNOWN_OP,
+                        PingArgs, ProtocolError, SessionsArgs, SubmitArgs)
 
 # UNKNOWN_OP is what a daemon older than this verb answers. `protocol.decode_request`
 # raises it before any handler runs, so it is a version signal, not a failure of
@@ -32,6 +34,17 @@ class SessionsUnsupported(RuntimeError):
 
 def _asdict(value: Any) -> dict[str, Any]:
     return dataclasses.asdict(value)
+
+
+def local_policy(root: Path) -> dict[str, Any]:
+    """Session settings and the legacy sandbox fallback when no daemon resolves it."""
+    from ..policy import DEFAULT_POLICY_PATH, PolicyError, load_policy
+    for path in (root / "policy.json", DEFAULT_POLICY_PATH):
+        try:
+            return load_policy(path)
+        except (PolicyError, OSError):
+            continue
+    return {}
 
 
 class Sessions:
@@ -99,6 +112,16 @@ class Sessions:
         _require_review_capabilities(self.client, subject=attributed, family=True,
                                      known=self._submit_capabilities)
 
+    def resolves_session_sandbox(self) -> bool:
+        from ..cli import _daemon_capabilities
+        if self._submit_capabilities is None:
+            self._submit_capabilities = _daemon_capabilities(self.client)
+        return SESSION_SANDBOX_CAPABILITY in self._submit_capabilities
+
+    def preview_handoff(self, args: SubmitArgs) -> str:
+        """Resolve just the sandbox, without staging the brief or creating a job."""
+        return self._call("submit", _asdict(dataclasses.replace(args, dry_run=True)))["sandbox"]
+
     def submit(self, args: SubmitArgs, *, minted: bool = False) -> dict[str, Any]:
         """One job through the ordinary path, settled if its answer is lost (C-16.3).
 
@@ -116,6 +139,15 @@ class Sessions:
             args = dataclasses.replace(args, caller_family=_review_caller_family(args.task, args.caller_family))
         except ValueError as exc:
             raise ProtocolError(str(exc), reason="caller-family") from exc
+        if (args.kind in ("revive", "handoff") and args.sandbox == POLICY_SANDBOX
+                and not self.resolves_session_sandbox()):
+            sandbox = "workspace-write"
+            if args.kind == "handoff":
+                # Direct kit callers also negotiate, even without the CLI's
+                # pre-staging check and local policy snapshot.
+                from .handoff import _legacy_sandbox
+                sandbox = _legacy_sandbox(local_policy(self.client.root), args.task, Path(args.workdir))
+            args = dataclasses.replace(args, sandbox=sandbox)
         _require_review_capability(self.client, args, known=self._submit_capabilities)
         return self.client.call_settled("submit", _asdict(args), request_id=args.request_id,
                                         minted=minted, on_lost=self.on_lost)

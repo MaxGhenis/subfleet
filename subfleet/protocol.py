@@ -63,6 +63,9 @@ REVIEW_SUBJECT_CAPABILITY = "review.subject.v1"
 
 #: C-6.23/24: family-aware review routing, consent, session identity and gate starts.
 REVIEW_FAMILY_CAPABILITY = "review.family.v1"
+#: This daemon resolves unpinned handoffs and native revives, including
+#: handoff previews without a staged prompt.
+SESSION_SANDBOX_CAPABILITY = "sessions.sandbox.v1"
 
 OPS = (
     "submit", "list", "show", "wait", "kill", "lanes", "readings", "why",

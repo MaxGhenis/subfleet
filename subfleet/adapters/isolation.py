@@ -39,7 +39,7 @@ def validate_isolated_review(sandbox, review_root, env=None, workdir=None):
 
     With `workdir` (at launch), also D-REVIEW-CWD1's `review_places`."""
     if sandbox not in (Sandbox.READ_ONLY, FULL_ACCESS) or not review_root:
-        raise AdapterError("isolated review requires -D REVIEW_ROOT and read-only or full access",
+        raise AdapterError("isolated review requires -s read-only and -D REVIEW_ROOT",
                            fix="pass -I -s read-only -D REVIEW_ROOT", reason="isolation-sandbox")
     for name in MANAGED_ENV:
         if name in (os.environ if env is None else env):

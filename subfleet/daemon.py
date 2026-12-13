@@ -3279,6 +3279,28 @@ class Daemon:
         """
         return [{**row, **self.timers.metadata.get(row["lane_id"], {})} for row in self.store.lane_rows()]
 
+    def _resume_refusal(self, exc: AdapterError, task: str | None) -> AdapterError:
+        details = {**(exc.details or {}), "resume_permission": task_permission(self.policy, task)}
+        message, fix = refusals.render(exc.reason, details)
+        return AdapterError(message, code=exc.code, fix=fix, reason=exc.reason, details=details)
+
+    @contextlib.contextmanager
+    def _submission_repairs(self, args: protocol.SubmitArgs):
+        """Cover initial validation, writer prechecks and the SQL recheck alike."""
+        try:
+            yield
+        except AdapterError as exc:
+            if args.kind == "resume" and exc.reason in refusals.RESUME_ACCESS_FIXES:
+                source = self.store.get_job(args.parent_job_id)
+                if source:
+                    raise self._resume_refusal(exc, source["task"]) from exc
+            if args.isolated_review and (exc.reason == "needs-shell" or
+                    (exc.reason == "mcp-read-only" and full_access_permitted(self.policy, args.task))):
+                details = {**(exc.details or {}), "isolated_review": True}
+                message, fix = refusals.render(exc.reason, details)
+                raise AdapterError(message, code=exc.code, fix=fix, reason=exc.reason, details=details) from exc
+            raise
+
     def submit(self, args: protocol.SubmitArgs, *, turn: dict | None = None) -> dict:
         # Called on a filesystem worker, never on the socket reader pool.
         # `turn` is the dispatcher's own block (C-26.1); nothing else passes it.
@@ -3301,13 +3323,12 @@ class Daemon:
             args = dataclasses.replace(args, review_subject=review_subject.normalize_subject(args.review_subject))
             if args.review_round is not None and args.review_round > 4:
                 review_subject.refuse_limit(args.review_subject)
-        if args.push_branch is not None and (
-                args.isolated_review or args.task == "review" or args.kind == "gate-review"):
+        if args.push_branch is not None and (args.task == "review" or args.kind == "gate-review"):
             raise AdapterError("reviews cannot publish", code=7, fix="omit --push-branch", reason="review-publish")
         if args.push_branch is not None and args.kind != "dispatch":
             raise AdapterError("host push is supported for dispatch jobs", code=7,
                                fix="submit a dispatch with --push-branch", reason="push-dispatch-only")
-        with self._submit_lock:
+        with self._submit_lock, self._submission_repairs(args):
             reason = args.unmeasured_reserve_reason
             if reason is not None:
                 if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
@@ -3344,9 +3365,10 @@ class Daemon:
             elif args.kind == "revive":
                 fence = (args.caller_session, "revive")
                 if args.sandbox == protocol.POLICY_SANDBOX:
-                    # A revive was always a writer. Keep its writer refusals
-                    # even when the client leaves access to the daemon.
-                    args = dataclasses.replace(args, sandbox=self._policy_sandbox(args))
+                    # Continue once, in the submitted native cwd, with the
+                    # continuation instruction as the entire prompt.
+                    args = dataclasses.replace(args, sandbox=self._policy_sandbox(args),
+                                               in_place=True, no_preamble=True, max_attempts=1)
             # C-6.2 before C-26.13: a session can become a conversation's after
             # its resume or revive was accepted (`conversation.open` with
             # `native` binds it at once), so a retry of that request is
@@ -3356,7 +3378,7 @@ class Daemon:
             # validation, so the refusal is what a new request hears.
             accepted = bool(fence) and self._accepted_request(args.request_id)
             if fence and not accepted:
-                self._refuse_conversation_session(*fence)
+                self._check_native_session(*fence)
             # An empty task or tier is none: `evaluate` would reject '' on every
             # pass of a job submit had accepted (C-6.12).
             args = dataclasses.replace(args, task=args.task or None, tier=args.tier or None)
@@ -3379,6 +3401,14 @@ class Daemon:
                     raise ValueError("workdir must be a directory")
                 # C-12.12: resolve first, then store both forms of full access as writers.
                 chosen = self._policy_sandbox(args) if from_policy else args.sandbox
+                if from_policy and args.kind == "handoff":
+                    # Older clients resolved this before submission. Preserve
+                    # a concrete request's copy rules and writer refusals.
+                    from_policy = False
+                    if args.dry_run and args.prompt_path == "":
+                        # A handoff preview resolves access only. It has no
+                        # staged brief, route, submission or writer claim.
+                        return {"dry_run": True, "sandbox": chosen}
                 full_access = chosen == FULL_ACCESS
                 if full_access and args.kind not in JOB_KINDS:
                     raise ValueError("full access requires a job")
@@ -3442,6 +3472,8 @@ class Daemon:
                     # C-8.5: the job writes its bundle in its own workspace.
                     raise AdapterError("host push needs a writable job: it writes its bundle in its workspace",
                                        code=7, fix="pass -s workspace-write, or omit --push-branch", reason="push-read-only")
+                if args.push_branch is not None and args.isolated_review:
+                    raise AdapterError("reviews cannot publish", code=7, fix="omit --push-branch", reason="review-publish")
                 if args.push_branch is not None:
                     push_remote, push_head, push_default, push_current, push_top = host_push.validate_submit(
                         workdir, args.push_branch, self.policy, self.root,
@@ -3657,15 +3689,6 @@ class Daemon:
                 # 5253faa2, P2). The digest keeps the path as resolved, so a request
                 # submitted again is the same payload whichever build accepted it first.
                 recorded_workdir = folders.canonical(workdir)
-            except AdapterError as exc:
-                if resume and exc.reason in refusals.RESUME_ACCESS_FIXES:
-                    details = {**(exc.details or {}), "resume_permission": self._policy_entry(args)}
-                elif args.isolated_review and exc.reason == "mcp-read-only":
-                    details = {"isolated_review": True}
-                else:
-                    raise
-                message, fix = refusals.render(exc.reason, details)
-                raise AdapterError(message, code=exc.code, fix=fix, reason=exc.reason, details=details) from exc
             except SalvageError as exc:
                 # C-6.8: nothing was submitted, so the caller retries; a timed-out
                 # `rev-parse` must not read as "not a repository" or "not on main".
@@ -3687,7 +3710,7 @@ class Daemon:
             if fence and accepted:
                 # The accepted job is gone (retention pruned it since the check
                 # above), so this request makes a new job after all.
-                self._refuse_conversation_session(*fence)
+                self._check_native_session(*fence)
             job_id = ids.job_id(args.name or args.task or model,
                                 existing=[r["job_id"] for r in self.store.query("SELECT job_id FROM jobs")])
             jobdir = self.root / "jobs" / job_id
@@ -3948,8 +3971,15 @@ class Daemon:
             return FULL_ACCESS if chosen == FULL_ACCESS else Sandbox.WORKSPACE_WRITE.value
         needs_git = chosen == "worktree-write" and not (
             args.in_place or args.isolated_review or args.kind == "gate-review")
-        committed = needs_git and git_head(Path(args.workdir).expanduser(),
-            timeout_s=self.policy["caps"]["workspace_git_timeout_s"]) is not None
+        try:
+            committed = needs_git and git_head(Path(args.workdir).expanduser(),
+                timeout_s=self.policy["caps"]["workspace_git_timeout_s"]) is not None
+        except SalvageError as exc:
+            if args.kind != "handoff":
+                raise
+            raise AdapterError("handoff: could not check the handoff workdir's Git commit",
+                               code=Exit.OPERATIONAL, fix="retry the handoff, or pass -s read-only",
+                               reason="handoff-git") from exc
         return resolve_sandbox(self.policy, protocol.POLICY_SANDBOX, task=args.task,
                                in_place=args.in_place, git=committed,
                                isolated=args.isolated_review, gate=args.kind == "gate-review")
@@ -4083,10 +4113,7 @@ class Daemon:
                                f"not {', '.join(asked)} (C-12.9)",
                                fix="submit a fresh dispatch to use different MCP servers", reason="resume-mcp-mismatch")
         source_manifest = self._read_json(self.root / "jobs" / source["job_id"] / "manifest.json") or {}
-        preamble = source_manifest.get("write_preamble", source_manifest.get("preamble"))
-        if preamble is None:
-            # A source submitted before the manifest said: its prepared prompt did.
-            preamble = (self.root / "jobs" / source["job_id"] / "prompt.prepared.md").is_file()
+        preamble = self._resume_preamble(source, source_manifest, native)
         # Validate the source's effective task before inheriting its fields;
         # otherwise a forged review request could silently shed invalid fields.
         if source["task"] != "review" and (args.review_subject is not None or args.review_round is not None):
@@ -4115,6 +4142,37 @@ class Daemon:
         if prefix:
             resume["workspace"] = {"worktree": args.workdir, "prefix": prefix}
         return args, resume
+
+    def _resume_preamble(self, source: dict, manifest: dict, native: str) -> bool:
+        """Older read-only continuations recorded neither template field.
+
+        Follow only stored parent links corroborated by the resume block and
+        the referenced attempt of this same native session.
+        """
+        seen = set()
+        while source["job_id"] not in seen:
+            seen.add(source["job_id"])
+            preference = manifest.get("write_preamble", manifest.get("preamble"))
+            if isinstance(preference, bool):
+                return preference
+            if source["kind"] != "resume" or source["sandbox"] != "read-only":
+                return (self.root / "jobs" / source["job_id"] / "prompt.prepared.md").is_file()
+            link = manifest.get("resume")
+            parent = source.get("parent_job_id")
+            if (not parent or not isinstance(link, dict) or link.get("source_job_id") != parent
+                    or canonical_native(link.get("native_session_id")) != canonical_native(native)
+                    or not isinstance(link.get("source_attempt_id"), str)):
+                break
+            prior = self.store.get_attempt(link["source_attempt_id"])
+            if (not prior or prior["job_id"] != parent or prior["lane_id"] != link.get("lane_id")
+                    or prior["model_requested"] != link.get("model_id")
+                    or canonical_native(prior["native_session_id"]) != canonical_native(native)):
+                break
+            source = self.store.get_job(parent)
+            if not source:
+                break
+            manifest = self._read_json(self.root / "jobs" / parent / "manifest.json") or {}
+        return False
 
     def _source_launch_prefix(self, source: dict, attempt: dict, source_manifest: dict) -> str | None:
         """Keep the native session's place in an allocated worktree across resumes."""
@@ -5311,6 +5369,16 @@ class Daemon:
             f"SELECT a.job_id FROM attempts a JOIN jobs j USING(job_id) "
             f"WHERE {match} AND j.kind='turn' ORDER BY a.reserved_at LIMIT 1", params)
         return f"turn job {row['job_id']}" if row else None
+
+    def _check_native_session(self, session_id: str | None, verb: str) -> None:
+        """C-26.13 and C-23.31, checked again inside the reservation transaction."""
+        if verb == "revive" and (not isinstance(session_id, str) or not session_id.strip()):
+            raise AdapterError("revive requires a native session", code=7,
+                               fix="name the session to revive", reason="revive-no-session")
+        self._refuse_conversation_session(session_id, verb)
+        if verb == "revive" and canonical_native(session_id) in map(canonical_native, self._lane_session_ids()):
+            raise AdapterError("revive refused: a headless lane run cannot be revived", code=7,
+                               fix="submit a fresh dispatch", reason="revive-lane-session")
 
     def _refuse_conversation_session(self, session_id: str | None, verb: str) -> None:
         """C-26.13: a resume or revive never continues a conversation's session."""
@@ -9340,12 +9408,12 @@ class Daemon:
                     workspace, head, baseline, skipped = self._workspace(job)
                     pinned = self._pin_baseline(job, previous, workspace, head, baseline, skipped)
                 native_session = job["caller_session"] if job["kind"] == "revive" else job.get("native_session_id")
-                if native_session and job["kind"] in ("resume", "revive"):
+                if job["kind"] == "revive" or (native_session and job["kind"] == "resume"):
                     # C-26.13: the session became a conversation's after this job
                     # was submitted (a person opened it in the app). Refused, not
                     # held: waiting on the `native:` lease would only take turns
                     # with the conversation.
-                    self._refuse_conversation_session(native_session, job["kind"])
+                    self._check_native_session(native_session, job["kind"])
             except AdapterError as exc:
                 self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
                 continue
@@ -9588,11 +9656,11 @@ class Daemon:
                         if job["cancel_requested_at"] or job["state"] in TERMINAL:
                             status = "gone"
                             break
-                        if native_session and job["kind"] in ("resume", "revive"):
+                        if job["kind"] == "revive" or (native_session and job["kind"] == "resume"):
                             # C-26.13: public open may have bound it during route
                             # preparation, after the early ownership check.
                             try:
-                                self._refuse_conversation_session(native_session, job["kind"])
+                                self._check_native_session(native_session, job["kind"])
                             except AdapterError as exc:
                                 self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
                                 # C-3.8: its nested `job.failed` names what happened; this one adds nothing.
@@ -10896,6 +10964,10 @@ class Daemon:
         detail): the public text the wire would show; its own words go to daemon.log
         only, scrubbed whole (C-25.7; review r6 of #181, P1)."""
         refusals.log_detail(self.log, job_id, exc, subject="job")
+        if isinstance(exc, AdapterError) and exc.reason in refusals.RESUME_ACCESS_FIXES:
+            job = self.store.get_job(job_id)
+            if job and job["kind"] == "resume":
+                exc = self._resume_refusal(exc, job["task"])
         return refusals.refusal_detail(exc)
 
     def _workspace_failed(self, job: dict, exc: BaseException, holds: dict[str, dict] | None = None) -> bool:
@@ -11065,7 +11137,9 @@ class Daemon:
                                        fix="resubmit the resume from the original job", reason="resume-identity-mismatch")
             if turn_block is not None:
                 pass
-            elif resume or (job["kind"] == "revive" and job["caller_session"]):
+            elif resume or job["kind"] == "revive":
+                if not resume:
+                    self._check_native_session(job["caller_session"], "revive")
                 # C-23.54: a revive is an ordinary submission, but the launch it
                 # asks for is `--resume <session id>` — continuing the session
                 # named by `caller_session`, which for a revive IS the session

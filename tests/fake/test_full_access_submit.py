@@ -120,6 +120,42 @@ def test_explicit_writer_pin_wins_over_wildcard_full_access(state_daemon):
     assert not daemon.store.get_job(result["job_id"])["full_access"]
 
 
+@pytest.mark.parametrize("kind,sandbox", [("revive", "workspace-write"), ("handoff", "workspace-write"),
+                                          ("handoff", "read-only")])
+def test_session_capability_keeps_old_clients_concrete_requests(state_daemon, monkeypatch, kind, sandbox):
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    assert protocol.SESSION_SANDBOX_CAPABILITY in daemon.conversations.handle("capabilities", {}, None)["capabilities"]
+    monkeypatch.setattr("subfleet.sessions.revive.recorded_model", lambda _: None)
+    ask = harness.submit_args(kind=kind, sandbox=sandbox, in_place=kind == "revive",
+                              no_preamble=kind == "revive", max_attempts=1)
+    assert daemon.dispatch("submit", ask)["sandbox"] == sandbox
+
+
+def test_handoff_preview_resolves_daemon_policy_without_staging_or_submission(state_daemon):
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    args = protocol.SubmitArgs("no-such-preview", "handoff", str(harness.workdir), "", "policy", dry_run=True)
+    assert daemon.submit(args) == {"dry_run": True, "sandbox": FULL_ACCESS}
+    assert not daemon.store.list_jobs()
+
+
+def test_handoff_preview_probes_only_conditional_permissions(state_daemon, monkeypatch):
+    from subfleet.salvage import SalvageError
+
+    def unavailable(*a, **kw):
+        raise SalvageError("no such repository")
+
+    daemon, harness = state_daemon
+    monkeypatch.setattr("subfleet.daemon.git_head", unavailable)
+    args = protocol.SubmitArgs("no-such-preview", "handoff", str(harness.workdir), "", "policy", dry_run=True)
+    assert daemon.submit(args)["sandbox"] == "read-only"
+    with pytest.raises(AdapterError) as error:
+        daemon.submit(replace(args, task="review"))
+    assert error.value.reason == "handoff-git"
+    assert protocol.refuse("no-such-id", error.value).error.fix == "retry the handoff, or pass -s read-only"
+
+
 @pytest.mark.parametrize("kind,shipped", [("handoff", "read-only"), ("revive", "workspace-write")])
 @pytest.mark.parametrize("full", [False, True])
 def test_daemon_resolves_unpinned_taskless_sessions(state_daemon, monkeypatch, kind, shipped, full):
@@ -128,8 +164,59 @@ def test_daemon_resolves_unpinned_taskless_sessions(state_daemon, monkeypatch, k
         daemon.policy["permissions"] = {"*": FULL_ACCESS}
     monkeypatch.setattr("subfleet.sessions.revive.recorded_model", lambda _: None)
     result = daemon.dispatch("submit", harness.submit_args(kind=kind, sandbox=protocol.POLICY_SANDBOX,
-        caller_session="nonexistent-session", in_place=kind == "revive", no_preamble=kind == "revive"))
+        caller_session="nonexistent-session"))
     assert result["sandbox"] == (FULL_ACCESS if full else shipped)
+    if kind == "revive":
+        job = daemon.store.get_job(result["job_id"])
+        assert job["in_place"] and job["max_attempts"] == 1 and result["worktree"] is None
+        assert daemon._launch_dir(job) == str(harness.workdir)
+        path = daemon.root / "jobs" / job["job_id"]
+        assert json.loads((path / "manifest.json").read_bytes())["preamble"] is False
+        assert not (path / "prompt.prepared.md").exists()
+
+
+@pytest.mark.parametrize("sandbox", [protocol.POLICY_SANDBOX, "workspace-write", FULL_ACCESS])
+def test_revive_with_no_native_identity_cannot_start_a_fresh_job(state_daemon, sandbox):
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    ask = harness.submit_args(kind="revive", sandbox=sandbox)
+    del ask["caller_session"]
+    with pytest.raises(AdapterError) as error:
+        daemon.dispatch("submit", ask)
+    assert (error.value.reason, error.value.code) == ("revive-no-session", 7)
+    assert not daemon.store.list_jobs()
+
+
+@pytest.mark.parametrize("model", ["astra", "opus"])
+@pytest.mark.parametrize("when", ["submit", "reservation"])
+def test_direct_revive_cannot_continue_an_isolated_lane(state_daemon, monkeypatch, model, when):
+    daemon, harness = state_daemon
+    if model == "opus":
+        _add_claude_lane(daemon)
+    lane = daemon.policy["models"][model]["provider"] + "-1"
+    session = "00000000-0000-4000-8000-00000000abcf"
+    source = _finished(daemon, harness, pinned_model=model, sandbox="read-only",
+                       isolated_review=True, review_root=str(harness.workdir))
+    attempt = f"{source}/a1"
+    monkeypatch.setattr("subfleet.sessions.revive.recorded_model", lambda _: None)
+    ask = harness.submit_args(kind="revive", pinned_model=model, caller_session=session.upper(), sandbox="policy")
+    if when == "submit":
+        daemon.store.update_attempt(attempt, native_session_id=session)
+        with pytest.raises(AdapterError) as error:
+            daemon.dispatch("submit", ask)
+        assert (error.value.reason, error.value.code) == ("revive-lane-session", 7)
+        return
+    # Race the early check. The lane identity first appears during routing.
+    job = daemon.dispatch("submit", ask)["job_id"]
+
+    def prepare(*args):
+        daemon.store.update_attempt(attempt, native_session_id=session)
+        return {(lane, model)}, daemon._desktop_identity()
+
+    monkeypatch.setattr(daemon, "_prepare_route", prepare)
+    daemon._admit()
+    assert daemon.store.get_job(job)["rc"] == 7 and not daemon.store.list_attempts(job)
+    assert any("headless lane" in n["text"] for n in daemon.store.list_notices() if n["job_id"] == job)
 
 
 def test_shipped_isolated_dispatch_still_requires_explicit_read_only(state_daemon):
@@ -480,6 +567,30 @@ def test_resume_keeps_source_access_or_upgrades_to_full(state_daemon, original, 
     assert launch.cwd == resumed["workdir"]
 
 
+def _old_reader(daemon, source, root):
+    """A pre-write_preamble reader, independent of today's submit/manifest writer."""
+    reader = "20200101-000000-nonexistent-reader"
+    directory = daemon.root / "jobs" / reader
+    directory.mkdir()
+    parent = daemon.store.get_job(source)
+    prior = daemon.store.get_attempt(parent["accepted_attempt_id"])
+    daemon.store.add_job(parent, job_id=reader, request_id="no-such-reader-request", kind="resume",
+                         parent_job_id=source, worktree=None, workdir=str(root), sandbox="read-only",
+                         prompt_path=str(directory / "prompt.md"), accepted_attempt_id=None)
+    daemon.store.add_attempt(attempt_id=f"{reader}/a1", job_id=reader, seq=1, state="succeeded", rc=0,
+                             lane_id=prior["lane_id"], model_requested=prior["model_requested"],
+                             evidence_json=prior["evidence_json"], native_session_id=prior["native_session_id"])
+    daemon.store.update_job(reader, accepted_attempt_id=f"{reader}/a1")
+    (directory / "prompt.md").write_bytes(b"Continue the synthetic task.")
+    (directory / "manifest.json").write_bytes(
+        b'{"job":{"workdir":%s},"workspace":{"worktree":null,"prefix":"pkg"},'
+        b'"resume":{"source_job_id":%s,"source_attempt_id":%s,"native_session_id":%s,'
+        b'"lane_id":%s,"model_id":%s}}' % tuple(json.dumps(v).encode() for v in (
+            str(root), source, prior["attempt_id"], prior["native_session_id"],
+            prior["lane_id"], prior["model_requested"])))
+    return reader
+
+
 @pytest.mark.parametrize("no_preamble", [False, True])
 @pytest.mark.parametrize("legacy_reader", [False, True])
 def test_second_resume_keeps_the_subfolder_and_writer_preference(
@@ -498,16 +609,9 @@ def test_second_resume_keeps_the_subfolder_and_writer_preference(
                        pinned_model="opus", no_preamble=no_preamble)
     root = Path(daemon.store.get_job(source)["worktree"])
     (root / "pkg").mkdir()
-    with monkeypatch.context() as prior:
-        if legacy_reader:
-            # Reproduce a writer -> reader resume created before the no-downgrade rule.
-            resolve = daemon._resume_submission
-
-            def as_reader(args):
-                inherited, resume = resolve(args)
-                return replace(inherited, sandbox="read-only"), resume
-
-            prior.setattr(daemon, "_resume_submission", as_reader)
+    if legacy_reader:
+        first = _old_reader(daemon, source, root)
+    else:
         first = _finished(daemon, harness, kind="resume", parent_job_id=source, sandbox=protocol.POLICY_SANDBOX)
     row = daemon.store.get_job(first)
     assert row["sandbox"] == ("read-only" if legacy_reader else "workspace-write")
@@ -528,6 +632,63 @@ def test_second_resume_keeps_the_subfolder_and_writer_preference(
     directory = daemon.root / "jobs" / second["job_id"]
     assert json.loads((directory / "manifest.json").read_text())["preamble"] is (not no_preamble)
     assert (directory / "prompt.prepared.md").exists() is (not no_preamble)
+
+
+def test_legacy_reader_does_not_inherit_an_unrelated_writers_template(state_daemon):
+    daemon, harness = state_daemon
+    writer = _finished(daemon, harness, sandbox="workspace-write")
+    reader = _old_reader(daemon, writer, Path(daemon.store.get_job(writer)["worktree"]))
+    daemon.store.update_attempt(f"{writer}/a1", native_session_id="no-such-unrelated-session")
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    answer = daemon.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=reader))
+    manifest = daemon.root / "jobs" / answer["job_id"] / "manifest.json"
+    assert json.loads(manifest.read_bytes())["preamble"] is False
+
+
+@pytest.mark.parametrize("reason", ["worktree-writer", "path-lease", "conversation-writer"])
+def test_resume_writer_conflict_repairs(state_daemon, monkeypatch, reason):
+    from subfleet import folders
+    daemon, harness = state_daemon
+    source = _finished(daemon, harness, sandbox="workspace-write", task="build")
+    target = daemon.store.get_job(source)["worktree"]
+    if reason == "conversation-writer":
+        monkeypatch.setattr(folders, "turn_holds", lambda *a: [("turn", "no-such-turn")])
+    else:
+        daemon.dispatch("submit", harness.submit_args(sandbox="workspace-write", workdir=target,
+                                                      caller_session="no-such-writer", in_place=True))
+        if reason == "path-lease":
+            monkeypatch.setattr(daemon, "_writable_precheck", lambda *a: frozenset())
+    ask = harness.submit_args(kind="resume", parent_job_id=source)
+    with pytest.raises(AdapterError) as error:
+        daemon.dispatch("submit", ask)
+    assert error.value.reason == reason
+    reply = protocol.refuse("no-such-id", error.value).error
+    assert "current policy permission: workspace-write" in reply.message
+    assert reply.fix == error.value.fix == "wait for the current writer to finish, then retry the resume"
+
+
+def test_resume_launch_lost_mcp_config_offers_a_resume_repair(state_daemon, monkeypatch, adapter):
+    from subfleet.adapters.claude_mcp import JOB_CONFIG_NAME
+
+    daemon, harness = state_daemon
+    _add_claude_lane(daemon)
+    (harness.workdir / ".mcp.json").write_text('{"mcpServers":{"no-such-server":{"command":"no-such-command"}}}')
+    source = _finished(daemon, harness, sandbox="workspace-write", pinned_model="opus",
+                       mcp_servers=["no-such-server"])
+    job = daemon.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=source))["job_id"]
+    daemon._admit()
+    attempt, = daemon.store.list_attempts(job)
+    (daemon.root / "jobs" / job / JOB_CONFIG_NAME).unlink()
+    monkeypatch.setattr(daemon, "_adapter", lambda _: adapter)
+    monkeypatch.setattr(daemon, "_credential_environment", lambda lane: {"CLAUDE_CONFIG_DIR": lane.home})
+    monkeypatch.setattr(daemon, "_guard_override", lambda *a, **kw: None)
+    monkeypatch.setattr(daemon, "_spawn_guardian", lambda *a, **kw: pytest.fail("unexpected launch"))
+    Daemon._launch(daemon, attempt)
+    exit_record = json.loads((daemon.root / "jobs" / job / "a1" / "exit.json").read_bytes())
+    repair = exit_record["spawn_error"]
+    assert exit_record["rc"] == 7 and "current policy" in repair
+    assert "restore" in repair and "MCP" in repair and "fresh dispatch" in repair
+    assert "--mcp" not in repair and "-s " not in repair
 
 
 @pytest.mark.parametrize("outside", ["wrong-root", "escaped-cwd", "escaped-prefix", None])

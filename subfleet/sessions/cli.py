@@ -102,14 +102,8 @@ def _policy(args: argparse.Namespace) -> dict[str, Any]:
     `policy.json` has a typo is a worse outcome than a nudge sent on the
     defaults.
     """
-    from ..policy import DEFAULT_POLICY_PATH, PolicyError, load_policy
-    root = _cli()._root(args)
-    for path in (root / "policy.json", DEFAULT_POLICY_PATH):
-        try:
-            return load_policy(path)
-        except (PolicyError, OSError):
-            continue
-    return {}
+    from .client import local_policy
+    return local_policy(_cli()._root(args))
 
 
 def _stage(args: argparse.Namespace, request_id: str):
@@ -663,12 +657,20 @@ def _mirror_list(args: argparse.Namespace, engine: "mirror_module.Mirror") -> in
 
 @_guard
 def cmd_handoff(args: argparse.Namespace) -> int:
+    from ..client import DaemonUnavailable
     cli = _cli()
     sessions = _sessions(args)
     caller_session, caller_session_kind = _handoff_source(args, sessions)
     policy = _policy(args)
     request_id = getattr(args, "request_id", None) or str(uuid.uuid4())
-    facts = sessions.state([])
+    try:
+        facts = sessions.state([])
+    except DaemonUnavailable:
+        if not args.dry_run:
+            raise
+        # Offline previews submit nothing. A connected daemon must still
+        # supply the conversation fence, even if it predates sandbox previews.
+        sessions, facts = None, {}
     result = handoff_module.handoff(
         sessions, policy,
         session_id=getattr(args, "session_id", None),
@@ -687,7 +689,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         current_session=os.environ.get("CLAUDE_CODE_SESSION_ID"),
         request_id=request_id, minted=not getattr(args, "request_id", None),   # C-16.3
         lane_ids=facts.get("lane_sessions") or [],
-        conversation_ids=registry.conversation_ids_of(facts),
+        conversation_ids=registry.conversation_ids_of(facts) if sessions is not None else (),
         dry_run=bool(getattr(args, "dry_run", False)))
     if args.json:
         emit(result.to_dict())

@@ -779,10 +779,14 @@ def test_c12_resume_and_revive_share_native_session_lease(state_daemon, monkeypa
         daemon.desktop_prober = lambda: None
         register("claude", FakeAdapter)
     measured_lane(daemon, lane_id)
-    source_id, _ = finished_source(daemon, harness, pinned_model=model, pinned_lane=lane_id)
+    # A native session continued by revive belongs to the operator. A fresh
+    # lane attempt, even one on this same lane, cannot be revived (C-23.31).
+    monkeypatch.setattr("subfleet.sessions.revive.recorded_model", lambda _: None)
+    monkeypatch.setattr(daemon, "_prepare_route", lambda *_: ({(lane_id, model)}, daemon._desktop_identity()))
+    source_id, _ = finished_source(daemon, harness, pinned_model=model, pinned_lane=lane_id,
+                                   kind="revive", caller_session="native-source-session")
     # Model successful same-pass probe preparation without spawning a guardian;
     # admission still evaluates the real scheduler and acquires real SQL leases.
-    monkeypatch.setattr(daemon, "_prepare_route", lambda *_: ({(lane_id, model)}, daemon._desktop_identity()))
     jobs = []
     for kind in (first_kind, "revive" if first_kind == "resume" else "resume"):
         if kind == "resume":

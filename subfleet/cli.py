@@ -76,7 +76,8 @@ from .offline import (KNOWN_SCHEMA_VERSION, Offline, OfflineUnavailable,
 from .protocol import ProtocolError
 from .credentials import refused_rows, startup_lanes
 from .launch_env import build_environment, refused_reference
-from .policy import LANE_REFERENCE_FIX, PolicyError, check_lane_credentials, load_policy, startup_notes
+from .policy import (LANE_REFERENCE_FIX, PolicyError, check_lane_credentials, full_access_permitted,
+                     load_policy, startup_notes, task_permission)
 from .status_json import lane_verdict, timestamp
 from .store import notice_fingerprint
 from .home_paths import home_path
@@ -992,24 +993,34 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
         return None, fail(Exit.INVALID_INPUT,
                           "run: name the work or pin the lane",
                           "--task <task> --tier <tier>, or -m <model>, or -a/-H")
-    if getattr(args, "isolated_review", False):
+    isolated = getattr(args, "isolated_review", False)
+    mcp = getattr(args, "mcp", None) or []
+    if isolated:
         from .gate.cli import MANAGED
-        if args.s not in (None, "read-only", FULL_ACCESS) or not args.review_root:
-            return None, fail(Exit.REFUSED, "run -I requires -D REVIEW_ROOT and read-only or full access (C-23.2)")
+        # Preserve the local refusal before reading/staging the prompt. The
+        # daemon still checks its own policy before accepting an unpinned -I.
+        policy = {}
+        if args.s is None or mcp:
+            try:
+                policy = load_policy(_root(args) / "policy.json")
+            except PolicyError:
+                pass
+        full_default = args.s is None and task_permission(policy, args.task) == FULL_ACCESS
+        if (args.s not in ("read-only", FULL_ACCESS) and not full_default) or not args.review_root:
+            return None, fail(Exit.REFUSED, "run -I requires -s read-only and -D REVIEW_ROOT (C-23.2)")
         for key in MANAGED:
             if key in os.environ:
                 return None, fail(Exit.REFUSED, f"isolated review inherits {key} (C-23.3)", "review the managed policy before retrying")
-    mcp = getattr(args, "mcp", None) or []
     if mcp:
         from .adapters.claude_mcp import validate_names
         try:
             validate_names(mcp)
         except ValueError as exc:
             return None, fail(Exit.INVALID_INPUT, f"run --mcp: {exc}")
-        if getattr(args, "isolated_review", False):
+        if isolated and full_access_permitted(policy, args.task):
             return None, fail(Exit.REFUSED, "run --mcp: an isolated review starts no MCP servers (C-12.9)",
                               "drop --mcp for an isolated review")
-        if args.s == "read-only":
+        if args.s == "read-only" or isolated:
             return None, fail(Exit.REFUSED, "run --mcp: a read-only job starts no MCP servers (C-12.9)",
                               "pass -s workspace-write for a job that needs them, or drop --mcp")
         if args.H:

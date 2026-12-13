@@ -437,7 +437,7 @@ def test_handoff_resolves_conditional_permissions(policy, permission, committed,
 
 @pytest.mark.parametrize("mode", ["committed", "unborn", "non-git"])
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_review_handoff_leaves_conditional_access_to_the_daemon(home, repo, policy, tmp_path, mode, dry_run):
+def test_legacy_handoff_resolves_conditional_access(home, repo, policy, tmp_path, mode, dry_run):
     fx.transcript(home, SESSION, conversation())
     target = repo
     if mode != "committed":
@@ -451,11 +451,12 @@ def test_review_handoff_leaves_conditional_access_to_the_daemon(home, repo, poli
         daemon, policy, session_id=SESSION, last=False, model="opus", task="review",
         stage_prompt=lambda text: (staged.write_text(text), staged)[1],
         workdir=target, dry_run=dry_run)
-    assert result.sandbox == POLICY_SANDBOX
+    expected = "workspace-write" if mode == "committed" else "read-only"
+    assert result.to_dict()["sandbox"] == expected
     if dry_run:
         assert daemon.submits == []
     else:
-        assert daemon.submits[0].sandbox == POLICY_SANDBOX
+        assert daemon.submits[0].sandbox == expected
 
 
 def test_a_dry_run_prints_the_brief_and_dispatches_nothing(home, repo, policy):
@@ -954,18 +955,51 @@ def test_a_bounded_read_is_bounded_by_the_file_it_reads(tmp_path, monkeypatch):
 def test_handoff_reports_the_daemons_sandbox_without_consulting_local_permissions(
         home, repo, policy, tmp_path, monkeypatch, dry_run, override):
     fx.transcript(home, SESSION, conversation())
-    daemon = fx.FakeSessions()
+    from subfleet.protocol import SESSION_SANDBOX_CAPABILITY
+    from subfleet.sessions.client import Sessions
+
     staged = tmp_path / "prompt.md"
     policy["permissions"] = {"*": "read-only"}
     submitted = []
 
-    def submit(args, **kwargs):
-        submitted.append(args.sandbox)
-        return {"job_id": "no-such-job", "sandbox": override or "danger-full-access"}
+    class Client:
+        def call(self, op, args):
+            if op == "capabilities":
+                return {"capabilities": [SESSION_SANDBOX_CAPABILITY]}
+            assert op == "submit" and dry_run and args["dry_run"] and not args["prompt_path"]
+            assert args["sandbox"] == POLICY_SANDBOX and args["workdir"] == str(repo)
+            return {"sandbox": "danger-full-access"}
 
-    monkeypatch.setattr(daemon, "submit", submit)
+        def call_settled(self, op, args, **kwargs):
+            assert op == "submit" and not dry_run
+            submitted.append(args["sandbox"])
+            return {"job_id": "no-such-job", "sandbox": override or "danger-full-access"}
+
+    monkeypatch.setattr("subfleet.cli._review_caller_family", lambda *a: None)
+    daemon = Sessions(Client())
     result = handoff.handoff(daemon, policy, session_id=SESSION, last=False, model="opus",
         sandbox=override, workdir=repo, dry_run=dry_run, stage_prompt=lambda text: (staged.write_text(text), staged)[1])
-    assert result.sandbox == (override or (POLICY_SANDBOX if dry_run else "danger-full-access"))
+    assert result.to_dict()["sandbox"] == (override or "danger-full-access")
     assert staged.exists() is not dry_run
     assert submitted == ([] if dry_run else [override or POLICY_SANDBOX])
+
+
+def test_handoff_dry_run_offline_preserves_legacy_json(home, repo, policy, monkeypatch, capsys):
+    from subfleet import cli
+    from subfleet.client import DaemonUnavailable
+    from subfleet.sessions import cli as sessions_cli
+
+    fx.transcript(home, SESSION, conversation())
+
+    class Offline:
+        def state(self, ids):
+            raise DaemonUnavailable("no such daemon")
+
+    monkeypatch.setattr(sessions_cli, "_sessions", lambda args: Offline())
+    monkeypatch.setattr(sessions_cli, "_policy", lambda args: policy)
+    monkeypatch.setattr(cli, "session_source", lambda: (None, None))
+    monkeypatch.setattr(cli, "caller_pid", lambda: None)
+    args = cli.build_parser().parse_args(["handoff", SESSION, "--to", "astra", "-C", str(repo),
+                                          "--task", "review", "--tier", "standard", "--dry-run", "--json"])
+    assert args.handler(args) == 0
+    assert json.loads(capsys.readouterr().out)["sandbox"] == "workspace-write"
