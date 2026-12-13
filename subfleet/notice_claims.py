@@ -221,12 +221,14 @@ def fold_activity(root: Path, session: str) -> int:
     the source tie rule and the latest human input. It then unlinks the
     published records it folded. Late publications and duplicates left after
     replacement still merge with the aggregate. Holding both locks lets it
-    remove abandoned aggregate temporaries even with no records to fold.
+    remove abandoned aggregate temporaries even with no records to fold,
+    skipping any temporary it cannot unlink.
 
-    A corrupt or unreadable record raises ValueError before any files are written
-    or removed and fences delivery. The hook can still deliver after an OSError
-    from the fold's writes and removals. Returns the number of published records
-    folded, or zero if the activity lock stays taken past `ACTIVITY_LOCK_WAIT_S`.
+    A corrupt record or an I/O error reading the activity snapshot raises
+    ValueError before the fold writes or removes files and fences delivery.
+    For other fold I/O errors, the hook can still deliver if it can reserve a
+    receipt. Returns the number of published records folded, or zero if the
+    activity lock stays taken past `ACTIVITY_LOCK_WAIT_S`.
     """
     aggregate = activity_path(root, session)
     with activity_lock(root, session, wait_s=ACTIVITY_LOCK_WAIT_S) as held:

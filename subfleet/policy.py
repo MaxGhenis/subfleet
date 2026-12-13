@@ -53,9 +53,10 @@ def resolve_sandbox(policy: Mapping[str, Any], source: str, *, task: str | None,
 
 
 def full_access_permitted(policy: Mapping[str, Any], task: str | None) -> bool:
-    """C-11.1, C-12.12 (D-FULL-ACCESS1): whether a job of this task may ask for full
-    access. Only the tasks `full_access.tasks` names may, and `*` names every job,
-    one with no task included. An omitted section names none."""
+    """C-11.1, C-12.12: task eligibility for a separate full-access request.
+
+    `*` includes taskless jobs. An omitted or empty list authorizes no task.
+    """
     tasks = (policy.get("full_access") or {}).get("tasks") or ()
     return "*" in tasks or (task is not None and task in tasks)
 
@@ -975,8 +976,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         fail("providers.codex.ca_bundle", "must be an absolute PEM bundle path or null")
     value["providers"] = {**providers, "codex": {**codex, "ca_bundle": bundle}}
 
-    # `full_access` (C-12.12, D-FULL-ACCESS1): the tasks whose jobs may ask for full
-    # access with `run -s danger-full-access`. Omitted, or an empty list, is none.
+    # `full_access` (C-12.12): task eligibility to request danger-full-access.
+    # Omitted or empty means no eligible tasks.
     full_access = value.get("full_access", {})
     if not isinstance(full_access, dict):
         fail("full_access", "must be an object")

@@ -33,7 +33,7 @@ import pytest
 
 from subfleet import protocol, refusals
 from subfleet.adapters.base import AdapterError
-from subfleet.contracts import Credential, Lane, LaneOwner
+from subfleet.contracts import FULL_ACCESS, Credential, Lane, LaneOwner
 from subfleet.daemon import Daemon
 from subfleet.conversations import attachments as attachment_module
 from subfleet.conversations import catalog as catalog_module
@@ -2720,6 +2720,35 @@ def test_a_conversation_lists_the_runs_its_turns_dispatched(svc):
     assert (new["lane_id"], new["model_served"], new["attempt_state"], new["attempts"], new["task"], new["tier"]) == (
         "codex-2", "gpt-6-astra", "running", 2, "build", "hard")
     assert runs[1]["lane_id"] is None and runs[1]["attempts"] == 0
+    assert runs[1]["sandbox"] == "read-only" and "full_access" not in runs[1]
+
+
+@pytest.mark.parametrize("worktree_exists", [True, False], ids=["existing-worktree", "missing-worktree"])
+def test_conversation_runs_shows_requested_sandbox(svc, tmp_path, worktree_exists):
+    store = svc.daemon.store
+    session_id = "no-such-session-access-description"
+    cid = conversation(svc, origin="native", native_session_id=session_id)
+    worktree = tmp_path / "no-such-job-worktree"
+    if worktree_exists:
+        worktree.mkdir()
+
+    ordinary_id = "no-such-job-ordinary"
+    full_access_id = "no-such-job-full-access"
+    fields = dict(payload_digest="synthetic", kind="dispatch", caller_session=session_id,
+                  workdir=svc.test_workspace, worktree=str(worktree), prompt_path=str(tmp_path / "no-such-prompt"),
+                  sandbox="workspace-write", created_at="2026-09-25T01:00:00Z")
+    store.add_job(job_id=ordinary_id, request_id=ordinary_id, **fields)
+    store.add_job(job_id=full_access_id, request_id=full_access_id, full_access=True, **fields)
+
+    runs = svc.handle("conversation.runs", {"conversation_id": cid}, None)["runs"]
+    full_access, ordinary = runs
+    assert ordinary["job_id"] == ordinary_id
+    assert ordinary["sandbox"] == "workspace-write"
+    assert ordinary["workdir"] == svc.test_workspace
+    assert {"full_access", "worktree"}.isdisjoint(ordinary)
+    assert full_access == {**ordinary, "job_id": full_access_id, "sandbox": FULL_ACCESS}
+    assert store.get_job(full_access_id)["sandbox"] == "workspace-write"
+    assert store.get_job(full_access_id)["full_access"] is True
 
 
 def test_an_approval_view_names_the_providers_request_under_both_names(svc):

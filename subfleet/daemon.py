@@ -6,7 +6,7 @@ transactions contain only SQL (C-3.3, C-16.4).
 """
 from __future__ import annotations
 
-from .contracts import FULL_ACCESS, launch_has_shell, launch_capability
+from .contracts import FULL_ACCESS, FULL_ACCESS_JOB_KINDS, launch_has_shell, launch_capability
 from .policy import full_access_permitted, job_needs_shell, resolve_sandbox, routing_chain
 
 import argparse
@@ -7101,31 +7101,26 @@ class Daemon:
         return {"sandbox": FULL_ACCESS if full_access else sandbox, "worktree": workspace.get("worktree")}
 
     def _refuse_full_access(self, args: protocol.SubmitArgs) -> None:
-        """C-12.12, D-FULL-ACCESS1: full access only for a fresh dispatch, or a resume
-        of one, whose task the policy names in `full_access.tasks`. Never for a
-        review, whose launch must not publish (C-12.4), nor an isolated review or a
-        gate round, which read only (C-23.2), nor a conversation's turn."""
-        if args.kind not in ("dispatch", "resume"):
-            raise AdapterError(f"full access is for dispatched jobs, not a {args.kind} job", code=7,
-                               fix="submit it with -s workspace-write", reason="full-access-kind")
+        """C-12.12: an eligible explicit request must also support a writable launch."""
+        self._refuse_full_access_policy(args.task, resume=args.kind == "resume",
+                                        isolated=args.isolated_review or args.kind == "gate-review")
+        if args.kind not in FULL_ACCESS_JOB_KINDS:
+            message, fix = refusals.HANDLER_MESSAGES["full-access-kind"]
+            raise AdapterError(message, code=7, fix=fix, reason="full-access-kind")
         if args.isolated_review:
-            raise AdapterError("an isolated review reads only, never with full access", code=7,
-                               fix="pass -s read-only for an isolated review", reason="full-access-isolated")
-        if args.task == "review" or args.review_subject is not None:
-            raise AdapterError("a review never runs with full access: its launch must not publish", code=7,
-                               fix="pass -s workspace-write, or drop -s for the review's own worktree",
-                               reason="full-access-review")
-        self._refuse_full_access_policy(args.task, resume=args.kind == "resume")
+            message, fix = refusals.HANDLER_MESSAGES["full-access-isolated"]
+            raise AdapterError(message, code=7, fix=fix, reason="full-access-isolated")
 
-    def _refuse_full_access_policy(self, task: str | None, *, resume: bool) -> None:
+    def _refuse_full_access_policy(self, task: str | None, *, resume: bool, isolated: bool = False) -> None:
         """C-12.12: admission to full access also depends on the current policy
         at every attempt launch, not just the policy at submission."""
         if not full_access_permitted(self.policy, task):
             what = f"{task} jobs" if task else "a job with no task"
+            details = {"task": task, refusals.FULL_ACCESS_RESUME: resume,
+                       refusals.FULL_ACCESS_ISOLATED: isolated}
             raise AdapterError(f"the policy does not allow full access for {what}", code=7,
-                               fix=refusals.FULL_ACCESS_RESUME_FIX if resume else refusals.FULL_ACCESS_FIX,
-                               reason="full-access-policy",
-                               details={"task": task, **({refusals.FULL_ACCESS_RESUME: True} if resume else {})})
+                               fix=refusals.full_access_policy_fix(details), reason="full-access-policy",
+                               details=details)
 
     def _launch_dir(self, job: dict, provider: str | None = None) -> str:
         """Where the provider starts: the caller's directory, or in a worktree the

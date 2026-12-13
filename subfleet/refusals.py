@@ -78,6 +78,14 @@ FULL_ACCESS_FIX = 'add the task to full_access.tasks in policy.json ("*" allows 
 FULL_ACCESS_RESUME_FIX = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
                           'or submit the work as a new dispatch with -s workspace-write')
 FULL_ACCESS_RESUME = "full_access_resume"
+FULL_ACCESS_ISOLATED = "full_access_isolated"
+
+
+def full_access_policy_fix(details: dict) -> str:
+    if details.get(FULL_ACCESS_ISOLATED) is True:
+        return "use read-only access for an isolated review or gate round"
+    return FULL_ACCESS_RESUME_FIX if details.get(FULL_ACCESS_RESUME) is True else FULL_ACCESS_FIX
+
 
 HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     # Jobs, requests and lists.
@@ -267,12 +275,13 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "codex-guard-required": ("Writable Codex jobs require the never-rules guard",
                              "Run the guard trust preflight and supply its hooks override."),
     # C-12.12, D-FULL-ACCESS1: a full-access request the daemon or the Codex launch refuses.
-    "codex-full-access-refused": ("full access is only for a writable job that is not a review",
-                                  "submit it with -s workspace-write"),
-    "full-access-kind": ("full access is for a dispatched job or its resume only",
-                         "submit it with -s workspace-write"),
+    "codex-full-access-refused": ("full access requires a writable, non-isolated job of a supported kind",
+                                  "use the sandbox supported by this job"),
+    "full-access-kind": ("this job kind does not support full access",
+                         "use the sandbox supported by this job"),
     "full-access-isolated": ("an isolated review reads only, never with full access",
                              "pass -s read-only for an isolated review"),
+    # Legacy reason retained in the handler vocabulary (C-16.2).
     "full-access-review": ("a review never runs with full access: its launch must not publish",
                            "pass -s workspace-write, or drop -s for the review's own worktree"),
     "full-access-policy": ("the policy does not allow full access for {task} jobs", FULL_ACCESS_FIX),
@@ -665,8 +674,8 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
         fix = GUARD_REPAIRS.get(kind, HANDLER_MESSAGES["guard-preflight"][1])
     if reason == "unknown-pinned-model" and details.get(RESUME_PIN) is True:
         fix = RESUME_PIN_FIX
-    if reason == "full-access-policy" and details.get(FULL_ACCESS_RESUME) is True:
-        fix = FULL_ACCESS_RESUME_FIX
+    if reason == "full-access-policy":
+        fix = full_access_policy_fix(details)
     if details.get(BY_POLICY) is True:
         # d261: a writer's refusal of a job its caller did not ask to write.
         task = details.get("task") if checked("task", details.get("task")) else "these"
