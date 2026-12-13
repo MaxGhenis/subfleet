@@ -53,6 +53,9 @@ CREDITS_RE = re.compile(
     r"credits?.{0,35}(?:exhausted|depleted|insufficient|required)|"
     r"credits?[ _-]rejection", re.I,
 )
+#: Every `codex exec` launch, fresh or resumed, carries this once among its options
+#: (C-12.3, D-CODEX-0177).
+EXEC_APPROVAL_CONFIG = 'approval_policy="never"'
 LIMIT_RE = re.compile(
     r"hit your usage limit|usage limit reached|usage_limit_reached|"
     r"(?:model|account).{0,60}(?:quota|usage limit)|quota exceeded|" + CREDITS_RE.pattern, re.I,
@@ -631,6 +634,13 @@ class CodexAdapter(Adapter):
         # user can and reaches the network and every local socket; the never-rules
         # guard (required above, as for any writer) is the one layer left.
         argv += ["--sandbox", "danger-full-access" if full_access else sandbox.value]
+        # D-CODEX-0177: codex-cli 0.174.0 (openai/codex #63515) stopped forcing
+        # `approval_policy=never` on exec, and 0.175.0 (#65236) sends an eligible
+        # OpenAI session's approval requests to the automatic reviewer, which can
+        # approve sandbox escalation and network access. Set here, before `resume`,
+        # so a fresh launch and a resume both keep the `never` that every observed
+        # 0.169.1 exec turn recorded.
+        argv += ["-c", EXEC_APPROVAL_CONFIG]
         network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review and not full_access
         if network:
             # d260: gh, curl and git push reach the network, as in a writable
@@ -640,9 +650,10 @@ class CodexAdapter(Adapter):
             argv += ["-c", "sandbox_workspace_write.network_access=true"]
         if network or full_access or os.environ.get("SUBFLEET_CODEX_UNIFIED_EXEC") == "off":
             # C-23.6: unified exec's write_stdin feeds a running shell text the
-            # never-rules guard never sees; with the network open (always, under
-            # full access) that hole matters, so `shell_command` is the only shell
-            # tool (network still verified live with this switch: HTTP 200).
+            # never-rules guard never sees, and that matters most with the network
+            # open (always, under full access). This asks Codex to turn it off, but
+            # 0.169.1 and 0.177.3 both turn it back on, so write_stdin stays offered
+            # and the gap is open (docs/reports/2026-12-11-codex-0177-pin.md).
             argv += ["-c", "features.unified_exec=false"]
         if guard_override and not job.isolated_review:
             argv += ["-c", guard_override if guard_override.startswith("hooks=") else f"hooks={guard_override}"]
