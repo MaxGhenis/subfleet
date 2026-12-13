@@ -9,14 +9,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from subfleet import protocol
 from subfleet.adapters.base import AdapterError
+from subfleet.adapters.codex import CodexAdapter
 from subfleet.contracts import FULL_ACCESS, Reading, ReadingLabel
 from subfleet.daemon import Daemon, after, utcnow
+from tests.conftest import make_lane
 from tests.fake.test_state_contract import state_daemon  # noqa: F401  (fixture)
+
+FAKE_CODEX = str(Path(__file__).resolve().parents[1] / "bin" / "codex")
 
 
 def _allow(daemon, *tasks):
@@ -106,6 +111,73 @@ def test_full_access_is_part_of_the_request(state_daemon):
     assert _resume_snapshot(daemon) == saved
 
 
+def test_task_default_and_explicit_full_access_have_one_digest(state_daemon):
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"build": FULL_ACCESS, "*": "read-only"}
+    ask = harness.submit_args(task="build", sandbox=protocol.POLICY_SANDBOX)
+    first = daemon.dispatch("submit", ask)
+    assert first["sandbox"] == FULL_ACCESS
+    assert daemon.dispatch("submit", {**ask, "sandbox": FULL_ACCESS}) == {**first, "created": False}
+    with pytest.raises(protocol.ProtocolError, match="different payload"):
+        daemon.dispatch("submit", {**ask, "sandbox": "workspace-write"})
+
+
+@pytest.mark.parametrize("gate", [False, True])
+def test_isolated_full_access_launch_keeps_the_review_folder_and_hooks(state_daemon, monkeypatch, gate, adapter):
+    """Capture the actual launch record before hook self-test or any child process."""
+    from subfleet.guard.preflight import override_string
+    from subfleet.review_publish import installed_publish_hooks
+
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    neutral = daemon.root / "no-such-review"
+    neutral.mkdir()
+    ask = harness.submit_args(kind="gate-review" if gate else "dispatch", task=None if gate else "review",
+        workdir=str(neutral), isolated_review=True, review_root=str(harness.workdir), caller_family="claude",
+        round_lease="gate:no-such-gate:round:1" if gate else None, sandbox=protocol.POLICY_SANDBOX)
+    result = daemon.dispatch("submit", ask)
+    daemon._admit()
+    attempt, = daemon.store.list_attempts(result["job_id"])
+    codex = CodexAdapter(codex_bin=FAKE_CODEX)
+    codex.isolation_inspector = lambda *a, **kw: (
+        {"requirements": None}, {"layers": [{"name": {"type": "user"}, "config": {}}]}, [])
+    monkeypatch.setattr(daemon, "_adapter", lambda _: codex)
+    monkeypatch.setattr(daemon, "_credential_environment", lambda _: {})
+    guard = "/nonexistent-guard"
+    monkeypatch.setattr(daemon, "_guard_override", lambda *a, publish_command, **kw:
+                        override_string(guard, publish_command=publish_command))
+    captured = []
+
+    class LaunchBuilt(Exception):
+        pass
+
+    def capture(lane, launch, attempt):
+        captured.append(launch)
+        raise LaunchBuilt
+
+    monkeypatch.setattr(daemon, "_publish_self_test", capture)
+    with pytest.raises(LaunchBuilt):
+        Daemon._launch(daemon, attempt)
+    launch, = captured
+    assert launch.cwd == str(neutral) and launch.env_add["CODEX_HOME"] == str(daemon.root / "home")
+    assert launch.argv[launch.argv.index("--sandbox") + 1] == FULL_ACCESS
+    assert {"--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
+            "features.hooks=true", "features.unified_exec=false"} <= set(launch.argv)
+    assert "features.hooks=false" not in launch.argv
+    assert installed_publish_hooks(launch.argv) and any(guard in arg for arg in launch.argv)
+    job = daemon.store.get_job(result["job_id"])
+    assert Daemon._salvage(daemon, job, attempt) == ([], None, {})
+
+    # The same stored sandbox on a Claude lane keeps the review root and empty MCP config.
+    claude = adapter.build_launch(daemon._spec(job), "no-such-job/a1", daemon.root / "claude-attempt",
+        make_lane(account="no-such-user@example.invalid"), {}, "no-such-model", None, Path(job["prompt_path"]), None)
+    assert claude.cwd == str(neutral) and claude.notes["publish_denied"]
+    assert "--dangerously-skip-permissions" in claude.argv and "--permission-mode" not in claude.argv
+    assert claude.argv[claude.argv.index("--add-dir") + 1] == str(harness.workdir)
+    assert json.loads(claude.argv[claude.argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
+    assert "CLAUDE_MEMORY_STORES" in claude.env_remove
+
+
 @pytest.mark.parametrize("tasks,overrides,allowed", [
     (["build"], {"task": "research", "tier": "standard"}, False),
     (["build"], {}, False),                                   # a pinned job with no task
@@ -126,23 +198,27 @@ def test_the_policy_names_the_tasks(state_daemon, tasks, overrides, allowed):
         assert daemon.store.list_jobs() == []
 
 
-@pytest.mark.parametrize("kind,task,isolated,restricted", [
-    pytest.param("dispatch", "build", False, None, id="dispatch"),
-    pytest.param("dispatch", "review", False, None, id="review"),
-    pytest.param("dispatch", "review", True, "full-access-isolated", id="isolated-review"),
-    pytest.param("gate-review", None, True, "full-access-kind", id="gate-round"),
-    pytest.param("revive", "build", False, None, id="revive"),
-    pytest.param("handoff", "build", False, None, id="handoff"),
+@pytest.mark.parametrize("kind,task,isolated", [
+    pytest.param("dispatch", "build", False, id="dispatch"),
+    pytest.param("dispatch", "review", False, id="review"),
+    pytest.param("dispatch", "review", True, id="isolated-review"),
+    pytest.param("gate-review", None, True, id="gate-round"),
+    pytest.param("revive", "build", False, id="revive"),
+    pytest.param("handoff", "build", False, id="handoff"),
 ])
-@pytest.mark.parametrize("policy", ["allowing", "missing", "excluding"])
-@pytest.mark.parametrize("sandbox", [FULL_ACCESS, "read-only"])
-def test_task_policy_and_explicit_access_across_submissions(state_daemon, kind, task, isolated,
-                                                          restricted, policy, sandbox):
+@pytest.mark.parametrize("policy,sandbox", [
+    ("allowing", FULL_ACCESS), ("missing", FULL_ACCESS), ("excluding", FULL_ACCESS),
+    ("default", FULL_ACCESS), ("default", protocol.POLICY_SANDBOX), ("default", "read-only"),
+    ("allowing", "read-only"),
+])
+def test_task_policy_and_explicit_access_across_submissions(state_daemon, kind, task, isolated, policy, sandbox):
     daemon, harness = state_daemon
     if policy == "allowing":
         _allow(daemon, task or "*")
     elif policy == "excluding":
         _allow(daemon, "research")
+    elif policy == "default":
+        daemon.policy["permissions"] = {"*": FULL_ACCESS}
     changes = {}
     if kind == "revive":
         changes.update(in_place=True, no_preamble=True)
@@ -155,23 +231,28 @@ def test_task_policy_and_explicit_access_across_submissions(state_daemon, kind, 
     if task == "review":
         changes.update(review_subject="nonexistent-review-subject", caller_family="claude")
     ask = harness.submit_args(kind=kind, task=task, sandbox=sandbox, **changes)
-    if sandbox == FULL_ACCESS:
-        reason = restricted if policy == "allowing" else "full-access-policy"
-        if reason:
-            before = _resume_snapshot(daemon)
-            reply = _submit_on_wire(daemon, ask)
-            assert not reply.ok and reply.error.code == 7
-            assert reply.error.reason == reason and reply.error.details is None
-            if isolated and reason == "full-access-policy":
-                assert reply.error.fix == "use read-only access for an isolated review or gate round"
-            assert _resume_snapshot(daemon) == before
-            return
+    if sandbox == FULL_ACCESS and policy in ("missing", "excluding"):
+        before = _resume_snapshot(daemon)
+        reply = _submit_on_wire(daemon, ask)
+        assert not reply.ok and reply.error.code == 7
+        assert reply.error.reason == "full-access-policy" and reply.error.details is None
+        if isolated:
+            assert reply.error.fix == "use read-only access for an isolated review or gate round"
+        assert _resume_snapshot(daemon) == before
+        return
     result = daemon.dispatch("submit", ask)
     job = daemon.store.get_job(result["job_id"])
-    assert result["sandbox"] == sandbox
-    assert job["full_access"] is (sandbox == FULL_ACCESS)
-    assert daemon._spec(job).full_access is job["full_access"]
-    assert job["sandbox"] == ("workspace-write" if sandbox == FULL_ACCESS else "read-only")
+    full = sandbox != "read-only"
+    assert result["sandbox"] == (FULL_ACCESS if full else "read-only")
+    assert job["full_access"] is full
+    assert daemon._spec(job).full_access is full
+    assert job["sandbox"] == ("workspace-write" if full else "read-only")
+    if isolated:
+        assert result["worktree"] is None and daemon._launch_dir(job) == ask["workdir"]
+        if kind == "gate-review":
+            assert not (daemon.root / "jobs" / job["job_id"] / "prompt.prepared.md").exists()
+    elif full and kind != "revive":
+        assert result["worktree"] == str(daemon.root / "worktrees" / job["job_id"])
     assert job["kind"] == kind and job["task"] == task
     assert bool(job["isolated_review"]) is isolated
     if task == "review":
@@ -226,23 +307,32 @@ def _finished(daemon, harness, **overrides) -> str:
     return source
 
 
-def test_a_resume_keeps_its_sources_full_access_while_the_policy_allows_it(state_daemon):
+@pytest.mark.parametrize("original,current", [
+    ("read-only", FULL_ACCESS), ("workspace-write", FULL_ACCESS),
+    (FULL_ACCESS, "read-only"), (FULL_ACCESS, "workspace-write"),
+    ("workspace-write", "read-only"), ("read-only", "workspace-write"),
+])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_resume_uses_current_source_task_policy_and_same_folder(state_daemon, original, current, legacy):
     daemon, harness = state_daemon
-    _allow(daemon, "*")
-    source = _finished(daemon, harness, sandbox=FULL_ACCESS)
-    plain_source = _finished(daemon, harness, sandbox="workspace-write")
-    resumed = daemon.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=source,
-                                                            sandbox="workspace-write", caller_session="s1"))
-    assert resumed["sandbox"] == FULL_ACCESS
-    assert daemon.store.get_job(resumed["job_id"])["full_access"] is True
-    plain = daemon.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=plain_source,
-                                                          sandbox="workspace-write", caller_session="s2"))
-    assert daemon.store.get_job(plain["job_id"])["full_access"] is False
-    _allow(daemon)
-    with pytest.raises(AdapterError) as error:
-        daemon.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=source,
-                                                      sandbox="workspace-write", caller_session="s3"))
-    assert error.value.reason == "full-access-policy"
+    daemon.policy["permissions"] = {"build": original, "*": "read-only"}
+    source = _finished(daemon, harness, task="build", sandbox=protocol.POLICY_SANDBOX)
+    row = daemon.store.get_job(source)
+    daemon.policy["permissions"] = {"build": current, "*": original}
+    result = daemon.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=source,
+        task="research", sandbox=original if legacy else protocol.POLICY_SANDBOX))
+    resumed = daemon.store.get_job(result["job_id"])
+    assert result["sandbox"] == current
+    assert resumed["task"] == "build" and resumed["full_access"] is (current == FULL_ACCESS)
+    assert resumed["workdir"] == (row["worktree"] or row["workdir"])
+    assert resumed["in_place"] and result["worktree"] is None
+    from tests.unit.test_codex_adapter import GUARD_OVERRIDE
+    launch = CodexAdapter(codex_bin=FAKE_CODEX).resume_launch(daemon._spec(resumed),
+        "no-such-resume/a1", daemon.root / "resume-attempt", daemon.store.get_lane("codex-1"), {},
+        f"nonexistent-session-{source}", Path(resumed["prompt_path"]), GUARD_OVERRIDE)
+    assert launch.argv.count("--sandbox") == 1 and launch.argv.index("--sandbox") < launch.argv.index("resume")
+    assert launch.argv[launch.argv.index("--sandbox") + 1] == current
+    assert launch.cwd == resumed["workdir"]
 
 
 RESUME_POLICY_FIX = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
@@ -263,18 +353,53 @@ def _submit_on_wire(daemon, args):
             return protocol.decode_response(stream.readline())
 
 
-@pytest.mark.parametrize("kind", ["turn", "probe"])
-@pytest.mark.parametrize("allowed", [True, False])
-def test_unsupported_kind_never_suggests_adding_a_task(state_daemon, kind, allowed):
+def test_a_capacity_probe_is_not_a_submittable_full_access_job(state_daemon):
     daemon, harness = state_daemon
-    if allowed:
-        _allow(daemon, "*")
-    args = protocol.SubmitArgs(**harness.submit_args(kind=kind, task="build", sandbox=FULL_ACCESS))
-    with pytest.raises(AdapterError) as error:
-        daemon.submit(args, turn={} if kind == "turn" else None)
-    assert error.value.reason == ("full-access-kind" if allowed else "full-access-policy")
-    assert protocol.refusal_text(error.value)[1] == error.value.fix == "use the sandbox supported by this job"
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    with pytest.raises(protocol.ProtocolError, match="requires a job"):
+        daemon.submit(protocol.SubmitArgs(**harness.submit_args(kind="probe", sandbox=protocol.POLICY_SANDBOX)))
     assert daemon.store.list_jobs() == []
+
+
+@pytest.mark.parametrize("provider,permission", [
+    ("codex", "bypass"), ("claude", "bypass"), ("codex", "ask"),
+    ("claude", "accept-edits"), ("codex", "read-only"),
+])
+def test_turn_policy_keeps_persons_permission_choice(state_daemon, monkeypatch, adapter, provider, permission):
+    from subfleet.conversations.launch import claude_launch, spec_from_manifest
+    from tests.unit.test_codex_turn import CodexTurn, HASH, MID, hooks_ok, to_running
+
+    daemon, harness = state_daemon
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    daemon.policy["network"] = {"codex_workspace_write": False}
+    service = daemon.conversations
+    monkeypatch.setattr(service.store, "message_text", lambda _: "Synthetic turn")
+    monkeypatch.setattr(service, "_check_workspace", lambda *a: None)
+    conversation = dict(conversation_id="no-such-conversation", provider=provider, workspace=str(harness.workdir),
+                        lane_id="codex-1", native_session_id=None, allow_main=False)
+    message = dict(message_id=MID, attachments=[], text_path=harness.submit_args()["prompt_path"],
+                   turn_seq=1, digest="d" * 64, settings={"model": "astra" if provider == "codex" else "opus",
+                                                         "permission": permission, "effort": "high"})
+    job = service._submit_turn(conversation, message)
+    turn = json.loads((daemon.root / "jobs" / job["job_id"] / "manifest.json").read_text())["turn"]
+    assert bool(job["full_access"]) is (permission == "bypass")
+    assert job["sandbox"] == ("read-only" if permission == "read-only" else "workspace-write")
+    if provider == "codex":
+        monkeypatch.setattr("tests.unit.test_codex_turn.hooks_ok", lambda: hooks_ok(cwd=turn["cwd"]))
+        spec = spec_from_manifest(turn, lane_email=None, guard_hash=HASH, model_ref="gpt-6-astra")
+        params = to_running(CodexTurn(spec))["params"]
+        assert params["sandboxPolicy"]["type"] == {
+            "bypass": "dangerFullAccess", "ask": "workspaceWrite", "read-only": "readOnly"}[permission]
+        guard = SimpleNamespace(override="hooks={}", executable=FAKE_CODEX, hooks_hash=HASH)
+        launch = service.launch(job, {"attempt_id": "no-such-job/a1"}, daemon.store.get_lane("codex-1"),
+                                {}, daemon.root, "gpt-6-astra", guard_result=guard)
+        assert ("features.unified_exec=false" in launch.argv) is (permission == "bypass")
+    else:
+        launch = claude_launch(turn, attempt_id="no-such-job/a1", attempt_dir=daemon.root,
+            lane=make_lane(account="no-such-user@example.invalid"), credential_env={},
+            model_id="no-such-model", adapter=adapter)
+        assert ("--dangerously-skip-permissions" in launch.argv) is (permission == "bypass")
+        assert ("acceptEdits" in launch.argv) is (permission == "accept-edits")
 
 
 @pytest.mark.parametrize("kind", ["dispatch", "resume", "handoff", "revive"])
@@ -287,9 +412,9 @@ def test_queued_full_access_is_refused_if_the_current_policy_withdraws_it(state_
     from tests.fake_adapter import FakeAdapter
 
     daemon, harness = state_daemon
-    _allow(daemon, "build")
+    daemon.policy["permissions"]["build"] = FULL_ACCESS
     reload_policy(daemon)
-    ask = dict(sandbox=FULL_ACCESS, task="build", tier="standard", pinned_lane="codex-1", in_place=True)
+    ask = dict(sandbox=protocol.POLICY_SANDBOX, task="build", tier="standard", pinned_lane="codex-1", in_place=True)
     if kind == "resume":
         source = _finished(daemon, harness, **ask)
         ask.update(kind="resume", parent_job_id=source, sandbox=protocol.POLICY_SANDBOX)
@@ -307,7 +432,7 @@ def test_queued_full_access_is_refused_if_the_current_policy_withdraws_it(state_
     assert daemon.store.get_job(job_id)["state"] in ("queued", "waiting")
     assert daemon.store.list_attempts(job_id) == []
 
-    _allow(daemon)
+    daemon.policy["permissions"]["build"] = "workspace-write"
     reload_policy(daemon)
     daemon.dispatch("lanes", {"action": "release", "lane_id": "codex-1"})
     daemon._admit()
@@ -408,34 +533,25 @@ def _resume_snapshot(daemon):
             for table in ("leases", "events", "jobs")}
 
 
-def test_a_resume_cannot_ask_for_full_access_of_a_plain_source(state_daemon):
+def test_a_resume_can_opt_in_on_a_plain_source(state_daemon):
     daemon, harness = state_daemon
     _allow(daemon, "build")
     source = _finished(daemon, harness, sandbox="workspace-write", task="build", tier="standard")
-    before = _resume_snapshot(daemon)
-    reply = _submit_on_wire(daemon, harness.submit_args(kind="resume", parent_job_id=source,
-                                                      sandbox=FULL_ACCESS))
-    assert not reply.ok
-    assert reply.error.code == 7
-    assert reply.error.reason == "full-access-resume"
-    assert reply.error.message == "a resume keeps its source's access; its source is not a full-access job"
-    assert reply.error.fix == "submit a new dispatch with -s danger-full-access"
-    assert reply.error.details is None
-    assert _resume_snapshot(daemon) == before
+    reply = _submit_on_wire(daemon, harness.submit_args(kind="resume", parent_job_id=source, sandbox=FULL_ACCESS))
+    assert reply.ok and reply.result["sandbox"] == FULL_ACCESS
 
 
 @pytest.mark.parametrize("tasks", [None, ["research"]], ids=["missing", "excluding"])
 def test_policy_refusal_of_a_resume_writes_no_retention_fence(state_daemon, tasks):
     daemon, harness = state_daemon
     _allow(daemon, "build")
-    source = _finished(daemon, harness, sandbox=FULL_ACCESS, task="build", tier="standard")
+    source = _finished(daemon, harness, sandbox="workspace-write", task="build", tier="standard")
     if tasks is None:
         daemon.policy.pop("full_access")
     else:
         _allow(daemon, *tasks)
     before = _resume_snapshot(daemon)
-    args = harness.submit_args(kind="resume", parent_job_id=source, sandbox=protocol.POLICY_SANDBOX,
-                               task="research")
+    args = harness.submit_args(kind="resume", parent_job_id=source, sandbox=FULL_ACCESS, task="research")
     with pytest.raises(AdapterError) as error:
         daemon.dispatch("submit", args)
     assert error.value.reason == "full-access-policy" and error.value.code == 7

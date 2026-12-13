@@ -51,7 +51,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from ..contracts import Sandbox
+from ..contracts import FULL_ACCESS, Sandbox
+from ..policy import task_permission
 from ..protocol import SubmitArgs
 from ..state_files import read_state
 from . import registry, transcripts
@@ -351,10 +352,11 @@ def model_for(candidate: Candidate, policy: dict[str, Any],
 
 def submit_args(candidate: Candidate, *, model: str | None, request_id: str,
                 prompt_path: str, workdir: str | None = None,
-                task: str | None = None, tier: str | None = None) -> SubmitArgs:
+                task: str | None = None, tier: str | None = None,
+                sandbox: str = Sandbox.WORKSPACE_WRITE.value) -> SubmitArgs:
     """The revive job (C-23.54). Writable, in place, and no write preamble.
 
-    * `workspace-write` because the session was doing work and a read-only
+    * A writer (full access where configured) because a read-only
       resume would plan rather than act; it is also what makes C-6.5's
       writable-job rules — the main/master refusal, the committed-repository
       requirement, the worktree hold, and the refusal of a second instance of
@@ -370,7 +372,7 @@ def submit_args(candidate: Candidate, *, model: str | None, request_id: str,
         kind="revive",
         workdir=str(workdir or candidate.cwd),
         prompt_path=prompt_path,
-        sandbox=Sandbox.WORKSPACE_WRITE.value,
+        sandbox=sandbox,
         task=task,
         tier=tier,
         pinned_model=model,
@@ -419,10 +421,11 @@ def revive(sessions, policy: dict[str, Any], session_id: str, *,
                          reason=f"would revive on {pinned or f'{task}/{tier}'}: {why}",
                          candidate=candidate)
     prompt_path = stage_prompt(REVIVE_MESSAGE)
+    sandbox = FULL_ACCESS if task_permission(policy, task) == FULL_ACCESS else Sandbox.WORKSPACE_WRITE.value
     args = submit_args(candidate, model=pinned,
                        request_id=request_id or str(uuid.uuid4()),
                        prompt_path=str(prompt_path), workdir=workdir,
-                       task=task, tier=tier)
+                       task=task, tier=tier, sandbox=sandbox)
     result = sessions.submit(args, minted=request_id is None if minted is None else minted)
     job_id = result.get("job_id")
     # Record only accepted submissions; refused requests did not change models.

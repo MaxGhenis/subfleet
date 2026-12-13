@@ -150,8 +150,8 @@ class Sandbox(str, enum.Enum):
     WORKSPACE_WRITE = "workspace-write"
 
 
-#: C-12.12, D-FULL-ACCESS1: a submit's `sandbox` asking for full access. It is a
-#: request spelling only: the job is stored as `workspace-write` with
+#: C-12.12, D-FULL-ACCESS1: a policy permission or request for full access.
+#: The job is stored as `workspace-write` with
 #: `full_access` set, so every writable path (its worktree, salvage, holds,
 #: retention) treats it as any writer. Never a `Sandbox` member, so an older
 #: daemon that does not know it refuses the submit instead of running the job
@@ -167,7 +167,7 @@ class Capability(str, enum.Enum):
 
 def launch_capability(provider: str, sandbox: str | Sandbox) -> Capability:
     """C-12.3–4: writes include temporary files; commands alone cannot run pytest."""
-    if sandbox == Sandbox.WORKSPACE_WRITE:
+    if sandbox in (Sandbox.WORKSPACE_WRITE, FULL_ACCESS):
         return Capability.WRITABLE
     return Capability.COMMANDS if provider == "codex" else Capability.NONE
 
@@ -498,10 +498,6 @@ def hold_source_shown(source_event: Any) -> Any:
 #: conversation dispatcher creates (C-26.1). `runs --kind` names one of them.
 JOB_KINDS = ("dispatch", "resume", "revive", "gate-review", "handoff", "turn")
 
-#: C-12.12: gate rounds require isolation and conversation turns select their
-#: own access. The other job kinds can carry a full-access request.
-FULL_ACCESS_JOB_KINDS = ("dispatch", "resume", "revive", "handoff")
-
 
 @dataclass(frozen=True)
 class JobSpec:
@@ -535,9 +531,9 @@ class JobSpec:
     unmeasured_reserve_reason: str | None = None
     # d260: the shell may reach the network in a writable job. From the policy
     # (`network.codex_workspace_write`), not the job row; Claude's writable
-    # launch has it already, and read-only and isolated launches never do.
+    # launch has it already. Full access does not use this switch.
     network: bool = False
-    # C-12.12: from the job row. An explicit request or inherited resume access
+    # C-12.12: from the job row. A policy default or an explicit request
     # passed the task policy. Codex drops its OS sandbox while keeping the guard
     # and any review publication restrictions. Claude uses its ordinary writer launch.
     full_access: bool = False

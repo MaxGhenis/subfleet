@@ -122,6 +122,7 @@ def test_a_review_resume_gets_the_contract_again(state_daemon, sandbox):
     adir.mkdir()
     service._finalize(receipt_fixture(service, attempt, adir, stdout=b"VERDICT: APPROVE\nFINDINGS: none\n"))
     assert service.store.get_job(source)["state"] == "succeeded"
+    service.policy["permissions"]["review"] = sandbox
     resumed = service.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=source,
         sandbox=sandbox))["job_id"]
     job = service.store.get_job(resumed)

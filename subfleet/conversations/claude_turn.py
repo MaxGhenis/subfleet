@@ -139,7 +139,10 @@ def argv(spec: TurnSpec, *, claude_bin: str = "claude", read_only_flags: tuple[s
     if spec.permission == "read-only":
         command += list(read_only_flags)
     elif spec.permission in PERMISSION_FLAGS:
-        command += list(PERMISSION_FLAGS[spec.permission])
+        if spec.full_access and spec.permission == "bypass":
+            command += ["--dangerously-skip-permissions", "--permission-prompt-tool", "stdio"]
+        else:
+            command += list(PERMISSION_FLAGS[spec.permission])
         command += ["--disallowedTools", ",".join(DISALLOWED_TOOLS)]
         # Command-line settings outrank project and local settings, so a workspace
         # file cannot switch the user's never-rules hook off (C-26.11).

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ..protocol import SubmitArgs
+from ..protocol import POLICY_SANDBOX, SubmitArgs
 from .certificate import private_dir, write_bytes, write_json
 from .errors import GateError
 from .verdict import VERDICT_BEGIN, VERDICT_END
@@ -55,7 +55,7 @@ def prepare(root: Path, state: dict, record: dict, body: bytes, *, response: str
     review_root = state["workdir"] if state["kind"] == "pr" else str(neutral)
     output = directory / "peer-output.md"
     lease = f"gate:{state['id']}:round:{number}"
-    argv = ["run", "-m", state["peer"], "-I", "-D", review_root, "-s", "read-only",
+    argv = ["run", "-m", state["peer"], "-I", "-D", review_root,
             "-C", str(neutral), "-p", str(prompt), "-o", str(output)]
     if peer_account:
         argv += ["-a", peer_account]
@@ -65,7 +65,7 @@ def prepare(root: Path, state: dict, record: dict, body: bytes, *, response: str
                   review_root=review_root, neutral_dir=str(neutral))
     return SubmitArgs(request_id=f"gate:{state['id']}:round:{number}:{token}",
                       kind="gate-review", workdir=str(neutral), prompt_path=str(prompt),
-                      sandbox="read-only", pinned_model=state["peer"], pinned_lane=peer_account,
+                      sandbox=POLICY_SANDBOX, pinned_model=state["peer"], pinned_lane=peer_account,
                       out_path=str(output), name=f"gate-{state['id']}-r{number}",
                       exclusions=list(exclusions), allow_tmp=True, max_attempts=1,
                       isolated_review=True, review_root=review_root, round_lease=lease,

@@ -11,7 +11,7 @@ import subprocess
 import time
 
 from .base import AdapterError
-from ..contracts import Sandbox
+from ..contracts import FULL_ACCESS, Sandbox
 from ..launch_env import CODEX_SHELL_CONFIG, build_environment, foreign_credentials
 
 MANAGED_ENV = ("CLAUDE_CODE_MANAGED_SETTINGS_PATH", "CLAUDE_CODE_REMOTE_SETTINGS_PATH",
@@ -38,8 +38,8 @@ def validate_isolated_review(sandbox, review_root, env=None, workdir=None):
     """C-6.5, C-23.3: refuse policy overrides rather than discarding them.
 
     With `workdir` (at launch), also D-REVIEW-CWD1's `review_places`."""
-    if Sandbox(sandbox) != Sandbox.READ_ONLY or not review_root:
-        raise AdapterError("isolated review requires -s read-only and -D REVIEW_ROOT",
+    if sandbox not in (Sandbox.READ_ONLY, FULL_ACCESS) or not review_root:
+        raise AdapterError("isolated review requires -D REVIEW_ROOT and read-only or full access",
                            fix="pass -I -s read-only -D REVIEW_ROOT", reason="isolation-sandbox")
     for name in MANAGED_ENV:
         if name in (os.environ if env is None else env):
@@ -176,8 +176,10 @@ def claude_env_remove(env=None):
     return (*MEMORY_ENV, *(name for name in names if name.startswith("CLAUDE_COWORK_MEMORY_")))
 
 
-def _flags():
-    return [arg for config in CODEX_CONFIG for arg in ("-c", config)]
+def _flags(*, guard=False):
+    # Only the full-access model launch needs the verified hooks override.
+    return [arg for config in CODEX_CONFIG
+            for arg in ("-c", "features.hooks=true" if guard and config == "features.hooks=false" else config)]
 
 
 def inspect_codex(codex_bin, *, home, workdir, env, timeout_s=20, pass_names=()):
@@ -276,7 +278,7 @@ def validate_codex_metadata(requirements, configuration, servers):
     return configs
 
 
-def codex_args(codex_bin, *, home, workdir, env, inspector=None, pass_names=()):
+def codex_args(codex_bin, *, home, workdir, env, inspector=None, pass_names=(), guard=False):
     """C-23.2, C-23.4: inspect this attempt's lane and disable every named server."""
     try:
         metadata = (inspector(codex_bin, home=home, workdir=workdir, env=env) if inspector else
@@ -287,5 +289,5 @@ def codex_args(codex_bin, *, home, workdir, env, inspector=None, pass_names=()):
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         raise AdapterError("cannot safely inspect isolated Codex configuration or MCP inventory",
                            fix="use a lane whose config layers and MCP inventory can be inspected", reason="isolation-inspect") from None
-    return ["--ephemeral", "--ignore-user-config", "--ignore-rules", *_flags(),
+    return ["--ephemeral", "--ignore-user-config", "--ignore-rules", *_flags(guard=guard),
             *(arg for config in configs for arg in ("-c", config))]

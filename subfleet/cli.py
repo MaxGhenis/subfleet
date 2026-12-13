@@ -994,10 +994,8 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
                           "--task <task> --tier <tier>, or -m <model>, or -a/-H")
     if getattr(args, "isolated_review", False):
         from .gate.cli import MANAGED
-        # C-12.12: the daemon checks explicit full-access requests against
-        # policy before applying the isolation restriction.
-        if args.s not in ("read-only", FULL_ACCESS) or not args.review_root:
-            return None, fail(Exit.REFUSED, "run -I requires -s read-only and -D REVIEW_ROOT (C-23.2)")
+        if args.s not in (None, "read-only", FULL_ACCESS) or not args.review_root:
+            return None, fail(Exit.REFUSED, "run -I requires -D REVIEW_ROOT and read-only or full access (C-23.2)")
         for key in MANAGED:
             if key in os.environ:
                 return None, fail(Exit.REFUSED, f"isolated review inherits {key} (C-23.3)", "review the managed policy before retrying")
@@ -2591,7 +2589,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         kind="resume",
         workdir=source.get("worktree") or source.get("workdir") or os.getcwd(),
         prompt_path=str(prompt_path),
-        sandbox=source.get("sandbox") or Sandbox.READ_ONLY.value,
+        sandbox=protocol.POLICY_SANDBOX,
         task=source.get("task"),
         tier=source.get("tier"),
         pinned_model=source.get("pinned_model"),
@@ -4031,7 +4029,7 @@ def build_parser() -> argparse.ArgumentParser:
                             "isolated review (-I) may not start in /, the account's home or a folder "
                             "that holds it")
     p_run.add_argument("-I", "--independent-review", dest="isolated_review", action="store_true",
-                       help="isolated review: inherits no context; needs -s read-only and -D")
+                       help="isolated review: needs -D and uses read-only or policy-authorized full access")
     p_run.add_argument("-D", "--review-root", dest="review_root", metavar="DIR",
                        help="the folder an isolated review (-I) reviews; not /, the account's home "
                             "or a folder that holds it")
@@ -4043,7 +4041,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("-s", dest="s", choices=SANDBOX_CHOICES,
                        help="sandbox (default: policy permissions for --task; reviews write in their own git worktree); "
                             "danger-full-access lets Codex use the OS user's filesystem and network access for tasks "
-                            "named by full_access.tasks, with the guard and review publication controls still required")
+                            "allowed by permissions or full_access.tasks, with guard and review controls still required")
     shell = p_run.add_mutually_exclusive_group()
     shell.add_argument("--needs-shell", dest="needs_shell", action="store_true", default=None,
                        help="commands only, no writes; for tests use -s workspace-write (default: policy requires for --task)")

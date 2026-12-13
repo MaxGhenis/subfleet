@@ -3797,10 +3797,8 @@ def sandbox_for(policy: dict[str, Any], task: str | None,
     """The handoff's sandbox: the operator's `-s`, else the task's permission.
 
     v1 derived the task class from the original instruction text and let the
-    dispatcher's `permissions` map decide. v2 keeps the map and drops the guess:
-    a handoff with no `--task` is read-only, because a writable job carries
-    consequences a text classifier should not choose (C-6.5 refuses one on
-    `main`, and requires a committed repository).
+    dispatcher's `permissions` map decide. A handoff with no `--task` uses
+    the wildcard permission, read-only in the shipped policy.
     """
     return resolve_sandbox(policy, override or POLICY_SANDBOX, task=task, git=git)
 

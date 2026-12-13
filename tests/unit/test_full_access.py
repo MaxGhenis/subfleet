@@ -1,28 +1,21 @@
-"""C-12.12, D-FULL-ACCESS1: a per-job opt-in to Codex's `danger-full-access`.
-
-Max, 2026-11-30: "why doesnt codex have full access, can you start a session to
-give it". d260 (2026-09-24) gave writable Codex jobs the network instead of
-making full access the default; this keeps that default and adds full access as
-an opt-in a caller asks for (`run -s danger-full-access`) and the policy allows
-per task (`full_access.tasks`, none by default).
-"""
+"""C-12.12: task defaults and explicit requests for full access."""
 
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import given, strategies as st
 
-from subfleet import cli, protocol
+from subfleet import cli, protocol, refusals, scheduler
 from subfleet.adapters.base import AdapterError
 from subfleet.adapters.codex import CodexAdapter
 from subfleet.contracts import FULL_ACCESS, JobSpec, Sandbox
-from subfleet.policy import DEFAULT_POLICY_PATH, PolicyError, full_access_permitted, load_policy
+from subfleet.policy import DEFAULT_POLICY_PATH, PolicyError, full_access_permitted, load_policy, resolve_sandbox
 from subfleet.store import FULL_ACCESS_MIGRATION, SCHEMA_VERSION, Store
 from tests.conftest import make_job
 from tests.fake.test_state_contract import state_daemon  # noqa: F401  (fixture)
@@ -146,7 +139,15 @@ def test_full_access_policy_refusal_explains_the_available_repair(details, fix):
     }
 
 
-@pytest.mark.parametrize("sandbox", [FULL_ACCESS, "read-only", "workspace-write"])
+@pytest.mark.parametrize("reason", ["full-access-kind", "full-access-review", "full-access-isolated", "full-access-resume"])
+def test_retired_refusals_are_only_read_from_older_daemons(reason):
+    assert reason not in refusals.HANDLER_MESSAGES
+    response = protocol.decode_response(json.dumps({"id": "no-such-id", "ok": False,
+        "error": {"code": 7, "reason": reason, "message": "older daemon", "fix": "older repair"}}))
+    assert (response.error.reason, response.error.fix) == (reason, "older repair")
+
+
+@pytest.mark.parametrize("sandbox", [None, FULL_ACCESS, "read-only", "workspace-write"])
 def test_isolated_review_preparation_preserves_the_request_for_the_daemon(tmp_path, monkeypatch, capsys, sandbox):
     from subfleet.adapters import isolation
     from subfleet.gate.cli import MANAGED
@@ -157,14 +158,15 @@ def test_isolated_review_preparation_preserves_the_request_for_the_daemon(tmp_pa
     monkeypatch.setattr(isolation, "broad_places", lambda root, cwd: [])
     for name in MANAGED:
         monkeypatch.delenv(name, raising=False)
-    args = cli.build_parser().parse_args(["run", "-I", "-D", str(tmp_path), "-m", "astra", "-s", sandbox,
+    args = cli.build_parser().parse_args(["run", "-I", "-D", str(tmp_path), "-m", "astra",
+                                          *(["-s", sandbox] if sandbox else []),
                                           "-C", str(tmp_path), "-p", str(prompt), "--allow-tmp"])
     submit, error = cli._prepare_submit(args)
     if sandbox == "workspace-write":
         assert submit is None and error == 7
-        assert "requires -s read-only" in capsys.readouterr().err
+        assert "read-only or full access" in capsys.readouterr().err
     else:
-        assert error is None and submit.sandbox == sandbox and submit.isolated_review
+        assert error is None and submit.sandbox == (sandbox or protocol.POLICY_SANDBOX) and submit.isolated_review
 
 
 @pytest.mark.parametrize("command", [["handoff"], ["sessions", "handoff"]], ids=["top-level", "nested"])
@@ -214,13 +216,14 @@ def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monk
     assert (submit.caller_session, submit.caller_session_kind, submit.caller_family) == (caller, "claude", "claude")
 
 
-def test_gate_round_preparation_keeps_the_peer_read_only(tmp_path):
+def test_gate_round_preparation_leaves_access_to_policy(tmp_path):
     from subfleet.gate.round import prepare
 
     state = {"id": "nonexistent-gate", "kind": "plan", "peer": "astra", "caller_family": "claude"}
     record = {"number": 1, "attempt_id": "nonexistent-round-attempt", "revision": {"sha256": "a" * 64}}
     args = prepare(tmp_path, state, record, b"Synthetic artifact\n")
-    assert (args.kind, args.task, args.sandbox) == ("gate-review", None, "read-only")
+    assert (args.kind, args.task, args.sandbox) == ("gate-review", None, protocol.POLICY_SANDBOX)
+    assert "-s" not in record["peer_argv"]
     assert args.independent and args.isolated_review
     assert args.round_lease == "gate:nonexistent-gate:round:1"
     assert "Work read-only. Do not edit, push, merge" in Path(args.prompt_path).read_text()
@@ -246,6 +249,30 @@ def test_the_shipped_policy_allows_full_access_for_no_task():
         assert full_access_permitted(policy, task) is False
 
 
+@pytest.mark.parametrize("permissions,task,expected", [
+    ({"*": FULL_ACCESS}, None, FULL_ACCESS),
+    ({"*": FULL_ACCESS, "review": "read-only"}, "review", "read-only"),
+    ({"*": "read-only", "review": FULL_ACCESS}, "review", FULL_ACCESS),
+])
+def test_permission_is_both_the_default_and_an_opt_in(tmp_path, policy_data, permissions, task, expected):
+    from subfleet.sessions.handoff import sandbox_for
+
+    policy_data["permissions"] = permissions
+    policy = load_policy(write_policy(tmp_path, policy_data))
+    assert resolve_sandbox(policy, "policy", task=task) == sandbox_for(policy, task) == expected
+    assert full_access_permitted(policy, task) is (expected == FULL_ACCESS)
+    assert sandbox_for(policy, task, "read-only") == "read-only"
+    policy["full_access"] = {"tasks": ["*"]}
+    assert full_access_permitted(policy, task)
+    assert resolve_sandbox(policy, "policy", task=task) == expected
+
+
+def test_full_access_policy_gives_claude_a_shell_before_submission(policy_data):
+    policy_data["permissions"] = {"*": FULL_ACCESS}
+    policy_data["chains"]["build"] = ["opus"] * len(policy_data["tiers"])
+    assert scheduler.demand_models(policy_data, {"task": "build", "needs_shell": True}) == {"opus"}
+
+
 @pytest.mark.parametrize("tasks,task,expected", [
     ([], "build", False),
     (["build"], "build", True),
@@ -260,12 +287,15 @@ def test_only_the_tasks_the_policy_names_may_ask(tmp_path, policy_data, tasks, t
     assert full_access_permitted(load_policy(write_policy(tmp_path, policy_data)), task) is expected
 
 
-@given(tasks=st.one_of(st.none(), st.sets(st.sampled_from(["build", "review", "research", "*"]))),
-       task=st.sampled_from([None, "", "build", "review", "research", "lookup"]))
-def test_full_access_policy_membership_and_wildcard(tasks, task):
-    policy = {} if tasks is None else {"full_access": {"tasks": sorted(tasks)}}
-    expected = tasks is not None and ("*" in tasks or task in tasks)
-    assert full_access_permitted(policy, task) is expected
+def test_full_access_policy_membership_and_wildcard():
+    names = ["build", "review", "research", "*"]
+    lists = [None, *(list(group) for n in range(len(names) + 1) for group in itertools.combinations(names, n))]
+    for tasks, task in itertools.product(lists, [None, "", "build", "review", "research", "lookup"]):
+        policy = {} if tasks is None else {"full_access": {"tasks": tasks}}
+        eligible = tasks is not None and ("*" in tasks or task in tasks)
+        assert full_access_permitted(policy, task) is eligible
+        policy["permissions"] = {"*": FULL_ACCESS, "research": "read-only"}
+        assert full_access_permitted(policy, task) is (eligible or task != "research")
 
 
 @pytest.mark.parametrize("value,key", [
@@ -323,11 +353,8 @@ def test_a_plain_writer_launches_exactly_as_before(tmp_path, network):
 
 @pytest.mark.parametrize("changes", [
     {"sandbox": Sandbox.READ_ONLY},
-    {"kind": "gate-review"},
-    {"kind": "turn"},
     {"kind": "probe"},
-    {"isolated_review": True},
-], ids=["read-only", "gate-round", "turn", "probe", "isolated"])
+], ids=["read-only", "probe"])
 def test_a_launch_never_widens_a_job_submit_would_refuse(tmp_path, changes):
     with pytest.raises(AdapterError) as error:
         _codex(tmp_path, _writer(tmp_path, full_access=True, **changes))
@@ -414,6 +441,8 @@ def test_a_claude_launch_is_the_same_with_or_without_full_access(adapter, tmp_pa
     job = make_job(str(tmp_path / "work"), str(prompt), sandbox=Sandbox.WORKSPACE_WRITE)
     plain = argv(job, "a1")
     widened = argv(dataclasses.replace(job, full_access=True), "a2")
+    assert "--dangerously-skip-permissions" in widened
+    assert adapter.permission_args(FULL_ACCESS) == adapter.permission_args(Sandbox.WORKSPACE_WRITE)
     assert [value.replace("/a2", "/a1") for value in widened] == list(plain)
 
 

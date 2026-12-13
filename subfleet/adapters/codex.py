@@ -23,7 +23,7 @@ from ..guardian import atomic_publish
 from ..sessions.transcripts import NotRegularFile, open_regular, read_regular
 from ..contracts import (
     Attestation, AttestationResult, ClockSource, Closure, ClosureReason, Credential,
-    ExitInfo, FULL_ACCESS_JOB_KINDS, GUESSED_CLOSURE_S, JobSpec, Lane, LaneInfo, Launch, Outcome,
+    ExitInfo, FULL_ACCESS, GUESSED_CLOSURE_S, JOB_KINDS, JobSpec, Lane, LaneInfo, Launch, Outcome,
     OutcomeClass, Reading, ReadingLabel, Sandbox, WINDOW_KEYS,
 )
 
@@ -585,15 +585,14 @@ class CodexAdapter(Adapter):
                 credential_env: dict[str, str], prompt_path: Path, guard_override: str | None,
                 model_id: str | None, effort: str | None, session_id: str | None) -> Launch:
         sandbox = Sandbox(job.sandbox)
-        if job.full_access and (sandbox != Sandbox.WORKSPACE_WRITE or job.isolated_review
-                                or job.kind not in FULL_ACCESS_JOB_KINDS):
-            raise AdapterError("full access requires a writable, non-isolated job of a supported kind",
+        if job.full_access and (sandbox != Sandbox.WORKSPACE_WRITE or job.kind not in JOB_KINDS):
+            raise AdapterError("full access requires a writable job",
                                fix="use the sandbox supported by this job", reason="codex-full-access-refused")
         full_access = job.full_access
         if sandbox == Sandbox.WORKSPACE_WRITE and not guard_override:
             raise AdapterError("Writable Codex jobs require the never-rules guard", fix="Run the guard trust preflight and supply its hooks override.", reason="codex-guard-required")
         from ..guard.preflight import PUBLISH_HOOK_KEY
-        if (sandbox == Sandbox.WORKSPACE_WRITE and publishing_denied(job) and not job.isolated_review
+        if (sandbox == Sandbox.WORKSPACE_WRITE and publishing_denied(job)
                 and PUBLISH_HOOK_KEY not in guard_override):
             # C-12.3: zsh startup puts Homebrew ahead of the PATH wrappers, so the
             # hook is the layer that refuses a writable review's gh writes.
@@ -614,11 +613,12 @@ class CodexAdapter(Adapter):
             # D-ENV3 (review r1 of #270, P2-2): the inspection is a Codex process too.
             for name in foreign_credentials("codex", tuple(env)):
                 del env[name]
-            validate_isolated_review(sandbox, job.review_root, os.environ.keys() | credential_env.keys(),
-                                     workdir=job.workdir)
+            validate_isolated_review(FULL_ACCESS if full_access else sandbox, job.review_root,
+                                     os.environ.keys() | credential_env.keys(), workdir=job.workdir)
             argv += ["--skip-git-repo-check"]  # The gate's required neutral cwd is not a repository.
             argv += codex_args(self.codex_bin, home=home, workdir=job.workdir, env=env,
-                               inspector=getattr(self, "isolation_inspector", None), pass_names=tuple(credential_env))
+                               inspector=getattr(self, "isolation_inspector", None), pass_names=tuple(credential_env),
+                               guard=full_access)
         elif sandbox == Sandbox.READ_ONLY:
             # A read-only job may read a directory that is not a repository (a
             # folder of repositories, a review folder). Without this, `codex exec`
@@ -633,7 +633,7 @@ class CodexAdapter(Adapter):
         # C-12.12, D-FULL-ACCESS1: no sandbox, so the shell writes anywhere this
         # user can and reaches the network and every local socket; the never-rules
         # guard (required above, as for any writer) is the one layer left.
-        argv += ["--sandbox", "danger-full-access" if full_access else sandbox.value]
+        argv += ["--sandbox", FULL_ACCESS if full_access else sandbox.value]
         # D-CODEX-0177: codex-cli 0.174.0 (openai/codex #63515) stopped forcing
         # `approval_policy=never` on exec, and 0.175.0 (#65236) sends an eligible
         # OpenAI session's approval requests to the automatic reviewer, which can
@@ -655,7 +655,7 @@ class CodexAdapter(Adapter):
             # 0.169.1 and 0.177.3 both turn it back on, so write_stdin stays offered
             # and the gap is open (docs/reports/2026-12-11-codex-0177-pin.md).
             argv += ["-c", "features.unified_exec=false"]
-        if guard_override and not job.isolated_review:
+        if guard_override and (not job.isolated_review or full_access):
             argv += ["-c", guard_override if guard_override.startswith("hooks=") else f"hooks={guard_override}"]
         if publishing_denied(job):
             # C-12.4, #221 review r2 P3-3: the git denial and the marker, pinned in

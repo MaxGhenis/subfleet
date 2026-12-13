@@ -566,7 +566,7 @@ def test_c12_a_resume_never_launches_on_an_unrelated_lane(state_daemon, monkeypa
 def test_c13_resume_reuses_cancelled_source_allocated_worktree(state_daemon):
     """C-7.3, C-13.3 a cancelled job continues in its preserved execution workspace."""
     daemon, harness = state_daemon
-    source_id, source_attempt = finished_source(daemon, harness, writable=True, cancelled=True)
+    source_id, source_attempt = finished_source(daemon, harness, writable=True, cancelled=True, task="build")
     source = daemon.store.get_job(source_id)
     assert source["worktree"] != source["workdir"]
     resumed_id = daemon.submit(protocol.SubmitArgs(**harness.submit_args(kind="resume",
@@ -582,15 +582,14 @@ def test_c13_resume_reuses_cancelled_source_allocated_worktree(state_daemon):
 
 @pytest.mark.parametrize("writable,requested_sandbox", [(False, "workspace-write"), (True, "read-only")],
                          ids=["read-only-source", "workspace-write-source"])
-def test_c12_resume_keeps_its_sources_sandbox_whatever_the_request_asks(
+def test_c12_resume_launch_uses_current_task_policy(
         state_daemon, monkeypatch, writable, requested_sandbox):
-    """C-12.3: a Codex resume launches with the sandbox of its source job."""
+    """C-12.12: the shipped wildcard applies to a taskless source, even a writer."""
     daemon, harness = state_daemon
     source_id, _ = finished_source(daemon, harness, writable=writable, pinned_model="astra", pinned_lane="codex-1")
-    source = daemon.store.get_job(source_id)
     resumed_id = daemon.submit(protocol.SubmitArgs(**harness.submit_args(kind="resume",
         parent_job_id=source_id, sandbox=requested_sandbox)))["job_id"]
-    assert daemon.store.get_job(resumed_id)["sandbox"] == source["sandbox"]
+    assert daemon.store.get_job(resumed_id)["sandbox"] == "read-only"
 
     daemon._admit()
     attempt = daemon.store.list_attempts(resumed_id)[0]
@@ -606,7 +605,7 @@ def test_c12_resume_keeps_its_sources_sandbox_whatever_the_request_asks(
 
     monkeypatch.setattr(module, "get_adapter", lambda _: ObserveResume())
     Daemon._launch(daemon, attempt)
-    assert sandboxes == [Sandbox(source["sandbox"])]
+    assert sandboxes == [Sandbox.READ_ONLY]
     assert daemon._children == {}
 
 

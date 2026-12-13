@@ -53,7 +53,7 @@ def kept_key(worktree: str, job_id: str) -> str:
 def finished_writer(daemon, harness) -> tuple[str, str]:
     """A writable source that ends `succeeded` while the observer is in its worktree:
     the review's executed input."""
-    source_id, _ = finished_source(daemon, harness, writable=True)
+    source_id, _ = finished_source(daemon, harness, writable=True, task="build")
     job = daemon.store.get_job(source_id)
     assert job["state"] == "succeeded" and job["accepted_attempt_id"]
     return source_id, job["worktree"]

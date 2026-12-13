@@ -65,6 +65,7 @@ class TurnSpec:
     unified_exec_off: bool = False     # Codex: C-23.6's switch, as exec launches carry it
     held_by: tuple[int, ...] = ()      # Claude: outside pids holding the session at launch (C-26.3)
     network: bool = False              # Codex: a writable turn's shell reaches the network (d260)
+    full_access: bool = False          # C-12.12: policy-selected bypass turn
 
 
 @dataclass(frozen=True)

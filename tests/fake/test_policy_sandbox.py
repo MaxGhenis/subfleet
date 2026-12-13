@@ -54,7 +54,7 @@ def test_d261_a_build_job_outside_a_repository_is_refused_with_the_way_out(state
     assert sandbox_of(daemon, ok) == "read-only"
 
 
-def test_d261_isolated_reviews_and_gate_rounds_read_only_whatever_the_policy(state_daemon):
+def test_isolated_reviews_and_gate_rounds_require_read_only_or_full_access(state_daemon):
     daemon, harness = state_daemon
     daemon.policy["permissions"] = {"*": "workspace-write"}
     base = protocol.SubmitArgs(request_id="r", kind="dispatch", workdir="/x", prompt_path="/p",
@@ -62,8 +62,9 @@ def test_d261_isolated_reviews_and_gate_rounds_read_only_whatever_the_policy(sta
     assert daemon._policy_sandbox(base) == "workspace-write"
     assert daemon._policy_sandbox(protocol.SubmitArgs(**{**base.__dict__, "isolated_review": True})) == "read-only"
     assert daemon._policy_sandbox(protocol.SubmitArgs(**{**base.__dict__, "kind": "gate-review"})) == "read-only"
-    daemon.policy["permissions"] = {"*": "danger-full-access"}                # not a sandbox Subfleet runs
-    assert daemon._policy_sandbox(base) == "read-only"
+    daemon.policy["permissions"] = {"*": "danger-full-access"}
+    for changes in ({}, {"isolated_review": True}, {"kind": "gate-review"}):
+        assert daemon._policy_sandbox(protocol.SubmitArgs(**{**base.__dict__, **changes})) == "danger-full-access"
 
 
 def test_d260_the_launch_spec_carries_the_policy_network_grant(state_daemon):

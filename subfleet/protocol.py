@@ -658,8 +658,6 @@ def refuse(req_id: str, error: BaseException, *, reason: str = "invalid-args") -
     condition = error_reason == "task-hold-condition"
     hold_details = task_hold_condition_details(getattr(error, "details", None)) if condition else None
     public_reason = "task-hold-condition" if condition else None
-    if type(error_reason) is str and (error_reason in PUBLIC_REVIEW_REFUSALS or error_reason in (
-            "full-access-kind", "full-access-isolated", "full-access-review",
-            "full-access-policy", "full-access-resume")):
+    if type(error_reason) is str and (error_reason in PUBLIC_REVIEW_REFUSALS or error_reason == "full-access-policy"):
         public_reason = error_reason
     return fail(req_id, code, message, fix, reason=public_reason, details=hold_details)

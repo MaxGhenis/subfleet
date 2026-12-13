@@ -17,7 +17,7 @@ from .contracts import (
     CLAUDE_CARDS_DEFAULTS, DEFAULT_CAPS, HEADROOM_FLOOR, PROVIDERS, READING_TTL_S, RETENTION_MAX_BYTES, RETENTION_MAX_JOBS, SCRUB_MAX_CHARS,
     TURN_RETENTION_KEEP_DAYS, TURN_RETENTION_MAX_BYTES, TURN_RETENTION_MAX_JOBS,
     RETENTION_REMOTE_LESS_HISTORY_BYTES, NOTICE_RETENTION_KEEP_DAYS,
-    Closure, Decision, Exit, Lane, Reading,
+    FULL_ACCESS, Closure, Decision, Exit, Lane, Reading,
 )
 
 DEFAULT_POLICY_PATH = Path(__file__).with_name("default_policy.json")
@@ -37,28 +37,32 @@ def push_settings(policy: Mapping[str, Any]) -> dict[str, Any]:
     return {**PUSH_DEFAULTS, **policy.get("push", {})}
 
 
+def task_permission(policy: Mapping[str, Any], task: str | None) -> str:
+    """C-11.1: a named task overrides the wildcard, which also covers taskless jobs."""
+    permissions = policy.get("permissions") or {}
+    return permissions.get(task or "") or permissions.get("*") or "read-only"
+
+
 def resolve_sandbox(policy: Mapping[str, Any], source: str, *, task: str | None,
                     in_place: bool = False, git: bool = False,
                     isolated: bool = False, gate: bool = False) -> str:
     """C-11.1: worktree-write is conditional policy authority, never a downgrade."""
     if source != "policy":
         return source
+    chosen = task_permission(policy, task)
+    if chosen == FULL_ACCESS:
+        return FULL_ACCESS
     if isolated or gate:
         return "read-only"
-    permissions = policy.get("permissions") or {}
-    chosen = permissions.get(task or "") or permissions.get("*") or "read-only"
     if chosen == "worktree-write":
         return "workspace-write" if git and not in_place else "read-only"
     return chosen if chosen in ("workspace-write", "read-only") else "read-only"
 
 
 def full_access_permitted(policy: Mapping[str, Any], task: str | None) -> bool:
-    """C-11.1, C-12.12: task eligibility for a separate full-access request.
-
-    `*` includes taskless jobs. An omitted or empty list authorizes no task.
-    """
+    """C-12.12: either the effective permission or the opt-in list grants access."""
     tasks = (policy.get("full_access") or {}).get("tasks") or ()
-    return "*" in tasks or (task is not None and task in tasks)
+    return task_permission(policy, task) == FULL_ACCESS or "*" in tasks or (task is not None and task in tasks)
 
 
 def job_needs_shell(policy: Mapping[str, Any], job: Mapping[str, Any]) -> bool:
@@ -700,8 +704,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     for task, sandbox in permissions.items():
         if task != "*" and task not in chains:
             fail(f"permissions.{task}", "unknown task; expected a chains key or *")
-        if sandbox not in ("read-only", "workspace-write", "worktree-write"):
-            fail(f"permissions.{task}", "must be read-only, workspace-write or worktree-write")
+        if sandbox not in ("read-only", "workspace-write", "worktree-write", FULL_ACCESS):
+            fail(f"permissions.{task}", "must be read-only, workspace-write, worktree-write or danger-full-access")
     for task in chains:
         if task not in permissions and "*" not in permissions:
             fail(f"permissions.{task}", "missing sandbox; provide this task or *")
@@ -1011,7 +1015,7 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     value["providers"] = {**providers, "codex": {**codex, "ca_bundle": bundle}}
 
     # `full_access` (C-12.12): task eligibility to request danger-full-access.
-    # Omitted or empty means no eligible tasks.
+    # This list grants additional opt-ins without changing defaults.
     full_access = value.get("full_access", {})
     if not isinstance(full_access, dict):
         fail("full_access", "must be an object")

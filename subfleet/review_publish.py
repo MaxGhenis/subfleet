@@ -65,7 +65,7 @@ SELF_TEST_COMMAND = "gh pr comment 1 --body x"
 
 
 def publishing_denied(job: JobSpec) -> bool:
-    return job.task == "review" or job.kind == "gate-review"
+    return job.task == "review" or job.kind == "gate-review" or (job.isolated_review and job.full_access)
 
 
 def pinned_environment() -> dict[str, str]:

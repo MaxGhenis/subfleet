@@ -224,7 +224,7 @@ def test_missing_required_key_names_file_and_key(tmp_path, policy_data, key):
     ("desktop_login", "sometimes", "desktop_login"),
     ("permissions", [], "permissions"),
     ("permissions", {}, "permissions.lookup"),
-    ("permissions.build", "danger-full-access", "permissions.build"),
+    ("permissions.build", "unknown-sandbox", "permissions.build"),
     ("permissions.typo", "read-only", "permissions.typo"),
     ("retired", [], "retired"),
     ("retired.sol", "typo", "retired.sol"),
