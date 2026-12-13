@@ -1762,6 +1762,26 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
     lost: Exception | None = None
     answered_at = started
     deadline_at = None if timeout is None else started + timeout
+    as_json = quiet or bool(getattr(args, "json", False))
+    refused = False                           # the daemon answered, and said no
+
+    def report_finished() -> int:
+        worst = int(Exit.OK)
+        for job_id, job in sorted(finished.items()):
+            if as_json:
+                emit(job)
+            else:
+                note(_wait_summary(job))
+            worst = max(worst, exit_for_job(job, quiet=as_json))
+        return worst
+
+    def end_early() -> None:
+        """C-15.4: report the jobs that did end. If the daemon was lost and not a
+        refusal, the rest are in a state this wait doesn't know."""
+        report_finished()
+        if reached and not refused:
+            _wait_unknown(pending, mine, last)
+
     try:
         client = _client(args, timeout=WAIT_POLL_MAX_S + WAIT_TRANSPORT_SLACK_S)
         identity = daemon_identity(client)
@@ -1795,18 +1815,20 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     timed_out = True
                     break
                 if isinstance(exc, DaemonError):
-                    reached, answered_at = True, now
-                    identity = _wait_answered(window, client, identity)
                     # C-15.10: older daemons report a retired resolver job as
                     # unknown. This too is an answer, even when we skip it.
                     gone = _unknown_job(exc) if adopting else None
-                    if gone is not None and gone not in requested and gone not in retired:
+                    skip = gone is not None and gone not in requested and gone not in retired
+                    if not (skip or exc.busy):
+                        refused = True      # a refusal ends the wait, so no "still waiting"
+                        raise
+                    reached, answered_at = True, now
+                    identity = _wait_answered(window, client, identity)
+                    if skip:
                         retired.add(gone)
                         pending.discard(gone)
                         busy, streak = None, 0
                         continue
-                    if not exc.busy:
-                        raise
                     busy = exc
                 elif isinstance(exc, (DaemonUnavailable, ResponseLost)):
                     if isinstance(exc, DaemonStopped) or (isinstance(exc, DaemonUnavailable) and not reached):
@@ -1828,11 +1850,7 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                             note(f"{PROG} wait: the daemon has not answered for "
                                  f"{now - answered_at:.0f}s, and the {window.seconds:g}s "
                                  f"restart window from its first failed poll has passed")
-                            _note_retired_before_error(retired, retired_in_answers, exc)
-                            code = (_daemon_down(exc) if isinstance(exc, DaemonUnavailable)
-                                    else _protocol_failure(exc))
-                            _wait_unknown(pending, mine, last)
-                            return code
+                            raise
                 else:
                     raise
                 streak += 1
@@ -1843,8 +1861,9 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 continue
             except OSError as exc:
                 # The client lets some transport errors out raw (e.g. creating the
-                # socket in _call_once). Add the skipped line before main reports it.
+                # socket in _call_once). Add these lines before main reports it.
                 _note_retired_before_error(retired, retired_in_answers, exc)
+                end_early()
                 raise
             now = time.monotonic()
             if deadline_at is not None and now > deadline_at:
@@ -1884,50 +1903,45 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 if deadline_at is not None:
                     pause = min(pause, max(0.0, deadline_at - time.monotonic()))
                 time.sleep(pause)
-    except DaemonUnavailable as exc:
+    except (DaemonUnavailable, DaemonError, ProtocolError) as exc:
         _note_retired_before_error(retired, retired_in_answers, exc)
-        return _daemon_down(exc)
-    except DaemonError as exc:
-        _note_retired_before_error(retired, retired_in_answers, exc)
-        return _daemon_error(exc)
-    except ProtocolError as exc:
-        _note_retired_before_error(retired, retired_in_answers, exc)
-        return _protocol_failure(exc)
+        code = (_daemon_down(exc) if isinstance(exc, DaemonUnavailable)
+                else _daemon_error(exc) if isinstance(exc, DaemonError) else _protocol_failure(exc))
+        end_early()
+        return code
 
-    worst = int(Exit.OK)
-    as_json = quiet or bool(getattr(args, "json", False))
+    silent = timed_out and window.since is not None     # the deadline passed during an outage
     if timed_out and busy is not None:
         note(f"{PROG} wait: the daemon was still busy ({busy}); the jobs are unaffected")
-    if timed_out and window.since is not None:
+    if silent:
         note(f"{PROG} wait: the daemon has not answered for "
              f"{time.monotonic() - answered_at:.0f}s ({lost})")
-    for job_id, job in sorted(finished.items()):
-        if as_json:
-            emit(job)
-        else:
-            note(_wait_summary(job))
-        worst = max(worst, exit_for_job(job, quiet=as_json))
+    worst = report_finished()
     if finished:
         _offer_waited(client, finished.values())
     elapsed = time.monotonic() - started
     for job_id in sorted(pending):
         if as_json:
-            emit({"job_id": job_id, "state": "running", "timeout": True,
+            emit({"job_id": job_id, "state": "unknown" if silent else "running", "timeout": True,
                   "waited_s": round(elapsed, 1)})
         else:
-            note(f"{PROG} wait: {job_id} still running after {elapsed:.0f}s (timeout)")
+            note(f"{PROG} wait: {job_id} " + ("not known to have ended" if silent else "still running")
+                 + f" after {elapsed:.0f}s (timeout)")
         worst = max(worst, int(Exit.WAIT_TIMEOUT))
     if timed_out and not pending and not finished:
         # --mine and --last never seed `pending`, so a deadline that expires
         # before the daemon names a job is still a timeout, not success.
         if as_json:
-            emit({"state": "running", "timeout": True, "waited_s": round(elapsed, 1)})
+            emit({"state": "unknown" if silent else "running", "timeout": True,
+                  "waited_s": round(elapsed, 1)})
         else:
             note(f"{PROG} wait: nothing reached a terminal state in "
                  f"{elapsed:.0f}s (timeout)")
         worst = max(worst, int(Exit.WAIT_TIMEOUT))
     if retired:
         note(_retired_note(retired))
+    if silent:
+        _wait_unknown(pending, mine, last)
     return worst
 
 

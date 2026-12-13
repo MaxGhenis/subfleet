@@ -406,6 +406,20 @@ def test_d1_a_death_between_the_peer_job_and_its_journal_entry_finds_the_same_jo
         world.check_d4(final)
 
 
+@pytest.mark.parametrize("column, value", [("kind", "run"), ("round_lease", "another round's lease")])
+def test_d1_a_job_of_another_kind_or_round_is_not_adopted(column, value):
+    """C-6.2: the round follows a job it finds only when that job is a gate review
+    under the round's own lease. A row that isn't goes to the submit, which refuses a
+    request id used with another payload, and the round ends blocked."""
+    with gate_world("plan", ("before", "round-submitted")) as world:
+        world.core.policy_digest = "edited before the kickstart"
+        with world.core.store.transaction() as tx:
+            tx.execute(f"UPDATE jobs SET {column}=?", (value,))
+        answer = world.poll()
+        assert (answer["code"], answer["status"]) == (4, "blocked"), answer
+        assert world.core._gate_service._load(world.gate_id)["rounds"][-1]["peer_run_id"] is None
+
+
 @pytest.mark.parametrize("kind, flags", [("plan", "--expect-sha256 SHA256"),
                                          ("pr", "--expect-head HEAD --expect-base BASE")])
 def test_a_start_that_died_before_its_round_answers_a_code_not_none_for_ever(kind, flags):

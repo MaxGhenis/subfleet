@@ -146,6 +146,11 @@ def follow(client, gate_id: str, *, poll_interval: float = .25, reached: bool = 
                 identity, served_at = _answered(window, client, identity, gate_id), time.monotonic()
                 if result.get("code") is not None:
                     return result
+                if result.get("status") == "ready":
+                    # A daemon from before this clause answers a gate without a round
+                    # with no code, for ever. The daemon's own answer names the flags.
+                    return {**result, "code": 4, "message": "the gate has no peer round to poll. Start one "
+                            f"with subfleet gate continue {gate_id} --main-approve"}
                 streak = 0
                 time.sleep(poll_interval)
                 continue
@@ -178,9 +183,10 @@ def _first(client, op: str, payload: dict) -> dict:
         time.sleep(busy_pause(streak))
 
 
-def _resume(gate_id: str | None) -> None:
-    """C-15.4: an exit 1 that leaves a gate behind names the command that resumes it."""
-    if gate_id:
+def _resume(gate_id: str | None, command: str) -> None:
+    """C-15.4: an exit 1 that leaves a gate behind names the command that resumes it,
+    unless that is the command that just ended."""
+    if gate_id and command != "poll":
         _note(f"gate {gate_id} stays in the daemon with any peer job it started; "
               f"resume with: subfleet gate poll {shlex.quote(gate_id)}")
 
@@ -224,7 +230,7 @@ def run(args, *, client=None, runner=subprocess.run, root: Path | None = None,
                             reached=False)
             _emit(result, args.json)
             if int(result["code"]) == 1:
-                _resume(gate_id)
+                _resume(gate_id, args.gate_command)
             return int(result["code"])
         # Validate input requiring no artifact/store before attempting transport.
         if args.gate_command != "continue" and not args.main_approve:
@@ -240,13 +246,10 @@ def run(args, *, client=None, runner=subprocess.run, root: Path | None = None,
             if payload.get(key):
                 payload[key] = str(Path(payload[key]).expanduser().resolve())
         op = "gate.continue" if args.gate_command == "continue" else "gate.start"
-        try:
-            result = _first(client, op, payload)
-        except ResponseLost:
-            if op == "gate.continue":
-                gate_id = args.gate_id  # C-16.3: it may have been done; a poll shows which
-            raise
-        gate_id = result.get("gate_id")
+        if op == "gate.continue":
+            gate_id = args.gate_id      # C-16.3: a lost one may have been done; a poll shows which
+        result = _first(client, op, payload)
+        gate_id = result.get("gate_id") or gate_id
         if result.get("job_id") and result.get("code") is None:
             print(f"subfleet gate: {result['gate_id']} peer job {result['job_id']}", file=sys.stderr)
         if result.get("code") is None:
@@ -254,12 +257,12 @@ def run(args, *, client=None, runner=subprocess.run, root: Path | None = None,
             result = follow(client, result["gate_id"], poll_interval=poll_interval)
         _emit(result, args.json)
         if int(result["code"]) == 1:
-            _resume(gate_id)
+            _resume(gate_id, args.gate_command)
         return int(result["code"])
     except (GateError, PolicyError) as exc:
         print(f"subfleet gate: {exc}", file=sys.stderr)
         if int(exc.code) == 1:
-            _resume(gate_id)
+            _resume(gate_id, args.gate_command)
         return int(exc.code)
     except (DaemonUnavailable, DaemonError, ProtocolError, OSError, ValueError) as exc:
         print(f"subfleet gate: {exc}", file=sys.stderr)
@@ -267,11 +270,11 @@ def run(args, *, client=None, runner=subprocess.run, root: Path | None = None,
             print(f"  fix: {exc.fix}", file=sys.stderr)
         if isinstance(exc, ProtocolError) and exc.code == Exit.DAEMON_UNAVAILABLE:
             return int(Exit.DAEMON_UNAVAILABLE)
-        _resume(gate_id)
+        _resume(gate_id, args.gate_command)
         return 1
     except KeyboardInterrupt:
         print("subfleet gate: interrupted; the peer job remains in the daemon store", file=sys.stderr)
-        _resume(gate_id)
+        _resume(gate_id, args.gate_command)
         return 1
 
 

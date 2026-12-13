@@ -49,6 +49,7 @@ from subfleet import cli, hooks
 from subfleet import client as client_module
 from subfleet.client import Client, DaemonError, DaemonUnavailable, ResponseLost
 from subfleet.contracts import WAIT_POLL_MAX_S, Exit
+from subfleet.protocol import ProtocolError
 
 JOB = "20261010-090600-restart-proof"
 #: The transport budget of one poll of a wait with no `--timeout` (`wait_jobs`).
@@ -473,7 +474,7 @@ def test_c15_4_a_timeout_shorter_than_the_window_still_exits_124(fake, capsys):
     assert time.monotonic() - started <= 3 + 1.0
     joined()
     err = capsys.readouterr().err
-    assert f"{JOB} still running after" in err and "(timeout)" in err
+    assert f"{JOB} not known to have ended after" in err and "(timeout)" in err
     assert "the daemon has not answered for" in err and "restart window" not in err
 
 
@@ -649,6 +650,114 @@ def test_c15_4_a_stopped_holder_after_contact_still_gets_its_repair(monkeypatch,
     err = capsys.readouterr().err
     assert polls == ["wait", "wait"] and "99999991" in err
     assert "restart window" not in err and "subfleet daemon start" not in err
+
+
+#: One `wait_jobs` against a script, for the ends the interleavings below don't draw.
+def scripted_wait(monkeypatch, replies, *, ids=(JOB,), **options):
+    """One `wait_jobs` on a fake clock. Each poll takes the next of `replies`: a
+    result, or an error to raise. The last one answers every later poll. A lost
+    answer takes the poll's whole budget."""
+    clock, polls = Clock(), []
+    options = {"timeout": None, **options}
+
+    def call(op, args, *, timeout, **kwargs):
+        reply = replies[min(len(polls), len(replies) - 1)]
+        polls.append(args)
+        if isinstance(reply, ResponseLost):
+            clock.now += timeout
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    namespace = SimpleNamespace(json=options.pop("json", False))
+    return cli.wait_jobs(namespace, ids, **options), polls
+
+
+STILL_RUNNING = {"timeout": True, "jobs": [{"job_id": JOB, "state": "running"}]}
+
+
+def test_c15_4_a_timeout_during_an_outage_does_not_say_running(monkeypatch, capsys):
+    """The daemon went silent before the deadline, so the wait doesn't know."""
+    code, _ = scripted_wait(monkeypatch, [STILL_RUNNING, unavailable(FileNotFoundError(2, "gone"))], timeout=20)
+    err = capsys.readouterr().err.splitlines()
+    assert code == 124
+    assert any(line.startswith(f"subfleet wait: {JOB} not known to have ended after 20s (timeout)") for line in err)
+    assert not any("still running" in line for line in err)
+    assert err[-1] == f"subfleet wait: the job's state is unknown. Check with subfleet runs show {JOB}"
+
+
+@pytest.mark.parametrize("ids, options", [((JOB,), {}), ((), {"last": True})])
+def test_c15_4_a_json_timeout_during_an_outage_says_unknown(monkeypatch, capsys, ids, options):
+    """A JSON caller reads `state` as a fact. `timeout` and the exit stay as they were."""
+    gone = unavailable(FileNotFoundError(2, "gone"))
+    code, _ = scripted_wait(monkeypatch, [gone], ids=ids, timeout=20, reached=True, json=True, **options)
+    row = json.loads(capsys.readouterr().out)
+    assert code == 124 and row["state"] == "unknown" and row["timeout"] is True
+    code, _ = scripted_wait(monkeypatch, [{"timeout": True}], ids=ids, timeout=20, json=True, **options)
+    row = json.loads(capsys.readouterr().out)
+    assert code == 124 and row["state"] == "running"
+
+
+@pytest.mark.parametrize("options, check", [({"last": True}, "subfleet runs --last 1"),
+                                            ({"mine": "session-1"}, "subfleet runs --mine")])
+def test_c15_4_a_resolver_that_gives_up_names_its_own_listing(monkeypatch, capsys, options, check):
+    code, _ = scripted_wait(monkeypatch, [unavailable(FileNotFoundError(2, "gone"))], ids=(),
+                            reached=True, **options)
+    assert code == 69
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        f"subfleet wait: the job's state is unknown. Check with {check}")
+
+
+@pytest.mark.parametrize("error, code", [
+    (client_module.DaemonStopped(99999991, "T+"), 69),
+    (ProtocolError("the daemon speaks protocol 9", Exit.OPERATIONAL), 1),
+])
+def test_c15_4_every_way_to_lose_the_daemon_says_the_state_is_unknown(monkeypatch, capsys, error, code):
+    """Contact, then an end that is neither a restart nor an answer about the job."""
+    monkeypatch.setattr(client_module, "paused_by", lambda pid: None)
+    ended, polls = scripted_wait(monkeypatch, [STILL_RUNNING, error])
+    assert ended == code and len(polls) == 2
+    assert "state is unknown" in capsys.readouterr().err.splitlines()[-1]
+
+
+def test_c15_4_a_raw_socket_error_says_the_state_is_unknown_before_main_reports_it(monkeypatch, capsys):
+    with pytest.raises(OSError, match="no buffer space"):
+        scripted_wait(monkeypatch, [STILL_RUNNING, OSError(55, "no buffer space")])
+    assert "state is unknown" in capsys.readouterr().err.splitlines()[-1]
+    with pytest.raises(OSError, match="no buffer space"):
+        scripted_wait(monkeypatch, [OSError(55, "no buffer space")])
+    assert "state is unknown" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_c15_4_a_wait_that_gives_up_still_reports_the_jobs_that_ended(monkeypatch, capsys, as_json):
+    """Two jobs, one known to have failed when the daemon goes for good. The wait
+    reports that one, and calls only the other unknown."""
+    other = JOBS[0]
+    ended = {"job_id": other, "state": "failed", "rc": 3}
+    code, _ = scripted_wait(monkeypatch, [
+        {"timeout": True, "jobs": [ended, {"job_id": JOB, "state": "running"}]},
+        unavailable(FileNotFoundError(2, "gone"))], ids=(JOB, other), json=as_json)
+    out, err = capsys.readouterr()
+    assert code == 69
+    if as_json:
+        assert json.loads(out.splitlines()[0])["job_id"] == other
+    else:
+        assert f"{other} FAILED rc=3" in err
+    assert err.splitlines()[-1] == f"subfleet wait: the job's state is unknown. Check with subfleet runs show {JOB}"
+
+
+def test_c15_4_a_refusal_after_an_outage_is_not_called_still_waiting(monkeypatch, capsys):
+    """The daemon came back and refused the poll: it answered, so nothing is unknown,
+    and the wait ends, so nothing is still waiting."""
+    code, polls = scripted_wait(monkeypatch, [
+        STILL_RUNNING, unavailable(FileNotFoundError(2, "gone")),
+        DaemonError(2, f"unknown job {JOB!r}", "check the id")])
+    err = capsys.readouterr().err
+    assert code == 2 and len(polls) == 3
+    assert "unknown job" in err and "still waiting" not in err and "state is unknown" not in err
 
 
 def test_c15_4_refusal_diagnosis_uses_the_wait_deadline(monkeypatch, capsys):

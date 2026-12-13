@@ -458,6 +458,44 @@ def test_c15_4_gate_poll_resumes_a_gate_and_finds_no_daemon_at_once(fake, tmp_pa
     assert set(fake.ops()) == {"gate.poll"}
 
 
+def test_c15_4_a_gate_without_a_round_ends_at_once_on_an_older_daemon(fake, tmp_path):
+    """A daemon from before this clause answers a gate that never reserved a round
+    `ready` with no code, at every poll. The client gives it the code 4 a newer daemon
+    does, and names the command that starts a round."""
+    class Ready(Gate):
+        def poll(self):
+            self.executed += 1
+            return {"gate_id": GATE, "status": "ready", "code": None, "job_id": None, "round": 0, "message": None}
+
+    fake.gate = Ready(steps=1, code=0)
+    fake.start(original_process())
+    rc, out, err = gate(fake, tmp_path, "poll", GATE, "--json")
+    assert rc == 4 and fake.gate.executed == 1, err
+    assert f"subfleet gate continue {GATE} --main-approve" in json.loads(out)["message"]
+
+
+def test_c15_4_every_exit_1_of_a_continue_names_the_poll(fake, tmp_path, monkeypatch):
+    """The caller gave the gate id, so it is known however the continue ends: with no
+    daemon, or with one that is still recovering when the window passes."""
+    rc, _out, err = gate(fake, tmp_path, "continue", GATE)
+    assert rc == 1 and "no daemon at" in err and RESUME in err, err
+    monkeypatch.setattr(client_module, "RESTART_WINDOW_S", .2)
+    fake.recovering = True
+    fake.start(original_process())
+    rc, _out, err = gate(fake, tmp_path, "continue", GATE)
+    assert rc == 1 and RESUME in err, err
+
+
+def test_c15_4_a_gate_poll_never_tells_you_to_run_itself_again(fake, tmp_path, monkeypatch):
+    rc, _out, err = gate(fake, tmp_path, "poll", GATE)
+    assert rc == 1 and "no daemon at" in err and "resume with" not in err, err
+    monkeypatch.setattr(client_module, "RESTART_WINDOW_S", .2)
+    fake.drop = {"gate.poll"}
+    fake.start(original_process())
+    rc, _out, err = gate(fake, tmp_path, "poll", GATE)
+    assert rc == 1 and "restart window" in err and "resume with" not in err, err
+
+
 def test_gate_poll_is_a_gate_verb():
     """C-17.1: `poll` joins `pr`, `plan` and `continue`, on both entry points."""
     args = cli.build_parser().parse_args(["gate", "poll", GATE, "--json"])
