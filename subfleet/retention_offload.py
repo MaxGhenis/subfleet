@@ -29,8 +29,11 @@ Offload, for one archive, under an exclusive lock (``<state>/archive/.lock.<name
    full-synced snapshot, atomic replacement, and another directory sync;
 3. the copy is read back: each stored file's SHA-256 against the manifest,
    the bundle's against the stub and its heads against the manifest;
-   a mismatch stops the archive with the internal copy untouched;
-4. the stub reads ``verified``; unless ``--keep-internal`` it is marked
+   a mismatch stops the archive with the internal copy untouched. Reads can
+   hit cached pages or the drive cache. Durability depends on the fsyncs,
+   the group's F_FULLFSYNC and the drive honouring the flush;
+4. the stub reads ``verified``; unless ``--keep-internal`` or the job has
+   become unsettled since the copy began, it is marked
    ``removing``, and only internal entries whose size and SHA-256 still match
    are removed; then it reads ``offloaded``;
 5. one line per archive goes to ``<state>/archive/.offload.jsonl``.
@@ -85,7 +88,7 @@ STUB = "offload.json"
 LOG = ".offload.jsonl"
 FOLDER = "subfleet-archive"
 STATES = ("copying", "verified", "offloaded")
-#: The target volume must have the batch's bytes plus this share free.
+#: The target must have the estimated allocation plus this share free.
 HEADROOM = 0.10
 STORED_MODE = 0o600
 OWNER = ".owner.json"
@@ -363,7 +366,7 @@ def plan(root: Path, name: str) -> Plan:
 # --- reading, copying, checking ---------------------------------------------------------------
 
 def _nocache(fd: int) -> None:
-    """Keep these bytes out of the page cache, so a read-back reads the medium."""
+    """Discourage caching. F_NOCACHE neither evicts existing pages nor bypasses the drive cache."""
     try:
         fcntl.fcntl(fd, _F_NOCACHE, 1)
     except OSError:
@@ -473,10 +476,18 @@ class Owner:
             line = b"\n" + line
         fd = self._open_marker(os.O_WRONLY | os.O_APPEND)
         try:
+            start = os.fstat(fd).st_size
             _step("ledger-before-append")
             _write_all(fd, line)
             _step("ledger-appended")
-            rfs.fullsync(fd)
+            try:
+                rfs.fullsync(fd)
+            except OSError:
+                # No name in this batch has been published. Undo just this
+                # append while holding the lock, preserving all earlier claims.
+                if os.fstat(fd).st_size == start + len(line):
+                    os.ftruncate(fd, start)
+                raise
             self._check_marker()
             _step("ledger-synced")
         finally:
@@ -702,9 +713,8 @@ def _ownership(folder_fd: int, stub: dict[str, Any], planned: Plan, *,
                 rfs.fullsync(fd)
         finally:
             os.close(fd)
-        if create or drop:
-            owner.recover_tail()
         if create:
+            owner.recover_tail()
             _sweep_owner_temps(folder_fd, entries=True)
     if create:
         os.fchmod(folder_fd, 0o700)
@@ -713,7 +723,7 @@ def _ownership(folder_fd: int, stub: dict[str, Any], planned: Plan, *,
 
 
 def _sync_payload(fd: int, last: bool) -> None:
-    """Hand this file to the drive, then drain the whole group on its last file."""
+    """Hand this file to the drive and request a cache flush on the group's last file."""
     os.fsync(fd)
     if last:
         rfs.fullsync(fd)
@@ -1077,10 +1087,23 @@ def target(root: Path, to: Path, *, allow_unencrypted: bool) -> tuple[Target | N
             why.append(f"{to} is on the state root's own volume {volume.name!r}; offloading there frees nothing")
     except (OSError, ValueError) as exc:
         why.append(f"the state root's volume could not be read ({exc})")
+    if volume.block_size <= 0:
+        return None, [*why, f"{to}: its volume reported an invalid block size"]
     try:
         under = _under(volume.mount, directory)
     except ValueError as exc:
         return Target(directory, volume, "", _source(root)), [*why, str(exc)]
+    if sys.platform == "darwin" and not why:
+        # The grouped writes require a drive flush. Probe even on a dry run,
+        # before creating a lock, stub or target entry, without fsync fallback.
+        try:
+            fd = rfs.open_dir(directory)
+            try:
+                rfs.flush_drive(fd)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            why.append(f"{to}: grouped offload requires F_FULLFSYNC on the target folder ({exc})")
     return Target(directory, volume, under, _source(root)), why
 
 
@@ -1139,13 +1162,22 @@ class _BatchItem:
     name: str
     files: int
     total: int
+    allocated: int
     manifest_sha256: str
 
     @classmethod
-    def from_plan(cls, found: Plan) -> _BatchItem | None:
+    def from_plan(cls, found: Plan, block: int) -> _BatchItem | None:
         if not found.stores and not found.bundle:
             return None
-        return cls(found.name, len(found.stores), found.total, found.manifest_sha256)
+
+        def allocation(size: int) -> int:
+            # At least one data block, plus one block for the file record.
+            return (max(1, (size + block - 1) // block) + 1) * block
+
+        allocated = sum(allocation(size) for size, _ in found.stores.values())
+        if found.bundle:
+            allocated += allocation(found.bundle_bytes)
+        return cls(found.name, len(found.stores), found.total, allocated, found.manifest_sha256)
 
 
 def _offload_candidates(root: Path, where: Target, keep_internal: bool,
@@ -1203,7 +1235,7 @@ def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 
             report["skipped"].append({"archive": name, "reason": reason})
             continue
         try:
-            item = _BatchItem.from_plan(plan(root, name))
+            item = _BatchItem.from_plan(plan(root, name), where.volume.block_size)
         except (OSError, ValueError) as exc:
             report["skipped"].append({"archive": name, "reason": f"manifest.json unreadable: {exc}"})
             continue
@@ -1215,20 +1247,22 @@ def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 
         report["batch_files"] += item.files
         report["batch_bytes"] += item.total
     report["batch_archives"] = len(batch)
-    need = report["batch_bytes"] + int(report["batch_bytes"] * HEADROOM)
+    allocated = sum(item.allocated for item in batch)
+    need = allocated + int(allocated * HEADROOM)
     if batch and where.volume.free < need:
         refused.append(f"volume {where.volume.name!r} has {where.volume.free} bytes free; the batch needs "
-                       f"{report['batch_bytes']} plus 10% ({need})")
+                       f"{allocated} bytes for data blocks and file records plus 10% ({need})")
     report["refused"] = refused
     if refused or dry_run:
         return report
     sweep_stale_locks(root)
     for item in batch:
-        report["results"].append(_offload_locked(root, item, where, keep_internal))
+        report["results"].append(_offload_locked(root, item, where, keep_internal, max_files))
     return report
 
 
-def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: bool) -> dict[str, Any]:
+def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: bool,
+                    max_files: int | None) -> dict[str, Any]:
     name = item.name
     result: dict[str, Any] = {"archive": name, "files": item.files, "bytes": item.total}
     try:
@@ -1238,10 +1272,13 @@ def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: 
                 found = plan(root, name)
                 if found.manifest_sha256 != item.manifest_sha256:
                     raise Failed("manifest.json changed after planning")
+                if max_files is not None and len(found.stores) > max_files:
+                    return {**result, "outcome": "skipped",
+                            "reason": f"{len(found.stores)} files in manifest, over --max-files {max_files}"}
                 reason, stub = _offload_skip(root, name, where, keep_internal)
                 if reason is not None:
                     return {**result, "outcome": "skipped", "reason": reason}
-                result["outcome"], result["left_internal"] = _offload_one(root, found, where, keep_internal, stub)
+                result.update(_offload_one(root, found, where, keep_internal, stub))
             except (Failed, OSError, ValueError, rgit.GitError, rfs.TreeError) as exc:
                 result.update(outcome="failed", error=str(exc))
             _log(root, {"op": "offload", **result, "volume": where.volume.uuid, "path": where.path_of(name)})
@@ -1253,7 +1290,7 @@ def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: 
 
 
 def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
-                 stub: dict[str, Any] | None) -> tuple[str, list[str]]:
+                 stub: dict[str, Any] | None) -> dict[str, Any]:
     name, base = found.name, found.base
     _clean_stub_temps(base)
     if stub is None:
@@ -1324,15 +1361,23 @@ def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
         finally:
             os.close(folder_fd)
     if keep_internal:
-        return "verified", []
-    if not stub.get("removing"):
-        _save(root, name, stub, removing=True, keep_internal=False)
+        return {"outcome": "verified", "left_internal": []}
+    reason, current = _offload_skip(root, name, where, keep_internal)
+    if reason is not None:
+        return {"outcome": "skipped", "reason": reason}
+    if current != stub:
+        raise Failed(f"{STUB} changed during offload")
+    # A previous rename of the stub may be visible despite a failed folder
+    # flush. Persist the selection again before resuming a partial removal.
+    resuming = stub.get("removing")
+    _save(root, name, stub, removing=True, keep_internal=False)
+    if not resuming:
         _step("removing")
     left = _remove_internal(base, found, stub, where.volume.mount)
     _step("removed")
     _save(root, name, stub, state="offloaded", offloaded_at=_now(), left_internal=left)
     _step("offloaded")
-    return "offloaded", left
+    return {"outcome": "offloaded", "left_internal": left}
 
 
 def _bundle_sha(root: Path, found: Plan) -> str | None:
@@ -1704,14 +1749,20 @@ def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple
         path, owner = folder()
         folder_fd = owner.fd
         owner.preflight(found)
-        _sweep_owner_temps(folder_fd, entries=True)
+    except (VolumeMissing, OSError, Failed) as exc:
+        return f"kept: {exc}"
+    # Read-only refusals can keep an inaccessible external copy. Once we
+    # modify it, flush failures must leave the recalled stub for a retry.
+    owner.recover_tail()
+    _sweep_owner_temps(folder_fd, entries=True)
+    try:
         try:
             files_fd = rfs.open_dir("files", dir_fd=folder_fd)
         except FileNotFoundError:
             pass
         if files_fd is not None:
             owner.check("files", os.fstat(files_fd))
-    except (VolumeMissing, OSError, Failed) as exc:
+    except (OSError, Failed) as exc:
         if files_fd is not None:
             os.close(files_fd)
         return f"kept: {exc}"
@@ -1753,19 +1804,21 @@ def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple
         return f"kept {path}: its ownership marker changed"
     os.unlink(OWNER, dir_fd=folder_fd)
     rfs.fullsync(folder_fd)
+    volume, _ = _external(stub)
+    parent_fd = _open_below(volume.mount, str(Path(stub["path"]).parent))
     try:
-        volume, _ = _external(stub)
-        parent_fd = _open_below(volume.mount, str(Path(stub["path"]).parent))
+        named = _lstat_at(parent_fd, path.name)
+        if named is None or _identity(named) != owner.data["directory"]:
+            return f"kept {path}: its directory changed"
         try:
-            named = _lstat_at(parent_fd, path.name)
-            if named is None or _identity(named) != owner.data["directory"]:
-                return f"kept {path}: its directory changed"
             os.rmdir(path.name, dir_fd=parent_fd)
-            rfs.fullsync(parent_fd)
-        finally:
-            os.close(parent_fd)
-    except OSError:
-        return f"kept {path}: it holds entries that are not the archive's"
+        except OSError as exc:
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                return f"kept {path}: it holds entries that are not the archive's"
+            raise
+        rfs.fullsync(parent_fd)
+    finally:
+        os.close(parent_fd)
     return "dropped"
 
 

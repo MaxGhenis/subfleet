@@ -10,7 +10,7 @@ replace with stand-in volumes in a temporary folder:
 - `volumes()` is every mounted volume, encryption not read (None).
 
 The real reads are `statfs`/`getfsstat` (mount point, file system type, flags,
-free space) and `getattrlist` with `ATTR_VOL_UUID` and `ATTR_VOL_NAME` on the
+free space and block size) and `getattrlist` with `ATTR_VOL_UUID` and `ATTR_VOL_NAME` on the
 mount point. Nothing here writes to any volume.
 """
 from __future__ import annotations
@@ -46,12 +46,13 @@ class Volume:
     owners: bool          # keeps owners and permissions
     readonly: bool
     free: int             # bytes available to this user
+    block_size: int       # allocation unit used for the free-space count
     encrypted: bool | None = None     # None: not read, or unknown
 
     def describe(self) -> dict[str, object]:
         return {"uuid": self.uuid, "name": self.name, "mount": str(self.mount), "fstype": self.fstype,
                 "local": self.local, "owners": self.owners, "readonly": self.readonly, "free": self.free,
-                "encrypted": self.encrypted}
+                "block_size": self.block_size, "encrypted": self.encrypted}
 
 
 # --- the real reads (macOS) ---------------------------------------------------
@@ -165,7 +166,7 @@ def _volume(fs: _Statfs, *, encryption: bool) -> Volume:
     identity, name = _uuid_and_name(mount) if local else (None, None)
     return Volume(uuid=identity, name=name or Path(mount).name or mount, mount=Path(mount), fstype=fstype,
                   local=local, owners=not (flags & MNT_IGNORE_OWNERSHIP) and fstype not in NO_OWNERS,
-                  readonly=bool(flags & MNT_RDONLY), free=int(fs.f_bavail) * int(fs.f_bsize),
+                  readonly=bool(flags & MNT_RDONLY), free=int(fs.f_bavail) * int(fs.f_bsize), block_size=fs.f_bsize,
                   encrypted=_encrypted(mount) if encryption and local else None)
 
 

@@ -65,7 +65,8 @@ PROPERTY = settings(max_examples=EXAMPLES, deadline=None,
                     suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
 EXT_UUID = "6A1E0F7C-0FF1-4AD5-9C3B-5D2B7E0A1B2C"
 INTERNAL = rvol.Volume(uuid="B863062A-EC68-4C4A-8B8D-CE3815995D30", name="Macintosh HD", mount=Path("/"),
-                       fstype="apfs", local=True, owners=True, readonly=False, free=10 ** 15, encrypted=True)
+                       fstype="apfs", local=True, owners=True, readonly=False, free=10 ** 15,
+                       block_size=4096, encrypted=True)
 VOLATILE = ("started_at", "updated_at", "verified_at", "offloaded_at")
 
 
@@ -84,7 +85,7 @@ class Volumes:
 
     def mount(self, folder: Path, **overrides) -> rvol.Volume:
         fields = dict(uuid=EXT_UUID, name="Backup ☃", mount=Path(os.path.realpath(folder)), fstype="apfs",
-                      local=True, owners=True, readonly=False, free=10 ** 12, encrypted=True)
+                      local=True, owners=True, readonly=False, free=10 ** 12, block_size=4096, encrypted=True)
         fields.update(overrides)
         volume = rvol.Volume(**fields)
         self.mounted = [v for v in self.mounted if v.uuid != volume.uuid or v is INTERNAL] + [volume]
@@ -169,6 +170,7 @@ def quick_flushes():
     folder is flushed is `test_every_external_file_and_folder_is_flushed`."""
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(rfs, "fullsync", os.fsync)
+        mp.setattr(rfs, "flush_drive", os.fsync)  # Synthetic target capability probe.
         mp.setenv("GIT_CONFIG_COUNT", "1")
         mp.setenv("GIT_CONFIG_KEY_0", "core.fsync")
         mp.setenv("GIT_CONFIG_VALUE_0", "none")
@@ -747,8 +749,13 @@ def test_refused_targets_write_nothing(archives, volumes, tmp_path, overrides, p
 def test_free_space_must_cover_the_batch_plus_ten_percent(archives, volumes, tmp_path):
     src = archives.build(RICH)
     probe = fresh(tmp_path, volumes)
-    install(src, probe)
-    need = offload(probe, dry_run=True)["batch_bytes"]
+    name = install(src, probe)
+    found = rof.plan(probe.root, name)
+    block = probe.volume.block_size
+    sizes = [size for size, _ in found.stores.values()]
+    if found.bundle:
+        sizes.append(found.bundle_bytes)
+    need = sum((max(1, (size + block - 1) // block) + 1) * block for size in sizes)
     env = fresh(tmp_path, volumes, free=need + need // 10 - 1)
     name = install(src, env)
     assert any("plus 10%" in r for r in offload(env)["refused"])

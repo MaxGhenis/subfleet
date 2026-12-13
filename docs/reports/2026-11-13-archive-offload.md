@@ -82,7 +82,7 @@ I couldn't finish the requested test runs, and two existing retention tests fail
 - **UNPROVEN on real hardware:**
   - behaviour on real exFAT, network or encrypted external drives;
   - which `diskutil` keys mark an external volume as encrypted (I read `FileVault`, `EncryptionThisVolumeProper`, `Encryption`, `Encrypted`);
-  - whether `F_FULLFSYNC` plus `F_NOCACHE` makes the read-back come from the medium.
+  - whether the USB bridge and drive honour a cache flush. A successful immediate read-back can come from cache.
 
   The real `statfs`/`getattrlist`/`getfsstat` reads did run, read-only, against this host's temp folder.
 - **Never run against live state:** no CLI run against `~/.subfleet`.
@@ -478,19 +478,27 @@ Four times as many files wrote 3.99 times as many ledger bytes. The projection f
 
 The supplied inventory puts 158 GB in 22,132 archives with at most 2,000 stored files each. That subset accounts for about 0.9 million of the 20.4 million files. `--max-files 2000` selects that size class while preserving largest-first order and the existing eligibility checks. The dry run sums the selected manifests. Its JSON fields are `batch_archives`, `batch_files` and `batch_bytes`. Bundles contribute bytes only. Resumed archives count in full, consistent with the free-space check.
 
-The filter reads `stored_files` from `summary.json` before opening a manifest. It reports a skip if the count exceeds the ceiling, is missing, or is anything other than a non-negative JSON integer. Without the option, a missing count has no effect. Both the file ceiling and the byte floor are inclusive. Only selected archives count toward `--limit`.
+The filter reads `stored_files` from `summary.json` before opening a manifest. It reports a skip if the count exceeds the ceiling, is missing, or is anything other than a non-negative JSON integer. Without the option, a missing count has no effect. Both the file ceiling and the byte floor are inclusive. Only selected archives count toward `--limit`. Under the archive lock, offload checks the number of distinct stored files in the manifest again. If a stale summary understated that count and it exceeds the ceiling, the result gives the count and the reason for skipping the archive.
+
+The free-space check uses the target volume's allocation block size from `statfs`. Each distinct stored file and the bundle, if present, costs its size rounded up to whole blocks (at least one), plus one block for its record. Offload sums those estimates as it plans and adds 10% to the batch estimate. The reported `batch_bytes` still counts payload bytes. For example, 257 one-byte files on an 8192-byte block volume count as 257 payload bytes and require an estimated 514 blocks before headroom.
 
 The size ranking retains only the resume state from each stub. The selection pass reduces each plan to the archive name, totals and manifest digest. The locked pass reconstructs the plan and rejects a changed digest even if the summary was updated too. The unlimited 40-archive test observed one live `Plan` at peak across 80 planning calls. The ranking and report still scale with archive count.
 
 ### Durability and restart
 
+On macOS, offload tries `F_FULLFSYNC` on the target folder before writing anything, including on a dry run. A missing or failed operation refuses the target. The general retention sync helper retries an interrupted operation once and falls back to `fsync` only if the platform lacks `F_FULLFSYNC` or returns `ENOTSUP`, `ENOTTY` or `EINVAL`. An I/O error stops the operation.
+
 Each payload receives `fsync` after its mode and timestamps are set. The last file in a group receives `F_FULLFSYNC` as well. This relies on macOS asking the drive to drain its entire cache, including the earlier files' writes handed over by `fsync`. Groups include matching files on resume. A group ends at 128 files or before the next file would take it over 64 MiB. A larger file goes alone and the bundle forms its own group.
 
-After the data flush, offload makes any replacement unlink durable, appends and full-syncs the claims, then publishes with exclusive renames. The final directories and compacted ledger are synced before the full external read-back. Internal removal still requires that read-back and the individual checks at removal. Recall retains its independent file syncs.
+After the data flush, offload makes any replacement unlink durable, appends and full-syncs the claims, then publishes with exclusive renames. A failed group flush leaves that group unclaimed. A failed ledger flush stops publication. Offload full-syncs `files/` after its last rename and the archive folder after its last rename, before compacting the ledger. Before selecting `removing`, it checks the job's retention folder again. A revived job keeps its internal archive and a verified external copy that can resume once the job settles. Recall retains its independent file syncs.
+
+Read-back checks that the bytes returned for every stored file and the bundle match the recorded hashes. It also checks the bundle heads. `F_NOCACHE` discourages new caching but does not evict pages already in memory. An immediate read can also come from the drive's own cache. Before internal deletion, durability depends on the per-file `fsync` calls, the group's `F_FULLFSYNC`, the metadata flushes and the USB bridge and drive honouring those requests. A successful read-back alone cannot prove survival after a loss of power.
+
+**Safer first run on a drive.** Run offload with `--keep-internal` and confirm the selected archives reached `verified`. Cleanly unmount the drive and mount it again. Run offload against the same target and selection without `--keep-internal`. This second run opens and hashes every external file and the bundle from the remounted drive before it starts internal removal. It also checks each external file again before deleting its internal counterpart. Remounting clears the first run's filesystem cache. It cannot establish how the drive handles a power failure.
 
 ### Measured flush requests
 
-For a fresh offload of 66,640 one-byte stored files without a bundle, **full-sync calls fell from 67,186 to 1,067** across both volumes, a 98.4% reduction. These counts include removal, the stub transitions and the log. Larger payloads can reach the byte cap before the file cap.
+For a fresh offload of 66,640 one-byte stored files without a bundle, **full-sync calls fell from 67,186 to 1,067** across both volumes, a 98.4% reduction. These counts include removal, the stub transitions and the log. The measurements predate the additional macOS target probe, which runs once per invocation. Larger payloads can reach the byte cap before the file cap.
 
 | Calls during the full run | `cfd1362be518` | Grouped |
 | --- | ---: | ---: |
@@ -509,3 +517,11 @@ The independent 1,000-file test used actual scratch files and counted **41 full 
 The final group passed 49 tests with zero failures and zero skips. It covered the synthetic offload and volume suites plus seven earlier sync and permission cases run with synthetic archives in place of the Git-backed fixture. The SIGKILL sweep covered 42 fresh-copy, 14 verified-resume and 24 repair steps. Separate kills after the data flush and after the claim sync left the internal archive intact and retryable. A two-drive simulation kept only each drive's last full-sync image at every checked interruption. Before any internal removal the external image had to contain all payloads and claims and pass full read-back.
 
 Two preliminary disk-backed measurement attempts were stopped for time. The first in-memory harness intercepted the stub rename by mistake. After restricting that interception to payload publication, both measured runs completed. The full legacy suites, real volume probes and hardware power cuts were outside this synthetic run.
+
+### Flush-error review (#422)
+
+The audit covered 32 calls to `fullsync` outside `retention_fs` and three inside it. A retry can see a name even when its directory flush failed. Retirement now syncs an existing registration marker and its folder again, and retries the archive publication syncs after either rename. Offload persists the `removing` stub again before resuming deletion. Recall keeps the `recalled` stub if a flush fails during external cleanup.
+
+The synthetic tests inject `EIO` only on `F_FULLFSYNC` at the group, claim append, both final directories, compaction file and post-replacement directory. Each case checks the internal bytes and completes on retry. The group and append failures leave no new payload claims. Separate tests track the final renames and folder flushes by inode, and observe the hashes read before `removing` on a second run after `--keep-internal`.
+
+The first run had 67 passes and four failures because the fault injector also intercepted the failure log. After limiting the injection to the intended flush and adding recovery cases, 77 tests passed with two larger tests deselected. The complete rerun of `test_retention_offload_r4.py` and `test_retention_volume_offload_r1.py` passed all 79 tests with no skips. These runs used synthetic folders and volume identities. They did not exercise a physical remount, a USB drive or the four legacy offload suites.

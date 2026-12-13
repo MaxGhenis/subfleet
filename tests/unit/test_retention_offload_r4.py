@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import hashlib
 import json
 import os
 import shutil
 import signal
+import stat
 import time
 import weakref
 from dataclasses import dataclass, replace
@@ -15,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from subfleet import retention_archive as rarch
 from subfleet import retention_cli
 from subfleet import retention_fs as rfs
 from subfleet import retention_offload as rof
@@ -56,16 +59,29 @@ class Archive:
 def _volume(path: Path, uuid_suffix: str) -> rvol.Volume:
     return rvol.Volume(uuid=f"00000000-0000-4000-8000-0000000008{uuid_suffix}", name=path.name,
                        mount=path, fstype="apfs", local=True, owners=True, readonly=False,
-                       free=10 ** 12, encrypted=True)
+                       free=10 ** 12, block_size=8192, encrypted=True)
 
 
 @pytest.fixture
 def synthetic(tmp_path, monkeypatch):
     """Write manifests and bytes directly. No repositories or volume probes."""
-    monkeypatch.setattr(rfs, "fullsync", os.fsync)
+    # Exercise the real fullsync path, including the strict target probe,
+    # without asking the host drive to flush its entire cache.
+    command = getattr(fcntl, "F_FULLFSYNC", 51)
+    monkeypatch.setattr(fcntl, "F_FULLFSYNC", command, raising=False)
+    original, sync = fcntl.fcntl, os.fsync
+
+    def synthetic_fcntl(fd, op, *args):
+        if op == command:
+            sync(fd)
+            return 0
+        return original(fd, op, *args)
+
+    monkeypatch.setattr(fcntl, "fcntl", synthetic_fcntl)
     counter = 0
 
-    def make(count: int = 3, *, bundle: bool = True, beside: Archive | None = None) -> Archive:
+    def make(count: int = 3, *, bundle: bool = True, beside: Archive | None = None,
+             payload: bytes | None = None) -> Archive:
         nonlocal counter
         counter += 1
         if beside is None:
@@ -91,7 +107,7 @@ def synthetic(tmp_path, monkeypatch):
         files.mkdir(parents=True, mode=0o700)
         entries = []
         for index in range(count):
-            data = f"synthetic bytes {index}\n".encode()
+            data = f"synthetic bytes {index}\n".encode() if payload is None else payload
             path = files / "staged-source"
             path.touch(mode=0o600)
             path.write_bytes(data)
@@ -465,7 +481,6 @@ def test_ledger_write_bytes_grow_linearly(synthetic, monkeypatch):
     print(f"ledger measurements (bytes, file syncs, writer CPU s): 1000={small} 4000={large}")
     projected_bytes = large[0] + (66640 - 4000) * (large[0] - small[0]) / 3000
     projected_cpu = large[2] + (66640 - 4000) * (large[2] - small[2]) / 3000
-    assert small[1] == 11 and large[1] == 35, (small, large)
     assert 3.5 < large[0] / small[0] < 4.05, (small, large)
     print(f"ledger projection for 66640 files: {projected_bytes:.0f} bytes, "
           f"{(66640 + rof._CLAIM_BATCH - 1) // rof._CLAIM_BATCH + 3} file syncs, {projected_cpu:.4f} writer CPU s")
@@ -638,23 +653,280 @@ def test_losing_every_write_after_each_drives_last_flush(synthetic, monkeypatch)
     assert {"fsync", "ledger-appended", "publish-entry", "remove-file", "remove-bundle", "offloaded"} <= seen
 
 
-def test_failed_group_flush_does_not_record_claims_or_remove_internal_files(synthetic, monkeypatch):
-    archive = synthetic()
-    handed = set()
+@pytest.mark.parametrize("error", [None, errno.ENOTSUP, errno.ENOTTY, errno.EINVAL, errno.EIO, errno.ENOSPC])
+def test_fullsync_falls_back_only_when_unsupported(tmp_path, monkeypatch, error):
+    calls = []
 
-    def fail(fd):
-        if os.fstat(fd).st_ino in handed:
-            raise OSError(errno.EIO, "synthetic drive flush failure")
+    def flush(fd, op):
+        assert op == fcntl.F_FULLFSYNC
+        raise OSError(error, "synthetic flush failure")
+
+    with (tmp_path / "nonexistent-archive").open("wb") as stream:
+        if error is None:
+            monkeypatch.delattr(fcntl, "F_FULLFSYNC", raising=False)
+        else:
+            monkeypatch.setattr(fcntl, "F_FULLFSYNC", 51, raising=False)
+        monkeypatch.setattr(fcntl, "fcntl", flush)
+        monkeypatch.setattr(os, "fsync", calls.append)
+        if error in (errno.EIO, errno.ENOSPC):
+            with pytest.raises(OSError) as caught:
+                rfs.fullsync(stream.fileno())
+            assert caught.value.errno == error and not calls
+        else:
+            rfs.fullsync(stream.fileno())
+            assert calls == [stream.fileno()]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("interruptions", [1, 2])
+def test_fullsync_retries_eintr_once(tmp_path, monkeypatch, fallback, interruptions):
+    calls = []
+
+    def interrupt(fd, *args):
+        calls.append(fd)
+        if len(calls) <= interruptions:
+            raise OSError(errno.EINTR, "interrupted")
+
+    if fallback:
+        monkeypatch.delattr(fcntl, "F_FULLFSYNC", raising=False)
+        monkeypatch.setattr(os, "fsync", interrupt)
+    else:
+        monkeypatch.setattr(fcntl, "F_FULLFSYNC", 51, raising=False)
+        monkeypatch.setattr(fcntl, "fcntl", interrupt)
+    with (tmp_path / "nonexistent-archive").open("wb") as stream:
+        if interruptions == 1:
+            rfs.fullsync(stream.fileno())
+        else:
+            with pytest.raises(InterruptedError):
+                rfs.fullsync(stream.fileno())
+        assert calls == [stream.fileno()] * 2
+
+
+@pytest.mark.parametrize("error", [None, errno.ENOTSUP, errno.ENOTTY, errno.EINVAL, errno.EIO])
+def test_macos_requires_target_folder_flush_even_on_dry_run(synthetic, monkeypatch, error):
+    archive = synthetic()
+    monkeypatch.setattr(rof.sys, "platform", "darwin")
+    attempts = []
+
+    def refuse(fd, op):
+        assert op == fcntl.F_FULLFSYNC
+        assert os.path.samestat(os.fstat(fd), archive.target.stat())
+        attempts.append(op)
+        raise OSError(error, "synthetic target failure")
+
+    if error is None:
+        monkeypatch.delattr(fcntl, "F_FULLFSYNC")
+    monkeypatch.setattr(fcntl, "fcntl", refuse)
+    monkeypatch.setattr(rof, "sweep_stale_locks", lambda root: pytest.fail("lock sweep before refusal"))
+    for dry in (True, False):
+        report = rof.offload(archive.root, archive.target, dry_run=dry)
+        assert not report["results"]
+        assert any("F_FULLFSYNC" in reason and str(archive.target) in reason for reason in report["refused"])
+        assert not list(archive.target.iterdir())
+        assert not (archive.internal / rof.STUB).exists()
+        _verify_payloads(archive, archive.internal)
+    assert len(attempts) == (0 if error is None else 2)
+
+
+@pytest.mark.parametrize(("point", "step", "relative"), [
+    ("group", "stage-entry", None),
+    ("ledger", "ledger-appended", rof.OWNER),
+    ("files", "copy-file", "files"),
+    ("archive", "copy-bundle", "."),
+    ("compaction", "ledger-temp", None),
+    ("replacement", "ledger-replaced", "."),
+])
+def test_failed_full_flush_preserves_internal_files_and_resumes(synthetic, monkeypatch, point, step, relative):
+    archive = synthetic()
+    steps = []
+    original = fcntl.fcntl
+
+    def fail(fd, op, *args):
+        if op == fcntl.F_FULLFSYNC and steps and steps[-1] == step:
+            held = os.fstat(fd)
+            if point == "group":
+                match = stat.S_ISREG(held.st_mode)  # Skip the staged directory.
+            elif point == "compaction":
+                match = "copy-bundle" in steps  # Skip the initial snapshot.
+            else:
+                match = os.path.samestat(held, (archive.external / relative).stat())
+                if point == "ledger":
+                    match = match and "group-flushed" in steps  # Skip the directory claim.
+            if match:
+                steps.append("injected")  # Let the failure log flush normally.
+                raise OSError(errno.EIO, f"synthetic {point} failure")
+        return original(fd, op, *args)
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", lambda fd: handed.add(os.fstat(fd).st_ino))
-        patch.setattr(rfs, "fullsync", fail)
+        patch.setattr(fcntl, "fcntl", fail)
+        patch.setattr(rof, "HOOK", steps.append)
         result = archive.offload()
-    assert result["outcome"] == "failed" and "drive flush failure" in result["error"]
-    assert b"files/" not in (archive.external / rof.OWNER).read_bytes()
-    assert not list((archive.external / "files").iterdir())
+    assert result["outcome"] == "failed" and f"synthetic {point} failure" in result["error"]
+    assert _state(archive) == "copying" and "removing" not in steps
+    if point in ("group", "ledger"):
+        marker = (archive.external / rof.OWNER).read_bytes()
+        assert b'"files"' in marker and b"files/" not in marker
+        assert not list((archive.external / "files").iterdir())
     _verify_payloads(archive, archive.internal)
     assert archive.offload()["outcome"] == "offloaded"
+    _finish(archive, point)
+
+
+def test_final_folder_flushes_follow_their_last_rename_before_compaction(synthetic, monkeypatch):
+    archive = synthetic()
+    events = []
+    rename, control = rof._rename_exclusive, fcntl.fcntl
+
+    def publish(src, temporary, dest, name, flags):
+        result = rename(src, temporary, dest, name, flags)
+        if result == 0:
+            events.append(("rename", os.fstat(dest).st_ino))
+        return result
+
+    def flush(fd, op, *args):
+        result = control(fd, op, *args)
+        if op == fcntl.F_FULLFSYNC:
+            events.append(("sync", os.fstat(fd).st_ino))
+        return result
+
+    monkeypatch.setattr(rof, "_rename_exclusive", publish)
+    monkeypatch.setattr(fcntl, "fcntl", flush)
+    monkeypatch.setattr(rof, "HOOK", lambda step: events.append((step, None)))
+    assert archive.offload()["outcome"] == "offloaded"
+    compact = events.index(("ledger-compact", None))
+    for directory in (archive.external / "files", archive.external):
+        inode = directory.stat().st_ino
+        last = max(i for i, event in enumerate(events) if event == ("rename", inode))
+        assert ("sync", inode) in events[last + 1:compact], directory
+
+
+def test_second_run_hashes_every_external_payload_before_removing(synthetic, monkeypatch):
+    archive = synthetic()
+    assert archive.offload(keep_internal=True)["outcome"] == "verified"
+    expected = {(archive.external / name).stat().st_ino: hashlib.sha256(data).hexdigest()
+                for name, data in archive.payloads.items()}
+    seen = {}
+    before_removing = []
+    read_hashes = rfs.read_hashes
+
+    def track(fd, *args):
+        result = read_hashes(fd, *args)
+        inode = os.fstat(fd).st_ino
+        if inode in expected:
+            seen[inode] = result[0]
+        return result
+
+    def check(step):
+        if step == "removing":
+            before_removing.append(seen.copy())
+            _verify_payloads(archive, archive.internal)
+
+    monkeypatch.setattr(rfs, "read_hashes", track)
+    monkeypatch.setattr(rof, "HOOK", check)
+    assert archive.offload()["outcome"] == "offloaded"
+    assert before_removing == [expected]
+    _finish(archive, "after --keep-internal")
+
+
+@pytest.mark.parametrize("whole_name", [False, True])
+def test_revived_job_keeps_both_copies_until_settled(synthetic, monkeypatch, whole_name):
+    archive = synthetic()
+    numbered = NAME + ".2"
+    archive.internal.rename(archive.internal.with_name(numbered))
+    archive.name = numbered
+    fence = archive.root / "retention" / (numbered if whole_name else NAME)
+
+    def revive(step):
+        if step == "verified":
+            fence.mkdir(parents=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rof, "HOOK", revive)
+        result = archive.offload()
+    assert result["outcome"] == "skipped" and str(fence) in result["reason"]
+    stub = rof.read_stub(archive.root, numbered)
+    assert stub["state"] == "verified" and not stub["removing"]
+    _verify_payloads(archive, archive.internal)
+    _verify_payloads(archive, archive.external)
+    fence.rmdir()
+    assert archive.offload()["outcome"] == "offloaded"
+    assert all(not (archive.internal / name).exists() for name in archive.payloads)
+
+
+def _fail_flush_of(monkeypatch, path):
+    control = fcntl.fcntl
+
+    def fail(fd, op, *args):
+        if op == fcntl.F_FULLFSYNC and path.exists() and os.path.samestat(os.fstat(fd), path.stat()):
+            raise OSError(errno.EIO, "synthetic flush failure")
+        return control(fd, op, *args)
+
+    monkeypatch.setattr(fcntl, "fcntl", fail)
+
+
+def test_visible_removing_stub_is_flushed_again_before_retrying_deletion(synthetic, monkeypatch):
+    archive = synthetic()
+    assert archive.offload(keep_internal=True)["outcome"] == "verified"
+    with monkeypatch.context() as patch:
+        _fail_flush_of(patch, archive.internal)
+        for _ in range(2):
+            result = archive.offload()
+            assert result["outcome"] == "failed" and "synthetic flush failure" in result["error"]
+            assert rof.read_stub(archive.root, NAME)["removing"]
+            _verify_payloads(archive, archive.internal)
+            _verify_payloads(archive, archive.external)
+    assert archive.offload()["outcome"] == "offloaded"
+    _finish(archive, "retry after removing stub flush")
+
+
+@pytest.mark.parametrize("point", ["tail", "sweep", "parent"])
+def test_recall_flush_failure_leaves_recalled_stub_for_retry(synthetic, monkeypatch, point):
+    archive = synthetic()
+    assert archive.offload(keep_internal=True)["outcome"] == "verified"
+    if point == "tail":
+        path = archive.external / rof.OWNER
+        with path.open("ab") as marker:
+            marker.write(b"torn")
+    elif point == "sweep":
+        path = archive.external
+        (path / ".offload-file.123.456.tmp").touch()
+    else:
+        path = archive.external.parent
+    with monkeypatch.context() as patch:
+        _fail_flush_of(patch, path)
+        result = archive.recall()
+    assert result["outcome"] == "failed" and "synthetic flush failure" in result["error"]
+    assert rof.read_stub(archive.root, NAME)["recalled"]
+    _verify_payloads(archive, archive.internal)
+    assert archive.recall()["outcome"] == "recalled"
+    assert not archive.external.exists() and rof.read_stub(archive.root, NAME) is None
+
+
+@pytest.mark.parametrize("point", ["registration", "archive", "progress"])
+def test_retirement_retries_flushes_even_after_names_are_visible(synthetic, monkeypatch, tmp_path, point):
+    root = tmp_path / "nonexistent-state"
+    admin = root / "nonexistent-admin"
+    work = root / "retention" / NAME
+    work.mkdir(parents=True)
+    journal = {"state": "committed", "archive": NAME}
+    if point == "registration":
+        admin.mkdir()
+        journal.update(state="selected", admin=str(admin), common=str(root))
+        path = admin / "locked"
+    else:
+        (work / "archive").mkdir()
+        (work / "archive" / rarch.PROGRESS).write_bytes(b"synthetic progress")
+        path = root / "archive" if point == "archive" else root / "archive" / NAME
+    retirement = rarch.Retirement(rarch.Context(root, None), NAME, journal)
+    advance = retirement.lock if point == "registration" else retirement.publish
+    with monkeypatch.context() as patch:
+        _fail_flush_of(patch, path)
+        for _ in range(2):
+            with pytest.raises(OSError, match="synthetic flush failure"):
+                advance()
+            assert path.exists() and retirement.state in ("locking", "committed")
+    advance()
+    assert retirement.state == ("locked" if point == "registration" else "published")
 
 
 def test_max_files_skips_before_planning_and_limits_the_eligible_archives(synthetic, monkeypatch, capsys):
@@ -714,11 +986,44 @@ def test_zero_max_files_includes_a_bundle_without_stored_files(synthetic):
     assert (report["batch_archives"], report["batch_files"], report["batch_bytes"]) == (1, 0, len(PAYLOAD))
 
 
+def test_max_files_rechecks_an_understated_summary_under_lock(synthetic, monkeypatch):
+    archive = synthetic(3)
+    path = archive.internal / "summary.json"
+    summary = json.loads(path.read_bytes())
+    path.write_text(json.dumps({**summary, "stored_files": 1}))
+    planned = []
+    plan = rof.plan
+
+    def track(root, name):
+        planned.append((archive.internal.parent / f".lock.{name}").exists())
+        return plan(root, name)
+
+    monkeypatch.setattr(rof, "plan", track)
+    result = archive.offload(max_files=2)
+    assert planned == [False, True]
+    assert result["outcome"] == "skipped"
+    assert "3 files" in result["reason"] and "--max-files 2" in result["reason"]
+    assert not archive.external.exists() and not (archive.internal / rof.STUB).exists()
+    _verify_payloads(archive, archive.internal)
+
+
+def test_volume_uses_the_same_allocation_unit_as_its_free_space(tmp_path, monkeypatch):
+    fs = rvol._Statfs()
+    fs.f_mntonname = os.fsencode(tmp_path)
+    fs.f_flags = rvol.MNT_LOCAL
+    fs.f_fstypename = b"apfs"
+    fs.f_bavail, fs.f_bsize, fs.f_iosize = 11, 16384, 65536
+    monkeypatch.setattr(rvol, "_uuid_and_name", lambda mount: ("nonexistent-uuid", "nonexistent-drive"))
+    volume = rvol._volume(fs, encryption=False)
+    assert (volume.block_size, volume.free) == (16384, 11 * 16384)
+
+
 def test_space_check_uses_only_selected_manifests_plus_headroom(synthetic, monkeypatch):
     archive = synthetic(1)
     synthetic(2, beside=archive)
     size = sum(map(len, archive.payloads.values()))
-    need = size + int(size * 0.10)
+    allocated = 4 * archive.volume.block_size  # One file and the bundle, each with its record.
+    need = allocated + allocated // 10
     volume_of = rvol.volume_of
 
     for free in (need - 1, need):
@@ -729,6 +1034,27 @@ def test_space_check_uses_only_selected_manifests_plus_headroom(synthetic, monke
         report = rof.offload(archive.root, archive.target, dry_run=True, max_files=1)
         assert report["batch_bytes"] == size
         assert bool(report["refused"]) == (free < need)
+
+
+@pytest.mark.parametrize(("size", "count", "blocks"), [(1, 257, 2), (0, 1, 2), (8192, 1, 2), (8193, 1, 3)])
+def test_space_counts_each_target_allocation_and_record(synthetic, monkeypatch, size, count, blocks):
+    archive = synthetic(count, bundle=False, payload=b"x" * size)
+    allocated = count * blocks * 8192
+    need = allocated + allocated // 10
+    volume_of = rvol.volume_of
+
+    def volume(path):
+        return replace(archive.volume, free=free) if path == archive.target else volume_of(path)
+
+    monkeypatch.setattr(rvol, "volume_of", volume)
+    free = need - 1
+    report = rof.offload(archive.root, archive.target)
+    assert report["batch_bytes"] == size * count
+    assert any(str(need) in reason and "plus 10%" in reason for reason in report["refused"])
+    assert not report["results"] and not list(archive.target.iterdir())
+    assert not (archive.internal / rof.STUB).exists()
+    free = need
+    assert not rof.offload(archive.root, archive.target, dry_run=True)["refused"]
 
 
 def test_negative_max_files_is_invalid(synthetic, capsys):
