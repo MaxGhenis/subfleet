@@ -402,8 +402,8 @@ def test_c11_8_the_notice_and_the_failure_say_what_and_what_to_do():
                                        pinned())
     notice = render.pin_notice("job-1", stuck, "2026-09-30T12:30:00Z")
     assert notice.startswith("job-1: waiting; its pinned lane claude-9 can never admit it: ")
-    assert "Claude desktop app's login" in notice and f"until {held['until_at']}" in notice
-    assert "held by the operator" in notice and "at the latest)" in notice
+    assert "Claude desktop app's login" in notice
+    assert f"held (operator-hold) until at most {held['until_at']}" in notice
     assert "resubmit it unpinned, or pinned to another lane" in notice and "subfleet kill job-1" in notice
     assert "fails with rc 3 at 2026-09-30T12:30:00Z" in notice
     assert "waits until that changes" in render.pin_notice("job-1", stuck, None)
@@ -416,9 +416,9 @@ def test_c11_8_the_notice_and_the_failure_say_what_and_what_to_do():
     assert both["reasons"] == [f"closed:account:{held['until_at']}"] * 2
     assert [row["reason"] for row in both["closures"]] == ["operator-hold", "provider-limit"]
     assert render.pin_refusals(both) == (
-        f"/c/claude-9: held by the operator: [note withheld: it would carry a credential] "
-        f"(until {held['until_at']} at the latest); "
-        f"claude-9 is closed for account (provider-limit) until {held['until_at']}")
+        f"/c/claude-9: held (operator-hold) until at most {held['until_at']} "
+        "- [note withheld: it would carry a credential]; "
+        f"claude-9: account reached its limit (provider-limit, window unknown), resets {held['until_at']}")
     spent = render.pin_refusals({"lane_id": "codex-1", "reasons": ["credential-latched"], "probe_status": "expired-token"})
     assert "one heal the timers allow a Codex login ran" in spent and "only a new login" in spent
     for reason in (*scheduler.STANDING_REFUSALS, "credential-latched", "unknown", "no-lanes"):

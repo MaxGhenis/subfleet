@@ -74,7 +74,7 @@ def test_the_acknowledgement_names_its_own_lane_among_several_held(fleet, monkey
     lines = capsys.readouterr().out.splitlines()
     [row] = [item for item in fleet.store.list_closures() if item["lane_id"] == target]
     stored_note = hold_note_of(row["source_event"])
-    assert lines[0] == f"/homes/{target}: held by the operator: {stored_note} (until {row['until_at']} at the latest)"
+    assert lines[0] == f"/homes/{target}: held (operator-hold) until at most {row['until_at']} - {stored_note}"
     kept = asked <= ends[target]
     assert (row["until_at"], stored_note) == ((ends[target], f"note of {target}") if kept else (asked, "asked"))
     assert lines[1:] == (["the stored until and note were kept; this call's until and note were not applied"]
@@ -92,8 +92,8 @@ def test_why_keeps_the_limit_that_shares_a_holds_end(fleet):
     text = render.why({"evaluations": [{"model": "astra", "closures": closures,
                                         "rejections": [{"lane_id": "codex-1", "reasons": [label, label]}]}]})
     [line] = [line for line in text.splitlines() if line.startswith("  rejected ")]
-    assert line == (f"  rejected codex-1: codex-1: held by the operator: ramp bound (until {UNTIL} at the latest), "
-                    f"{label}")
+    assert line == (f"  rejected codex-1: held (operator-hold) until at most {UNTIL} - ramp bound, "
+                    f"account reached its limit (provider-limit, window unknown), resets {UNTIL} (reported clock)")
 
 
 def wait_evaluation(*lanes):
@@ -117,7 +117,7 @@ def test_a_lane_held_and_limited_at_one_end_waits_as_closed():
     assert summary["lanes"] == {"closed:account": ["codex-1"]} and summary["reset"] == UNTIL
     text = waits.lanes_reason(summary, f"closed:account:{UNTIL}")
     assert text.startswith("closed: every Codex lane that could take it is closed until 2026-10-26 22:55 UTC")
-    assert f"codex-1: held by the operator: bound (until {UNTIL} at the latest)" in text
+    assert f"codex-1: held (operator-hold) until at most {UNTIL} - bound" in text
 
 
 def test_a_holds_end_is_never_a_closed_lanes_reset():

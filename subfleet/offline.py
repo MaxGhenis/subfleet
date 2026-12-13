@@ -26,7 +26,7 @@ from . import task_holds
 from .protocol import CALLER_ATTRIBUTION_KEYS
 from .quota_projection import weekly_projections
 from .review_record import stored_review_result
-from .status_json import closure_row, decision_rows
+from .status_json import closure_row, shown_decision
 from .store import SCHEMA_VERSION as KNOWN_SCHEMA_VERSION
 from .store import WEEKLY_HISTORY_SQL, cancel_info, job_flags, notice_rows, public_job, shell_flags, weekly_history_params
 
@@ -298,13 +298,7 @@ class Offline:
                 "SELECT decision_json FROM decisions WHERE job_id = ?"
                 " ORDER BY evaluated_at DESC, decision_id DESC LIMIT 1",
                 (job_id,)).fetchone()
-        job["decision"] = None
-        if decisions is not None:
-            try:
-                # C-9.6 (review r2 of #263, P3-2): a hold's source as every reader shows it.
-                job["decision"] = decision_rows(json.loads(decisions["decision_json"]))
-            except (json.JSONDecodeError, TypeError):
-                job["decision"] = None
+        job["decision"] = shown_decision(decisions)
         for attempt in job["attempts"]:
             attempt["receipts"] = self.receipts(job_id, attempt.get("seq"))
         if job.get("attempt_seq"):

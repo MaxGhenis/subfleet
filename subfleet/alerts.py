@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
-from .render import _held_text, lane_home as _home
+from .render import _held_text, closure_description, lane_home as _home
 from .status_json import CREDENTIAL_VERDICTS, dispatchable, instant, lane_verdict, timestamp
 
 
@@ -80,8 +80,9 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
             until = closure.get("until_at") or "unknown"
             key = (f"claude-limit:{until}" if provider == "claude" and scope == "account"
                    else f"{provider}-scoped-limit:{email}:{scope}")
-            add(key, "warn" if scope == "account" else "critical", f"{provider}: {home} {scope} limited",
-                f"{home}: {scope} is closed ({closure.get('reason', 'provider-limit')}); resets {until}.", home=home)
+            label = f"{scope} limited" if closure.get("reason") == "provider-limit" else closure.get("reason")
+            add(key, "warn" if scope == "account" else "critical", f"{provider}: {home} {label}",
+                f"{home}: {closure_description(closure, lane.get('readings', ()))}.", home=home)
 
     for (provider, account), members in groups.items():
         homes = sorted({_home(lane) for lane in members} | {str(lane["duplicate_of"]) for lane in members if lane.get("duplicate_of")})

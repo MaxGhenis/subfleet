@@ -11,13 +11,13 @@ from hypothesis import example, given, settings, strategies as st
 from subfleet import cli, daemon, protocol, render, scheduler
 from subfleet.alerts import Alerts, evaluate_conditions
 from subfleet.capacity import build_view, from_store
-from subfleet.contracts import ClockSource, Closure, ClosureReason, Credential, Lane, LaneOwner
+from subfleet.contracts import ClockSource, Closure, ClosureReason, Credential, Lane, LaneOwner, Reading, ReadingLabel
 from subfleet.conversations import waits
 from subfleet.operations import brief, error_report
 from subfleet.offline import Offline
 from subfleet.policy import DEFAULT_POLICY_PATH, load_policy
 from subfleet.scheduler import evaluate
-from subfleet.status_json import build_status
+from subfleet.status_json import build_status, closure_rows, decision_rows
 from subfleet.store import Store
 from tests.caps import capped
 
@@ -64,7 +64,7 @@ def test_six_hour_hold_status_says_held_with_latest_bound():
                  "source_event": "operator"}]}
     alerts = evaluate_conditions({"lanes": [lane]}, now="2026-10-26T16:55:00Z")
     text = format_status({"now": "2026-10-26T16:55:00Z", "lanes": [lane], "alerts": alerts})
-    assert "/homes/codex-1: held by the operator (until 2026-10-26T22:55:00Z at the latest)" in text
+    assert "/homes/codex-1: held (operator-hold) until at most 2026-10-26T22:55:00Z" in text
     assert "closed (operator-hold); resets" not in text
 
 
@@ -147,7 +147,7 @@ def test_each_print_site_calls_an_operator_hold_held(operator, note, site):
         assert text.startswith("held:")
     else:
         text = brief(view)
-    expected = "held by the operator" + (f": {note}" if note else "") + f" (until {UNTIL} at the latest)"
+    expected = f"held (operator-hold) until at most {UNTIL}" + (f" - {note}" if note else "")
     assert expected in text
     if site == "status":
         before, separator, after = text.partition("\nclosures\n")
@@ -160,17 +160,19 @@ def test_each_print_site_calls_an_operator_hold_held(operator, note, site):
 
 
 @pytest.mark.parametrize("reason", ["provider-limit", "credits", "cooldown", "auth-dead"])
-def test_other_closures_never_show_a_note_and_keep_their_wording(operator, reason):
+def test_other_closures_never_show_a_note_and_keep_their_reason(operator, reason):
     """C-9.6: a stray note cannot change any non-operator closure display."""
     closure = held("DO NOT DISPLAY", reason=reason, source_event="provider-event")
     without = {**closure, "note": None}
     assert render.closure_text(closure) == render.closure_text(without)
-    assert render.closure_text(closure) == f"account until {UNTIL} ({reason}; reported clock; event=provider-event)"
+    description = (f"account reached its limit (provider-limit, window unknown), resets {UNTIL}"
+                   if reason == "provider-limit" else f"{reason} until {UNTIL}")
+    assert render.closure_text(closure) == f"{description} (reported clock) (event=provider-event)"
     lane = {**lane_row(), "closures": [closure]}
     alerts = evaluate_conditions({"lanes": [lane]}, now=NOW)
     assert "DO NOT DISPLAY" not in json.dumps(alerts)
     if reason != "auth-dead":
-        assert any(row["body"] == f"/homes/codex-1: account is closed ({reason}); resets {UNTIL}." for row in alerts)
+        assert any(row["body"] == f"/homes/codex-1: {description} (reported clock)." for row in alerts)
     assert "DO NOT DISPLAY" not in json.dumps(build_status({"lanes": [lane]}, now=NOW))
 
 
@@ -182,8 +184,8 @@ def test_pin_explanation_keeps_the_note_from_real_admission(operator, note):
     stuck = pin_unadmittable(POLICY, from_store(operator.store, now=NOW),
                              {**JOB, "pinned_lane": "codex-1"})
     assert stuck is not None
-    expected = "/homes/codex-1: held by the operator" + (f": {note}" if note else "")
-    assert expected + " (until 2027-01-01T00:00:00Z at the latest)" in render.pin_notice("job", stuck, None)
+    expected = "/homes/codex-1: held (operator-hold) until at most 2027-01-01T00:00:00Z"
+    assert expected + (f" - {note}" if note else "") in render.pin_notice("job", stuck, None)
 
 
 @pytest.mark.parametrize("note", [None, NOTE])
@@ -204,15 +206,98 @@ JOB = {"job_id": "job", "task": None, "tier": "hard", "pinned_model": "astra", "
        "exclusions": []}
 
 
+@pytest.mark.parametrize("limited", [False, True])
+def test_recorded_closure_explanations(tmp_path, monkeypatch, capsys, limited):
+    """C-6.11, C-9.6, C-11.5, C-17.1: same lane, scope and end, different causes."""
+    lane, job = "nonexistent-lane", "nonexistent-job"
+    home = str(tmp_path / "nonexistent-home")
+    with Store(tmp_path / "state.sqlite3") as store:
+        store.put_lane(Lane(lane, "codex", "codex:nonexistent", Credential("codex", home, "home"),
+                            home, LaneOwner.V2, False, True))
+        store.add_closure(Closure(lane, "account", UNTIL, ClosureReason.OPERATOR_HOLD,
+                                  ClockSource.REPORTED, "operator: running cap"))
+        expected = [("hold", "operator-hold", UNTIL, "running cap")]
+        if limited:
+            store.add_closure(Closure(lane, "account", UNTIL, ClosureReason.PROVIDER_LIMIT,
+                                      ClockSource.REPORTED, "synthetic"))
+            store.add_reading(Reading(lane, "account", "five_hour", 1.0, UNTIL,
+                                      ReadingLabel.PROVIDER, "probe", iso(NOW)))
+            expected.append(("limit", "provider-limit", UNTIL, None))
+        view = from_store(store, now=NOW)
+        store.add_job(job_id=job, request_id=job, payload_digest="synthetic", kind="dispatch", state="waiting",
+                      workdir=str(tmp_path), prompt_path=str(tmp_path / "absent"), sandbox="read-only")
+        store.add_decision(job, evaluate(POLICY, view, {**JOB, "job_id": job}))
+        # Exercise only the two readers. No daemon startup, registry lookup or notices.
+        reader = daemon.Daemon.__new__(daemon.Daemon)
+        reader.root, reader.store, reader.policy = tmp_path, store, POLICY
+        reader._disk = SimpleNamespace(snapshot={"enabled": False})
+        reader._liveness = lambda _: None
+        reader._why_qos = lambda _: {}
+        reader._capacity_waits = {}
+        reader._holds = {job: {"reason": "closed:account", "for_good": [f"closed:account:{UNTIL}"]}}
+        why = reader.dispatch("why", {"job_id": job})
+        reader._holds[job] = scheduler.pin_unadmittable(
+            POLICY, view, {**JOB, "job_id": job, "pinned_lane": lane}, far_s=0)
+        reader._holds[job]["reason"] = "pin-unadmittable"
+        pin = reader.dispatch("why", {"job_id": job})["job"]["hold"]
+        shown = reader.dispatch("show", {"job_id": job})
+        offline = Offline(tmp_path).show_job(job)
+        status = closure_rows(view)
+        status["admission"] = {"pending": 1, "idle_for_s": 1, "reasons": {"closed:account": 1}}
+        for rows in (status["closures"], status["lanes"][0]["closures"], pin["closures"],
+                     *(result["decision"]["evaluations"][0]["closures"] for result in (why, shown, offline))):
+            assert [(row["kind"], row["reason"], row["until_at"], row["note"]) for row in rows] == expected
+        assert "note" not in reader._holds[job]["closures"][0]
+
+        monkeypatch.setattr(cli, "_client", lambda _: SimpleNamespace(call=reader.dispatch))
+        monkeypatch.setattr(cli, "session_id", lambda: None)
+        assert cli.cmd_runs_show(SimpleNamespace(id=job, json=False, out=False, err=False)) == 0
+        metadata, separator, _ = capsys.readouterr().out.partition("\n--- out.md ---")
+        assert separator and json.loads(metadata)["decision"]
+        for text in (cli._format_decision(why["decision"]), why["text"], cli.format_status(status), metadata):
+            assert f"held (operator-hold) until at most {UNTIL} - running cap" in text
+            assert "closed:account" not in text
+            if limited:
+                assert f"account reached its limit (provider-limit, window five_hour), resets {UNTIL}" in text
+            else:
+                assert f"earliest reset: {UNTIL}" not in text and "reached its limit" not in text
+
+
+def test_stranding_closure_facts_do_not_trust_a_stored_note():
+    """C-9.6: the JSON fields use the same strict source reader as the text."""
+    row = held("untrusted", lane_id="nonexistent-lane", source_event="not a valid hold source")
+    decision = decision_rows({"evaluations": [{"stranding_closures": [row]}]})
+    [shown] = decision["evaluations"][0]["stranding_closures"]
+    assert shown["kind"] == "hold" and shown["note"].startswith("[note withheld")
+    assert "untrusted" not in json.dumps(shown)
+
+
+def test_rejection_uses_only_its_lane_and_matching_window():
+    """C-9.6: a shared end alone cannot identify a lane, cause or quota window."""
+    lane, other = "nonexistent-first", "nonexistent-second"
+    limit = held(lane_id=lane, reason="provider-limit", source_event="synthetic")
+    reading = {"lane_id": lane, "scope": "account", "window": "seven_day", "label": "provider", "resets_at": UNTIL}
+    evaluation = {"model": "synthetic", "closures": [limit, held("running cap", lane_id=other)],
+                  "readings": [reading, {**reading, "lane_id": other, "window": "five_hour"},
+                               {**reading, "window": "five_hour", "resets_at": iso(NOW)}],
+                  "rejections": [{"lane_id": identity, "reason": f"closed:account:{UNTIL}"} for identity in (lane, other)]}
+    decision = {"evaluations": [evaluation]}
+    text = cli._format_decision(decision)
+    assert f"{lane}: account reached its limit (provider-limit, window seven_day), resets {UNTIL}" in text
+    assert f"{other}: held (operator-hold) until at most {UNTIL} - running cap" in text
+    evaluation["readings"].append({**reading, "window": "five_hour"})
+    assert "window unknown" in cli._format_decision(decision)
+
+
 @pytest.mark.parametrize("note", [None, NOTE])
-def test_pin_hold_and_limit_are_separate_and_limit_sentence_is_unchanged(note):
+def test_pin_hold_and_limit_are_separate_and_name_the_reset(note):
     """C-11.8: a shared end must not merge the operator's hold with a provider's limit."""
     stuck = {"lane_id": "codex-1", "home": "/homes/codex-1",
              "reasons": [f"closed:account:{UNTIL}", f"closed:account:{UNTIL}"],
              "closures": [held(note), held(reason="provider-limit", source_event="provider-event")]}
-    expected = "/homes/codex-1: held by the operator" + (f": {note}" if note else "")
-    assert render.pin_refusals(stuck) == (expected + f" (until {UNTIL} at the latest); "
-        f"codex-1 is closed for account (provider-limit) until {UNTIL}")
+    expected = f"/homes/codex-1: held (operator-hold) until at most {UNTIL}" + (f" - {note}" if note else "")
+    assert render.pin_refusals(stuck) == (
+        expected + f"; codex-1: account reached its limit (provider-limit, window unknown), resets {UNTIL} (reported clock)")
 
 
 @pytest.mark.parametrize("until", ["2020-01-01T00:00:00Z", iso(NOW)])
@@ -244,8 +329,7 @@ def test_kept_refresh_acknowledges_stored_until_and_note(operator, monkeypatch, 
     argv = ["lanes", "hold", "codex-1", "--until", refresh_until] + (["--note", note] if note else [])
     assert cli.main(argv) == 0
     captured = capsys.readouterr()
-    assert captured.out.splitlines()[0] == (f"/homes/codex-1: held by the operator: {NOTE} "
-                                           f"(until {UNTIL} at the latest)")
+    assert captured.out.splitlines()[0] == f"/homes/codex-1: held (operator-hold) until at most {UNTIL} - {NOTE}"
     assert "stored until and note were kept" in captured.out
     assert "not applied" in captured.out
     assert "older" not in captured.err
@@ -280,7 +364,7 @@ def test_missing_stored_row_never_acknowledges_arguments(operator, monkeypatch, 
     assert cli.main(["lanes", "hold", "codex-1", "--until", UNTIL, "--note", NOTE] +
                     (["--json"] if as_json else [])) != 0
     result = capsys.readouterr()
-    assert "held by the operator" not in result.out
+    assert "held (operator-hold)" not in result.out
     assert "not in force" in result.err
 
 
@@ -313,7 +397,8 @@ def test_real_pin_explanation_withholds_an_external_credential_source(operator):
     stuck = scheduler.pin_unadmittable(POLICY, from_store(operator.store, now=NOW),
                                        {**JOB, "pinned_lane": "codex-1"})
     assert "SECRET7" not in json.dumps(stuck)
-    assert "/homes/codex-1: held by the operator: [note withheld: it would carry a credential]" in (
+    assert ("/homes/codex-1: held (operator-hold) until at most 2027-01-01T00:00:00Z "
+            "- [note withheld: it would carry a credential]") in (
         render.pin_notice("job", stuck, None))
 
 

@@ -92,17 +92,18 @@ def test_every_closure_permutation_keeps_the_same_conversation_explanation(specs
                 if row["reason"] == "operator-hold":
                     note = hold_note_of(row["source_event"])
                     if note:
-                        assert f"held by the operator: {note} (until {row['until_at']}" in pin_text
+                        assert f"held (operator-hold) until at most {row['until_at']} - {note}" in pin_text
                 else:
-                    assert f"{lane} is closed for {row['scope']}" in pin_text
-                    assert row["reason"] in pin_text
+                    cause = "account reached its limit" if row["reason"] == "provider-limit" else row["reason"]
+                    scope = "" if row["scope"] == "account" else f" on {row['scope']}"
+                    assert f"{lane}: {cause}{scope}" in pin_text and row["reason"] in pin_text
         pin_answers.add(tuple(pinned))
         for row in rows:
             if row["reason"] == "operator-hold":
                 assert render.closure_text(row, home=row["lane_id"]) in text
                 note = hold_note_of(row["source_event"])
                 if note:
-                    assert f"held by the operator: {note} (until {row['until_at']}" in text
+                    assert f"held (operator-hold) until at most {row['until_at']} - {note}" in text
     assert len(answers) == 1
     assert len(pin_answers) == 1
 

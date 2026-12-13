@@ -685,7 +685,7 @@ def format_status(data: dict[str, Any]) -> str:
         lines.append("closures")
         for closure in closures:
             lane = next((row for row in lanes if row.get("lane_id") == closure.get("lane_id")), closure)
-            lines.append("  " + render.closure_line(closure, home=render.lane_home(lane)))
+            lines.append("  " + render.closure_line(closure, home=render.lane_home(lane), readings=readings))
     holds = rows_of(data.get("task_holds"))
     if holds:
         # C-11.10: the operator's holds, each with the jobs it keeps waiting.
@@ -716,7 +716,7 @@ def format_status(data: dict[str, Any]) -> str:
     if isinstance(admission, dict) and admission.get("idle_for_s") is not None:
         # C-6.11: jobs are pending and admission has placed none of them.
         reasons = admission.get("reasons") if isinstance(admission.get("reasons"), dict) else {}
-        named = ", ".join(f"{reason} x{count}" for reason, count in
+        named = ", ".join(f"{render.admission_reason(reason)} x{count}" for reason, count in
                           sorted(reasons.items(), key=lambda item: (-int(as_number(item[1]) or 0), item[0])))
         open_lanes = admission.get("open_lanes")
         lines.append(f"admission: {admission.get('pending')} pending, none placed for "
@@ -1602,9 +1602,10 @@ def _format_decision(decision: dict[str, Any]) -> str:
         for identity in evaluation.get("candidates") or ():
             lines.append(f"    + {identity}: {_format_ranking_usage(details.get(identity) or {}, now=evaluation.get('evaluated_at'))}")
         for rejected in rows_of(evaluation.get("rejections", evaluation.get("rejected"))):
-            lines.append(f"    - {rejected.get('lane_id')}: {rejected.get('reason')}")
+            reasons = render.rejection_reasons(rejected, evaluation)
+            lines.append(f"    - {rejected.get('lane_id')}: {', '.join(reasons)}")
     lines.append(f"chosen: {decision.get('chosen_model') or '-'} on "
-                 f"{decision.get('chosen_lane') or '-'} — {decision.get('reason') or '-'}")
+                 f"{decision.get('chosen_lane') or '-'} — {render.decision_summary(decision) or '-'}")
     if decision.get("policy_hash"):
         lines.append(f"policy: {decision['policy_hash']}")
     return "\n".join(lines)
@@ -2299,6 +2300,17 @@ def cmd_runs_show(args: argparse.Namespace) -> int:
     # nothing after it when no result was accepted (C-12.6). Unaccepted
     # artifacts are evidence paths on stderr, never result text on stdout.
     # `--out`, `--err` alone, and `--json` are v2's single-artifact forms.
+    # Only the bare display expands scheduler labels. --json keeps the codes.
+    decision = job.get("decision") or {}
+    if decision.get("reason"):
+        decision["reason"] = render.decision_summary(decision)
+    for evaluation in rows_of(decision.get("evaluations")):
+        for key in ("rejections", "rejected"):
+            for rejected in rows_of(evaluation.get(key)):
+                labels = rejected.get("reasons") or [rejected.get("reason")]
+                if any(str(label).startswith("closed:") for label in labels):
+                    reasons = render.rejection_reasons(rejected, evaluation)
+                    rejected.update(reason=reasons[0], reasons=reasons)
     emit(job)
     review_line = _review_line(job)
     if review_line:

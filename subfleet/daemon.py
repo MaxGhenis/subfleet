@@ -66,7 +66,7 @@ from .contracts import (
     WALL_EXEMPT_OUTCOME_CLASSES,
     Reading, ReadingLabel, Sandbox, attempt_dir, hold_note, hold_source,
 )
-from .status_json import closure_row, closure_rows, decision_rows, timestamp
+from .status_json import closure_row, closure_rows, decision_rows, shown_decision, timestamp
 from .review_record import is_review_job, stored_review_result
 from .review_result import parse_review_deliverable
 from .credentials import (env_references, ignored_hooks, reference_repair, resolve_credential, startup_lanes,
@@ -4641,11 +4641,14 @@ class Daemon:
             mcp = ((self._read_json(self.root / "jobs" / a.job_id / "manifest.json") or {}).get("mcp")
                    if job.get("mcp_servers") not in (None, "[]") else None)
             submitted = self._submitted(a.job_id)
+            recorded = self.store.one("SELECT decision_json FROM decisions WHERE job_id=? "
+                                      "ORDER BY evaluated_at DESC, decision_id DESC LIMIT 1", (a.job_id,))
             attempts = [shell_flags(row) for row in self.store.query(
                 "SELECT * FROM attempts WHERE job_id=? ORDER BY seq", (a.job_id,))]
             accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
             job["review"] = stored_review_result(job, accepted["evidence_json"] if accepted else None)
             return {"job": public_job(job), "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
+                    "decision": shown_decision(recorded),
                     **{key: submitted[key] for key in protocol.CALLER_ATTRIBUTION_KEYS if key in submitted},
                     "uncommitted": submitted.get("uncommitted"),
                     "cancel": self._cancel_info(a.job_id),
@@ -4970,6 +4973,11 @@ class Daemon:
                 self.log.debug("why %s: evaluation failed: %s", job["job_id"], type(exc).__name__)
         decision = decision_rows(decision)          # C-9.6 (review r2 of #263, P3-2)
         hold = self._holds.get(job["job_id"]) if pending else None
+        # Project a copy. Admission owns the pin evidence and turn summary.
+        if hold and hold.get("closures"):
+            hold = {**hold, "closures": [closure_row(row) for row in hold["closures"]]}
+        if hold and (summary := hold.get("lanes")) and summary.get("holds"):
+            hold = {**hold, "lanes": {**summary, "holds": [closure_row(row) for row in summary["holds"]]}}
         wait = self._capacity_waits.get(job["job_id"]) if pending else None
         recheck = ({key: wait[key] for key in ("rechecks", "since", "checked_at", "label")} if wait else None)
         standing = {"job_id": job["job_id"], "kind": job["kind"], "state": job["state"], "tier": job["tier"],

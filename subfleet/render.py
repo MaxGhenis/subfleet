@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -71,10 +71,6 @@ def reading_text(value: Any) -> str:
     return result + (" [" + "; ".join(details) + "]" if details else "")
 
 
-#: D-STATUS-SRC1: what `status` calls each kind of limit.
-LIMIT_WORDS = {"provider-limit": "provider limit", "credits": "credits limit", "cooldown": "cooldown"}
-
-
 def lane_home(lane: Mapping[str, Any]) -> str:
     """The same public lane name in alerts, status, notices and acknowledgements."""
     return str(lane.get("home") or lane.get("credential_ref") or lane.get("lane_id") or "the lane")
@@ -83,37 +79,49 @@ def lane_home(lane: Mapping[str, Any]) -> str:
 def _held_text(closure: Mapping[str, Any], *, home: str | None = None) -> str:
     """C-9.6: the operator's end is a safety bound, with the validated stored note."""
     note = hold_note_of(closure.get("source_event"))
-    return (f"{home or lane_home(closure)}: held by the operator" + (f": {note}" if note else "")
-            + f" (until {closure.get('until_at')} at the latest)")
+    text = "held (operator-hold)"
+    if closure.get("until_at"):
+        text += f" until at most {closure['until_at']}"
+    return (f"{home}: " if home else "") + text + (f" - {note}" if note else "")
 
 
-def closure_line(value: Any, *, home: str | None = None) -> str:
-    """D-STATUS-SRC1: one closure as `subfleet status` lists it, saying what it is.
-
-    `<home>: held by the operator[: <note>] (until <end> at the latest)` for an operator hold, else
-    `<lane> provider limit on account until <end> (reported)`, with the limit's
-    kind, its scope and its clock source."""
-    closure = _row(value)
-    reason = _label(closure.get("reason", "closed"))
+def closure_description(closure: Mapping[str, Any], readings: Iterable[Mapping[str, Any]] = ()) -> str:
+    """C-9.6: scope determines where a closure applies, never why it applies."""
+    reason = _label(closure.get("reason") or closure.get("kind") or "closure")
     if reason == "operator-hold":
-        return _held_text(closure, home=home)
-    clock = f" ({_label(closure['clock_source'])})" if closure.get("clock_source") else ""
-    return (f"{closure.get('lane_id')} {LIMIT_WORDS.get(reason, reason)} on {closure.get('scope')} "
-            f"until {closure.get('until_at')}{clock}")
+        return _held_text(closure)
+    scope = closure.get("scope")
+    model = f" on {scope}" if scope and scope != "account" else ""
+    end = closure.get("until_at") or "unknown"
+    clock = f" ({_label(closure['clock_source'])} clock)" if closure.get("clock_source") else ""
+    if reason == "provider-limit":
+        # Stored closures have no window column. Only a matching provider
+        # reset identifies the window, never the duration of the closure.
+        windows = {row["window"] for row in readings
+                   if row.get("lane_id") == closure.get("lane_id") and row.get("scope") == scope
+                   and row.get("label") in ("provider", "stale-provider")
+                   and row.get("resets_at") == end and row.get("window")}
+        window = closure.get("window") or (next(iter(windows)) if len(windows) == 1 else "unknown")
+        return f"account reached its limit{model} (provider-limit, window {window}), resets {end}{clock}"
+    return f"{reason}{model} until {end}{clock}"
 
 
-def closure_text(value: Any, *, home: str | None = None) -> str:
-    """C-9.6: closures show their scope, reason, source, and explicit clock; a hold
-    says it is the operator's, with its note (D-STATUS-SRC1)."""
+def closure_line(value: Any, *, home: str | None = None, readings: Iterable[Mapping[str, Any]] = ()) -> str:
+    """One named lane in status or a pin refusal."""
     closure = _row(value)
-    if _label(closure.get("reason", "closed")) == "operator-hold":
-        return _held_text(closure, home=home)
-    result = f"{closure['scope']} until {closure['until_at']} ({_label(closure.get('reason', 'closed'))}"
-    if closure.get("clock_source"):
-        result += f"; {_label(closure['clock_source'])} clock"
+    lane = (home or lane_home(closure)) if closure.get("reason") == "operator-hold" else closure.get("lane_id")
+    return f"{lane}: {closure_description(closure, readings)}"
+
+
+def closure_text(value: Any, *, home: str | None = None, readings: Iterable[Mapping[str, Any]] = ()) -> str:
+    """Detailed capacity and decision evidence includes the source event."""
+    closure = _row(value)
+    if closure.get("reason") == "operator-hold":
+        return _held_text(closure, home=home or lane_home(closure))
+    result = closure_description(closure, readings)
     if closure.get("source_event"):
-        result += f"; event={closure['source_event']}"
-    return result + ")"
+        result += f" (event={closure['source_event']})"
+    return result
 
 
 def attempt_shell_text(job: Mapping[str, Any]) -> str:
@@ -280,7 +288,8 @@ def status(view: Mapping[str, Any]) -> str:
                          " · " + projection_text(lane["weekly_projections"][row["scope"]])
                          if row["window"] == "seven_day" and row["scope"] in lane["weekly_projections"] else "")
                          for row in lane["readings"]) or "unknown",
-                     "; ".join(closure_text(row, home=lane_home(lane)) for row in lane["closures"]) or "none"])
+                     "; ".join(closure_text(row, home=lane_home(lane), readings=lane["readings"])
+                               for row in lane["closures"]) or "none"])
     lines.append(_table(["Lane", "Provider", "Account", "Owner", "Flags", "In-flight",
                          "Weekly reset", "Readings", "Closures"], rows))
     lines.extend(projection_totals(snapshot["lanes"]))
@@ -420,6 +429,37 @@ _PIN_REFUSALS = {
 }
 
 
+def admission_reason(reason: str) -> str:
+    """C-6.11: aggregate labels have a scope but no evidence of the cause."""
+    if not reason.startswith("closed:"):
+        return reason
+    scope = reason.split(":", 2)[1]
+    return "lane closure" if scope == "account" else f"lane closure on {scope}"
+
+
+def _closures_by_label(rows: Iterable[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+    """A scheduler label can match both a hold and a limit on the same lane."""
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(f"closed:{row['scope']}:{row['until_at']}", []).append(row)
+    return groups
+
+
+def rejection_reasons(rejection: Mapping[str, Any], evaluation: Mapping[str, Any]) -> list[str]:
+    """Expand each rejection once from the evidence in this model's recorded walk."""
+    groups = _closures_by_label(row for row in evaluation.get("closures") or ()
+                               if row.get("lane_id") == rejection.get("lane_id"))
+    parts = []
+    for reason in dict.fromkeys(rejection.get("reasons") or [rejection.get("reason") or "unknown"]):
+        if reason in groups:
+            parts.extend(closure_description(row, evaluation.get("readings") or ()) for row in groups[reason])
+        elif reason.startswith("closed:"):
+            parts.append(f"{admission_reason(reason)} (reason unknown)")
+        else:
+            parts.append(reason)
+    return parts
+
+
 def pin_refusals(stuck: Mapping[str, Any]) -> str:
     """C-11.8: why a pinned lane can never admit its job, in words: each standing
     refusal `scheduler.pin_unadmittable` (or `refused_for_good`) named.
@@ -429,9 +469,7 @@ def pin_refusals(stuck: Mapping[str, Any]) -> str:
     per row. Keep the operator's hold apart from provider reasons sharing its
     clock (D-RAMP-HOLD-LABEL)."""
     lane = stuck.get("lane_id") or "the lane"
-    closures: dict[str, list[Mapping[str, Any]]] = {}
-    for row in stuck.get("closures") or ():
-        closures.setdefault(f"closed:{row['scope']}:{row['until_at']}", []).append(row)
+    closures = _closures_by_label(stuck.get("closures") or ())
     parts = []
     reasons = list(dict.fromkeys(stuck.get("reasons") or ()))
     # Canonicalize closure order while preserving the other standing refusals.
@@ -442,20 +480,11 @@ def pin_refusals(stuck: Mapping[str, Any]) -> str:
         if rows:
             rows = sorted(rows, key=lambda row: (str(_label(row.get("reason"))), str(row.get("source_event"))))
             for row in rows:
-                if _label(row.get("reason")) == "operator-hold":
-                    # #263 pin evidence has no source field. An explicitly present
-                    # source still goes through the unchanged strict note reader.
-                    source = row if "source_event" in row else {**row, "source_event": hold_source(None)}
-                    parts.append(closure_text(source, home=lane_home(stuck)))
-            rows = [row for row in rows if _label(row.get("reason")) != "operator-hold"]
-            if not rows:
-                continue
-            why = ", ".join(sorted({str(getattr(row["reason"], "value", row["reason"]))
-                                    for row in rows if row.get("reason")}))
-            parts.append(f"{lane} is closed for {rows[0]['scope']}" + (f" ({why})" if why else "")
-                         + f" until {rows[0]['until_at']}")
+                # #263 omitted the source on pins. Only an absent key means no note.
+                source = {"lane_id": lane, "source_event": hold_source(None), **row}
+                parts.append(closure_line(source, home=lane_home(stuck)))
         elif str(reason).startswith("closed:"):
-            parts.append(f"{lane} is {reason}")
+            parts.append(f"{lane}: lane closure (reason unknown)")
         else:
             status = stuck.get("probe_status") or "unusable"
             text = _PIN_REFUSALS.get(f"{reason}:{status}") or _PIN_REFUSALS.get(reason, reason)
@@ -625,6 +654,8 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
                 lines.append("Queued behind: " + ", ".join(hold["queued_behind"])
                              + " (an older job waiting for " + ", ".join(hold.get("queued") or ["the same lease"])
                              + " takes it first)")
+        elif reason.startswith("closed:"):
+            lines.append(f"Held: no lane admits it ({admission_reason(reason)})")
         else:
             lines.append(f"Held: no lane admits it ({reason})")
             if reason == "lanes-unadmittable":
@@ -632,8 +663,9 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
                              f"{pin_ends(hold.get('fail_at'))}; fix: restore a usable lane")
         if hold.get("for_good"):
             # C-11.8, C-6.9: every lane it could use refuses it for a reason no wait ends.
+            reasons = (admission_reason(item) for item in hold["for_good"])
             lines.append("Every lane it could use refuses it for a reason no wait ends ("
-                         + ", ".join(hold["for_good"]) + "); it holds no other job back (C-11.8)")
+                         + ", ".join(dict.fromkeys(reasons)) + "); it holds no other job back (C-11.8)")
     else:
         lines.append("Held: no admission pass has reached this job yet")
     if recheck:
@@ -646,6 +678,18 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
     elif standing.get("decided_at"):
         lines.append(f"Decision: recorded {standing['decided_at']}")
     return lines
+
+
+def decision_summary(decision: Mapping[str, Any]) -> str:
+    """The scheduler rechecks at a hold's end too. Only usage has a reset."""
+    reason = decision.get("reason") or ""
+    summary, separator, end = reason.rpartition("; earliest reset: ")
+    if separator:
+        causes = {row.get("reason") for evaluation in decision.get("evaluations", ())
+                  for row in evaluation.get("closures", ()) if row.get("until_at") == end}
+        if causes and causes <= {"operator-hold", "auth-dead"}:
+            return summary
+    return reason
 
 
 def why(decision: Any) -> str:
@@ -671,39 +715,23 @@ def why(decision: Any) -> str:
             if info.get("seven_day_reset"):
                 line += f"; weekly reset={info['seven_day_reset']}"
             lines.append(line)
-        for rejection in evaluation.get("rejections", ()):
-            reasons = rejection.get("reasons") or [rejection.get("reason", "unknown")]
-            # An operator hold must not escape as a raw closed:<scope>:<end> label.
-            shown = []
-            rendered_holds = set()
-            for reason in reasons:
-                matching = [row for row in evaluation.get("closures", ())
-                            if row.get("lane_id") == rejection["lane_id"]
-                            and reason == f"closed:{row['scope']}:{row['until_at']}"]
-                holds = [row for row in matching if _label(row.get("reason")) == "operator-hold"]
-                if holds:
-                    if reason in rendered_holds:
-                        continue
-                    rendered_holds.add(reason)
-                    shown.extend(closure_text(row) for row in holds)
-                    if len(matching) > len(holds):
-                        shown.append(reason)
-                else:
-                    shown.append(reason)
-            lines.append(f"  rejected {rejection['lane_id']}: {', '.join(shown)}")
+        for rejection in evaluation.get("rejections", evaluation.get("rejected", ())):
+            reasons = rejection_reasons(rejection, evaluation)
+            lines.append(f"  rejected {rejection['lane_id']}: {', '.join(reasons)}")
         for reading in evaluation.get("readings", ()):
             lines.append(f"  reading {reading['lane_id']}: {reading_text(reading)}")
         for reading in evaluation.get("capacity_readings", ()):
             if reading not in evaluation.get("readings", ()):
                 lines.append(f"  capacity reading {reading['lane_id']}: {reading_text(reading)}")
         for closure in evaluation.get("closures", ()):
-            lines.append(f"  closure {closure['lane_id']}: {closure_text(closure)}")
+            detail = closure_text(closure, readings=evaluation.get("readings", ()))
+            lines.append(f"  closure {closure['lane_id']}: {detail}")
     if value.get("chosen_lane"):
         lines.append(f"Chosen: {value['chosen_model']} on {value['chosen_lane']}")
     else:
         lines.append("Chosen: no lane")
     if value.get("reason"):
-        lines.append(f"Reason: {value['reason']}")
+        lines.append(f"Reason: {decision_summary(value)}")
     return "\n".join(lines)
 
 

@@ -86,8 +86,8 @@ def test_a_lane_a_codex_conversation_keeps_that_can_never_take_it_is_named_with_
             "closures": [{"scope": "account", "until_at": "2027-01-01T00:00:00Z", "reason": "usage"}],
             "since": "2026-10-01T08:00:00Z", "fail_at": None}
     assert waits.hold_reason(hold, describe=str, who=str) == (
-        "no-lane: this conversation's lane codex-2 cannot take it (codex-2 is disabled; codex-2 is closed for "
-        "account (usage) until 2027-01-01T00:00:00Z); it waits until that changes")
+        "no-lane: this conversation's lane codex-2 cannot take it (codex-2 is disabled; "
+        "codex-2: usage until 2027-01-01T00:00:00Z); it waits until that changes")
 
 
 HOLDS = st.one_of(
