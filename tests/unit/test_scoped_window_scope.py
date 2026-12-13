@@ -120,6 +120,19 @@ def test_scoped_model_ids_prefer_exact_keys_then_names_then_family_ids_in_policy
     assert resolve_scoped_model_ids(None) == SCOPED_MODEL_IDS
 
 
+@pytest.mark.parametrize("legacy_scope", ["opus", None])
+@pytest.mark.parametrize("ordinary_scope", ["opus", None])
+def test_scope_fallback_prefers_ordinary_models(legacy_scope, ordinary_scope):
+    from subfleet.adapters.claude import resolve_scoped_model_ids
+
+    models = {"nonexistent-old": {"provider": "claude", "id": "claude-opus-nonexistent-old",
+                                  "scope": legacy_scope, "resume_only": True}}
+    assert resolve_scoped_model_ids({"models": models})["opus"] == "claude-opus-nonexistent-old"
+    models["nonexistent-new"] = {"provider": "claude", "id": "claude-opus-nonexistent-new",
+                                 "scope": ordinary_scope}
+    assert resolve_scoped_model_ids({"models": models})["opus"] == "claude-opus-nonexistent-new"
+
+
 def test_earlier_fable_scope_does_not_release_the_reserved_week():
     """C-11.7: the usage sensor and reserve check share the exact family key."""
     from subfleet.adapters.claude import resolve_scoped_model_ids

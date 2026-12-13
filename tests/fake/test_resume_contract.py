@@ -159,8 +159,6 @@ def test_resume_keeps_source_effort_when_policy_aliases_share_a_model_id(
 
 #: A synthetic successor ID for `haiku`, so its old ID is left to another alias or to none.
 NEXT_HAIKU_ID = "claude-haiku-9-9-synthetic"
-#: The fix of a resume refused for its source's model (C-12.4, C-25.7).
-RESUME_MODEL_FIX = "submit a fresh job: a resume always runs on its source's model"
 
 
 def assert_resume_pins_source_model_id(daemon, job_id):
@@ -263,6 +261,148 @@ def test_resume_only_source_survives_a_transient_retry(state_daemon, monkeypatch
         daemon.dispatch("submit", harness.submit_args(pinned_model=name))
 
 
+def assert_two_attempts(daemon, monkeypatch, job_id, expected, model_id):
+    daemon._admit()
+    first, = daemon.store.list_attempts(job_id)
+    daemon._pending_launches.discard(first["attempt_id"])
+    adir = daemon.root / "jobs" / job_id / "a1"
+    adir.mkdir()
+    monkeypatch.setattr(FakeAdapter, "classify", lambda *_: Outcome(OutcomeClass.TRANSIENT, "fixture"))
+    daemon._finalize(receipt_fixture(daemon, first, adir, rc=1))
+    daemon.store.update_job(job_id, next_check_at=None)
+    daemon._admit()
+    first, retry = daemon.store.list_attempts(job_id)
+    for attempt in (first, retry):
+        assert attempt["model_requested"] == model_id
+        assert json.loads(attempt["evidence_json"])["model_short"] == expected
+
+
+@pytest.mark.parametrize("entry", ["ordinary", "resume-only", "added-after-restart", "missing"])
+def test_queued_resume_rebinds_by_id_on_restart_and_retry(state_daemon, monkeypatch, entry):
+    daemon, harness = state_daemon
+    old_id = "nonexistent-previous-id"
+    name = "nonexistent-source"
+    legacy = {"id": old_id, "provider": "codex"}
+    daemon.policy["models"][name] = legacy
+    reload_policy(daemon)
+    source, _ = finished_source(daemon, harness, pinned_model=name)
+    queued = resume_job(daemon, harness, source)
+    daemon.close()
+
+    policy = daemon.policy
+    policy["models"][name] = {"id": "nonexistent-next-id", "provider": "codex"}
+    policy["retired"][old_id] = name
+    if entry in ("ordinary", "resume-only"):
+        policy["models"]["nonexistent-legacy"] = {**legacy, "resume_only": entry == "resume-only"}
+    (harness.root / "policy.json").write_text(json.dumps(policy))
+    restarted = Daemon(harness.root)
+    monkeypatch.setattr(restarted, "_launch", daemon._launch)
+    try:
+        assert restarted.store.get_job(queued)["pinned_model"] == name
+        if entry == "missing":
+            restarted._admit()
+            assert restarted.store.list_attempts(queued) == []
+            assert restarted.store.get_job(queued)["rc"] == 7
+            notice = restarted.store.one("SELECT text FROM notices WHERE job_id=?", (queued,))["text"]
+            assert old_id in notice and "resume_only" in notice
+            return
+        if entry == "added-after-restart":
+            restarted.policy["models"]["nonexistent-legacy"] = {**legacy, "resume_only": True}
+            reload_policy(restarted)
+        assert_two_attempts(restarted, monkeypatch, queued, "nonexistent-legacy", old_id)
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize("legacy_first", [True, False])
+@pytest.mark.parametrize("continuation", [True, False])
+def test_shared_id_pins_and_retries_prefer_the_ordinary_entry(
+        state_daemon, monkeypatch, legacy_first, continuation):
+    daemon, harness = state_daemon
+    model_id = "nonexistent-shared-id"
+    ordinary = {"id": model_id, "provider": "codex", "effort": "high"}
+    legacy = {**ordinary, "resume_only": True, "effort": "low"}
+    names = [("nonexistent-legacy", legacy), ("nonexistent-current", ordinary)]
+    if continuation:
+        daemon.policy["models"]["nonexistent-legacy"] = ordinary
+        source, _ = finished_source(daemon, harness, pinned_model="nonexistent-legacy")
+        del daemon.policy["models"]["nonexistent-legacy"]
+    daemon.policy["models"].update(names if legacy_first else reversed(names))
+    reload_policy(daemon)
+    job_id = (resume_job(daemon, harness, source) if continuation else
+              daemon.dispatch("submit", harness.submit_args(pinned_model=model_id))["job_id"])
+    assert daemon.store.get_job(job_id)["pinned_model"] == "nonexistent-current"
+    assert_two_attempts(daemon, monkeypatch, job_id, "nonexistent-current", model_id)
+
+
+def test_replay_precedes_resume_only_refusal_but_admission_checks_again(state_daemon):
+    daemon, harness = state_daemon
+    name = "nonexistent-legacy"
+    daemon.policy["models"][name] = {"provider": "codex", "id": "nonexistent-id"}
+    reload_policy(daemon)
+    args = harness.submit_args(pinned_model=name)
+    job_id = daemon.dispatch("submit", args)["job_id"]
+    daemon.policy["models"][name]["resume_only"] = True
+    reload_policy(daemon)
+    daemon.policy_digest = daemon.policy["_policy_hash"]
+    replay = daemon.dispatch("submit", args)
+    assert replay["job_id"] == job_id and not replay["created"]
+    with pytest.raises(protocol.ProtocolError) as conflict:
+        daemon.dispatch("submit", {**args, "tier": "hard"})
+    assert conflict.value.reason == "different-payload"
+    daemon._admit()
+    assert daemon.store.get_job(job_id)["rc"] == 7 and not daemon.store.list_attempts(job_id)
+
+
+@pytest.mark.parametrize("kind", ["handoff", "gate-review", "revive", "batch"])
+def test_fresh_routes_refuse_a_resume_only_pin(state_daemon, monkeypatch, kind):
+    from subfleet.sessions import revive
+
+    daemon, harness = state_daemon
+    daemon.policy["models"]["nonexistent-legacy"] = {
+        "id": "nonexistent-id", "provider": "codex", "resume_only": True}
+    extra = {}
+    if kind == "gate-review":
+        extra.update(isolated_review=True, review_root=str(harness.workdir), round_lease="gate:nonexistent:round:1")
+    elif kind == "revive":
+        monkeypatch.setattr(revive, "store_metadata", lambda _: {"model": "nonexistent-other-id"})
+        extra.update(caller_session="nonexistent-session")
+    elif kind == "batch":
+        kind = "dispatch"
+        extra["batch"] = {"id": "nonexistent-batch", "label": "nonexistent-item", "index": 1, "size": 1}
+    with pytest.raises(AdapterError) as error:
+        daemon.dispatch("submit", harness.submit_args(kind=kind, pinned_model="nonexistent-id", **extra))
+    assert error.value.reason == "resume-only-model" and not daemon.store.list_jobs()
+
+
+@pytest.mark.parametrize("pin", ["nonexistent-legacy", "nonexistent-old-id"])
+def test_revive_runs_on_verified_session_model_even_when_retired(state_daemon, monkeypatch, pin):
+    from subfleet.sessions import revive
+
+    daemon, harness = state_daemon
+    old_id = "nonexistent-old-id"
+    name = "nonexistent-legacy"
+    daemon.policy["models"][name] = {"provider": "codex", "id": old_id, "resume_only": True}
+    daemon.policy["retired"][old_id] = "astra"
+    reload_policy(daemon)
+    measured_lane(daemon)
+    monkeypatch.setattr(revive, "store_metadata", lambda _: {"model": old_id})
+    monkeypatch.setattr(daemon, "_prepare_route", lambda *_: ({("codex-1", name)}, daemon._desktop_identity()))
+    job_id = daemon.dispatch("submit", harness.submit_args(kind="revive", caller_session="nonexistent-session",
+                                                          pinned_model=pin))["job_id"]
+    assert launch_resume(daemon, monkeypatch, job_id) == [("codex-1", "nonexistent-session", old_id, None)]
+
+
+def test_implicit_submit_lane_requires_an_ordinary_model(state_daemon):
+    daemon, harness = state_daemon
+    daemon.policy["models"] = {
+        "nonexistent-legacy": {"provider": "codex", "id": "nonexistent-id", "resume_only": True}}
+    args = harness.submit_args(pinned_model=None, pinned_lane="codex-1")
+    with pytest.raises(protocol.ProtocolError, match="no model for provider codex"):
+        daemon.dispatch("submit", args)
+    assert not daemon.store.list_jobs()
+
+
 @pytest.mark.parametrize("model_short", ["Astra", "astra-v1-only-name", None, "astra", "gpt-6-astra"])
 def test_c23_32_imported_resume_runs_at_its_source_model_id_whatever_v1_named_it(
         state_daemon, monkeypatch, model_short):
@@ -357,12 +497,9 @@ def test_resume_after_a_policy_change_pins_an_entry_at_its_source_model_id(state
 
 
 @pytest.mark.parametrize("retired_shadow", [False, True], ids=["no-alias", "retired-shadow"])
-def test_resume_is_refused_unknown_pinned_model_when_no_entry_holds_its_source_model_id(
+def test_resume_is_refused_when_no_entry_holds_its_source_model_id(
         state_daemon, retired_shadow):
-    """C-12.4, C-25.7 (review r3 of #310, P2 and P3): when no policy entry holds the source
-    attempt's model ID, the resume is refused at its pin, before the request digest, as
-    `unknown-pinned-model` (code 7) naming no policy path. The caller cannot change a resume's
-    pin, so the repair is a fresh job."""
+    """C-12.4, C-25.7: refuse before creation and name the exact repair on the wire."""
     daemon, harness = state_daemon
     claude_lane(daemon)
     source_id, source_attempt = finished_source(daemon, harness, pinned_lane="claude-1", pinned_model="haiku")
@@ -375,13 +512,10 @@ def test_resume_is_refused_unknown_pinned_model_when_no_entry_holds_its_source_m
         resume_job(daemon, harness, source_id)
     refusal = raised.value
     assert type(refusal) is AdapterError
-    assert (refusal.reason, refusal.code) == ("unknown-pinned-model", 7)
-    assert str(refusal) == (f"unknown pinned model {old_id!r}; policy models: "
-                            + ", ".join(daemon.policy["models"]))
-    assert "policy.json" not in str(refusal) and "pinned_model" not in str(refusal)
-    assert refusal.details == {"model": old_id, "resume_pin": True}
-    assert refusal.fix == RESUME_MODEL_FIX
-    assert protocol.refusal_text(refusal) == (f"unknown pinned model {old_id}", RESUME_MODEL_FIX)
+    assert (refusal.reason, refusal.code) == ("resume-identity-mismatch", 7)
+    message, fix = protocol.refusal_text(refusal)
+    assert old_id in message and "policy.json" not in message
+    assert fix == refusal.fix and old_id in fix and "resume_only" in fix
     assert [job["job_id"] for job in daemon.store.list_jobs()] == [source_id]
 
 

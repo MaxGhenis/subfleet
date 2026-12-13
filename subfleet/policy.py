@@ -1134,15 +1134,25 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     return value
 
 
+def model_by_id(policy: Mapping[str, Any], model_id: str, *, hint: str | None = None,
+                provider: str | None = None) -> str | None:
+    """C-11.11: prefer ordinary entries, then the recorded effort within that group."""
+    models = policy["models"]
+    matches = (short for short, entry in models.items() if entry["id"] == model_id
+               and (provider is None or entry["provider"] == provider))
+    return min(matches, key=lambda short: (models[short].get("resume_only", False), short != hint),
+               default=None)
+
+
 def resolve_model(policy: Mapping[str, Any], name: str, *, key: str = "pinned_model",
-                  note: bool = True) -> str:
-    """C-11.1: resolve a current name, exact id, or retired alias to a short name."""
+                  note: bool = True, provider: str | None = None) -> str:
+    """C-11.1: resolve a short name, then a retired alias, then an ID."""
     models = policy["models"]
     if _name(name):
-        if name in models:
+        if name in models and (provider is None or models[name]["provider"] == provider):
             return name
         retired = policy.get("retired", {})
-        if name in retired:
+        if name in retired and (provider is None or models[retired[name]]["provider"] == provider):
             target = retired[name]
             if note:
                 # The daemon's stderr is daemon.log: written as its handler writes a
@@ -1151,9 +1161,10 @@ def resolve_model(policy: Mapping[str, Any], name: str, *, key: str = "pinned_mo
                 daemon_log.write_scrubbed(f"subfleet: retired model {name!r} resolves to {target!r}",
                                           logging.WARNING)
             return target
-        for short, model in models.items():
-            if model["id"] == name:
-                return short
+        # Keep a sole resume-only match for the specific refusal at submit.
+        short = model_by_id(policy, name, provider=provider)
+        if short is not None:
+            return short
     raise PolicyError(policy.get("_policy_path", "policy.json"), key,
                       f"unknown model {name!r}; expected a models or retired key")
 

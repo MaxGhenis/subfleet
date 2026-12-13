@@ -185,6 +185,16 @@ def test_fleet_cap_and_probe_reservations_apply(policy):
     assert picker.rank(policy, data)["best"] is None
 
 
+def test_unknown_model_picker_skips_only_exclusively_resume_only_ids(policy):
+    closed = {"lane_id": "codex-1", "scope": "nonexistent-id", "until_at": LATER, "released_at": None}
+    data = view(closures=[closed])
+    assert picker.rank(policy, data)["best"] is None  # unknown scope
+    policy["models"]["nonexistent-old"] = {"provider": "codex", "id": closed["scope"], "resume_only": True}
+    assert picker.rank(policy, data)["best"]
+    policy["models"]["nonexistent-new"] = {"provider": "codex", "id": closed["scope"]}
+    assert picker.rank(policy, data)["best"] is None
+
+
 def test_exact_model_keeps_unrelated_closure_out_but_unknown_model_is_conservative(policy):
     """C-11.2: exact scope is honored; unknown caller model cannot evade a closure."""
     closed = {"lane_id": "codex-1", "scope": policy["models"]["terra"]["id"],

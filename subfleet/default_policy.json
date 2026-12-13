@@ -81,6 +81,14 @@
       "scope": "fable",
       "effort": "high"
     },
+    "fable51_resume": {
+      "provider": "claude",
+      "id": "claude-fable-5-1",
+      "priority": 4,
+      "scope": "fable",
+      "effort": "high",
+      "resume_only": true
+    },
     "opus": {
       "provider": "claude",
       "id": "claude-opus-5-5",

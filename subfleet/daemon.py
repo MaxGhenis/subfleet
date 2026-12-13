@@ -78,8 +78,8 @@ from .frozen_stream import InvalidFrozenStream, freeze_stream, read_freeze_recei
 from .lockwatch import LockWatch
 from .waits import WaitHub
 from .policy import (RETENTION_DEFAULTS, PolicyError, admission_settings, cap as policy_cap, check_lane_credentials,
-                     disk_settings, flatten_chain, fresh_models, load_policy, policy_hash, ramp_settings, startup_notes,
-                     resolve_model, turn_cap)
+                     disk_settings, flatten_chain, fresh_models, load_policy, model_by_id, policy_hash,
+                     ramp_settings, resolve_model, startup_notes, turn_cap)
 from .retention import RetentionState, maintenance
 from .retention_notices import expire_outcomes
 from . import retention_delete
@@ -575,21 +575,13 @@ def native_session_lease_key(lane_id: str, session_id: str) -> str:
 
 
 def _resume_pin(policy: dict, recorded: Any, model_id: str) -> str:
-    """C-12.4: the model a resume pins for a source attempt that ran at `model_id`.
-
-    The attempt's recorded alias, while `resolve_model` still maps it to an entry
-    at that ID (a retired alias included), so the alias's entry supplies the
-    effort. Otherwise the short name of the first current entry with that ID.
-    If no entry holds the ID, return the ID itself for `submit` to refuse at the pin.
-    """
-    if isinstance(recorded, str):
-        try:
-            entry = policy["models"].get(resolve_model(policy, recorded, note=False))
-        except PolicyError:
-            entry = None
-        if isinstance(entry, dict) and entry.get("id") == model_id:
-            return recorded
-    return next((short for short, entry in policy["models"].items() if entry["id"] == model_id), model_id)
+    """C-12.4: the recorded short name can select an effort, never a different ID."""
+    short = model_by_id(policy, model_id, hint=recorded)
+    if short is None:
+        details = {"model": model_id}
+        message, fix = refusals.render("resume-identity-mismatch", details)
+        raise AdapterError(message, fix=fix, reason="resume-identity-mismatch", details=details)
+    return short
 
 
 def imported_external(attempt: dict) -> bool:
@@ -3113,12 +3105,13 @@ class Daemon:
         demand = []
         for job in scheduler.ordered_jobs(self.policy, rows):
             try:
+                job = self._admission_model(job)
                 previous, exclusions, retry = self._retry_pin(job)
                 if retry and self._retry_waits_on_a_slot(retry, exclusions, desktop):
                     continue
                 # C-9.5: as admission routes it, its capacity steer included.
                 decision = self._pick(self._route_job(job, previous), extra_exclusions=exclusions, desktop=desktop)
-            except (*ROUTE_ERRORS, Unroutable):
+            except (*ROUTE_ERRORS, Unroutable, AdapterError):
                 continue            # C-6.12: a route that cannot be evaluated is no demand
             demand.append({"job_id": job["job_id"], "tier": job["tier"], **demand_verdict(decision)})
         return demand
@@ -3163,6 +3156,35 @@ class Daemon:
             "SELECT evidence_json FROM attempts WHERE job_id=? AND outcome_class='auth-dead'", (job_id,))
             if _lane_fault_of(row["evidence_json"]))
 
+    def _admission_model(self, job: dict) -> dict:
+        """C-11.11: rebind a continuation before checking its lane, demand or retry."""
+        pin = job["pinned_model"]
+        if job["kind"] in ("resume", "revive"):
+            try:
+                manifest = self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json")
+            except ValueError:
+                manifest = None
+            if not isinstance(manifest, dict):
+                manifest = {}
+            if job["kind"] == "resume":
+                source = manifest.get("resume")
+                if not isinstance(source, dict) or not source.get("model_id") or not source.get("native_session_id"):
+                    raise AdapterError("resume source identity is missing",
+                                       fix="resubmit the resume from the original job", reason="resume-identity-missing")
+                model_id = source["model_id"]
+                job = {**job, "native_session_id": source["native_session_id"]}
+            else:
+                model_id = manifest.get("revive_model_id")
+            if model_id:
+                return {**job, "pinned_model": _resume_pin(self.policy, pin, model_id), "continuation_id": model_id}
+        if pin:
+            try:
+                short = resolve_model(self.policy, pin, note=False)
+            except PolicyError:
+                return job  # C-6.12 handles an unknown pin.
+            refusals.check_fresh_model(self.policy, short)
+        return job
+
     def _retry_pin(self, job: dict) -> tuple[list[dict], tuple[str, ...], dict | None]:
         """C-4.5: a job's attempts, the lanes they exclude, and the one-time retry pin.
 
@@ -3189,15 +3211,15 @@ class Daemon:
         exclusions += tuple(dict.fromkeys(lane for a in previous if transient.get(lane_of[a["lane_id"]], 0) >= 2
                                           for lane in (a["lane_id"], lane_of[a["lane_id"]])))
         last = previous[-1] if previous else None
-        pin = ({**job, "pinned_lane": last["lane_id"], "pinned_model": last["model_requested"]}
-               if last and last["outcome_class"] == "transient" and transient[lane_of[last["lane_id"]]] == 1
-               and not _capacity_steer_of(last["evidence_json"]) and self._retry_pair_routable(last) else None)
-        if pin and job.get("kind") == "resume":
-            # A retired spelling can shadow the provider ID. Keep the source's
-            # resume-only entry (and its effort) on the same-lane retry.
-            short = _resume_pin(self.policy, job["pinned_model"], last["model_requested"])
-            if self.policy["models"].get(short, {}).get("resume_only"):
-                pin["pinned_model"] = short
+        pin = None
+        if (last and last["outcome_class"] == "transient" and transient[lane_of[last["lane_id"]]] == 1
+                and not _capacity_steer_of(last["evidence_json"])):
+            model = last["model_requested"]
+            if job.get("kind") == "resume" or job.get("continuation_id"):
+                # A retired spelling can shadow an ordinary or a resume-only ID.
+                model = _resume_pin(self.policy, job["pinned_model"], job.get("continuation_id", model))
+            if self._retry_pair_routable(last, model):
+                pin = {**job, "pinned_lane": last["lane_id"], "pinned_model": model}
         return previous, exclusions, pin
 
     def _capacity_steer(self, job: dict, previous: list[dict], now: datetime | None = None) -> dict[str, str]:
@@ -3256,7 +3278,7 @@ class Daemon:
             "SELECT lane_id FROM attempts WHERE job_id=? AND outcome_class='transient' AND attempt_id!=?",
             (job_id, attempt["attempt_id"])) if scheduler.current_lane_id(roster, lane_id) == here)
 
-    def _retry_pair_routable(self, attempt: dict) -> bool:
+    def _retry_pair_routable(self, attempt: dict, model: str) -> bool:
         """C-4.5, C-6.12: could a transient attempt's lane and model be tried once more at all?
 
         A cheap roster and policy check, made on every pass because the pin sets
@@ -3271,7 +3293,7 @@ class Daemon:
         never resolves back: a retry pinned to either would never be placed.
         """
         try:
-            short = resolve_model(self.policy, attempt["model_requested"], note=False)
+            short = resolve_model(self.policy, model, note=False)
             lane = scheduler.resolve_lane(self._pin_roster(), attempt["lane_id"])
         except ROUTE_ERRORS:                    # a PolicyError is a ValueError; the pass must not end here
             return False
@@ -3539,25 +3561,24 @@ class Daemon:
                 depends = dependencies.record(str(workdir), review_root=review_root, out_path=out)
                 pin = args.pinned_model
                 model = None
+                revive_id = None
                 if pin is not None:
-                    pin_error = None
+                    if args.kind == "revive" and args.caller_session:
+                        from .sessions.revive import recorded_model
+                        revive_id = recorded_model(args.caller_session)
                     try:
-                        model = resolve_model(self.policy, pin)
+                        model = (_resume_pin(self.policy, None, revive_id) if pin == revive_id
+                                 else resolve_model(self.policy, pin))
                     except PolicyError as exc:
-                        pin_error = exc
-                    if model is None or (resume is not None
-                                         and self.policy["models"][model]["id"] != resume["model_id"]):
-                        # C-12.4: a resume's pin is its source attempt's model, which its
-                        # caller cannot change (`_resume_submission`): its repair is a fresh job.
                         raise AdapterError(f"unknown pinned model {pin!r}; policy models: "
                                            + ", ".join(fresh_models(self.policy)), code=7,
-                                           fix=refusals.RESUME_PIN_FIX if resume is not None
-                                           else "pin a model from the live policy",
-                                           reason="unknown-pinned-model",
-                                           details={"model": pin, **({refusals.RESUME_PIN: True}
-                                                                     if resume is not None else {})}) from pin_error
-                    if resume is None:
-                        refusals.check_fresh_model(self.policy, model)
+                                           fix="pin a model from the live policy",
+                                           reason="unknown-pinned-model", details={"model": pin}) from exc
+                    if revive_id and pin != revive_id:
+                        if self.policy["models"][model]["id"] == revive_id:
+                            model = _resume_pin(self.policy, model, revive_id)
+                        else:
+                            revive_id = None  # An explicit substitution is fresh work.
                 if args.needs_shell is not None and type(args.needs_shell) is not bool:
                     raise ValueError("needs_shell must be true or false")
                 if args.provider_qos is not None and (type(args.provider_qos) is not str
@@ -3584,15 +3605,18 @@ class Daemon:
                 # resume retries. The digest can still resolve a key or retired
                 # alias spelled like the source ID. Routing uses the model pinned
                 # above, whose ID has already been checked against the source.
-                digest_model = resolve_model(self.policy, resume["model_id"]) if resume else model
+                digest_model = resolve_model(self.policy, resume["model_id"], note=False) if resume else model
                 # C-6.2: hash ordinary pins as written. Reserve authorization
                 # is bound to an enrolled lane id and always includes a model.
                 lane = self._resolve_pin(args, model, reason) if reason is not None else None
                 digest_pin = lane.lane_id if lane else args.pinned_lane
+                existing = self.store.one("SELECT * FROM jobs WHERE request_id=?", (args.request_id,))
+                # C-6.2: a change to resume-only cannot invalidate an accepted payload.
+                replay = existing and model and self.policy["models"][model].get("resume_only")
                 digest = ids.payload_digest(prompt, workdir=str(workdir), workdir_head=head,
                     task=args.task, tier=args.tier, pinned_model=digest_model, pinned_lane=digest_pin,
                     sandbox=FULL_ACCESS if full_access else sandbox.value, exclusions=args.exclusions, out_path=out,
-                    allow_desktop=args.allow_desktop, policy_hash=self.policy_digest,
+                    allow_desktop=args.allow_desktop, policy_hash=existing["policy_hash"] if replay else self.policy_digest,
                     isolated_review=args.isolated_review, review_root=review_root,
                     round_lease=args.round_lease, resume=resume,
                     unmeasured_reserve_reason=reason, mcp_servers=mcp_servers,
@@ -3605,7 +3629,6 @@ class Daemon:
                     digest = turn["digest"]
                 # Caller attribution is outside the digest (C-6.21). Resolve
                 # a replay before applying the family rules for new jobs (C-6.23).
-                existing = self.store.one("SELECT * FROM jobs WHERE request_id=?", (args.request_id,))
                 if existing:
                     if existing["payload_digest"] != digest:
                         # Named, so a caller settling a lost answer (C-16.3) learns
@@ -3616,6 +3639,8 @@ class Daemon:
                     return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
                             **self._where_it_writes(existing["job_id"], existing["sandbox"],
                                                     bool(existing.get("full_access")))}
+                if model and resume is None and not revive_id:
+                    refusals.check_fresh_model(self.policy, model)
                 if args.allow_same_family and args.parent_job_id and args.kind != "resume":
                     # C-6.23: a resume uses its parent field for the source job.
                     message, fix = refusals.HANDLER_MESSAGES["same-family-consent"]
@@ -3758,6 +3783,8 @@ class Daemon:
                 manifest["batch"] = batch
             if resume:
                 manifest["resume"] = resume
+            if revive_id:
+                manifest["revive_model_id"] = revive_id
             if turn is not None:
                 manifest["turn"] = turn
             note = b""
@@ -4096,13 +4123,7 @@ class Daemon:
         # otherwise a forged review request could silently shed invalid fields.
         if source["task"] != "review" and (args.review_subject is not None or args.review_round is not None):
             raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
-        # C-12.4: model IDs can have several policy aliases with different
-        # efforts (including none), so the source attempt's recorded alias is
-        # kept while it still names an entry at the attempt's provider model ID.
-        # Otherwise the first current entry at that provider model ID supplies
-        # the pin, including for imported v1 spellings. Submit refuses at the
-        # pin if no entry holds the ID. Read the source evidence in memory
-        # and leave the row intact (C-23.32).
+        # C-12.4: the short name hints at the effort. Leave the source intact (C-23.32).
         evidence = json.loads(attempt["evidence_json"] or "{}")
         pinned_model = _resume_pin(self.policy, evidence.get("model_short") if isinstance(evidence, dict) else None,
                                    attempt["model_requested"])
@@ -8954,6 +8975,11 @@ class Daemon:
                 if hold:
                     holds[job["job_id"]] = hold
                     continue
+            try:
+                job = self._admission_model(job)
+            except AdapterError as exc:
+                self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
+                continue
             if job["pinned_lane"] and job["wait_reason"] not in ("approval", "uncertain"):
                 # C-11.8: a job pinned to a lane that can never admit it is held here,
                 # every pass, before it could wait behind or ahead of anyone (C-6.9):
@@ -9009,6 +9035,13 @@ class Daemon:
             # C-4.5, C-6.9: while a transient retry is pinned to its last pair, the
             # job can run only there, and its demand is that one model on that lane.
             previous, extra_exclusions, retry = self._retry_pin(job)
+            if retry and not job.get("continuation_id"):
+                try:
+                    short = resolve_model(self.policy, retry["pinned_model"], note=False)
+                    refusals.check_fresh_model(self.policy, short)
+                except AdapterError as exc:
+                    self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
+                    continue
             verdict = self._retry_verdicts.get(job["job_id"])
             let_go = bool(retry and verdict and verdict[0] == previous[-1]["attempt_id"] and not verdict[1]
                           and job["next_check_at"] and job["next_check_at"] > utcnow())
@@ -9339,13 +9372,7 @@ class Daemon:
                 else:
                     workspace, head, baseline, skipped = self._workspace(job)
                     pinned = self._pin_baseline(job, previous, workspace, head, baseline, skipped)
-                native_session = job["caller_session"] if job["kind"] == "revive" else None
-                if job["kind"] == "resume":
-                    manifest = self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json") or {}
-                    native_session = (manifest.get("resume") or {}).get("native_session_id")
-                    if not native_session:
-                        raise AdapterError("resume source identity is missing",
-                                           fix="resubmit the resume from the original job", reason="resume-identity-missing")
+                native_session = job["caller_session"] if job["kind"] == "revive" else job.get("native_session_id")
                 if native_session and job["kind"] in ("resume", "revive"):
                     # C-26.13: the session became a conversation's after this job
                     # was submitted (a person opened it in the app). Refused, not
