@@ -951,6 +951,17 @@ class Retirement:
             if rfs.read_regular(self.building / "rows.json") != data:
                 raise Defer("rows.json did not read back", DEFER_ERROR_S)
             digest = hashlib.sha256(data).hexdigest()
+            # Summarize the same job row we verify below. The archive may have
+            # waited for another pass between its creation and retirement.
+            retired = rows["jobs"][0] if rows["jobs"] else {}
+            git_info = manifest["git"]
+            rfs.write_atomic(self.building / "summary.json", _canonical({
+                "job_id": self.job_id, "created_at": manifest["created_at"], **manifest["totals"],
+                "retired_at": _now(), "state": retired.get("state"), "rc": retired.get("rc"),
+                "worktree": j["worktree"], "job_dir": j["job_dir"], "anchor": git_info.get("anchor"),
+                "bundle_bytes": git_info.get("bundle_bytes", 0), "scratch": git_info.get("scratch"),
+                "regenerable_dirs": len(manifest.get("regenerable", [])),
+                "manifest_sha256": j["manifest_sha256"]}))
             added = added_bytes(self.building, manifest["totals"])
             self.save(state="committing", rows_sha256=digest, archive=name, added_bytes=added)
             landed = landed_salvage(manifest, j["salvage"])
@@ -1003,7 +1014,6 @@ class Retirement:
                         # D-REVIEW-SUBJECT1: accepted review history must outlive
                         # the job row. These are the rows just verified against
                         # rows.json under this same deletion transaction.
-                        retired = rows["jobs"][0] if rows["jobs"] else {}
                         subject, number = retired.get("review_subject"), retired.get("review_round")
                         if (retired.get("task") == "review" and retired.get("state") == "succeeded"
                                 and retired.get("accepted_attempt_id") is not None
@@ -1824,12 +1834,6 @@ class _Builder:
                     "restore": "subfleet retention restore " + self.r.job_id}
         data = _canonical(manifest)
         rfs.write_atomic(self.dir / "manifest.json", data)
-        rfs.write_atomic(self.dir / "summary.json", _canonical({
-            "job_id": self.r.job_id, "created_at": manifest["created_at"], **totals,
-            "worktree": j["worktree"], "job_dir": j["job_dir"], "anchor": git_info.get("anchor"),
-            "bundle_bytes": git_info.get("bundle_bytes", 0), "scratch": git_info.get("scratch"),
-            "regenerable_dirs": len(regenerable),
-            "manifest_sha256": hashlib.sha256(data).hexdigest()}))
         self._verify_store(trees)
         if rfs.read_regular(self.dir / "manifest.json", limit=4 << 30) != data:
             raise Defer("manifest did not read back", DEFER_ERROR_S)

@@ -298,15 +298,43 @@ def _valid_relative(path: Any) -> bool:
     return all(part not in ("", ".", "..") for part in path.split("/"))
 
 
-def read_summary(root: Path, name: str) -> dict[str, Any]:
+def _read_metadata(root: Path, name: str, filename: str, limit: int) -> dict[str, Any]:
     folder_fd = _archive_fd(root, name)
     try:
-        summary = json.loads(_read_at(folder_fd, "summary.json", 1 << 20))
+        data = json.loads(_read_at(folder_fd, filename, limit))
     finally:
         os.close(folder_fd)
-    if not isinstance(summary, dict):
-        raise ValueError("summary.json is not an object")
-    return summary
+    if not isinstance(data, dict):
+        raise ValueError(f"{filename} is not an object")
+    return data
+
+
+def read_summary(root: Path, name: str) -> dict[str, Any]:
+    return _read_metadata(root, name, "summary.json", 1 << 20)
+
+
+def retired_job(root: Path, job_id: str) -> dict[str, Any] | None:
+    """Look up one published archive without scanning the ledger or mounting a volume."""
+    try:
+        summary = read_summary(root, job_id)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if summary.get("job_id") != job_id:
+        return None
+    job = summary
+    if "state" not in summary:
+        # Older summaries have only the archive time. Keep the restore hint
+        # even if the original row is missing or too large for a quick lookup.
+        try:
+            saved = _read_metadata(root, job_id, "rows.json", 4 << 20)
+            if saved["job_id"] == job_id:
+                row, = saved["rows"]["jobs"]
+                if row["job_id"] == job_id:
+                    job = row
+        except (OSError, ValueError, RecursionError, KeyError, TypeError):
+            pass
+    return {"job_id": job_id, "retired_at": summary.get("retired_at", summary.get("created_at")),
+            "state": job.get("state"), "rc": job.get("rc")}
 
 
 def plan(root: Path, name: str) -> Plan:

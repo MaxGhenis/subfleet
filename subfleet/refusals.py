@@ -15,10 +15,11 @@ import errno
 import os
 import re
 import string
+from datetime import datetime
 from typing import Any
 
 from . import ids
-from .contracts import HOLD_NOTE_CREDENTIAL_RULE, HOLD_NOTE_RULE, JOB_ID_SLUG_MAX, Sandbox
+from .contracts import HOLD_NOTE_CREDENTIAL_RULE, HOLD_NOTE_RULE, JOB_ID_SLUG_MAX, JobState, Sandbox
 from .sessions.registry import CONVERSATION_FIX
 
 PUBLIC_REVIEW_REFUSALS = frozenset({"review-round-limit", "review-same-family", "same-family-consent"})
@@ -596,8 +597,26 @@ def checked(name: str, value: Any) -> bool:
     return not ids.holds_credential(value)
 
 
+def retired_job_details(details: Any) -> dict[str, Any] | None:
+    """Only a checked job id, UTC retirement stamp and terminal outcome (C-16.2)."""
+    if type(details) is not dict or set(details) != {"job_id", "retired_at", "state", "rc"}:
+        return None
+    when, state, rc = details["retired_at"], details["state"], details["rc"]
+    if not checked("job_id", details["job_id"]) or type(when) is not str or len(when) != 20 or not when.isascii():
+        return None
+    try:
+        datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ")
+        if state is not None and (type(state) is not str or not JobState(state).terminal):
+            return None
+    except ValueError:
+        return None
+    if rc is not None and (state is None or type(rc) is not int or not -(2 ** 31) <= rc < 2 ** 31):
+        return None
+    return details.copy()
+
+
 def task_hold_condition_details(details: Any) -> dict[str, Any] | None:
-    """The sole structured handler detail admitted on the wire (C-11.10).
+    """A checked blocking hold for the wire (C-11.10).
 
     A blocking hold has the same four keys and types as a hold reply. This is
     deliberately apart from the generic template values: no free-text value is
@@ -647,6 +666,8 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
             break
     else:                                   # unreachable while the last forms name no value
         return FALLBACK
+    if reason == "unknown-job" and retired_job_details(details):
+        fix = f"subfleet retention restore {details['job_id']} --to <folder>"
     if reason == "task-hold-condition":
         checked_hold = task_hold_condition_details(details)
         if checked_hold is not None:

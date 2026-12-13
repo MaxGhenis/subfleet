@@ -27,6 +27,7 @@ Invariants, each executed below for every mix of job fates Hypothesis draws:
 from __future__ import annotations
 
 import itertools
+import json
 import threading
 import time
 from contextlib import contextmanager
@@ -35,7 +36,8 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from subfleet import protocol, retention
+from subfleet import cli, protocol, retention, retention_offload
+from subfleet.client import DaemonError
 from subfleet.offline import Offline
 from tests.fake.test_state_contract import state_daemon  # noqa: F401  (fixture)
 from tests.fake.test_turn_listing import add
@@ -179,6 +181,91 @@ def test_c15_10_runs_mine_lists_only_what_the_store_holds_after_retention(hub_se
     assert [row["job_id"] for row in daemon.dispatch("list", {"mine": HUB})["jobs"]] == [LIVE]
     offline = Offline(daemon.root)
     assert [row["job_id"] for row in offline.list_jobs(session=HUB, last=0)] == [LIVE]
+
+
+# --- a job the caller names after retirement ----------------------------------
+
+ARCHIVED = "20000101-000000-nonexistent-retired-example"
+
+
+@pytest.fixture
+def archived(state_daemon):  # noqa: F811
+    daemon, _ = state_daemon
+    add(daemon, ARCHIVED, state="failed", rc=23, created_at="2000-01-01T00:00:00Z", session="example")
+    assert [job["job_id"] for job in daemon.dispatch("list", {"mine": "example"})["jobs"]] == [ARCHIVED]
+    assert retire_everything_finished(daemon)["pruned"] == [ARCHIVED]
+    return daemon
+
+
+def refusal(daemon, op="show", job_id=ARCHIVED):
+    args = {"job_ids": [job_id], "deadline_s": 0} if op == "wait" else {"job_id": job_id}
+    with pytest.raises(protocol.ProtocolError) as caught:
+        daemon.dispatch(op, args)
+    return json.loads(protocol.encode(protocol.refuse("example", caught.value)))["error"]
+
+
+@pytest.mark.parametrize("op", ["show", "why", "wait"])
+def test_c17_1_retired_job_keeps_the_old_message_and_shows_the_restore_fix(archived, op, capsys):
+    """C-15.10, C-16.2: old clients project just code, message and fix."""
+    summary = retention_offload.read_summary(archived.root, ARCHIVED)
+    assert (summary["state"], summary["rc"]) == ("failed", 23)
+    when = summary["retired_at"]
+    assert when != "2000-01-01T00:00:00Z"
+    # The summary alone answers the lookup on a new archive.
+    (archived.root / "archive" / ARCHIVED / "rows.json").unlink()
+    assert archived.dispatch("list", {"mine": "example"})["jobs"] == []
+    assert Offline(archived.root).list_jobs(session="example") == []
+    error = refusal(archived, op)
+    old = DaemonError(**{key: error[key] for key in ("code", "message", "fix")})
+    assert str(old) == f"unknown job {ARCHIVED}" and cli._unknown_job(old) == ARCHIVED
+    assert old.fix == f"subfleet retention restore {ARCHIVED} --to <folder>"
+    assert error["details"] == {"job_id": ARCHIVED, "retired_at": when, "state": "failed", "rc": 23}
+    current = DaemonError(**error)
+    assert cli._unknown_job(current) == ARCHIVED
+    # C-17.7: an entry refused for its parent also keeps the structured details.
+    assert cli._batch_refusal(current) == dict(job_id=None, outcome="refused", rc=2, error=str(old),
+                                              fix=old.fix, details=error["details"])
+    assert cli._daemon_error(current) == 2
+    out, err = capsys.readouterr()
+    assert not out and err.splitlines() == [
+        f"subfleet: unknown job {ARCHIVED}",
+        f"  This job was retired by retention at {when} (failed, rc=23). Its work is archived.",
+        f"  fix: {old.fix}"]
+
+
+def test_c17_1_older_summary_uses_archive_time_and_saved_job_outcome(archived):
+    path = archived.root / "archive" / ARCHIVED / "summary.json"
+    summary = retention_offload.read_summary(archived.root, ARCHIVED)
+    for key in ("retired_at", "state", "rc"):
+        summary.pop(key, None)
+    path.write_text(json.dumps(summary))
+    assert refusal(archived)["details"] == {
+        "job_id": ARCHIVED, "retired_at": summary["created_at"], "state": "failed", "rc": 23}
+    (path.parent / "rows.json").write_text("[]")
+    error = refusal(archived)
+    assert error["details"]["state"] is None and error["fix"].endswith(f"{ARCHIVED} --to <folder>")
+
+
+def test_c16_2_retirement_details_are_checked_on_both_sides(archived):
+    error = refusal(archived)
+    for change in ({"job_id": "../elsewhere"}, {"state": "free text"}, {"retired_at": "bad time"},
+                   {"rc": True}, {"extra": "private"}):
+        details = {**error["details"], **change}
+        assert DaemonError(**{**error, "details": details}).details is None
+        refused = protocol.ProtocolError("private", reason="unknown-job", details=details)
+        wire = protocol.refuse("example", refused).error
+        assert wire.details is wire.fix is None
+
+
+def test_c17_1_missing_or_unrelated_archive_is_an_ordinary_unknown_job(archived):
+    path = archived.root / "archive" / ARCHIVED / "summary.json"
+    wrong_job = {**retention_offload.read_summary(archived.root, ARCHIVED), "job_id": "other"}
+    for invalid in (json.dumps(wrong_job), '{', '[]', None):
+        if invalid is None:
+            path.unlink()
+        else:
+            path.write_text(invalid)
+        assert refusal(archived) == {"code": 2, "message": f"unknown job {ARCHIVED}", "fix": None}
 
 
 # --- the resolvers, deterministically ------------------------------------------

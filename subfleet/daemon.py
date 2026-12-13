@@ -123,6 +123,26 @@ def _helper_environment(function):
             return function(self, *args, **kwargs)
     return scoped
 
+
+def _explain_retirement(function):
+    """Look for an archive only after the handler's store transaction has unwound."""
+    @functools.wraps(function)
+    def explained(self, *args, **kwargs):
+        try:
+            return function(self, *args, **kwargs)
+        except protocol.ProtocolError as exc:
+            if exc.reason != "unknown-job" or not exc.details:
+                raise
+            job_id = exc.details.get("job_id")
+            if refusals.checked("job_id", job_id):
+                from .retention_offload import retired_job
+                details = refusals.retired_job_details(retired_job(self.root, job_id))
+                if details:
+                    exc.details = details
+                    _, exc.fix = refusals.render(exc.reason, details)
+            raise
+    return explained
+
 #: "not asked yet", distinct from "asked, and there was no answer".
 _UNSET = object()
 
@@ -4565,6 +4585,7 @@ class Daemon:
         return record
 
     @_helper_environment
+    @_explain_retirement
     def dispatch(self, op: str, args: dict, arrived: float | None = None, *,
                  client_gone: Callable[[], bool] | None = None, peer: AuditToken | None = None) -> dict:
         """Answer one op (C-16.2). `arrived` is when its request was read off the

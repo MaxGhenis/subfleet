@@ -649,17 +649,19 @@ def refuse(req_id: str, error: BaseException, *, reason: str = "invalid-args") -
     code = getattr(error, "code", Exit.INVALID_INPUT)
     if type(code) not in (int, Exit) or code not in tuple(Exit):
         code = Exit.INVALID_INPUT
-    # `details` is not a generic reflection channel. Only a checked hold can
-    # cross it. Review and full-access refusals carry their fixed public
-    # reasons without details; exception prose and every other detail remain
-    # excluded.
-    from .refusals import PUBLIC_REVIEW_REFUSALS, task_hold_condition_details
+    # Only checked holds and retirements cross the wire as structured details.
+    from .refusals import PUBLIC_REVIEW_REFUSALS, retired_job_details, task_hold_condition_details
     error_reason = getattr(error, "reason", None)
-    condition = error_reason == "task-hold-condition"
-    hold_details = task_hold_condition_details(getattr(error, "details", None)) if condition else None
-    public_reason = "task-hold-condition" if condition else None
+    public_reason = details = None
+    if error_reason == "task-hold-condition":
+        public_reason = "task-hold-condition"
+        details = task_hold_condition_details(getattr(error, "details", None))
+    if error_reason == "unknown-job":
+        details = retired_job_details(getattr(error, "details", None))
+        if details:
+            public_reason = "unknown-job"
     if type(error_reason) is str and (error_reason in PUBLIC_REVIEW_REFUSALS or error_reason in (
             "full-access-kind", "full-access-isolated", "full-access-review",
             "full-access-policy", "full-access-resume")):
         public_reason = error_reason
-    return fail(req_id, code, message, fix, reason=public_reason, details=hold_details)
+    return fail(req_id, code, message, fix, reason=public_reason, details=details)

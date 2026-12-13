@@ -795,6 +795,14 @@ def _note_offline_reason(exc: Exception) -> None:
         note(f"  fix: {exc.fix}")
 
 
+def _retirement_note(details: dict[str, Any]) -> str:
+    outcome = details["state"] or ""
+    if details["rc"] is not None:
+        outcome += f", rc={details['rc']}"
+    suffix = f" ({outcome})" if outcome else ""
+    return f"This job was retired by retention at {details['retired_at']}{suffix}. Its work is archived."
+
+
 def _daemon_error(exc: DaemonError) -> int:
     if f"'{protocol.POLICY_SANDBOX}' is not a valid Sandbox" in str(exc):
         # A daemon older than this CLI (d261): it reads no `policy` sandbox.
@@ -802,6 +810,8 @@ def _daemon_error(exc: DaemonError) -> int:
         note(f"  fix: restart the daemon ({PROG} daemon restart), or pass -s read-only or -s workspace-write")
         return int(Exit.DAEMON_UNAVAILABLE)
     note(f"{PROG}: {exc}")
+    if exc.reason == "unknown-job" and exc.details:
+        note(f"  {_retirement_note(exc.details)}")
     if exc.fix:
         note(f"  fix: {exc.fix}")
     return int(exc.code)
@@ -1388,6 +1398,13 @@ def load_batch(path: str | Path) -> tuple[str, dict[str, Any], list[dict[str, An
     return label, defaults, [_batch_values(f"jobs[{n}]", job, base) for n, job in enumerate(jobs, 1)]
 
 
+def _batch_refusal(exc: DaemonError) -> dict[str, Any]:
+    row = dict(job_id=None, outcome="refused", rc=int(exc.code), error=str(exc), fix=exc.fix)
+    if exc.reason == "unknown-job" and exc.details:
+        row["details"] = exc.details
+    return row
+
+
 def cmd_run_batch(args: argparse.Namespace) -> int:
     """C-17.7: several `run`s from one manifest, in one call, labelled as one batch.
 
@@ -1503,7 +1520,7 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
                        int(Exit.DAEMON_UNAVAILABLE))
             continue
         except DaemonError as exc:
-            row.update(job_id=None, outcome="refused", rc=int(exc.code), error=str(exc), fix=exc.fix)
+            row.update(_batch_refusal(exc))
             worst = worst or int(exc.code)
             continue
         except ProtocolError as exc:
@@ -1545,6 +1562,7 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
             elif row["outcome"] == "refused":
                 # Only an entry the daemon refused with an error response.
                 note(f"  [{row['index']}] {row['name']} NOT submitted (rc {row['rc']}): {row['error']}"
+                     + (f" · {_retirement_note(row['details'])}" if row.get("details") else "")
                      + (f" · fix: {row['fix']}" if row.get("fix") else ""))
             elif row["outcome"] == "unknown":
                 note(f"  [{row['index']}] {row['name']} outcome unknown (request id "
