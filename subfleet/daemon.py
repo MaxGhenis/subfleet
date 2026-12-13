@@ -133,13 +133,22 @@ def _explain_retirement(function):
         except protocol.ProtocolError as exc:
             if exc.reason != "unknown-job" or not exc.details:
                 raise
-            job_id = exc.details.get("job_id")
-            if refusals.checked("job_id", job_id):
-                from .retention_offload import retired_job
-                details = refusals.retired_job_details(retired_job(self.root, job_id))
-                if details:
-                    exc.details = details
-                    _, exc.fix = refusals.render(exc.reason, details)
+            try:
+                job_id = exc.details.get("job_id")
+                if refusals.checked("job_id", job_id):
+                    from .retention_offload import retired_job
+                    event = self.store.one(
+                        "SELECT ts, CASE WHEN json_valid(data_json) THEN json_extract(data_json,'$.archive') END AS archive "
+                        "FROM events WHERE job_id=? AND kind='retention.pruned' ORDER BY event_id DESC LIMIT 1",
+                        (job_id,))
+                    details = refusals.retired_job_details(retired_job(self.root, job_id, event))
+                    if details and details["job_id"] == job_id:
+                        message, fix = refusals.render(exc.reason, details)
+                        if message == str(exc):
+                            exc.details, exc.fix = details, fix
+            except Exception:
+                # Even a failed lazy import must leave the original refusal intact.
+                pass
             raise
     return explained
 

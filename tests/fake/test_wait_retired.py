@@ -26,8 +26,11 @@ Invariants, each executed below for every mix of job fates Hypothesis draws:
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import itertools
 import json
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -36,8 +39,9 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from subfleet import cli, protocol, retention, retention_offload
+from subfleet import cli, protocol, refusals, retention, retention_archive, retention_offload, store
 from subfleet.client import DaemonError
+from subfleet.daemon import _explain_retirement
 from subfleet.offline import Offline
 from tests.fake.test_state_contract import state_daemon  # noqa: F401  (fixture)
 from tests.fake.test_turn_listing import add
@@ -186,15 +190,60 @@ def test_c15_10_runs_mine_lists_only_what_the_store_holds_after_retention(hub_se
 # --- a job the caller names after retirement ----------------------------------
 
 ARCHIVED = "20000101-000000-nonexistent-retired-example"
+BUILT = "2000-01-02T00:00:00Z"
+PRUNED = "2000-01-05T00:00:00Z"
+PRUNED_AGAIN = "2000-01-05T00:00:01Z"
+
+
+def one_pass(daemon, monkeypatch, when):
+    monkeypatch.setattr(retention_archive, "_now", lambda: when)
+    monkeypatch.setattr(store, "utc_now", lambda: when)
+    return retention.maintenance.real(daemon.store, daemon.root, max_jobs=0, max_bytes=0,
+                                      holders=lambda watches, **_: {})
 
 
 @pytest.fixture
-def archived(state_daemon):  # noqa: F811
+def built(state_daemon, monkeypatch):  # noqa: F811
     daemon, _ = state_daemon
     add(daemon, ARCHIVED, state="failed", rc=23, created_at="2000-01-01T00:00:00Z", session="example")
     assert [job["job_id"] for job in daemon.dispatch("list", {"mine": "example"})["jobs"]] == [ARCHIVED]
-    assert retire_everything_finished(daemon)["pruned"] == [ARCHIVED]
+    assert one_pass(daemon, monkeypatch, BUILT)["awaiting_check2"] == [ARCHIVED]
     return daemon
+
+
+@pytest.fixture
+def archived(built, monkeypatch):
+    assert one_pass(built, monkeypatch, PRUNED)["pruned"] == [ARCHIVED]
+    return built
+
+
+def test_c8_4_summary_is_ready_for_an_older_daemon_before_commit(built):
+    folder = built.root / "retention" / ARCHIVED / "archive"
+    summary = json.loads((folder / "summary.json").read_bytes())
+    assert summary["job_id"] == ARCHIVED and summary["created_at"] == BUILT
+    assert summary["manifest_sha256"] == hashlib.sha256((folder / "manifest.json").read_bytes()).hexdigest()
+    assert {"retired_at", "state", "rc"}.isdisjoint(summary)
+
+
+def test_c8_4_recovery_defers_only_the_archive_missing_required_metadata(state_daemon, monkeypatch):  # noqa: F811
+    daemon, _ = state_daemon
+    other = "20000101-000001-nonexistent-no-git"
+    for job_id in (ARCHIVED, other):
+        add(daemon, job_id, created_at="2000-01-01T00:00:00Z")
+    assert set(one_pass(daemon, monkeypatch, BUILT)["awaiting_check2"]) == {ARCHIVED, other}
+    for job_id, missing in ((ARCHIVED, "created_at"), (other, "git")):
+        path = daemon.root / "retention" / job_id / "archive" / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        del manifest[missing]
+        path.write_text(json.dumps(manifest))
+        journal = retention_archive.journal_path(daemon.root, job_id)
+        metadata = json.loads(journal.read_bytes())
+        metadata["manifest_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        journal.write_text(json.dumps(metadata))
+    result = one_pass(daemon, monkeypatch, PRUNED)
+    assert result["pruned"] == [other] and ARCHIVED in result["deferred"]
+    assert daemon.store.get_job(ARCHIVED) and not (daemon.root / "archive" / ARCHIVED).exists()
+    assert retention_offload.read_summary(daemon.root, other)["anchor"] is None
 
 
 def refusal(daemon, op="show", job_id=ARCHIVED):
@@ -209,9 +258,8 @@ def test_c17_1_retired_job_keeps_the_old_message_and_shows_the_restore_fix(archi
     """C-15.10, C-16.2: old clients project just code, message and fix."""
     summary = retention_offload.read_summary(archived.root, ARCHIVED)
     assert (summary["state"], summary["rc"]) == ("failed", 23)
-    when = summary["retired_at"]
-    assert when != "2000-01-01T00:00:00Z"
-    # The summary alone answers the lookup on a new archive.
+    assert summary["created_at"] == BUILT and summary["retired_at"] == PRUNED
+    # A new archive needs no saved row to answer the lookup.
     (archived.root / "archive" / ARCHIVED / "rows.json").unlink()
     assert archived.dispatch("list", {"mine": "example"})["jobs"] == []
     assert Offline(archived.root).list_jobs(session="example") == []
@@ -219,36 +267,146 @@ def test_c17_1_retired_job_keeps_the_old_message_and_shows_the_restore_fix(archi
     old = DaemonError(**{key: error[key] for key in ("code", "message", "fix")})
     assert str(old) == f"unknown job {ARCHIVED}" and cli._unknown_job(old) == ARCHIVED
     assert old.fix == f"subfleet retention restore {ARCHIVED} --to <folder>"
-    assert error["details"] == {"job_id": ARCHIVED, "retired_at": when, "state": "failed", "rc": 23}
+    assert error["details"] == {"job_id": ARCHIVED, "retired_at": PRUNED, "state": "failed", "rc": 23}
     current = DaemonError(**error)
     assert cli._unknown_job(current) == ARCHIVED
-    # C-17.7: an entry refused for its parent also keeps the structured details.
-    assert cli._batch_refusal(current) == dict(job_id=None, outcome="refused", rc=2, error=str(old),
-                                              fix=old.fix, details=error["details"])
     assert cli._daemon_error(current) == 2
     out, err = capsys.readouterr()
     assert not out and err.splitlines() == [
         f"subfleet: unknown job {ARCHIVED}",
-        f"  This job was retired by retention at {when} (failed, rc=23). Its work is archived.",
+        f"  This job was retired by retention at {PRUNED} (failed, rc=23). Its work is archived.",
         f"  fix: {old.fix}"]
 
 
-def test_c17_1_older_summary_uses_archive_time_and_saved_job_outcome(archived):
+@pytest.mark.parametrize("as_json", [True, False])
+def test_c17_7_batch_reports_a_retired_parent(archived, as_json, capsys):
+    # Exercise the daemon's parent check and the batch reply path without submitting a job.
+    batch = "nonexistent-batch"
+    args = argparse.Namespace(batch=archived.root / "nonexistent.toml", request_id=batch,
+                              json=as_json, detach=True, attach=False)
+    child = protocol.SubmitArgs(request_id=f"{batch}-1", kind="dispatch", workdir=str(archived.root),
+                                prompt_path="nonexistent.md", sandbox="read-only", name="nonexistent-child",
+                                parent_job_id=ARCHIVED, batch={"id": batch, "label": batch, "index": 1, "size": 1})
+    check_parent = _explain_retirement(type(archived)._validate_conflicts)
+    with pytest.raises(protocol.ProtocolError) as caught:
+        check_parent(archived, cli._asdict(child))
+    error = json.loads(protocol.encode(protocol.refuse("nonexistent", caught.value)))["error"]
+    assert cli._report_batch(args, [(child.name, child)], iter([DaemonError(**error)]),
+                             root=archived.root, label=batch, batch_id=batch) == 2
+    out, err = capsys.readouterr()
+    fix = f"subfleet retention restore {ARCHIVED} --to <folder>"
+    if as_json:
+        assert not err and json.loads(out) == {
+            "batch": batch, "label": batch, "index": 1, "name": child.name, "workdir": child.workdir,
+            "request_id": child.request_id, "job_id": None, "outcome": "refused",
+            "error": f"unknown job {ARCHIVED}", "rc": 2,
+            "fix": fix, "details": {"job_id": ARCHIVED, "retired_at": PRUNED, "state": "failed", "rc": 23}}
+    else:
+        assert not out and err.splitlines() == [
+            f"subfleet run --batch: {batch} · 0 of 1 submitted · batch {batch}",
+            f"  [1] nonexistent-child NOT submitted (rc 2): unknown job {ARCHIVED} · "
+            f"This job was retired by retention at {PRUNED} (failed, rc=23). Its work is archived. · fix: {fix}"]
+
+
+@pytest.fixture
+def reused(archived, monkeypatch):
+    # The store can stamp the event a second after the summary was written.
+    monkeypatch.setattr(store, "utc_now", lambda: PRUNED_AGAIN)
+    add(archived, ARCHIVED, state="succeeded", created_at="2000-01-05T00:00:00Z")
+    assert retire_everything_finished(archived)["pruned"] == [ARCHIVED]
+    return archived
+
+
+def test_c17_1_latest_prune_selects_the_archive_and_restore_name(reused):
+    name = f"{ARCHIVED}.2"
+    assert retention_offload.read_summary(reused.root, name)["retired_at"] == PRUNED
+    error = refusal(reused)
+    assert error["details"] == {"job_id": ARCHIVED, "archive": name, "retired_at": PRUNED_AGAIN,
+                                "state": "succeeded", "rc": 0}
+    assert DaemonError(**error).fix == f"subfleet retention restore {name} --to <folder>"
+    # A mismatched summary must never send the caller to the earlier job.
+    path = reused.root / "archive" / name / "summary.json"
+    path.write_text(json.dumps({**json.loads(path.read_bytes()), "job_id": "nonexistent-other"}))
+    assert refusal(reused) == {"code": 2, "message": f"unknown job {ARCHIVED}", "fix": None}
+
+
+def forget_prunes(daemon):
+    with daemon.store.transaction() as conn:
+        conn.execute("DELETE FROM events WHERE kind='retention.pruned' AND job_id=?", (ARCHIVED,))
+
+
+def test_c17_1_reused_id_without_events_lists_archives_instead_of_guessing(reused, capsys):
+    forget_prunes(reused)
+    names = [ARCHIVED, f"{ARCHIVED}.2"]
+    error = refusal(reused)
+    assert error["details"] == {"job_id": ARCHIVED, "archives": names} and error["fix"] is None
+    assert cli._daemon_error(DaemonError(**error)) == 2
+    assert capsys.readouterr().err.splitlines() == [
+        f"subfleet: unknown job {ARCHIVED}", f"  Several archives exist for this job ID: {', '.join(names)}."]
+
+
+@pytest.mark.parametrize("failure", ["import", "lookup", "render"])
+def test_c17_1_failed_lookup_preserves_the_whole_refusal(archived, monkeypatch, failure):
+    def fail(*args):
+        raise RuntimeError("unavailable")
+
+    with monkeypatch.context() as patch:
+        if failure == "import":
+            patch.setitem(sys.modules, "subfleet.retention_offload", None)
+        elif failure == "lookup":
+            patch.setattr(retention_offload, "retired_job", fail)
+        else:
+            patch.setattr(refusals, "render", fail)
+        with pytest.raises(protocol.ProtocolError) as caught:
+            archived.dispatch("show", {"job_id": ARCHIVED})
+    exc = caught.value
+    assert exc.details == {"job_id": ARCHIVED} and exc.fix is None
+    assert json.loads(protocol.encode(protocol.refuse("nonexistent", exc)))["error"] == {
+        "code": 2, "message": f"unknown job {ARCHIVED}", "fix": None}
+
+
+@pytest.fixture
+def legacy(archived):
     path = archived.root / "archive" / ARCHIVED / "summary.json"
     summary = retention_offload.read_summary(archived.root, ARCHIVED)
     for key in ("retired_at", "state", "rc"):
         summary.pop(key, None)
     path.write_text(json.dumps(summary))
-    assert refusal(archived)["details"] == {
-        "job_id": ARCHIVED, "retired_at": summary["created_at"], "state": "failed", "rc": 23}
-    (path.parent / "rows.json").write_text("[]")
-    error = refusal(archived)
-    assert error["details"]["state"] is None and error["fix"].endswith(f"{ARCHIVED} --to <folder>")
+    return archived
+
+
+def test_c17_1_older_summary_uses_prune_time_or_labels_archive_time(legacy, capsys):
+    outcome = {"job_id": ARCHIVED, "state": "failed", "rc": 23}
+    assert refusal(legacy)["details"] == {**outcome, "retired_at": PRUNED}
+    forget_prunes(legacy)
+    # Even the only remaining archive can have a collision suffix.
+    folder = legacy.root / "archive" / ARCHIVED
+    name = f"{ARCHIVED}.3"
+    folder.rename(folder.with_name(name))
+    error = refusal(legacy)
+    assert error["details"] == {**outcome, "archived_at": BUILT, "archive": name}
+    assert error["fix"] == f"subfleet retention restore {name} --to <folder>"
+    assert cli._daemon_error(DaemonError(**error)) == 2
+    assert capsys.readouterr().err.splitlines()[1] == (
+        f"  This job was retired by retention (failed, rc=23). Its work was archived at {BUILT}.")
+
+
+@pytest.mark.parametrize("outcome", [None, {"rc": 23}, {"state": "running"}, {"state": "failed", "rc": True}])
+def test_c17_1_bad_saved_outcome_keeps_the_archive_hint(legacy, outcome):
+    path = legacy.root / "archive" / ARCHIVED / "rows.json"
+    saved = json.loads(path.read_bytes())
+    if outcome is not None:
+        saved["rows"]["jobs"] = [{"job_id": ARCHIVED, **outcome}]
+    path.write_text(json.dumps(saved) if outcome is not None else "[]")
+    error = refusal(legacy)
+    assert error["details"] == {"job_id": ARCHIVED, "retired_at": PRUNED, "state": None, "rc": None}
+    assert error["fix"] == f"subfleet retention restore {ARCHIVED} --to <folder>"
 
 
 def test_c16_2_retirement_details_are_checked_on_both_sides(archived):
     error = refusal(archived)
     for change in ({"job_id": "../elsewhere"}, {"state": "free text"}, {"retired_at": "bad time"},
+                   {"archive": f"../{ARCHIVED}"}, {"archive": ARCHIVED + ".2\n"}, {"archived_at": BUILT},
                    {"rc": True}, {"extra": "private"}):
         details = {**error["details"], **change}
         assert DaemonError(**{**error, "details": details}).details is None

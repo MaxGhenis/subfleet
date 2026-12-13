@@ -597,20 +597,46 @@ def checked(name: str, value: Any) -> bool:
     return not ids.holds_credential(value)
 
 
-def retired_job_details(details: Any) -> dict[str, Any] | None:
-    """Only a checked job id, UTC retirement stamp and terminal outcome (C-16.2)."""
-    if type(details) is not dict or set(details) != {"job_id", "retired_at", "state", "rc"}:
-        return None
-    when, state, rc = details["retired_at"], details["state"], details["rc"]
-    if not checked("job_id", details["job_id"]) or type(when) is not str or len(when) != 20 or not when.isascii():
-        return None
+def archive_name(job_id: str, name: Any) -> bool:
+    """Only the requested id or a collision suffix from Retirement._archive_name."""
+    return (type(name) is str and len(name) <= 255 and name.startswith(job_id)
+            and (name == job_id or re.fullmatch(r"\.(?:[2-9]|[1-9][0-9]+)", name[len(job_id):]) is not None))
+
+
+def retirement_stamp(when: Any) -> bool:
+    if type(when) is not str or len(when) != 20 or not when.isascii():
+        return False
     try:
         datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ")
-        if state is not None and (type(state) is not str or not JobState(state).terminal):
-            return None
+        return True
     except ValueError:
+        return False
+
+
+def retirement_outcome(state: Any, rc: Any) -> bool:
+    if state is None:
+        return rc is None
+    return (type(state) is str and state in JobState and JobState(state).terminal
+            and (rc is None or type(rc) is int and -(2 ** 31) <= rc < 2 ** 31))
+
+
+def retired_job_details(details: Any) -> dict[str, Any] | None:
+    """Only checked archive names, UTC stamps and terminal outcomes (C-16.2)."""
+    if type(details) is not dict or not checked("job_id", details.get("job_id")):
         return None
-    if rc is not None and (state is None or type(rc) is not int or not -(2 ** 31) <= rc < 2 ** 31):
+    job_id = details["job_id"]
+    if set(details) == {"job_id", "archives"}:
+        names = details["archives"]
+        if (type(names) is list and len(names) > 1 and all(archive_name(job_id, n) for n in names)
+                and len(set(names)) == len(names)):
+            return {"job_id": job_id, "archives": names.copy()}
+        return None
+    stamp = "retired_at" if "retired_at" in details else "archived_at"
+    if set(details) - {"archive"} != {"job_id", stamp, "state", "rc"}:
+        return None
+    if not archive_name(job_id, details.get("archive", job_id)) or not retirement_stamp(details[stamp]):
+        return None
+    if not retirement_outcome(details["state"], details["rc"]):
         return None
     return details.copy()
 
@@ -666,8 +692,9 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
             break
     else:                                   # unreachable while the last forms name no value
         return FALLBACK
-    if reason == "unknown-job" and retired_job_details(details):
-        fix = f"subfleet retention restore {details['job_id']} --to <folder>"
+    if reason == "unknown-job" and retired_job_details(details) and "archives" not in details:
+        name = details.get("archive", details["job_id"])
+        fix = f"subfleet retention restore {name} --to <folder>"
     if reason == "task-hold-condition":
         checked_hold = task_hold_condition_details(details)
         if checked_hold is not None:

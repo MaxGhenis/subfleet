@@ -62,7 +62,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, refusals
 from . import retention_archive as rarch
 from . import retention_fs as rfs
 from . import retention_git as rgit
@@ -313,10 +313,38 @@ def read_summary(root: Path, name: str) -> dict[str, Any]:
     return _read_metadata(root, name, "summary.json", 1 << 20)
 
 
-def retired_job(root: Path, job_id: str) -> dict[str, Any] | None:
-    """Look up one published archive without scanning the ledger or mounting a volume."""
+def _archive_candidates(root: Path, job_id: str) -> list[str]:
+    """Only needed when no prune event identifies the published directory."""
+    fd = _archive_fd(root)
     try:
-        summary = read_summary(root, job_id)
+        with os.scandir(fd) as entries:
+            return sorted(entry.name for entry in entries
+                          if refusals.archive_name(job_id, entry.name) and entry.is_dir(follow_symlinks=False))
+    finally:
+        os.close(fd)
+
+
+def retired_job(root: Path, job_id: str, event: dict | None = None) -> dict[str, Any] | None:
+    """Use the last prune's basename, even if the state root has since moved."""
+    archive = event.get("archive") if event else None
+    retired_at = event.get("ts") if event and archive else None
+    try:
+        if archive:
+            if not isinstance(archive, str):
+                return None
+            name = os.path.basename(archive)
+            if not refusals.archive_name(job_id, name):
+                return None
+        else:
+            names = _archive_candidates(root, job_id)
+            if not names:
+                return None
+            if len(names) > 1:
+                if all(read_summary(root, n).get("job_id") == job_id for n in names):
+                    return {"job_id": job_id, "archives": names}
+                return None
+            name, = names
+        summary = read_summary(root, name)
     except (OSError, ValueError, RecursionError):
         return None
     if summary.get("job_id") != job_id:
@@ -326,15 +354,24 @@ def retired_job(root: Path, job_id: str) -> dict[str, Any] | None:
         # Older summaries have only the archive time. Keep the restore hint
         # even if the original row is missing or too large for a quick lookup.
         try:
-            saved = _read_metadata(root, job_id, "rows.json", 4 << 20)
+            saved = _read_metadata(root, name, "rows.json", 4 << 20)
             if saved["job_id"] == job_id:
                 row, = saved["rows"]["jobs"]
                 if row["job_id"] == job_id:
                     job = row
         except (OSError, ValueError, RecursionError, KeyError, TypeError):
             pass
-    return {"job_id": job_id, "retired_at": summary.get("retired_at", summary.get("created_at")),
-            "state": job.get("state"), "rc": job.get("rc")}
+    state, rc = job.get("state"), job.get("rc")
+    if not refusals.retirement_outcome(state, rc):
+        state = rc = None
+    details = {"job_id": job_id, "state": state, "rc": rc}
+    if name != job_id:
+        details["archive"] = name
+    if refusals.retirement_stamp(retired_at):
+        details["retired_at"] = retired_at
+    else:
+        details["archived_at"] = summary.get("created_at")
+    return details
 
 
 def plan(root: Path, name: str) -> Plan:
