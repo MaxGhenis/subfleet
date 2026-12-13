@@ -197,6 +197,19 @@ STATUS_JOBS = (
     "SELECT * FROM jobs WHERE state IN ('queued','waiting','running') OR job_id IN "
     "(SELECT job_id FROM attempts WHERE state IN ('reserved','starting','running','finalizing') "
     "UNION ALL SELECT job_id FROM attempts WHERE state='quarantined') ORDER BY +created_at,rowid")
+#: C-5.1: grants of `admission.normal_qos` in use. One is taken from its claim until its
+#: provider ends (`finished_at`), or, quarantined, until the attempt is settled: survivors
+#: may still run at the priority they were given. The live states are spelled as in
+#: `attempts_live`, `finalizing` too, and quarantine has its own branch, so that each
+#: branch uses its partial index (C-17.4).
+NORMAL_QOS_IN_USE = (
+    "SELECT count(*) AS n FROM ("
+    "SELECT evidence_json FROM attempts WHERE state IN ('reserved','starting','running','finalizing') "
+    "AND finished_at IS NULL "
+    "UNION ALL SELECT evidence_json FROM attempts WHERE state='quarantined') "
+    "WHERE CASE WHEN json_valid(evidence_json) THEN "
+    "json_extract(evidence_json,'$.launch_qos.rule')='admission.normal_qos' "
+    "AND json_extract(evidence_json,'$.launch_qos.provider_qos')='inherit' END")
 #: D-RT1: retain containment evidence without expanding ordinary pool counts.
 PROVIDER_QUARANTINES = (
     "SELECT attempt_id,job_id,seq,lane_id,model_requested,state,reserved_at,quarantine_reason "
@@ -2829,13 +2842,8 @@ class Daemon:
         return family
 
     def _normal_qos_in_use(self) -> int:
-        """Count only this rule's live grants, including those awaiting a guardian."""
-        return self.store.one(
-            "SELECT count(*) AS n FROM attempts "
-            "WHERE state IN ('reserved','starting','running','finalizing') AND finished_at IS NULL "
-            "AND CASE WHEN json_valid(evidence_json) THEN "
-            "json_extract(evidence_json,'$.launch_qos.rule')='admission.normal_qos' AND "
-            "json_extract(evidence_json,'$.launch_qos.provider_qos')='inherit' END")["n"]
+        """C-5.1: how many attempts hold a `normal_qos` grant now."""
+        return self.store.one(NORMAL_QOS_IN_USE)["n"]
 
     def _launch_qos(self, job: dict, attempt: dict | None = None) -> tuple[str, str]:
         """C-5.1: preview for why, or choose and record the grant before opening the gate."""
@@ -2866,19 +2874,24 @@ class Daemon:
         return scheduler.explain_launch_qos(decision)
 
     def _why_qos(self, job: dict, last: dict | None) -> dict:
-        """Show the actual decision, including a full limit at launch, or preview a pending job."""
-        decision = _evidence_key(last["evidence_json"], "launch_qos") if last else None
-        if decision and job["state"] not in ("queued", "waiting"):
+        """For `why`: what the job requested, the rule its latest launch used, and what that
+        attempt's provider was given (`start.json`). Only a job still waiting for a launch is
+        told what one would do now. With `normal_qos` set, a later state with nothing recorded
+        (it launched before the setting, or ended before its launch) says so."""
+        requested = scheduler.requested_qos(job)
+        given = (self._read_json(attempt_dir(self.root, job["job_id"], last["seq"]) / "start.json")
+                 or {}).get("provider_qos") if last else None
+        started = {"seq": last["seq"], "provider_qos": given} if given in PROVIDER_QOS_CHOICES else None
+        pending = job["state"] in ("queued", "waiting")
+        decision = _evidence_key(last["evidence_json"], "launch_qos") if last and not pending else None
+        if decision:
             qos, reason = scheduler.explain_launch_qos(decision)
-        else:
+        elif (pending or requested != "default" or job["kind"] == "turn"
+              or not admission_settings(self.policy)["normal_qos"]):
             qos, reason = self._launch_qos(job)
-        started = None
-        if last:
-            given = (self._read_json(attempt_dir(self.root, job["job_id"], last["seq"]) / "start.json")
-                     or {}).get("provider_qos")
-            if given in PROVIDER_QOS_CHOICES:
-                started = {"seq": last["seq"], "provider_qos": given}
-        return {"requested": scheduler.requested_qos(job), "provider_qos": qos, "reason": reason, "started": started}
+        else:
+            qos, reason = started and given, "qos default requested; its latest attempt recorded no decision"
+        return {"requested": requested, "provider_qos": qos, "reason": reason, "started": started}
 
     def _liveness(self, jobs: list[dict]) -> scheduler.Liveness | None:
         """C-6.9: who is waiting on these jobs now (`scheduler.priority_class`).
@@ -5132,7 +5145,7 @@ class Daemon:
                     "hold": hold, "recheck": recheck, "decision_source": source,
                     "decided_at": row["evaluated_at"] if row else None,
                     "qos": self._why_qos(job, last)}
-        queue = render.why_queue(standing, show_clamp=admission_settings(self.policy)["normal_qos"] is not None)
+        queue = render.why_queue(standing)
         # C-6.12: a refusal comes first; a decision recorded before it is the last walk it had.
         lines = [*queue, *([f"Refused at admission: {refused}"] if refused else [])]
         if decision:

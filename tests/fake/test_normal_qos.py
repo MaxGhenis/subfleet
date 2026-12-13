@@ -74,8 +74,11 @@ def test_launch_paths(service, callers, caller, requested, kind, granted):
         service.store.update_job(name, kind=kind)
     assert launch(service, name) == (INHERIT if granted else [])
     assert service._normal_qos_in_use() == int(granted)
-    expected = "admission.normal_qos granted" if granted else "provider clamped to utility"
-    assert expected in service.dispatch("why", {"job_id": name})["text"]
+    text = service.dispatch("why", {"job_id": name})["text"]
+    if requested != "default":
+        assert "qos" not in text            # it asked for nothing, so there is nothing to explain
+    else:
+        assert ("admission.normal_qos granted" if granted else "provider clamped to utility") in text
 
 
 def test_finished_ancestor_and_priority_precedence(service):
@@ -164,7 +167,7 @@ def test_restart_counts_running_grants_without_reclassifying_them(service):
         restarted.close()
 
 
-@pytest.mark.parametrize("state", [s.value for s in AttemptState if s.terminal])
+@pytest.mark.parametrize("state", [s.value for s in AttemptState if s.terminal and s != AttemptState.QUARANTINED])
 def test_terminal_attempt_releases_grant(service, state):
     first = job(service, "nonexistent-first")
     second = job(service, "nonexistent-second")
@@ -172,6 +175,65 @@ def test_terminal_attempt_releases_grant(service, state):
     assert launch(service, first) == INHERIT
     service.store.update_attempt(service.store.list_attempts(first)[0]["attempt_id"], state=state)
     assert launch(service, second) == INHERIT
+
+
+def test_a_quarantined_attempt_keeps_its_grant_until_it_is_settled(service):
+    """What survived a kill may still run at the priority it was given."""
+    first, second, third = (job(service, f"nonexistent-{n}") for n in ("stuck", "second", "third"))
+    service._admit()
+    assert launch(service, first) == INHERIT
+    attempt = service.store.list_attempts(first)[0]
+    service.store.update_attempt(attempt["attempt_id"], state="running")
+    survivor = daemon.procs.Containment(group_pids=frozenset({987654321}))
+    assert not survivor.containment_empty
+    service._quarantine(service.store.get_attempt(attempt["attempt_id"]), survivor, "synthetic")
+    assert service.store.get_attempt(attempt["attempt_id"])["state"] == "quarantined"
+    assert service._normal_qos_in_use() == 1 and launch(service, second) == []
+    service.store.update_attempt(attempt["attempt_id"], state="lost")
+    assert launch(service, third) == INHERIT
+
+
+def test_the_count_uses_the_partial_indexes(service):
+    """It runs at launches inside a writer transaction, over a store that keeps every attempt."""
+    plan = " ".join(row["detail"] for row in service.store.query("EXPLAIN QUERY PLAN " + daemon.NORMAL_QOS_IN_USE))
+    assert "attempts_live" in plan and "attempts_quarantined" in plan and "SCAN attempts" not in plan, plan
+
+
+def test_why_claims_no_grant_for_a_launch_that_recorded_none(service):
+    """It launched before the setting was there. Today's policy would grant it one."""
+    service.policy["admission"]["normal_qos"] = None
+    old = job(service, "nonexistent-before")
+    service._admit()
+    assert launch(service, old) == []
+    service.policy["admission"]["normal_qos"] = {"callers": "*", "max_running": 1}
+    for state in ("running", "succeeded"):
+        service.store.update_job(old, state=state)
+        why = service.dispatch("why", {"job_id": old})
+        assert "latest attempt recorded no decision" in why["text"] and "granted" not in why["text"]
+        assert why["job"]["qos"]["provider_qos"] is None
+    start = daemon.attempt_dir(service.root, old, 1)
+    start.mkdir(parents=True, exist_ok=True)
+    (start / "start.json").write_text(json.dumps({"provider_qos": "utility"}))
+    why = service.dispatch("why", {"job_id": old})
+    assert why["job"]["qos"]["provider_qos"] == "utility"
+    assert "a1's provider started at utility (start.json)" in why["text"]
+
+
+def test_a_claim_without_a_guardian_ends_at_a_restart(service):
+    """Only a starting or running grant is carried over; an unlaunched one is ended and freed."""
+    name = job(service, "nonexistent-claimed")
+    service._admit()
+    assert launch(service, name) == INHERIT
+    service.close()
+    restarted = daemon.Daemon(service.root)
+    try:
+        attempt = restarted.store.list_attempts(name)[0]
+        assert attempt["state"] == "reserved" and restarted._normal_qos_in_use() == 1
+        restarted._process_attempt(attempt["attempt_id"])
+        assert restarted.store.get_attempt(attempt["attempt_id"])["outcome_detail"] == "reserved-no-launch"
+        assert restarted._normal_qos_in_use() == 0
+    finally:
+        restarted.close()
 
 
 def test_abandoned_start_frees_grant_and_retry_rechecks_callers(service):

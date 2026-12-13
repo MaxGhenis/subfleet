@@ -552,7 +552,7 @@ def _retiring(hold: Mapping[str, Any]) -> dict[str, str]:
             "others": "; a lease it needs is also held by another job: " + ", ".join(others) if others else ""}
 
 
-def why_queue(standing: Mapping[str, Any], *, show_clamp: bool = False) -> list[str]:
+def why_queue(standing: Mapping[str, Any]) -> list[str]:
     """C-6.11: where a job stands in admission, in lines a person can act on.
 
     `standing` is the `job` object of the `why` result: the job's state, the
@@ -571,8 +571,9 @@ def why_queue(standing: Mapping[str, Any], *, show_clamp: bool = False) -> list[
     if standing.get("class") == "priority":
         lines.append("class priority (admission.priority_callers)")
     qos = standing.get("qos") or {}
-    if (show_clamp or qos.get("requested") == "default") and qos.get("reason"):
-        # C-5.1: with grants enabled, explain even a missing request.
+    if qos.get("requested") == "default" and qos.get("reason"):
+        # D-QOS-BOOKED1: a `run --qos default` says whether a launch honours it, and why;
+        # the clamp every other job runs under (C-5.1) has nothing to explain.
         lines.append(qos["reason"])
         started = qos.get("started")
         if started:
