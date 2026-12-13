@@ -35,8 +35,12 @@ Offload, for one archive, under an exclusive lock (``<state>/archive/.lock.<name
 4. the stub reads ``verified``; unless ``--keep-internal`` or the job has
    become unsettled since the copy began, it is marked
    ``removing``, and only internal entries whose size and SHA-256 still match
-   are removed; then it reads ``offloaded``;
-5. one line per archive goes to ``<state>/archive/.offload.jsonl``.
+   are removed. If the job revives during removal, offload stops within one
+   file. No data is lost because offload has already verified the external
+   copy. Once removal finishes, the stub reads ``offloaded``.
+5. Offload makes a best-effort attempt to write one line per archive to
+   ``<state>/archive/.offload.jsonl``. If the write fails, the result includes
+   ``log_error`` and the outcome and exit code stay the same.
 
 Each step is safe to run again after a crash between steps: ``copying``
 keeps each owned external entry that matches the recorded SHA-256 and

@@ -497,6 +497,8 @@ def test_thousand_files_bound_drive_flushes_on_copy_and_resume(synthetic, monkey
 
     monkeypatch.setattr(os, "fsync", lambda fd: handed.add(os.fstat(fd).st_ino))
     monkeypatch.setattr(rfs, "fullsync", fullsync)
+    monkeypatch.setattr(rfs, "flush_drive", fullsync)
+    target_probe = 1 if rof.sys.platform == "darwin" else 0
     for phase in ("copy only", "resume", "fresh offload"):
         if phase == "fresh offload":
             archive = synthetic(1000, bundle=False)
@@ -507,7 +509,7 @@ def test_thousand_files_bound_drive_flushes_on_copy_and_resume(synthetic, monkey
         assert archive.offload(keep_internal=keep)["outcome"] == expected
         # Eight groups, at most one data flush and one claim flush each,
         # plus at most 25 flushes for directories, snapshots, stubs and log.
-        assert flushes <= 2 * 8 + 25
+        assert flushes <= 2 * 8 + 25 + target_probe
         assert handed == {p.stat().st_ino for p in (archive.external / "files").iterdir()}
         assert len(handed) == 1000
         print(f"1000 files ({phase}): {flushes} full syncs")
