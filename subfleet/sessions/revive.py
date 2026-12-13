@@ -44,6 +44,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -325,6 +326,14 @@ def admits(candidate: Candidate, *, policy: dict[str, Any], opt_in: bool,
     return True, f"interrupted: {candidate.state.detail}", None
 
 
+def recorded_model(session_id: str) -> str | None:
+    """Read the same model evidence as inspect() for a daemon-side revive pin."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+        return None
+    return (store_metadata(session_id).get("model")
+            or transcripts.last_assistant_model(transcripts.transcript_path(session_id)))
+
+
 def model_for(candidate: Candidate, policy: dict[str, Any],
               override: str | None = None) -> tuple[str | None, str]:
     """C-23.39: revive keeps the session's own tier unless `--model` is given.
@@ -336,12 +345,7 @@ def model_for(candidate: Candidate, policy: dict[str, Any],
         return override, f"operator substituted {override} for {candidate.model or 'unknown'}"
     if not candidate.model:
         return None, "the session records no model; routing picks its own"
-    retired = policy.get("retired", {})
-    if candidate.model in retired:
-        # A session last served by a retired pin revives on the current id of
-        # that tier, never on the retired model.
-        return retired[candidate.model], (f"{candidate.model} is retired; its tier "
-                                          f"is now {retired[candidate.model]}")
+    # Send the recorded ID intact, even when fresh work treats it as retired.
     return candidate.model, "the session's own recorded model"
 
 

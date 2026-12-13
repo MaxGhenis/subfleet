@@ -305,6 +305,36 @@ def test_current_schema_reached_by_migration_can_be_compacted(tmp_path):
     assert _pragma(database, "auto_vacuum") == [(2,)]
 
 
+def test_compact_after_store_migrates_through_12_13_and_14(tmp_path, monkeypatch):
+    """#306: exercise the actual ADD COLUMN paths, including the shared slots."""
+    from subfleet import store
+    from test_store_migration_2 import _schema_before_migration
+
+    database = tmp_path / "state.sqlite3"
+    with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+        # Reconstruct the old tables before any numbered ADD COLUMN. The
+        # three pre-3 columns have their own path outside MIGRATIONS.
+        _schema_before_migration(conn, 2)
+        for column in ("isolated_review", "review_root", "round_lease"):
+            conn.execute(f"ALTER TABLE jobs DROP COLUMN {column}")
+        conn.execute("INSERT INTO jobs(job_id,request_id,payload_digest,kind,state,workdir,prompt_path,sandbox,created_at) "
+                     "VALUES ('nonexistent-job','nonexistent-request','digest','dispatch','queued',"
+                     "'/nonexistent-work','/nonexistent-prompt','read-only','now')")
+    for version in (12, 13, 14):
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "SCHEMA_VERSION", version)
+            with Store(database) as upgraded:
+                assert upgraded.one("SELECT MAX(version) AS v FROM schema_version")["v"] == version
+                columns = {row["name"] for row in upgraded.query("PRAGMA table_info(jobs)")}
+                assert {"isolated_review", "review_root", "round_lease", "review_round"} <= columns
+                assert ("allow_same_family" in columns) == (version >= 13)
+                assert ("full_access" in columns) == (version >= 14)
+    before = _contents(database)
+    compact_store.compact(tmp_path, apply=True)
+    assert _contents(database) == before
+    assert _pragma(database, "auto_vacuum") == [(2,)]
+
+
 @pytest.mark.parametrize("apply", [False, True])
 def test_low_space_refusal_changes_no_byte(tmp_path, monkeypatch, apply):
     """Refusal: the need includes live pages, margin and the old WAL."""
