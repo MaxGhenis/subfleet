@@ -8,6 +8,11 @@ v1 records remain available without delegating commands to the old installation.
 
 - Plan of record: `docs/plan.md` (plan B revision 4 as amended by the grafts from plan A and the round-2 reviews).
 - Binding contract for implementation: `docs/acceptance-contract.md`. Every module is built against it; every acceptance test names the clause it proves.
+  Edit the affected clause in place and cite its number in the tests. Give the
+  reason in the commit, and in a note under `docs/decisions/` when a later reader
+  will need it. Add nothing to the list under "Changes in version 3": it is closed,
+  because every open branch used to edit its first line. When two branches change
+  the same clause, settle them together and keep one definition.
 - Inputs: `docs/plan-a.md`, `docs/plan-b-rev4.md`, `docs/comparison.md`, `docs/reports/`.
 
 Native exact-revision agreement gates: [usage and integration notes](docs/gates.md).
