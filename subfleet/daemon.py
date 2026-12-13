@@ -2808,6 +2808,9 @@ class Daemon:
         """
         if not admission_settings(self.policy)["priority_callers"]:
             return {}
+        return self._caller_jobs(jobs)
+
+    def _caller_jobs(self, jobs: list[dict]) -> dict[str, dict]:
         family = {job["job_id"]: job for job in jobs}
         seen = set(family)
         pending = {job["parent_job_id"] for job in jobs if job.get("parent_job_id")} - seen
@@ -2825,19 +2828,50 @@ class Daemon:
                         pending.add(row["parent_job_id"])
         return family
 
-    def _launch_qos(self, job: dict) -> tuple[str, str]:
-        """C-5.1, D-QOS-BOOKED1: `scheduler.launch_qos` with the job's caller ancestry read
-        now (C-6.16). Only a `default` request reads it, and `_priority_jobs` reads nothing
-        while no priority callers are set."""
-        family = self._priority_jobs([job]) if scheduler.requested_qos(job) == "default" else {}
-        return scheduler.launch_qos(job, policy=self.policy, jobs=family)
+    def _normal_qos_in_use(self) -> int:
+        """Count only this rule's live grants, including those awaiting a guardian."""
+        return self.store.one(
+            "SELECT count(*) AS n FROM attempts "
+            "WHERE state IN ('reserved','starting','running','finalizing') AND finished_at IS NULL "
+            "AND CASE WHEN json_valid(evidence_json) THEN "
+            "json_extract(evidence_json,'$.launch_qos.rule')='admission.normal_qos' AND "
+            "json_extract(evidence_json,'$.launch_qos.provider_qos')='inherit' END")["n"]
 
-    def _why_qos(self, job: dict) -> dict:
-        """D-QOS-BOOKED1, for `why`: what the job requested, what a launch now asks the
-        guardian for and why, and what its latest attempt's provider was given, as that
-        attempt's guardian recorded it (`start.json`; None before any started)."""
-        qos, reason = self._launch_qos(job)
-        last = self.store.one("SELECT seq FROM attempts WHERE job_id=? ORDER BY seq DESC LIMIT 1", (job["job_id"],))
+    def _launch_qos(self, job: dict, attempt: dict | None = None) -> tuple[str, str]:
+        """C-5.1: preview for why, or choose and record the grant before opening the gate."""
+        requested = scheduler.requested_qos(job) == "default"
+        normal = admission_settings(self.policy)["normal_qos"]
+        if not requested or not normal or job["kind"] == "turn":
+            family = self._priority_jobs([job]) if requested else {}
+            return scheduler.launch_qos(job, policy=self.policy, jobs=family)
+
+        # Read ancestors for the grant only here, never in admission's priority pass.
+        family = (self._caller_jobs([job]) if normal["callers"] and normal["callers"] != "*"
+                  else self._priority_jobs([job]))
+        if attempt is None:
+            return scheduler.launch_qos(job, policy=self.policy, jobs=family, normal_in_use=self._normal_qos_in_use())
+
+        # Launch workers can run together. The store writer serializes the live
+        # count and the claim, without holding the lock over spawn or file I/O.
+        aid = attempt["attempt_id"]
+        with self.store.transaction("attempt.qos", job_id=job["job_id"], attempt_id=aid) as tx:
+            decision = scheduler.launch_qos_decision(job, policy=self.policy, jobs=family,
+                                                     normal_in_use=self._normal_qos_in_use())
+            row = tx.execute("UPDATE attempts SET evidence_json=json_set(coalesce(evidence_json,'{}'),"
+                             "'$.launch_qos',json(?)) WHERE attempt_id=? AND state='reserved' RETURNING evidence_json",
+                             (json.dumps(decision), aid)).fetchone()
+            if row is None:
+                raise RuntimeError(f"attempt {aid} is no longer reserved")
+            attempt["evidence_json"] = row[0]
+        return scheduler.explain_launch_qos(decision)
+
+    def _why_qos(self, job: dict, last: dict | None) -> dict:
+        """Show the actual decision, including a full limit at launch, or preview a pending job."""
+        decision = _evidence_key(last["evidence_json"], "launch_qos") if last else None
+        if decision and job["state"] not in ("queued", "waiting"):
+            qos, reason = scheduler.explain_launch_qos(decision)
+        else:
+            qos, reason = self._launch_qos(job)
         started = None
         if last:
             given = (self._read_json(attempt_dir(self.root, job["job_id"], last["seq"]) / "start.json")
@@ -4920,6 +4954,8 @@ class Daemon:
                 RESTRICTED_RUNS_SQL, restricted_window(utcnow()))]
             if ramp_settings(self.policy)["enabled"] and self._ramp.snapshot["enabled"]:
                 view["ramp"] = self._ramp.status(utcnow())
+            if normal := admission_settings(self.policy)["normal_qos"]:
+                view["normal_qos"] = {"max_running": normal["max_running"], "in_use": self._normal_qos_in_use()}
             # C-11.10: the holds in force, a list that is empty when there are none, each with
             # the count of jobs it keeps waiting over the whole store (C-17.4).
             view["task_holds"] = task_holds.listing(
@@ -5083,6 +5119,8 @@ class Daemon:
         hold = self._holds.get(job["job_id"]) if pending else None
         wait = self._capacity_waits.get(job["job_id"]) if pending else None
         recheck = ({key: wait[key] for key in ("rechecks", "since", "checked_at", "label")} if wait else None)
+        last = self.store.one("SELECT seq,outcome_detail,evidence_json FROM attempts WHERE job_id=? "
+                              "ORDER BY seq DESC LIMIT 1", (job["job_id"],))
         standing = {"job_id": job["job_id"], "kind": job["kind"], "state": job["state"], "tier": job["tier"],
                     "class": scheduler.priority_class(
                         job, None if job["kind"] == "turn" else self._liveness([job]), policy=self.policy,
@@ -5093,8 +5131,8 @@ class Daemon:
                     "wait_reason": job["wait_reason"], "next_check_at": job["next_check_at"],
                     "hold": hold, "recheck": recheck, "decision_source": source,
                     "decided_at": row["evaluated_at"] if row else None,
-                    "qos": self._why_qos(job)}
-        queue = render.why_queue(standing)
+                    "qos": self._why_qos(job, last)}
+        queue = render.why_queue(standing, show_clamp=admission_settings(self.policy)["normal_qos"] is not None)
         # C-6.12: a refusal comes first; a decision recorded before it is the last walk it had.
         lines = [*queue, *([f"Refused at admission: {refused}"] if refused else [])]
         if decision:
@@ -5105,8 +5143,6 @@ class Daemon:
             lines.append("No decision recorded.")
         # D-SHUT1: the routing walk alone cannot explain an rc-0 cut-off turn.
         # Read the latest attempt's recorded verdict, without reclassifying it.
-        last = self.store.one("SELECT seq,outcome_detail,evidence_json FROM attempts WHERE job_id=? "
-                              "ORDER BY seq DESC LIMIT 1", (job["job_id"],))
         classification = json.loads(last["evidence_json"] or "{}").get("classification", {}) if last else {}
         attempt_explanation = None
         if classification.get("turn_completed") is False and classification.get("rc") == 0:
@@ -11088,7 +11124,7 @@ class Daemon:
         # C-5.1, D-QOS-BOOKED1: decided at this launch, from the policy and the caller
         # ancestry as they are now; only an honoured request asks for `inherit`. Read
         # before the launch gate is made, so a failed read leaves no descriptor open.
-        qos, qos_reason = self._launch_qos(job)
+        qos, qos_reason = self._launch_qos(job, a)
         if scheduler.requested_qos(job) == "default":
             self.log.info("attempt %s: %s", a["attempt_id"], qos_reason)
         read_fd, write_fd = procs.pipe_above_stdio()

@@ -354,6 +354,7 @@ def lane_slot_cap(caps: Mapping[str, Any] | None, measured: bool) -> int | None:
 #: must have been active for that login to count as in use (C-10.3).
 #: `priority_callers` names Claude Code caller session ids whose detached work,
 #: including descendants, goes first in FIFO order (C-6.16); null is no override.
+#: `normal_qos` only lifts the provider clamp for selected requests at launch (C-5.1).
 #: `machine_guard` holds detached jobs of a class at the door while the machine is
 #: saturated (C-6.13). It never holds `attended` turns or `priority` jobs,
 #: and it is off (null) by default: Max, 2026-09-28, "remove *all* caps" and
@@ -420,6 +421,7 @@ ADMISSION_DEFAULTS: dict[str, Any] = {
     "disk": DISK_DEFAULTS,
     "ramp": RAMP_DEFAULTS,
     "priority_callers": None,
+    "normal_qos": None,
     "pin_grace_s": 1800,
     "pin_hold_far_s": 7 * 86400,
     "prove_idle_s": 900,
@@ -835,12 +837,27 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     recent = settings["desktop_recent_s"]
     if not isinstance(recent, (int, float)) or isinstance(recent, bool) or not math.isfinite(recent) or recent < 0:
         fail("admission.desktop_recent_s", "must be a nonnegative finite number of seconds")
-    guard = settings["machine_guard"]
-    callers = settings["priority_callers"]
-    if callers is not None:
+
+    def caller_ids(callers: Any, key: str, alternative: str) -> list[str]:
         if not isinstance(callers, list) or any(not isinstance(item, str) or not item.strip() for item in callers):
-            fail("admission.priority_callers", "must be a list of nonempty caller session ids, or null")
-        settings["priority_callers"] = [item.strip().lower() for item in callers]
+            fail(key, f"must be a list of nonempty caller session ids, or {alternative}")
+        return [item.strip().lower() for item in callers]
+
+    if settings["priority_callers"] is not None:
+        settings["priority_callers"] = caller_ids(settings["priority_callers"], "admission.priority_callers", "null")
+    normal = settings["normal_qos"]
+    if normal is not None:
+        if not isinstance(normal, dict):
+            fail("admission.normal_qos", "must be an object or null")
+        for key in normal:
+            if key not in ("callers", "max_running"):
+                fail(f"admission.normal_qos.{key}", "is not a normal QoS setting")
+        if normal.get("callers") != "*":
+            normal["callers"] = caller_ids(normal.get("callers"), "admission.normal_qos.callers", '"*"')
+        limit = normal.get("max_running")
+        if type(limit) is not int or limit < 1:
+            fail("admission.normal_qos.max_running", "must be a positive whole number")
+    guard = settings["machine_guard"]
     if guard is not None:
         if not isinstance(guard, dict):
             fail("admission.machine_guard", "must be an object of per-class thresholds, or null")

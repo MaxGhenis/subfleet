@@ -1,0 +1,303 @@
+"""C-5.1. Real admission and launch decisions on fake lanes. No provider starts here: the
+`service` tests stop at the guardian's arguments, and the `launch_state` ones record Popen.
+tests/fake/test_provider_qos_booked.py runs a granted job through a real guardian."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+from threading import Barrier
+
+import pytest
+
+from subfleet import cli, daemon, scheduler
+from subfleet.contracts import AttemptState
+from tests.fake.test_admission_latency import fleet_daemon, measure
+from tests.fake.test_admission_priority import BUSY, QUIET
+from tests.fake.test_admission_ramp import fake_clock, finish, save_policy, snapshot, stamp
+from tests.fake.test_daemon_launch import launch_state  # noqa: F401 (fixture)
+from tests.fake.test_launch_provider_qos import asks_inherit, launch_again, launch_first, submit
+from tests.machine_guard_reference import LEGACY_GUARD
+
+CHOSEN = "nonexistent-build-caller"
+OTHER = "nonexistent-other-caller"
+
+
+@pytest.fixture
+def synthetic(monkeypatch):
+    monkeypatch.setattr(daemon.procs, "guardian_disclaim_allowed", lambda: False)
+    monkeypatch.setattr(daemon.Daemon, "_registry_read", lambda self: (0, {"found": {"rows": []}, "in_use": False}))
+    monkeypatch.setattr(daemon.Daemon, "_workspace", lambda self, job: (job["workdir"], None, None, []))
+    monkeypatch.setattr(daemon.Daemon, "_launch", lambda *args: pytest.fail("no guardian may start"))
+
+
+def job(service, name, *, caller=CHOSEN, requested="default", **fields):
+    return service.store.add_job(
+        job_id=name, request_id=name, payload_digest=name, kind="dispatch", caller_session=caller,
+        provider_qos=requested, workdir=str(service.root / "work"), prompt_path=str(service.root / "unused"),
+        sandbox="read-only", pinned_model="astra", **fields)
+
+
+@pytest.fixture
+def service(synthetic, tmp_path):
+    with fleet_daemon(tmp_path / "state") as (service, _, patch):
+        fake_clock(patch)
+        for lane in service.store.list_lanes():
+            measure(service, lane.lane_id)
+        service.policy["admission"]["normal_qos"] = {"callers": [CHOSEN], "max_running": 1}
+        yield service
+
+
+def launch(service, name):
+    """Stop at the guardian argument boundary. No provider command is built."""
+    attempt = service.store.list_attempts(name)[-1]
+    qos, _ = service._launch_qos(service.store.get_job(name), attempt)
+    return daemon.guardian_qos_args(qos)
+
+
+INHERIT = ["--provider-qos", "inherit"]
+
+
+@pytest.mark.parametrize("callers,caller,requested,kind,granted", [
+    ([CHOSEN], f" {CHOSEN.upper()} ", "default", "dispatch", True),
+    ([CHOSEN], OTHER, "default", "dispatch", False),
+    ([], CHOSEN, "default", "dispatch", False),
+    ("*", OTHER, "default", "dispatch", True),
+    ("*", None, "default", "dispatch", True),
+    ("*", CHOSEN, "default", "turn", False),
+    ("*", CHOSEN, "utility", "dispatch", False),
+    ("*", CHOSEN, None, "dispatch", False),
+])
+def test_launch_paths(service, callers, caller, requested, kind, granted):
+    service.policy["admission"]["normal_qos"]["callers"] = callers
+    name = job(service, "nonexistent-path", caller=caller, requested=requested)
+    service._admit()
+    if kind == "turn":
+        service.store.update_job(name, kind=kind)
+    assert launch(service, name) == (INHERIT if granted else [])
+    assert service._normal_qos_in_use() == int(granted)
+    expected = "admission.normal_qos granted" if granted else "provider clamped to utility"
+    assert expected in service.dispatch("why", {"job_id": name})["text"]
+
+
+def test_finished_ancestor_and_priority_precedence(service):
+    root = job(service, "nonexistent-root", state="succeeded")
+    parent = job(service, "nonexistent-parent", caller=OTHER, state="succeeded", parent_job_id=root)
+    child = job(service, "nonexistent-child", caller=OTHER, parent_job_id=parent)
+    service._admit()
+    assert launch(service, child) == INHERIT
+    why = service.dispatch("why", {"job_id": child})
+    assert why["job"]["class"] == "background"
+    assert "admission.normal_qos granted" in why["text"]
+    service.policy["admission"]["priority_callers"] = [CHOSEN]
+    priority = job(service, "nonexistent-priority", caller=OTHER, parent_job_id=parent)
+    service._admit()
+    assert launch(service, priority) == INHERIT
+    assert "class priority" in service.dispatch("why", {"job_id": priority})["text"]
+    assert service._normal_qos_in_use() == 1
+    service.store.update_attempt(service.store.list_attempts(child)[0]["attempt_id"], state="lost")
+    assert service._normal_qos_in_use() == 0
+
+
+def test_three_grants_and_a_full_limit_do_not_delay_any_start(service):
+    service.policy["admission"]["normal_qos"]["max_running"] = 3
+    names = [job(service, f"nonexistent-batch-{n}") for n in range(4)]
+    assert "admission.normal_qos granted" in service.dispatch("why", {"job_id": names[0]})["text"]
+    assert service._normal_qos_in_use() == 0
+    service._admit()
+    assert [launch(service, name) for name in names] == [INHERIT, INHERIT, INHERIT, []]
+    full = "3 of 3 normal-priority starts are in use"
+    assert full in service.dispatch("why", {"job_id": names[-1]})["text"]
+    assert full in cli.format_status(service.dispatch("daemon.status", {}))
+    assert all(service.store.get_job(name)["state"] == "running" for name in names)
+
+
+def test_workers_share_last_grant_and_why_keeps_the_actual_rule(service, monkeypatch):
+    names = [job(service, f"nonexistent-racer-{n}") for n in range(2)]
+    service._admit()
+    barrier = Barrier(2)
+    count = service._normal_qos_in_use
+
+    def locked_count():
+        assert service.store._holds_writer()
+        return count()
+
+    def race(name):
+        barrier.wait(timeout=30)
+        return launch(service, name)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as workers:
+        patch.setattr(service, "_normal_qos_in_use", locked_count)
+        results = list(workers.map(race, names))
+    assert sorted(results) == [[], INHERIT]
+    winner, other = names[results.index(INHERIT)], names[results.index([])]
+    assert "admission.normal_qos granted" in service.dispatch("why", {"job_id": winner})["text"]
+    full = "1 of 1 normal-priority starts are in use"
+    status = service.dispatch("daemon.status", {})
+    assert status["normal_qos"] == {"in_use": 1, "max_running": 1}
+    assert full in status["status"] and full in cli.format_status(status)
+    service.store.update_attempt(service.store.list_attempts(winner)[0]["attempt_id"], state="succeeded")
+    why = service.dispatch("why", {"job_id": other})
+    assert full in why["text"] and "clamped to utility" in why["text"]
+    assert service._normal_qos_in_use() == 0
+
+
+def test_restart_counts_running_grants_without_reclassifying_them(service):
+    name = job(service, "nonexistent-running")
+    service._admit()
+    assert launch(service, name) == INHERIT
+    attempt = service.store.list_attempts(name)[0]
+    evidence = json.loads(attempt["evidence_json"])
+    assert evidence["model_short"] == "astra"
+    assert evidence["launch_qos"] == {"provider_qos": "inherit", "rule": "admission.normal_qos"}
+    service.store.update_attempt(attempt["attempt_id"], state="running")
+    service.policy["admission"]["normal_qos"]["callers"] = [OTHER]
+    save_policy(service)
+    service.close()
+    restarted = daemon.Daemon(service.root)
+    try:
+        assert restarted.dispatch("daemon.status", {})["normal_qos"]["in_use"] == 1
+        other = job(restarted, "nonexistent-after-restart", caller=OTHER)
+        restarted._admit()
+        assert launch(restarted, other) == []
+        restarted._begin_finalizing(attempt, {"rc": 0, "finished_at": stamp(5)})
+        assert restarted._normal_qos_in_use() == 0
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize("state", [s.value for s in AttemptState if s.terminal])
+def test_terminal_attempt_releases_grant(service, state):
+    first = job(service, "nonexistent-first")
+    second = job(service, "nonexistent-second")
+    service._admit()
+    assert launch(service, first) == INHERIT
+    service.store.update_attempt(service.store.list_attempts(first)[0]["attempt_id"], state=state)
+    assert launch(service, second) == INHERIT
+
+
+def test_abandoned_start_frees_grant_and_retry_rechecks_callers(service):
+    name = job(service, "nonexistent-abandoned")
+    service._admit()
+    assert launch(service, name) == INHERIT
+    attempt = service.store.list_attempts(name)[0]
+    service.store.update_attempt(attempt["attempt_id"], state="starting")
+    service._unlaunched(attempt, "starting-no-receipt", census=daemon.procs.Containment())
+    assert service._normal_qos_in_use() == 0
+    service.policy["admission"]["normal_qos"]["callers"] = [OTHER]
+    assert "clamped to utility" in service.dispatch("why", {"job_id": name})["text"]
+    service._admit()
+    assert len(service.store.list_attempts(name)) == 2
+    assert launch(service, name) == []
+
+
+@pytest.mark.parametrize("absent", [True, False])
+def test_old_or_null_policy_has_no_count_or_status_line(service, absent, monkeypatch):
+    settings = service.policy["admission"]
+    if absent:
+        del settings["normal_qos"]
+    else:
+        settings["normal_qos"] = None
+    monkeypatch.setattr(service, "_normal_qos_in_use", lambda: pytest.fail("no grant ledger read"))
+    name = job(service, "nonexistent-old")
+    service._admit()
+    assert launch(service, name) == []
+    status = service.dispatch("daemon.status", {})
+    assert "normal_qos" not in status
+    assert "normal-priority" not in status["status"] + cli.format_status(status)
+
+
+def test_every_admission_decision_is_unchanged(synthetic, tmp_path):
+    def run(enabled):
+        with fleet_daemon(tmp_path / str(enabled)) as (service, _, patch):
+            clock = fake_clock(patch)
+            for lane in service.store.list_lanes():
+                measure(service, lane.lane_id)
+            service.policy["caps"]["max_active_attempts"] = 2
+            settings = service.policy["admission"]
+            settings.update(priority_callers=[OTHER], machine_guard=LEGACY_GUARD)
+            if enabled:
+                settings["normal_qos"] = {"callers": [CHOSEN], "max_running": 1}
+            else:
+                del settings["normal_qos"]
+            live = scheduler.Liveness(sessions=frozenset({"nonexistent-live"}))
+            patch.setattr(service, "_liveness", lambda jobs: live)
+            jobs = [job(service, "nonexistent-build", tier="hard"),
+                    job(service, "nonexistent-peer", tier="trivial"),
+                    job(service, "nonexistent-live", caller="nonexistent-live"),
+                    job(service, "nonexistent-first", caller=OTHER, tier="hard")]
+            passes = []
+            for reading in (BUSY, QUIET, QUIET):
+                patch.setattr(service, "_machine_reading", lambda: dict(reading))
+                service._admit()
+                leases = json.dumps(service.store.list_leases(), sort_keys=True).replace(str(service.root), "<state>")
+                classes = [scheduler.priority_class(service.store.get_job(name), live, policy=service.policy)
+                           for name in jobs]
+                passes.append((snapshot(service, jobs), leases, classes))
+                if reading is BUSY:
+                    assert service._holds[jobs[0]]["reason"] == "machine-busy"
+                else:
+                    assert service.store.list_leases()
+                if len(passes) == 2:
+                    assert len(service.store.list_attempts()) == 2
+                    for attempt in service.store.list_attempts():
+                        finish(service, attempt, stamp(clock[0]), retry=attempt["job_id"] == jobs[2])
+                clock[0] += 60
+            assert len(service.store.list_attempts(jobs[2])) == 2
+            return passes
+
+    assert run(True) == run(False)
+
+
+def test_the_launch_itself_records_the_grant_and_keeps_it(launch_state):  # noqa: F811
+    """`_launch` from end to end: the guardian's own arguments, and the claim still in the
+    attempt's evidence after the writes that follow it."""
+    daemon_, harness, calls = launch_state
+    daemon_.policy["admission"]["normal_qos"] = {"callers": [CHOSEN], "max_running": 1}
+    first, command = launch_first(daemon_, calls, submit(
+        daemon_, harness, caller_session=CHOSEN, provider_qos="default"))
+    assert asks_inherit(command), command
+    row = daemon_.store.get_attempt(first["attempt_id"])
+    evidence = json.loads(row["evidence_json"])
+    assert row["state"] == "starting"
+    assert evidence["launch_qos"] == {"provider_qos": "inherit", "rule": "admission.normal_qos"}
+    assert evidence["model_short"] and evidence["tmpdir"]      # what was there before the claim
+    assert daemon_._normal_qos_in_use() == 1
+    # Its retry starts after it ended, so the one grant is free again.
+    second, command = launch_again(daemon_, calls, first)
+    assert asks_inherit(command) and daemon_._normal_qos_in_use() == 1
+    # And off the list, the next attempt is clamped like any other.
+    daemon_.policy["admission"]["normal_qos"]["callers"] = [OTHER]
+    _third, command = launch_again(daemon_, calls, second)
+    assert "--provider-qos" not in command and daemon_._normal_qos_in_use() == 0
+
+
+def test_a_launch_that_starts_no_guardian_gives_the_grant_back(launch_state, monkeypatch):  # noqa: F811
+    daemon_, harness, calls = launch_state
+    daemon_.policy["admission"]["normal_qos"] = {"callers": "*", "max_running": 1}
+    job_id = submit(daemon_, harness, caller_session=CHOSEN, provider_qos="default")
+    daemon_._admit()
+    attempt = daemon_.store.list_attempts(job_id)[-1]
+    seen = []
+
+    def refuse(*args):
+        seen.append(daemon_._normal_qos_in_use())
+        raise OSError(35, "no more processes")
+
+    monkeypatch.setattr(daemon_, "_spawn_guardian", refuse)
+    daemon_._launch(attempt)
+    assert seen == [1] and daemon_._normal_qos_in_use() == 0
+    assert AttemptState(daemon_.store.get_attempt(attempt["attempt_id"])["state"]).terminal
+
+
+def test_an_attempt_that_ended_before_its_claim_starts_nothing(launch_state):  # noqa: F811
+    """A cancel can end the attempt between the launch's first look and the claim."""
+    daemon_, harness, calls = launch_state
+    daemon_.policy["admission"]["normal_qos"] = {"callers": "*", "max_running": 1}
+    job_id = submit(daemon_, harness, caller_session=CHOSEN, provider_qos="default")
+    daemon_._admit()
+    attempt = daemon_.store.list_attempts(job_id)[-1]
+    daemon_.store.update_attempt(attempt["attempt_id"], state="cancelled")
+    calls.clear()
+    with pytest.raises(RuntimeError, match="no longer reserved"):
+        daemon_._launch(attempt)
+    assert not [c for c, _ in calls if list(c)[1:3] == ["-m", "subfleet.guardian"]]
+    assert daemon_._normal_qos_in_use() == 0

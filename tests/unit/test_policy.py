@@ -550,6 +550,32 @@ def test_priority_callers_reject_invalid_values(tmp_path, policy_data, callers):
     assert caught.value.key == "admission.priority_callers"
 
 
+@pytest.mark.parametrize("callers,expected", [
+    ("*", "*"), ([], []), (["  Nonexistent-A  ", "OTHER"], ["nonexistent-a", "other"]),
+])
+def test_normal_qos_callers(tmp_path, policy_data, callers, expected):
+    policy_data["admission"] = {"normal_qos": {"callers": callers, "max_running": 1}}
+    loaded = load_policy(write_policy(tmp_path, policy_data))
+    assert loaded["admission"]["normal_qos"] == {"callers": expected, "max_running": 1}
+    assert loaded["admission"]["priority_callers"] is None
+
+
+@pytest.mark.parametrize("value,key", [
+    *[(value, "") for value in (True, 1, "*", [])],
+    ({}, ".callers"), ({"callers": "*"}, ".max_running"),
+    ({"callers": "*", "max_running": 1, "extra": False}, ".extra"),
+    *[({"callers": value, "max_running": 2}, ".callers")
+      for value in (None, "nonexistent", " * ", False, {}, [1], [None], [" "], ["ok", ""])],
+    *[({"callers": "*", "max_running": value}, ".max_running")
+      for value in (None, True, False, 0, -1, 1.0, 1.5, "2", [], {})],
+])
+def test_invalid_normal_qos_names_key(tmp_path, policy_data, value, key):
+    policy_data["admission"] = {"normal_qos": value}
+    with pytest.raises(PolicyError) as caught:
+        load_policy(write_policy(tmp_path, policy_data))
+    assert caught.value.key == "admission.normal_qos" + key
+
+
 def test_admission_settings_default_and_validate(tmp_path, policy_data):
     """C-6.13, C-10.3, C-11.3: the `admission` section's defaults, and what it keeps."""
     from subfleet.policy import ADMISSION_DEFAULTS, DISK_DEFAULTS, admission_settings
@@ -561,6 +587,7 @@ def test_admission_settings_default_and_validate(tmp_path, policy_data):
     assert admission_settings({})["weekly_reserve"] == .02
     assert admission_settings({})["five_hour_reserve"] == .10
     assert admission_settings({})["priority_callers"] is None
+    assert admission_settings({})["normal_qos"] is None
     assert admission_settings({})["pin_grace_s"] == 1800 and admission_settings({})["pin_hold_far_s"] == 7 * 86400
     assert admission_settings({})["prove_idle_s"] == 900          # C-6.14: on unless a policy turns it off
     assert admission_settings({})["prove_wait_s"] == 300          # C-6.14: how long a silent pilot holds its lane
@@ -572,7 +599,7 @@ def test_admission_settings_default_and_validate(tmp_path, policy_data):
                                    "pin_grace_s": None, "pin_hold_far_s": 3600, "prove_idle_s": None,
                                    "prove_wait_s": None, "weekly_reserve": .02, "five_hour_reserve": .10,
                                    "probe_deadline_s": 180,
-                                   "priority_callers": None, "disk": DISK_DEFAULTS,
+                                   "priority_callers": None, "normal_qos": None, "disk": DISK_DEFAULTS,
                                    "ramp": {"enabled": False, "per_minute": 12, "window_s": 60}}
     policy_data["admission"] = {"prove_idle_s": 0.5, "prove_wait_s": 0.25}     # C-6.14: any positive spans
     loaded = load_policy(write_policy(tmp_path, policy_data))["admission"]

@@ -28,11 +28,8 @@ from .launch_env import build_environment, valid_name
 # (docs/reports/2026-09-27-daemon-qos.md). taskpolicy(8) sets the clamp and execs the
 # provider in its own place, so its pid, group, environment and argv are the provider's.
 #
-# A priority caller's booked run is the exception (D-QOS-BOOKED1): a job that requested
-# `run --qos default` and is `priority` at its launch (C-6.16) is the operator's chosen
-# work, and clamped it waited behind every process at the default QoS (a UK microsimulation
-# at PRI 20 behind about 900% CPU of PRI-31 work, 2026-10-28). The daemon asks for
-# `--provider-qos inherit` when it launches one; everything else keeps the clamp.
+# For `run --qos default` the daemon asks for `--provider-qos inherit` at launch
+# for priority callers (C-6.16) and normal_qos grants (C-5.1).
 TASKPOLICY = "/usr/sbin/taskpolicy"
 PROVIDER_QOS = "utility"
 INHERIT = "inherit"
