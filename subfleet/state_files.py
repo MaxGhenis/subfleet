@@ -17,8 +17,8 @@ from typing import Any
 from .sessions.transcripts import NotRegularFile, TooLarge
 
 
-def _state_fd(path: str | Path) -> int:
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+def _state_fd(path: str | Path, *, dir_fd: int | None = None) -> int:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise NotRegularFile(errno.EINVAL, "not a regular file", str(path))
@@ -26,6 +26,22 @@ def _state_fd(path: str | Path) -> int:
         os.close(fd)
         raise
     return fd
+
+
+def open_no_links(path: Path):
+    """Unbuffered state reader rejecting symlinks in every path component."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    if not path.name or ".." in path.parts:
+        raise OSError(errno.EINVAL, "invalid state path")
+    parent = os.open(path.anchor or ".", flags)
+    try:
+        for part in path.parent.relative_to(path.anchor or ".").parts:
+            child = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return open(path.name, "rb", buffering=0, opener=lambda name, _: _state_fd(name, dir_fd=parent))
+    finally:
+        os.close(parent)
 
 
 def open_state(path: str | Path, mode: str = "rb", **kwargs: Any):

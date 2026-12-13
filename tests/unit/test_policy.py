@@ -540,7 +540,7 @@ def test_admission_settings_default_and_validate(tmp_path, policy_data):
     assert loaded["admission"] == {"lane_spread": None, "machine_guard": None, "desktop_recent_s": 0,
                                    "pin_grace_s": None, "pin_hold_far_s": 3600, "prove_idle_s": None,
                                    "prove_wait_s": None, "weekly_reserve": .02, "five_hour_reserve": .10,
-                                   "probe_deadline_s": 180,
+                                   "probe_deadline_s": 180, "stall_notice_s": 1800,
                                    "priority_callers": None, "disk": DISK_DEFAULTS,
                                    "ramp": {"enabled": False, "per_minute": 12, "window_s": 60}}
     policy_data["admission"] = {"prove_idle_s": 0.5, "prove_wait_s": 0.25}     # C-6.14: any positive spans

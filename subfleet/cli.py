@@ -526,12 +526,14 @@ def job_row(row: dict[str, Any]) -> dict[str, Any]:
         "workdir": merged.get("workdir"),
         "outcome_class": merged.get("outcome_class"),
         "receipts": merged.get("receipts") or {},
+        "last_activity_at": merged.get("last_activity_at"),
+        "stalled": merged.get("stalled", False),
         "attestation": merged.get("attestation"),
         "name": merged.get("name"),
     }
 
 
-def format_runs(rows: Sequence[dict[str, Any]]) -> str:
+def format_runs(rows: Sequence[dict[str, Any]], *, now: datetime | None = None) -> str:
     """v1's `runs` table, one row per job.
 
     The rc column keeps v1's contract: pollers read a bare state word for a job
@@ -570,7 +572,7 @@ def format_runs(rows: Sequence[dict[str, Any]]) -> str:
             f"{str(row['lane'] or '-'):<12.12} "
             f"{rc:>9.9} {int(as_number(row['out_bytes']) or 0):>9} {duration:>8} "
             f"{str(row['notice'] or '-'):<10.10} {(caller[:8] or '-'):<10.10} "
-            f"{row['workdir'] or '-'}{review_label}"
+            f"{row['workdir'] or '-'}{review_label}{render.activity_text(row, now=now)}"
         )
     return "\n".join(lines)
 
@@ -725,9 +727,11 @@ def format_status(data: dict[str, Any]) -> str:
                      + (f"; {named}" if named else "") + " — subfleet why <job>")
     lines.append(f"running jobs: {len(running)}")
     if running:
-        lines.append(format_runs(running))
+        lines.append(format_runs(running, now=at))
     if turns:
         lines.append(f"conversation turns: {len(turns)} live — {PROG} runs --kind turn")
+        lines.extend(f"  {row.get('job_id')}{label}"
+                     for row in turns if (label := render.activity_text(row, now=at)))
     return "\n".join(lines)
 
 
@@ -2300,6 +2304,8 @@ def cmd_runs_show(args: argparse.Namespace) -> int:
     # artifacts are evidence paths on stderr, never result text on stdout.
     # `--out`, `--err` alone, and `--json` are v2's single-artifact forms.
     emit(job)
+    for line in render.attempt_activity(rows_of(job.get("attempts"))):
+        note(line)
     review_line = _review_line(job)
     if review_line:
         note(review_line)
@@ -2931,6 +2937,7 @@ def cmd_why(args: argparse.Namespace) -> int:
     # D-SHUT1: routing fields alone omit why the last attempt was rejected.
     if result.get("attempt_explanation"):
         lines.append(result["attempt_explanation"])
+    lines.extend(render.attempt_activity(rows_of(result.get("attempts"))))
     out("\n".join(lines))
     return int(Exit.OK)
 

@@ -323,6 +323,8 @@ def lane_slot_cap(caps: Mapping[str, Any] | None, measured: bool) -> int | None:
 #: a candidate sorts later, never admission floors or reasons to wait.
 #: `desktop_recent_s` is how recently a Claude Code session on the desktop login
 #: must have been active for that login to count as in use (C-10.3).
+#: `stall_notice_s` is the quiet interval for the read-only stall notice
+#: (C-6.25). Null disables the notice. Admission never acts on it.
 #: `priority_callers` names Claude Code caller session ids whose detached work,
 #: including descendants, goes first in FIFO order (C-6.16); null is no override.
 #: `machine_guard` holds detached jobs of a class at the door while the machine is
@@ -387,6 +389,7 @@ ADMISSION_DEFAULTS: dict[str, Any] = {
     "weekly_reserve": 0.02,
     "five_hour_reserve": 0.10,
     "desktop_recent_s": 1800,
+    "stall_notice_s": 1800,
     "machine_guard": None,
     "disk": DISK_DEFAULTS,
     "ramp": RAMP_DEFAULTS,
@@ -794,6 +797,9 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     spread = settings["lane_spread"]
     if spread is not None and (not isinstance(spread, int) or isinstance(spread, bool) or spread < 1):
         fail("admission.lane_spread", "must be a positive whole number of attempts, or null for no bands")
+    stall = settings["stall_notice_s"]
+    if stall is not None and (type(stall) is not int or stall < 1):
+        fail("admission.stall_notice_s", "must be a positive whole number of seconds, or null to disable notices")
     for key in ("weekly_reserve", "five_hour_reserve"):
         if not _fraction(settings[key]):
             fail(f"admission.{key}", "must be a finite fraction between 0 and 1")

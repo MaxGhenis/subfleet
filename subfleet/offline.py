@@ -22,7 +22,8 @@ from typing import Any
 from .alerts import LATCH_QUERY, active_alerts, load_latches
 from .client import same_process
 from .contracts import READING_TTL_S, Exit, JobState
-from . import task_holds
+from . import activity, task_holds
+from .policy import PolicyError, admission_settings, load_policy
 from .protocol import CALLER_ATTRIBUTION_KEYS
 from .quota_projection import weekly_projections
 from .review_record import stored_review_result
@@ -215,9 +216,30 @@ class Offline:
                 AND j.task = 'review'
     """
 
+    def _stall_notice_s(self) -> int | None:
+        path = self.root / "policy.json"
+        try:
+            policy = load_policy(path) if path.exists() else {}
+        except PolicyError:
+            return None  # an unreadable policy might have disabled notices
+        return admission_settings(policy)["stall_notice_s"]
+
+    def _annotate_jobs(self, jobs: list[dict]) -> None:
+        with self.reading() as conn:
+            running = [dict(row) for row in conn.execute(activity.RUNNING)]
+        activity.annotate_jobs(self.root, jobs, running, self._stall_notice_s() if running else None)
+
     def list_jobs(self, *, session: str | None = None, running: bool = False,
                   last: int = 20, kind: str | None = None, include_turns: bool = False,
                   request_id: str | None = None) -> list[dict[str, Any]]:
+        jobs = self._ledger(session=session, running=running, last=last, kind=kind,
+                            include_turns=include_turns, request_id=request_id)
+        self._annotate_jobs(jobs)
+        return jobs
+
+    def _ledger(self, *, session: str | None = None, running: bool = False,
+                last: int = 20, kind: str | None = None, include_turns: bool = False,
+                request_id: str | None = None) -> list[dict[str, Any]]:
         """The ledger as the daemon's `list` op answers it (C-17.5, C-26.12, C-16.3):
         turn jobs only when `kind` names them or `include_turns` is set; with
         `request_id`, only the job carrying it, whatever its kind."""
@@ -249,7 +271,10 @@ class Offline:
         jobs = [self._job_dict(row) for row in rows]
         for job in jobs:
             if job.get("state") in LIVE_JOB_STATES and job.get("attempt_seq"):
-                job["receipts"] = self.receipts(job["job_id"], job["attempt_seq"])
+                # Keep the receipt field on waiting retries without walking
+                # an earlier attempt's files. Show still reads every receipt.
+                job["receipts"] = (self.receipts(job["job_id"], job["attempt_seq"])
+                                   if job["attempt_state"] == "running" else {})
         return jobs
 
     def show_job(self, job_id: str) -> dict[str, Any]:
@@ -264,8 +289,7 @@ class Offline:
                                   "FROM events WHERE job_id=? AND kind='job.wall_cancel_superseded'),0) "
                                   "ORDER BY event_id DESC LIMIT 1", (job_id, job_id)).fetchone()
             job["cancel"] = cancel_info(cancel["ts"], cancel["data_json"]) if cancel and job["cancel_requested_at"] else None
-            job["attempts"] = [shell_flags(item) for item in conn.execute(
-                "SELECT * FROM attempts WHERE job_id = ? ORDER BY seq", (job_id,))]
+            job["attempts"] = [shell_flags(item) for item in conn.execute(activity.SHOW, (job_id,))]
             ids = [attempt["attempt_id"] for attempt in job["attempts"]]
             job["artifacts"] = []
             if ids:
@@ -298,6 +322,7 @@ class Offline:
                 "SELECT decision_json FROM decisions WHERE job_id = ?"
                 " ORDER BY evaluated_at DESC, decision_id DESC LIMIT 1",
                 (job_id,)).fetchone()
+        activity.annotate_show(self.root, job["attempts"], self._stall_notice_s())
         job["decision"] = None
         if decisions is not None:
             try:
@@ -410,6 +435,9 @@ class Offline:
             lane["weekly_projections"] = weekly_projections(
                 {**lane, "readings": [row for row in readings if row["lane_id"] == lane["lane_id"]]},
                 now=at, samples=weekly_samples)
+        running = self._ledger(running=True, last=50)
+        turns = self._ledger(running=True, last=50, kind="turn")
+        self._annotate_jobs(running + turns)
         return {
             "offline": True,
             "now": at.isoformat().replace("+00:00", "Z"),
@@ -420,9 +448,9 @@ class Offline:
             "readings": readings,
             "weekly_samples": weekly_samples,
             "closures": closures,
-            "running": self.list_jobs(running=True, last=50),
+            "running": running,
             # C-26.12: conversations' turns, counted apart from detached work.
-            "turns": self.list_jobs(running=True, last=50, kind="turn"),
+            "turns": turns,
             "alerts": active_alerts(latches),
             "claude_cards": self._cards_view(),     # C-9.10: the last snapshot the daemon wrote
             "task_holds": task_holds.listing(holds, waiting=held_jobs),
@@ -430,7 +458,6 @@ class Offline:
 
     def _cards_view(self) -> dict[str, Any]:
         from . import claude_cards
-        from .policy import PolicyError, load_policy
         try:
             policy = load_policy(self.root / "policy.json")
         except (PolicyError, OSError):

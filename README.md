@@ -85,6 +85,7 @@ do not exclude lanes or queue work:
 | `weekly_reserve` | `0.02` | Prefer lanes with at least 2% weekly headroom. |
 | `five_hour_reserve` | `0.10` | Then prefer lanes with at least 10% five-hour headroom. |
 | `lane_spread` | `2` | Rank by `in_flight // 2` before usage; `null` removes bands. |
+| `stall_notice_s` | `1800` | Flag a running attempt after this many quiet seconds if the provider has no other live work in its process group. Set a positive whole number of seconds. `null` disables the notice. |
 
 The two reserves are finite fractions in [0, 1]. After them, rank by earliest
 weekly reset, greater weekly headroom, fewer in-flight attempts, then lane id.
@@ -93,6 +94,14 @@ headroom and reading age; JSON includes scoped model details. Probe cycles read
 idle and busy lanes through no-turn sensors; busy reads hold no slot lease.
 The [replay and validation report](docs/reports/2026-10-03-rank-earliest-reset.md)
 explains the defaults and the simulation's limits.
+
+`runs`, `why` and `status` show the age of the last provider activity and
+mark quiet attempts `stalled` under `admission.stall_notice_s`. The notice
+has no effect on the job or admission. In `runs show --json` and `why --json`,
+each attempt has `last_activity_at`, `last_activity_source` and `stalled`.
+Codex activity comes from its event stream and Claude activity from its
+transcript's modification time. A missing source gives a null time and
+`none`, so the attempt stays unflagged.
 
 An operator closes a lane with `subfleet lanes hold <lane> --until <iso> --note
 <why>` (the note is optional: one line of at most 160 printable characters, and

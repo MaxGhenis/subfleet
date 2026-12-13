@@ -749,6 +749,30 @@ kernel = Darwin()
 RESPONSIBILITY_ROUNDS = 8
 
 
+def operator_processes(*, pids: set[int] | None = None, groups: set[int] | None = None) -> ProcessTable:
+    """C-6.25: in-process observations only, never authority to signal.
+
+    Registry validation names individual pids and needs no listing. For a
+    batch of quiet groups enumerate once, inspecting only matching members.
+    """
+    rows = {}
+    for pid in kernel.pids() if pids is None else pids:
+        if not 0 < pid < 2**31:
+            continue
+        try:
+            pgid = os.getpgid(pid)
+        except ProcessLookupError:
+            continue
+        except OSError as exc:
+            raise InspectionError("process group unavailable") from exc
+        if groups is not None and pgid not in groups:
+            continue
+        process = kernel.process(pid)
+        if process is not None:
+            rows[pid] = (process.ppid or 0, pgid, "S", process.proc_start or "")
+    return ProcessTable(rows)
+
+
 def responsible_for(root: int) -> frozenset[int]:
     """Every other live process whose responsible process is `root`: what a guardian
     started as a responsibility root waits on after its exit receipt (D-CEN1).
