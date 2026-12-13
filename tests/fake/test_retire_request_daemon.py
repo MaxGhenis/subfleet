@@ -251,6 +251,22 @@ def test_a_failed_delete_mark_read_marks_pins_unread_without_losing_the_reply(st
     assert all(row["pins_unread"] == "PermissionError" and "kept" not in row for row in answer["jobs"])
 
 
+def test_an_unread_mark_is_named_on_a_withdrawn_job_still_in_flight(state_daemon, monkeypatch):  # noqa: F811
+    """Whether retention or C-8.7 holds the lease is unknown, so the row says the read failed."""
+    daemon, harness = state_daemon
+    flying = finished(daemon, harness)
+    retire(daemon, flying)
+    daemon.store.conn.execute("INSERT INTO leases(lease_key,holder,acquired_at) VALUES (?,?,?)",
+                              (f"retire:{flying}", f"retention:{flying}", "2026-12-13T00:00:00Z"))
+
+    def no_journals(root):
+        raise PermissionError("state directory could not be read")
+
+    monkeypatch.setattr(retention_marks, "journal_ids", no_journals)
+    (row,) = retire(daemon, flying, withdraw=True)["jobs"]
+    assert row["outcome"] == "withdrawn" and row["pins_unread"] == "PermissionError" and "retiring" not in row
+
+
 def test_a_withdrawal_of_an_unfinished_job_records_nothing(state_daemon):  # noqa: F811
     daemon, harness = state_daemon
     running = finished(daemon, harness, state="running")

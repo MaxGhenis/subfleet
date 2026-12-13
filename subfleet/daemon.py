@@ -6358,7 +6358,8 @@ class Daemon:
         try:
             delete_marks = retention_marks.kept_for_good(self.root, (row["job_id"] for row in named))
         except Exception as exc:
-            for row in standing:
+            # Unread marks: say so on every row that may be in flight, withdrawn ones too.
+            for row in {id(r): r for r in (*standing, *leased)}.values():
                 row["pins_unread"] = type(exc).__name__
         else:
             for row in leased:

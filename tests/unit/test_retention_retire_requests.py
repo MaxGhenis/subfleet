@@ -320,7 +320,8 @@ def test_a_withdrawal_before_start_only_stops_a_request_only_retirement(root, mo
         assert root.ids() == {"older"}
 
 
-@pytest.mark.parametrize("scan", ["busy", "failed", "withdraw-during-scan"])
+@pytest.mark.parametrize("scan", ["busy", "failed", "withdraw-during-scan", "withdraw-during-busy-scan",
+                                  "withdraw-during-failed-scan"])
 def test_withdrawal_at_worktree_preflight_leaves_no_deferral(root, monkeypatch, scan):
     job_id = "sf290-test-nonexistent-worktree"
     root.job(job_id)
@@ -333,12 +334,18 @@ def test_withdrawal_at_worktree_preflight_leaves_no_deferral(root, monkeypatch, 
     scans = []
 
     def withdraw_then_start(self, job, protected):
-        if scan != "withdraw-during-scan":
+        if not scan.startswith("withdraw-during"):
             root.withdraw(job_id)
         return start(self, job, protected)
 
     def inspect(folder):
         scans.append(folder)
+        if scan.startswith("withdraw-during-"):
+            root.withdraw(job_id)
+            if scan.endswith("failed-scan"):
+                raise OSError("synthetic scan failure")
+            if scan.endswith("busy-scan"):
+                return {2147483647}
         if scan == "failed":
             raise OSError("synthetic scan failure")
         if scan == "busy":
@@ -349,7 +356,7 @@ def test_withdrawal_at_worktree_preflight_leaves_no_deferral(root, monkeypatch, 
     monkeypatch.setattr(retention._Pass, "_start", withdraw_then_start)
     monkeypatch.setattr(retention.procs, "worktree_cwd_pids", inspect)
     result = run(root, max_jobs=10, state=state)
-    assert len(scans) == int(scan == "withdraw-during-scan")
+    assert len(scans) == int(scan.startswith("withdraw-during"))
     assert result["protected"] == [job_id] and not result["errors"]
     assert not result["deferred"] and not state.deferred and not result.get("holder_scan_failed")
     assert not root.store.query("SELECT 1 FROM events WHERE kind='retention.selected'")

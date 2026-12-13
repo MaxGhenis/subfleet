@@ -991,15 +991,22 @@ class _Pass:
         # An observer may have no attempt marker or lineage at all. Hold the
         # owned worktree before renaming it; an in-place directory is never ours.
         if worktree is not None:
+            scan_failed = False
             try:
                 cwd_pids = procs.worktree_cwd_pids(folder)
             except (procs.InspectionError, OSError):
-                reason = "worktree cwd inspection unavailable"
-                self.progress["holder_scan_failed"] = True
+                reason, scan_failed = "worktree cwd inspection unavailable", True
             else:
                 reason = "; ".join(f"pid {pid}: cwd in worktree" for pid in sorted(cwd_pids))
                 if reason:
                     reason = "busy: " + reason
+            if reason and job_id in self.request_only \
+                    and not requested((job,), retire_requests(self.store.query, job_id)):
+                # Withdrawn while the tree was scanned: nothing to defer (C-8.6).
+                protected.add(job_id)
+                return None
+            if scan_failed:
+                self.progress["holder_scan_failed"] = True
             if reason:
                 protected.add(job_id)
                 self.progress["deferred"][job_id] = reason
