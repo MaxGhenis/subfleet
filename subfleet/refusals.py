@@ -95,6 +95,7 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "retire-ids": ("job_ids must list 1 to 500 job ids", None),
     "retire-flags": ("withdraw and dry_run must be true or false", None),
     "retire-reason": ("reason must be text of at most 500 characters", None),
+    "retire-session": ("session_id must be text of at most 500 characters", None),
     "wait-deadline": ("deadline_s must be a number", None),
     "batch-object": ("batch must be an object with id, label, index and size", None),
     "batch-id": ("batch.id must contain 1 to 128 characters", None),

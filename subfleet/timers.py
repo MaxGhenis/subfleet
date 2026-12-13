@@ -169,6 +169,11 @@ class Timers:
                 self._due[name] = time.monotonic() + interval
             self._status['retention']['next_due'] = iso(self.now() + timedelta(hours=1))
 
+    def set_retention_due(self, next_due):
+        """A request changes the deadline without recording a pass or clearing its error."""
+        with self._lock:
+            self._status['retention']['next_due'] = next_due
+
     def status(self):
         with self._lock:
             return {name: dict(value) for name, value in self._status.items()}

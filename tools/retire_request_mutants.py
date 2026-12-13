@@ -33,16 +33,17 @@ import textwrap
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ("tests/unit/test_retention_retire_requests.py", "tests/fake/test_retire_request_daemon.py")
 # The mark and clock update in `_rearm_retention`, at their own indentation.
-_REARM = ('            self.timers.mark("retention", error=error, next_due=after(delay))\n'
-          '            self._last_maintenance = time.monotonic() - RETENTION_INTERVAL_S + delay\n')
+_MARK = '            self.timers.mark("retention", error=error, next_due=after(delay))\n'
+_CLOCK = ("            now = time.monotonic()\n"
+          "            self._retention_not_before = now + RETENTION_CATCH_UP_S\n"
+          "            self._last_maintenance = now - RETENTION_INTERVAL_S + delay\n")
+_REARM = _MARK + _CLOCK
 _HOUR_DEBT = ("            if delay == RETENTION_INTERVAL_S:\n"
               "                self._retention_delete_owed = False\n")
 
 # The block `_retire` makes retention due with, after its transaction.
 _DUE = ("        if recorded and not a.withdraw:\n"
-        "            with self._retire_lock:\n"
-        "                self._retire_asked += 1\n"
-        "                self._last_maintenance = time.monotonic() - RETENTION_INTERVAL_S\n")
+        "            self._wake_retention()\n")
 
 _EVENT_JSON = '        try:\n            data = json.loads(row["data_json"])\n'
 _BINDING = ('        if not isinstance(data, dict) or not isinstance(data.get("created_at"), str):\n'
@@ -104,8 +105,7 @@ MUTANTS: dict[str, tuple[str, str, str, str, str]] = {
     "dry-run-records": ("subfleet.daemon", "Daemon._retire",
                         'in ("requested", "withdrawn") and not a.dry_run:', 'in ("requested", "withdrawn"):',
                         "a dry run records"),
-    "not-due": ("subfleet.daemon", "Daemon._retire",
-                "                self._last_maintenance = time.monotonic() - RETENTION_INTERVAL_S\n", "",
+    "not-due": ("subfleet.daemon", "Daemon._retire", _DUE, "",
                 "a request waits out the hour"),
     "withdrawal-due": ("subfleet.daemon", "Daemon._retire",
                        "if recorded and not a.withdraw:", "if recorded:",
@@ -116,8 +116,7 @@ MUTANTS: dict[str, tuple[str, str, str, str, str]] = {
     "asked-at-end": ("subfleet.daemon", "Daemon._retention",
                      "        self._rearm_retention(asked)\n", "        self._rearm_retention(self._retire_asked)\n",
                      "a completed pass forgets a request recorded during it"),
-    "clock-first": ("subfleet.daemon", "Daemon._rearm_retention", _REARM,
-                    "".join(reversed(_REARM.splitlines(keepends=True))),
+    "clock-first": ("subfleet.daemon", "Daemon._rearm_retention", _REARM, _CLOCK + _MARK,
                     "C-8.4: a failed mark leaves retention rearmed"),
     "mark-unlocked": ("subfleet.daemon", "Daemon._rearm_retention", _REARM + _HOUR_DEBT,
                       "".join(line[4:] for line in (_REARM + _HOUR_DEBT).splitlines(keepends=True)),
@@ -200,8 +199,8 @@ MUTANTS: dict[str, tuple[str, str, str, str, str]] = {
                              "a five-second catch-up clears the operator-delete step owed"),
     "answer-no-notice-keep": ("subfleet.daemon", "Daemon._retire_pins", ", notice_keep_s=notice_keep_s", "",
                               "an expired unread notice still keeps a job in the answer"),
-    "answer-skips-marks": ("subfleet.daemon", "Daemon._retire_pins",
-                           'delete_marks = retention_marks.kept_for_good(self.root, (row["job_id"] for row in rows))',
+    "answer-skips-marks": ("subfleet.daemon", "Daemon._retire_annotate",
+                           'delete_marks = retention_marks.kept_for_good(self.root, (row["job_id"] for row in named))',
                            "delete_marks = {}", "the answer omits an operator-delete keep reason"),
 }
 

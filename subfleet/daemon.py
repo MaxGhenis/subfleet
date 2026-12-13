@@ -81,7 +81,7 @@ from .policy import (RETENTION_DEFAULTS, PolicyError, admission_settings, cap as
                      disk_settings, flatten_chain, load_policy, policy_hash, ramp_settings, startup_notes,
                      resolve_model, turn_cap)
 from .retention import (RETIRE_REQUESTED, RETIRE_WITHDRAWN, RetentionState, _pin_reasons, maintenance,
-                        retire_requests)
+                        requested, retire_requests)
 from .retention_notices import expire_outcomes
 from . import retention_delete, retention_marks
 from .retention_git import discard_registration, gitfile_admin, registration_of
@@ -932,6 +932,7 @@ class Daemon:
     #: operator's delete path is owed one step before the next pass.
     _retention_delete_owed = False
     _retire_asked = 0
+    _retention_not_before = 0.0  # no pass has finished yet
 
     @property
     def _disk(self) -> disk.DiskAdmission:
@@ -6279,7 +6280,7 @@ class Daemon:
         """C-8.6: request retirement ahead of the budget, or withdraw it.
 
         The events bind to each named job's `created_at`. A recorded request
-        makes retention due now. A dry run answers without writing an event.
+        brings the next pass forward. A dry run reads a snapshot.
         """
         ids = a.job_ids
         if (not isinstance(ids, list) or not 1 <= len(ids) <= protocol.RETIRE_MAX_JOBS
@@ -6289,27 +6290,27 @@ class Daemon:
             raise protocol.ProtocolError("withdraw and dry_run must be true or false", reason="retire-flags")
         if a.reason is not None and (not isinstance(a.reason, str) or len(a.reason) > protocol.RETIRE_REASON_MAX):
             raise protocol.ProtocolError("reason must be text of at most 500 characters", reason="retire-reason")
+        if a.session_id is not None and (not isinstance(a.session_id, str)
+                                         or len(a.session_id) > protocol.RETIRE_REASON_MAX):
+            raise protocol.ProtocolError("session_id must be text of at most 500 characters", reason="retire-session")
         kind = RETIRE_WITHDRAWN if a.withdraw else RETIRE_REQUESTED
         record = {key: value for key, value in (("session_id", a.session_id), ("reason", a.reason)) if value}
         rows: list[dict] = []
         recorded = 0
         # The transaction's audit event would lack `created_at`.
-        with self.store.transaction("retire.answered") as tx:
-            def read(sql, params):
-                return [dict(row) for row in tx.execute(sql, params).fetchall()]
-
+        with (self.store.snapshot() if a.dry_run else self.store.transaction("retire.answered")) as tx:
             for job_id in dict.fromkeys(ids):
-                job = tx.execute("SELECT state,created_at FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                job = self.store.one("SELECT state,created_at FROM jobs WHERE job_id=?", (job_id,))
                 if job is None:
                     # A retired job's events outlive its row. `+kind` keeps the
                     # lookup on the job's own events (`events_job`).
-                    gone = tx.execute("SELECT ts,data_json FROM events WHERE job_id=? AND +kind='retention.pruned' "
-                                      "ORDER BY event_id DESC LIMIT 1", (job_id,)).fetchone()
+                    gone = self.store.one("SELECT ts,data_json FROM events WHERE job_id=? AND +kind='retention.pruned' "
+                                          "ORDER BY event_id DESC LIMIT 1", (job_id,))
                     rows.append({"job_id": job_id, "outcome": "unknown"} if gone is None else
                                 {"job_id": job_id, "outcome": "retired", "retired_at": gone["ts"],
                                  "archive": _json_object(gone["data_json"]).get("archive")})
                     continue
-                standing = retire_requests(read, job_id).get(job_id)
+                standing = retire_requests(self.store.query, job_id).get(job_id)
                 if standing is not None and standing["created_at"] != job["created_at"]:
                     standing = None             # a retired job's, whose id this job took
                 row = {"job_id": job_id, "state": job["state"]}
@@ -6330,12 +6331,11 @@ class Daemon:
                     if not a.withdraw:
                         row["requested_at"] = at
                 rows.append(row)
-            self.store.audit_as(None)           # each job's event is the record
-        # Make the pass due even if a later read for the answer fails.
+            if not a.dry_run:
+                self.store.audit_as(None)       # each job's event is the record
+        # Schedule the pass even if a later read for the answer fails.
         if recorded and not a.withdraw:
-            with self._retire_lock:
-                self._retire_asked += 1
-                self._last_maintenance = time.monotonic() - RETENTION_INTERVAL_S
+            self._wake_retention()
         self._retire_annotate(rows)
         return {"jobs": rows, "withdraw": a.withdraw, "dry_run": a.dry_run, "recorded": recorded,
                 "retention": {"dormant": os.environ.get(RETENTION_DORMANT_ENV) == "1"}}
@@ -6346,20 +6346,33 @@ class Daemon:
         An in-flight retirement continues if its request is withdrawn.
         """
         named = [row for row in rows if row["outcome"] in ("requested", "already-requested", "withdrawn")]
+        if not named:
+            return
+        leased = []
         for row in named:
             held = self.store.one("SELECT holder FROM leases WHERE lease_key=?", (f"retire:{row['job_id']}",))
             if held is not None and held["holder"] == f"retention:{row['job_id']}":
-                row["retiring"] = True
+                leased.append(row)
         standing = [row for row in named if row["outcome"] != "withdrawn"]
-        if standing:
-            self._retire_pins(standing)
+        # C-8.7 takes the same lease. Check its journals even on withdrawal.
+        try:
+            delete_marks = retention_marks.kept_for_good(self.root, (row["job_id"] for row in named))
+        except Exception as exc:
+            for row in standing:
+                row["pins_unread"] = type(exc).__name__
+        else:
+            for row in leased:
+                if row["job_id"] not in delete_marks:
+                    row["retiring"] = True
+            if standing:
+                self._retire_pins(standing, delete_marks)
         now = time.monotonic()
         for row in standing:
             deferred = self._retention_state.deferred.get(row["job_id"])
             if deferred is not None and deferred[0] > now:
                 row["deferred"] = {"reason": deferred[1], "for_s": round(deferred[0] - now)}
 
-    def _retire_pins(self, rows: list[dict]) -> None:
+    def _retire_pins(self, rows: list[dict], delete_marks: dict[str, str]) -> None:
         """C-8.6: report the pass's pin or delete mark as `kept`.
 
         A failed read gives `pins_unread`. Above `RETIRE_PIN_READ_EACH`, one
@@ -6368,14 +6381,12 @@ class Daemon:
         reads = [(row["job_id"], [row]) for row in rows] if len(rows) <= RETIRE_PIN_READ_EACH else [(None, rows)]
         pins: dict[str, str] = {}
         unread: dict[str, str] = {}
-        delete_marks: dict[str, str] = {}
         try:
             budget = {**RETENTION_DEFAULTS, **(self.policy.get("retention") or {})}
             turn_keep_s = float(budget["turn_keep_days"]) * 86400
             notice_keep_s = float(budget["notice_keep_days"]) * 86400
             legacy = dependencies.legacy(self.store.query)
             conversation = set(self._retention_pins())
-            delete_marks = retention_marks.kept_for_good(self.root, (row["job_id"] for row in rows))
         except Exception as exc:
             reads, unread = [], dict.fromkeys((row["job_id"] for row in rows), type(exc).__name__)
         for only, group in reads:
@@ -6392,16 +6403,37 @@ class Daemon:
             elif pins.get(row["job_id"]):
                 row["kept"] = pins[row["job_id"]]
 
-    def _rearm_retention(self, asked: int, *, error: str | None = None) -> float:
+    def _wake_retention(self, *, restart: bool = False) -> None:
+        """C-8.6: schedule one pass for standing requests, respecting the gap."""
+        with self._retire_lock:
+            now = time.monotonic()
+            if restart:
+                due = self._retention_not_before = now + RETENTION_CATCH_UP_S
+            else:
+                self._retire_asked += 1
+                due = max(now, self._retention_not_before)
+                if due >= self._last_maintenance + RETENTION_INTERVAL_S:
+                    return
+                # Shortening an hourly wait restores one delete turn. Later
+                # requests cannot restore it again before the pass runs.
+                if self._retention_not_before:
+                    self._retention_delete_owed = True
+            self._last_maintenance = due - RETENTION_INTERVAL_S
+            self.timers.set_retention_due(after(due - now))
+
+    def _rearm_retention(self, asked: int, *, error: str | None = None, delay: float | None = None) -> float:
         """Rearm the hourly clock or catch up on requests recorded during the pass.
 
         Hold the request lock through the mark and clock update. A failed mark
         leaves retention due. Only the hourly rearm settles the delete debt.
         """
         with self._retire_lock:
-            delay = float(RETENTION_INTERVAL_S if self._retire_asked == asked else RETENTION_CATCH_UP_S)
+            if delay is None:
+                delay = float(RETENTION_INTERVAL_S if self._retire_asked == asked else RETENTION_CATCH_UP_S)
             self.timers.mark("retention", error=error, next_due=after(delay))
-            self._last_maintenance = time.monotonic() - RETENTION_INTERVAL_S + delay
+            now = time.monotonic()
+            self._retention_not_before = now + RETENTION_CATCH_UP_S
+            self._last_maintenance = now - RETENTION_INTERVAL_S + delay
             if delay == RETENTION_INTERVAL_S:
                 self._retention_delete_owed = False
         return delay
@@ -6503,9 +6535,7 @@ class Daemon:
                 self.log.warning("retention: dormant (%s=1): no job is selected, archived or deleted",
                                  RETENTION_DORMANT_ENV)
                 self._retention_dormant_logged = True
-            self.timers.mark("retention", next_due=after(RETENTION_INTERVAL_S))
-            self._last_maintenance = time.monotonic()
-            self._retention_delete_owed = False
+            self._rearm_retention(asked, delay=RETENTION_INTERVAL_S)
             return
         budget = {**RETENTION_DEFAULTS, **(self.policy.get("retention") or {})}
         with self._unrun_lock:
@@ -6538,11 +6568,9 @@ class Daemon:
                 # the jobs it was for, so the waiting job keeps catch-up pacing;
                 # if the next listing fails too, it puts that job back, and then
                 # the hour applies (review r1, finding 1).
-                delay = RETENTION_CATCH_UP_S
-                self.timers.mark("retention", error="ScanFailed", next_due=after(delay))
+                delay = self._rearm_retention(asked, error="ScanFailed", delay=RETENTION_CATCH_UP_S)
                 self.log.warning("retention: holder scan failed; %d jobs wait for their holder check 2; "
                                  "next pass in %g seconds", len(result["awaiting_check2"]), delay)
-                self._last_maintenance = time.monotonic() - RETENTION_INTERVAL_S + delay
                 return
             # Quarantining and rolling back is action, but another batch cannot
             # retire jobs while the shared process listing is unavailable. A new
@@ -6577,8 +6605,7 @@ class Daemon:
                           result.get("added_bytes") or 0,
                           (result.get("freed_disk_bytes") or 0) - (result.get("added_bytes") or 0),
                           len(result.get("in_flight") or ()), len(result.get("deferred") or {}), delay)
-            self.timers.mark("retention", next_due=after(delay))
-            self._last_maintenance = time.monotonic() - RETENTION_INTERVAL_S + delay
+            self._rearm_retention(asked, delay=delay)
             return
         if result.get("pruned"):
             self.log.info("retention: retired %d jobs, %d on request; freed %d bytes (%d on disk), moved %d bytes "
@@ -6620,7 +6647,20 @@ class Daemon:
         MergeActions(self.store).recover()
         self._canonicalize_pins()
         self._recover_capacity_waits()
+        # Requests survive shutdown, including cancellation of an active pass.
+        # Use the pass's event fold and binding, outside the request lock.
+        standing = retire_requests(self.store.query)
+        matches = set()
+        if standing:
+            jobs = self.store.query("SELECT job_id,created_at,state FROM jobs")
+            matches = requested((job for job in jobs if job["state"] in TERMINAL), standing)
+            # If the marks are unreadable, let the pass retry the check.
+            if matches:
+                with contextlib.suppress(OSError):
+                    matches.difference_update(retention_marks.kept_for_good(self.root, matches))
         self.timers.start()
+        if matches:
+            self._wake_retention(restart=True)
         self._recovery_complete.set()
         # C-12.10: the startup sweep runs once the daemon is serving, on its own
         # worker, never in the constructor or ahead of admission.

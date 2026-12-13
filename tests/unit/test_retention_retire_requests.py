@@ -11,8 +11,8 @@ only a pool's oldest jobs while the pool is over its budget, and 10,132 finished
 detached jobs were older than the oldest of the 39 (read-only, 2026-11-02 21:00Z).
 
 These run real passes (`retention.maintenance`) over a real store and real job
-folders. Jobs here have no worktree, so no git runs: what selection reads is the
-store, and the archive of a job folder is the one every retirement makes.
+folders. The worktree preflight uses a plain folder and a synthetic process
+listing. No test needs a Git repository.
 """
 from __future__ import annotations
 
@@ -225,7 +225,13 @@ def test_a_request_respects_the_delete_paths_claim(root, mark):
             "holder": f"retention:{job_id}"}
 
 
-def test_a_malformed_request_with_a_valid_job_changes_nothing(root):
+@pytest.mark.parametrize("extra, flags, reason", [
+    ([""], {}, "retire-ids"),
+    ([], {"session_id": {}}, "retire-session"),
+    ([], {"session_id": False}, "retire-session"),
+    ([], {"session_id": "s" * (protocol.RETIRE_REASON_MAX + 1)}, "retire-session"),
+])
+def test_a_malformed_request_with_a_valid_job_changes_nothing(root, monkeypatch, extra, flags, reason):
     job_id = "sf290-test-nonexistent-refusal"
     root.job(job_id)
     daemon = object.__new__(Daemon)
@@ -234,11 +240,12 @@ def test_a_malformed_request_with_a_valid_job_changes_nothing(root):
     daemon._retire_asked = 2
     before = list(root.store.conn.iterdump())
     generation = root.store.generation
+    monkeypatch.setattr(root.store, "transaction", lambda *a, **kw: pytest.fail("opened a transaction"))
 
     with pytest.raises(protocol.ProtocolError) as refused:
-        daemon._retire(protocol.RetireArgs(job_ids=[job_id, ""]))
+        daemon._retire(protocol.RetireArgs(job_ids=[job_id, *extra], **flags))
 
-    assert refused.value.reason == "retire-ids"
+    assert refused.value.reason == reason
     assert list(root.store.conn.iterdump()) == before
     assert root.store.generation == generation
     assert daemon._last_maintenance == 123.0 and daemon._retire_asked == 2
@@ -311,6 +318,42 @@ def test_a_withdrawal_before_start_only_stops_a_request_only_retirement(root, mo
         assert result["awaiting_check2"] == ["newer"] and lease is not None and journal is not None
         assert run(root, max_jobs=max_jobs, state=state, clock=clock)["pruned"] == ["newer"]
         assert root.ids() == {"older"}
+
+
+@pytest.mark.parametrize("scan", ["busy", "failed", "withdraw-during-scan"])
+def test_withdrawal_at_worktree_preflight_leaves_no_deferral(root, monkeypatch, scan):
+    job_id = "sf290-test-nonexistent-worktree"
+    root.job(job_id)
+    tree = root.root / "worktrees" / job_id
+    tree.mkdir()
+    root.store.update_job(job_id, sandbox="workspace-write", worktree=str(tree))
+    root.request(job_id)
+    state = retention.RetentionState()
+    start = retention._Pass._start
+    scans = []
+
+    def withdraw_then_start(self, job, protected):
+        if scan != "withdraw-during-scan":
+            root.withdraw(job_id)
+        return start(self, job, protected)
+
+    def inspect(folder):
+        scans.append(folder)
+        if scan == "failed":
+            raise OSError("synthetic scan failure")
+        if scan == "busy":
+            return {2147483647}
+        root.withdraw(job_id)  # the transaction still has to check
+        return set()
+
+    monkeypatch.setattr(retention._Pass, "_start", withdraw_then_start)
+    monkeypatch.setattr(retention.procs, "worktree_cwd_pids", inspect)
+    result = run(root, max_jobs=10, state=state)
+    assert len(scans) == int(scan == "withdraw-during-scan")
+    assert result["protected"] == [job_id] and not result["errors"]
+    assert not result["deferred"] and not state.deferred and not result.get("holder_scan_failed")
+    assert not root.store.query("SELECT 1 FROM events WHERE kind='retention.selected'")
+    assert tree.is_dir() and not result["in_flight"]
 
 
 def test_requests_fill_the_batch_and_the_pass_says_more_is_waiting(root):

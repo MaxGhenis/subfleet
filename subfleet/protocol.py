@@ -432,7 +432,7 @@ class RetentionDeleteArgs:
     limit: int | None = None
 
 
-#: C-8.6: the most jobs one request names, and the longest reason it records.
+#: C-8.6: the most jobs one request names, and the shared limit for reason and session_id.
 RETIRE_MAX_JOBS = 500
 RETIRE_REASON_MAX = 500
 

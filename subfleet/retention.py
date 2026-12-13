@@ -975,6 +975,11 @@ class _Pass:
 
     def _start(self, job: dict[str, Any], protected: set[str]) -> rarch.Retirement | None:
         job_id = job["job_id"]
+        # Preflight can record an error or defer a busy tree. Skip it for a
+        # withdrawn request, then check again under the selection lock below.
+        if job_id in self.request_only and not requested((job,), retire_requests(self.store.query, job_id)):
+            protected.add(job_id)
+            return None
         try:
             worktree = _owned_worktree(job, self.root)
             # Match admission's spelling before taking the store lock (C-6.5).

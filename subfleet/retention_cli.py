@@ -359,8 +359,8 @@ def _retire(args: argparse.Namespace, as_json: bool) -> int:
         if result.get("dry_run"):
             note("retention retire: dry run: nothing was recorded")
         elif result.get("recorded") and not result.get("withdraw"):
-            note("retention retire: retention takes requested jobs on its next pass, which starts now; "
-                 "re-run with --dry-run to follow them")
+            note("retention retire: retention considers requested jobs on its next pass. "
+                 "Run again with --dry-run to follow them")
         if (result.get("retention") or {}).get("dormant"):
             note("retention retire: retention is dormant (SUBFLEET_RETENTION_DORMANT=1): no pass acts on a "
                  "request until the daemon runs without it")

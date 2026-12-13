@@ -1,7 +1,7 @@
 """C-8.6: `retention.retire` records a request that retention retire a finished job
 ahead of its pool's budget, or takes it back, and answers for each job what retention will
-do. A request makes retention due at once, and one recorded while an active pass runs
-brings an hourly rearm to `RETENTION_CATCH_UP_S`. `subfleet retention retire` sends it.
+do. A request brings the next pass forward, allowing `RETENTION_CATCH_UP_S` after
+the last pass. `subfleet retention retire` sends it.
 
 The op runs on a real daemon over a real store; the CLI tests stand a fake client in for
 the socket.
@@ -12,6 +12,7 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 
 import pytest
 
@@ -21,12 +22,15 @@ from subfleet import protocol, refusals, retention, retention_marks
 from subfleet.contracts import Exit
 from subfleet.client import DaemonError, DaemonUnavailable
 from tests.fake.test_state_contract import state_daemon  # noqa: F401
+from tests.unit.retention_world import Clock
 
 
 def finished(daemon, harness, state: str = "succeeded") -> str:
-    job_id = daemon.dispatch("submit", harness.submit_args())["job_id"]
-    daemon.store.conn.execute("UPDATE jobs SET state=?, finished_at=? WHERE job_id=?",
-                              (state, daemon_module.utcnow(), job_id))
+    job_id = f"sf290-nonexistent-{uuid.uuid4().hex}"
+    daemon.store.add_job(job_id=job_id, request_id=job_id, payload_digest="test", kind="dispatch",
+                         workdir=str(harness.workdir), prompt_path="/nonexistent-prompt", sandbox="read-only",
+                         state=state, finished_at=daemon_module.utcnow())
+    (daemon.root / "jobs" / job_id).mkdir(parents=True)
     return job_id
 
 
@@ -51,11 +55,12 @@ def test_a_request_records_one_event_that_names_the_job(state_daemon):  # noqa: 
     daemon, harness = state_daemon
     job_id = finished(daemon, harness)
     created = daemon.store.get_job(job_id)["created_at"]
-    first = daemon.dispatch("retention.retire", {"job_ids": [job_id], "reason": "Track B", "session_id": "s-1"})
+    session_id = "s" * protocol.RETIRE_REASON_MAX
+    first = daemon.dispatch("retention.retire", {"job_ids": [job_id], "reason": "Track B", "session_id": session_id})
     (row,) = first["jobs"]
     assert row["outcome"] == "requested" and row["state"] == "succeeded" and first["recorded"] == 1
     assert recorded(daemon, job_id) == [(retention.RETIRE_REQUESTED,
-                                         {"created_at": created, "reason": "Track B", "session_id": "s-1"})]
+                                         {"created_at": created, "reason": "Track B", "session_id": session_id})]
     assert not daemon.store.query("SELECT 1 FROM events WHERE kind='retire.answered'")    # no audit beside it
     again = retire(daemon, job_id)
     assert again["jobs"][0]["outcome"] == "already-requested" and again["recorded"] == 0
@@ -107,11 +112,17 @@ def test_a_withdrawal_takes_the_request_back_once(state_daemon):  # noqa: F811
     assert retire(daemon, job_id)["jobs"][0]["outcome"] == "requested"      # asked again, it stands again
 
 
-def test_a_dry_run_answers_the_same_and_records_nothing(state_daemon):  # noqa: F811
+def test_a_dry_run_answers_the_same_and_records_nothing(state_daemon, monkeypatch):  # noqa: F811
     daemon, harness = state_daemon
     job_id = finished(daemon, harness)
     daemon._last_maintenance = before = time.monotonic()
-    answer = retire(daemon, job_id, dry_run=True)
+    # The job and event reads share a snapshot. Even an empty write transaction is forbidden.
+    snapshots = []
+    snapshot = daemon.store.snapshot
+    monkeypatch.setattr(daemon.store, "snapshot", lambda: snapshots.append(True) or snapshot())
+    monkeypatch.setattr(daemon.store, "transaction", lambda *a, **kw: pytest.fail("took the write lock"))
+    answer = retire(daemon, job_id, "sf290-nonexistent-missing", dry_run=True)
+    assert snapshots == [True] and answer["jobs"][1]["outcome"] == "unknown"
     assert answer["jobs"][0]["outcome"] == "requested" and answer["dry_run"] is True and answer["recorded"] == 0
     assert recorded(daemon, job_id) == [] and daemon._last_maintenance == before
 
@@ -180,6 +191,20 @@ def test_only_retentions_own_retire_lease_says_retiring(state_daemon):  # noqa: 
                               (f"retire:{job_id}", "other", daemon_module.utcnow()))
     (row,) = retire(daemon, job_id)["jobs"]
     assert row["outcome"] == "requested" and "retiring" not in row, row
+
+
+def test_delete_lease_does_not_say_retiring_even_on_withdrawal(state_daemon):
+    daemon, harness = state_daemon
+    job_id = finished(daemon, harness)
+    journal = retention_marks.journal_dir(daemon.root, job_id) / retention_marks.JOURNAL
+    journal.parent.mkdir(parents=True)
+    journal.write_text("{}")
+    daemon.store.conn.execute("INSERT INTO leases(lease_key,holder,acquired_at) VALUES (?,?,?)",
+                              (f"retire:{job_id}", f"retention:{job_id}", daemon_module.utcnow()))
+    (row,) = retire(daemon, job_id)["jobs"]
+    assert row["kept"] == retention_marks.IN_FLIGHT and "retiring" not in row
+    (row,) = retire(daemon, job_id, withdraw=True)["jobs"]
+    assert row["outcome"] == "withdrawn" and "retiring" not in row
 
 
 def test_an_expired_unread_notice_does_not_keep_a_requested_job_in_the_answer(state_daemon):
@@ -286,6 +311,83 @@ def test_pins_that_could_not_be_read_are_named_and_nothing_else_is_lost(state_da
 
 
 # --- when retention runs ------------------------------------------------------------
+
+@pytest.mark.parametrize("when", ["before", "cancelled", "none", "withdrawn", "reused", "gone", "deleted"])
+def test_restart_times_the_first_pass_from_recovery(state_daemon, monkeypatch, when):
+    daemon, harness = state_daemon
+    job_id = finished(daemon, harness)
+    monkeypatch.delenv(daemon_module.RETENTION_DORMANT_ENV, raising=False)
+    if when == "cancelled":
+        def cancel(*args, **kwargs):
+            retire(daemon, job_id)
+            kwargs["cancel"].set()
+            return {"interrupted": "cancelled"}
+        monkeypatch.setattr(daemon_module, "maintenance", cancel)
+        daemon._retention()
+    elif when != "none":
+        retire(daemon, job_id)
+        if when == "withdrawn":
+            retire(daemon, job_id, withdraw=True)
+        elif when == "reused":
+            daemon.store.update_job(job_id, created_at="2020-01-01T00:00:00Z")
+        elif when == "gone":
+            daemon.store.conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
+        elif when == "deleted":
+            retention_marks.marker_path(daemon.root, job_id).write_text("{}")
+    daemon.close()
+    reads = []
+
+    def requests(query, job_id=None):
+        reads.append(job_id)
+        return retention.retire_requests(query, job_id)
+
+    monkeypatch.setattr(daemon_module, "retire_requests", requests)
+    restarted = daemon_module.Daemon(harness.root)
+    try:
+        original = restarted._last_maintenance
+        previous = restarted.timers.status()["retention"]
+        clock = Clock(time.monotonic())
+        monkeypatch.setattr(restarted, "_schedule", lambda *a, **kw: None)
+        monkeypatch.setattr(restarted.timers, "start", lambda: clock.advance(60))
+        with monkeypatch.context() as patch:
+            patch.setattr(time, "monotonic", clock)
+            patch.setattr(daemon_module, "after", lambda seconds: f"due:{seconds:g}")
+            restarted._recover_then_start_timers()
+            assert restarted._recovery_complete.is_set()
+            assert reads == [None]  # one pass-wide read, no per-job event lookups
+            if when in ("before", "cancelled"):
+                assert due_in(restarted) == pytest.approx(daemon_module.RETENTION_CATCH_UP_S)
+                assert restarted.timers.status()["retention"] == {
+                    **previous, "next_due": f"due:{daemon_module.RETENTION_CATCH_UP_S:g}"}
+            else:
+                assert restarted._last_maintenance == original
+    finally:
+        restarted.close()
+
+
+def test_requests_leave_a_gap_and_a_delete_turn_even_if_the_worker_misses_it(state_daemon, monkeypatch):
+    daemon, harness = state_daemon
+    jobs = [finished(daemon, harness) for _ in range(4)]
+    clock = Clock()
+    turns = []
+    monkeypatch.delenv(daemon_module.RETENTION_DORMANT_ENV, raising=False)
+    monkeypatch.setattr(time, "monotonic", clock)
+    monkeypatch.setattr(daemon_module, "maintenance", lambda *a, **kw: turns.append("pass") or {})
+    monkeypatch.setattr(daemon._retention_delete, "pending", lambda: bool(turns))
+    monkeypatch.setattr(daemon._retention_delete, "step", lambda **kw: turns.append("delete"))
+    daemon._retention()
+    for index, job_id in enumerate(jobs[:2]):
+        clock.advance(1)
+        retire(daemon, job_id)
+        assert due_in(daemon) == daemon_module.RETENTION_CATCH_UP_S - index - 1
+    clock.advance(daemon_module.RETENTION_CATCH_UP_S)
+    retire(daemon, jobs[2])
+    assert daemon._retention() is daemon_module.DEFERRED
+    retire(daemon, jobs[3])
+    assert daemon._retention_due()
+    daemon._retention()
+    assert turns == ["pass", "delete", "pass"]
+
 
 def test_a_request_makes_retention_due_now_and_nothing_else_does(state_daemon):  # noqa: F811
     daemon, harness = state_daemon
@@ -408,7 +510,7 @@ def test_a_request_while_a_pass_marks_its_end_is_not_lost(state_daemon, monkeypa
     (thread,) = asking
     thread.join(10)
     assert not thread.is_alive() and daemon._retire_asked == 1
-    assert due_in(daemon) <= 0
+    assert 0 < due_in(daemon) <= daemon_module.RETENTION_CATCH_UP_S
 
 
 def test_a_request_whose_answer_fails_to_read_still_makes_retention_due(state_daemon, monkeypatch):  # noqa: F811
@@ -417,8 +519,12 @@ def test_a_request_whose_answer_fails_to_read_still_makes_retention_due(state_da
     job_id = finished(daemon, harness)
     daemon._last_maintenance = time.monotonic()
 
-    def one(*args, **kwargs):
-        raise sqlite3.OperationalError("database is locked")
+    read = daemon.store.one
+
+    def one(sql, params):
+        if "FROM leases" in sql:
+            raise sqlite3.OperationalError("database is locked")
+        return read(sql, params)
     with monkeypatch.context() as patched:
         patched.setattr(daemon.store, "one", one)
         with pytest.raises(sqlite3.OperationalError):
@@ -480,7 +586,7 @@ def test_the_cli_sends_each_job_once_with_its_flags(sent, capsys, monkeypatch):
                                            "reason": "Track B", "session_id": "s-cli"})]
     shown = capsys.readouterr()
     assert shown.out.splitlines() == ["a  requested", "b  already requested at T1; kept while pinned: unread-notice"]
-    assert "next pass, which starts now" in shown.err
+    assert "next pass" in shown.err and "starts now" not in shown.err
 
 
 def test_the_cli_exits_refused_when_a_job_could_not_be_taken(sent, capsys):
