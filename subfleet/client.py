@@ -156,9 +156,13 @@ class DaemonError(Exception):
         super().__init__(message)
         self.code = code
         self.fix = fix
-        from .refusals import PUBLIC_REVIEW_REFUSALS, task_hold_condition_details
+        from .refusals import PUBLIC_REVIEW_REFUSALS, retired_job_details, task_hold_condition_details
         self.details = task_hold_condition_details(details) if reason == "task-hold-condition" else None
         self.reason = reason if reason == "task-hold-condition" else None
+        if reason == "unknown-job" and code == Exit.INVALID_INPUT:
+            retired = retired_job_details(details)
+            if retired and message == f"unknown job {retired['job_id']}":
+                self.reason, self.details = reason, retired
         if type(reason) is str and reason in PUBLIC_REVIEW_REFUSALS:
             self.reason = reason
         # An enum selected by exact template validation, never diagnostic prose.

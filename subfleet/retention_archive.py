@@ -347,6 +347,22 @@ def _canonical(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
+def _summary(manifest: dict, journal: dict, digest: str | None) -> dict:
+    """The builder and a daemon resuming its journal publish the same metadata."""
+    git = manifest.get("git", {})
+    totals = manifest.get("totals")
+    regenerable = manifest.get("regenerable", [])
+    if (not isinstance(git, dict) or not isinstance(regenerable, list)
+            or not isinstance(totals, dict) or type(totals.get("entries")) is not int
+            or not isinstance(manifest.get("created_at"), str) or not digest
+            or manifest.get("job_id") != journal["job_id"]):
+        raise Defer("invalid archive metadata", DEFER_ERROR_S)
+    return {**totals, "job_id": journal["job_id"], "created_at": manifest["created_at"],
+            "worktree": journal["worktree"], "job_dir": journal["job_dir"], "anchor": git.get("anchor"),
+            "bundle_bytes": git.get("bundle_bytes", 0), "scratch": git.get("scratch"),
+            "regenerable_dirs": len(regenerable), "manifest_sha256": digest}
+
+
 def job_rows(conn_or_store: Any, job_id: str) -> dict[str, list[dict[str, Any]]]:
     """Every row retention deletes for a job, for ``rows.json``."""
     def q(sql: str, params: tuple) -> list[dict[str, Any]]:
@@ -943,6 +959,7 @@ class Retirement:
         # Old archived journals have no job_folder; spell their path off the store lock.
         job_folder = j.get("job_folder") or folders.canonical(j["job_dir"])
         manifest = self.manifest()
+        summary = _summary(manifest, j, j.get("manifest_sha256"))
         name = self._archive_name()
         for _ in range(3):
             rows = job_rows(self.ctx.store, self.job_id)
@@ -951,6 +968,11 @@ class Retirement:
             if rfs.read_regular(self.building / "rows.json") != data:
                 raise Defer("rows.json did not read back", DEFER_ERROR_S)
             digest = hashlib.sha256(data).hexdigest()
+            # Summarize the same job row we verify below. The archive may have
+            # waited for another pass between its creation and retirement.
+            retired = rows["jobs"][0] if rows["jobs"] else {}
+            summary.update(retired_at=_now(), state=retired.get("state"), rc=retired.get("rc"))
+            rfs.write_atomic(self.building / "summary.json", _canonical(summary))
             added = added_bytes(self.building, manifest["totals"])
             self.save(state="committing", rows_sha256=digest, archive=name, added_bytes=added)
             landed = landed_salvage(manifest, j["salvage"])
@@ -1003,7 +1025,6 @@ class Retirement:
                         # D-REVIEW-SUBJECT1: accepted review history must outlive
                         # the job row. These are the rows just verified against
                         # rows.json under this same deletion transaction.
-                        retired = rows["jobs"][0] if rows["jobs"] else {}
                         subject, number = retired.get("review_subject"), retired.get("review_round")
                         if (retired.get("task") == "review" and retired.get("state") == "succeeded"
                                 and retired.get("accepted_attempt_id") is not None
@@ -1824,20 +1845,16 @@ class _Builder:
                     "restore": "subfleet retention restore " + self.r.job_id}
         data = _canonical(manifest)
         rfs.write_atomic(self.dir / "manifest.json", data)
-        rfs.write_atomic(self.dir / "summary.json", _canonical({
-            "job_id": self.r.job_id, "created_at": manifest["created_at"], **totals,
-            "worktree": j["worktree"], "job_dir": j["job_dir"], "anchor": git_info.get("anchor"),
-            "bundle_bytes": git_info.get("bundle_bytes", 0), "scratch": git_info.get("scratch"),
-            "regenerable_dirs": len(regenerable),
-            "manifest_sha256": hashlib.sha256(data).hexdigest()}))
+        # A previous daemon can resume at the final check and publish as-is.
+        digest = hashlib.sha256(data).hexdigest()
+        rfs.write_atomic(self.dir / "summary.json", _canonical(_summary(manifest, j, digest)))
         self._verify_store(trees)
         if rfs.read_regular(self.dir / "manifest.json", limit=4 << 30) != data:
             raise Defer("manifest did not read back", DEFER_ERROR_S)
         self._drop_unreferenced(trees)
         rfs.sync_path(self.files)
         rfs.sync_path(self.dir)
-        self.r.save(state="archived", manifest_sha256=hashlib.sha256(data).hexdigest(),
-                    archived_stamp=self.ctx.stamp())
+        self.r.save(state="archived", manifest_sha256=digest, archived_stamp=self.ctx.stamp())
         return "done"
 
     def _original(self, label: str) -> str | None:

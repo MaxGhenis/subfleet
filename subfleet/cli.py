@@ -48,7 +48,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from . import capacity, descriptors, ids, protocol, refusals, render, task_holds
 from .client import (
@@ -795,6 +795,18 @@ def _note_offline_reason(exc: Exception) -> None:
         note(f"  fix: {exc.fix}")
 
 
+def _retirement_note(details: dict[str, Any]) -> str:
+    if "archives" in details:
+        return f"Several archives exist for this job ID: {', '.join(details['archives'])}."
+    outcome = details["state"] or ""
+    if details["rc"] is not None:
+        outcome += f", rc={details['rc']}"
+    suffix = f" ({outcome})" if outcome else ""
+    if "archived_at" in details:
+        return f"This job was retired by retention{suffix}. Its work was archived at {details['archived_at']}."
+    return f"This job was retired by retention at {details['retired_at']}{suffix}. Its work is archived."
+
+
 def _daemon_error(exc: DaemonError) -> int:
     if f"'{protocol.POLICY_SANDBOX}' is not a valid Sandbox" in str(exc):
         # A daemon older than this CLI (d261): it reads no `policy` sandbox.
@@ -802,6 +814,8 @@ def _daemon_error(exc: DaemonError) -> int:
         note(f"  fix: restart the daemon ({PROG} daemon restart), or pass -s read-only or -s workspace-write")
         return int(Exit.DAEMON_UNAVAILABLE)
     note(f"{PROG}: {exc}")
+    if exc.reason == "unknown-job" and exc.details:
+        note(f"  {_retirement_note(exc.details)}")
     if exc.fix:
         note(f"  fix: {exc.fix}")
     return int(exc.code)
@@ -1388,6 +1402,13 @@ def load_batch(path: str | Path) -> tuple[str, dict[str, Any], list[dict[str, An
     return label, defaults, [_batch_values(f"jobs[{n}]", job, base) for n, job in enumerate(jobs, 1)]
 
 
+def _batch_refusal(exc: DaemonError) -> dict[str, Any]:
+    row = dict(job_id=None, outcome="refused", rc=int(exc.code), error=str(exc), fix=exc.fix)
+    if exc.reason == "unknown-job" and exc.details:
+        row["details"] = exc.details
+    return row
+
+
 def cmd_run_batch(args: argparse.Namespace) -> int:
     """C-17.7: several `run`s from one manifest, in one call, labelled as one batch.
 
@@ -1460,6 +1481,28 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
             return _daemon_error(exc)
         if refused is not None:
             return refused
+
+    def replies():
+        # Only advance when the previous answer permits sending another entry.
+        for _, submit in prepared:
+            index = submit.batch["index"]
+            try:
+                result = client.call_settled("submit", _asdict(submit), request_id=submit.request_id,
+                                             minted=not args.request_id,
+                                             on_lost=_resubmitting(f"run --batch: jobs[{index}]",
+                                                                   submit.request_id))
+            except (DaemonUnavailable, DaemonError, ProtocolError) as exc:
+                yield exc
+            else:
+                yield result
+
+    return _report_batch(args, prepared, replies(), root=root, label=label, batch_id=batch_id)
+
+
+def _report_batch(args: argparse.Namespace, prepared: list[tuple[str, protocol.SubmitArgs]],
+                  replies: Iterator[dict | DaemonError | DaemonUnavailable | ProtocolError], *,
+                  root: Path, label: str, batch_id: str) -> int:
+    """C-17.7: consume settled replies until one stops the batch, then report every entry."""
     minted = not args.request_id
     # C-17.7: the same manifest under the same batch id sends every entry again,
     # and an entry the daemon already holds comes back as its job (C-6.2).
@@ -1478,41 +1521,37 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
         if stopped:
             row.update(job_id=None, outcome="not-sent", rc=stopped[1], error=stopped[0], fix=rerun)
             continue
-        try:
-            result = client.call_settled("submit", _asdict(submit), request_id=submit.request_id,
-                                         minted=minted,
-                                         on_lost=_resubmitting(f"run --batch: jobs[{index}]",
-                                                               submit.request_id))
-        except OutcomeUnknown as exc:
+        result = next(replies)
+        if isinstance(result, OutcomeUnknown):
             # C-16.3: the daemon may hold this entry. A daemon that answered
             # neither the submission nor its re-send is not answering, so the
             # batch sends nothing more; the re-run settles all of it.
-            row.update(job_id=None, outcome="unknown", rc=int(Exit.OPERATIONAL), error=str(exc),
+            row.update(job_id=None, outcome="unknown", rc=int(Exit.OPERATIONAL), error=str(result),
                        fix=rerun)
-            notes[index] = "; then ".join(exc.reasons)
+            notes[index] = "; then ".join(result.reasons)
             worst = worst or int(Exit.OPERATIONAL)
             stopped = (f"not sent: jobs[{index}] went unanswered twice, so the batch stopped",
                        int(Exit.OPERATIONAL))
             continue
-        except DaemonUnavailable as exc:
+        if isinstance(result, DaemonUnavailable):
             # Refused at connect: this entry and the rest were never sent.
-            gone = exc
+            gone = result
             row.update(job_id=None, outcome="not-sent", rc=int(Exit.DAEMON_UNAVAILABLE),
-                       error=f"not sent: {exc}", fix=f"{exc.fix}, then {rerun}")
+                       error=f"not sent: {result}", fix=f"{result.fix}, then {rerun}")
             stopped = (f"not sent: the daemon went away before jobs[{index}]",
                        int(Exit.DAEMON_UNAVAILABLE))
             continue
-        except DaemonError as exc:
-            row.update(job_id=None, outcome="refused", rc=int(exc.code), error=str(exc), fix=exc.fix)
-            worst = worst or int(exc.code)
+        if isinstance(result, DaemonError):
+            row.update(_batch_refusal(result))
+            worst = worst or int(result.code)
             continue
-        except ProtocolError as exc:
+        if isinstance(result, ProtocolError):
             # An answer this CLI cannot read as a success or a refusal (another
             # protocol version): whether the entry exists is unknown.
-            row.update(job_id=None, outcome="unknown", rc=int(exc.code), error=str(exc), fix=rerun)
-            worst = worst or int(exc.code)
+            row.update(job_id=None, outcome="unknown", rc=int(result.code), error=str(result), fix=rerun)
+            worst = worst or int(result.code)
             stopped = (f"not sent: jobs[{index}] had an unreadable answer, so the batch stopped",
-                       int(exc.code))
+                       int(result.code))
             continue
         job_id = result.get("job_id") or result.get("id") or ""
         if not job_id:
@@ -1545,6 +1584,7 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
             elif row["outcome"] == "refused":
                 # Only an entry the daemon refused with an error response.
                 note(f"  [{row['index']}] {row['name']} NOT submitted (rc {row['rc']}): {row['error']}"
+                     + (f" · {_retirement_note(row['details'])}" if row.get("details") else "")
                      + (f" · fix: {row['fix']}" if row.get("fix") else ""))
             elif row["outcome"] == "unknown":
                 note(f"  [{row['index']}] {row['name']} outcome unknown (request id "
