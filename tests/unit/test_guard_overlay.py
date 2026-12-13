@@ -161,27 +161,47 @@ def test_private_overlay_bytes_remain_the_original_reviewed_pair():
     to r8 (2026-10-26 to 2026-10-29) closed the hub's reviews r3 to r7,
     and D-SEARCH-REL1 (2026-11-05) embedded the Claude hook's analyzer,
     unscoped_search.py, byte for byte, which judges relative roots and cd
-    against the cwd after the regex judgment (hook e869dd4c… before it);
-    TRUST pins those bytes. That TRUST is the installed one of
-    2026-09-29 (b3193b97…, the codex-cli 0.159.0 pin; with hook a60d1c51… it
-    is the rollback) with the new hook hash and four dated provenance
-    additions appended (D-LANE-SCOPE1's three sentences, r2's one, r3's one
-    and r3b's one, whose mount clause r3c corrected), and D-CODEX-0169
-    (2026-11-17) moved its codex_version to codex-cli 0.169.1 and appended
-    one more (TRUST 4ff9cb86... before it).
+    against the cwd after the regex judgment (hook e869dd4c… before it).
+    The guard sync (2026-11-11) replaced the [keychain-dump] block's last
+    sentence, which advised the bare `security find-generic-password` read
+    the agent-secrets skill bars (tests/unit/test_guard_sync.py), and its
+    r2 (2026-11-14) pasted the Claude hook's [axiom-brief-regime] and
+    [hand-authored-rulespec] blocks byte for byte and re-copied its
+    prefilter line. Both were built on hook e869dd4c… and merged on
+    2026-11-14 (hook ed31bcac…). The guard sync fix r1 (2026-11-15) pinned
+    core.fsmonitor off for the hook's git calls, batched the rulespec index
+    reads and rewrote both Axiom blocks' command parsing (hook 324d2a84…),
+    its fix r2 (2026-11-17) resolved each folder before git runs, bounded
+    the rulespec git work by a 15 s budget and read staged names raw (hook
+    7c96811e…), and its fix r3 (2026-11-26) reused normalized folders in
+    the cd walk, read a cd target's .. by name beside its physical spelling
+    and capped the pairs they examine (hook 899b43ec…). Its fix r4
+    (2026-11-28) caps cumulative path and option scan bytes and refuses
+    commands over 65,536 bytes when a block's prefilter matches. Early overlay
+    grep checks and both Axiom prefilters squeeze empty-line runs. The Axiom
+    blocks size and parse the full input. TRUST pins those bytes and is the
+    installed one of 2026-09-29 (b3193b97…, the codex-cli 0.159.0 pin; with
+    hook a60d1c51… it is the rollback) with the new hook hash and eight dated provenance
+    additions appended (D-LANE-SCOPE1's three sentences, r2's one, r3's one,
+    r3b's one, whose mount clause r3c corrected, and the guard sync's four),
+    and D-CODEX-0169 (2026-11-17) moved its codex_version to codex-cli
+    0.169.1 and appended one more sentence (TRUST d284687f… before it), and
+    the fix r3 appended one more (TRUST 2e16c035… before it). Fix r4
+    appended one more (TRUST fa0df26c… before it).
     The 2026-09-05 TRUST (0b9d688e…) pins codex-cli 0.153.3 and must never be
     staged. Any other edit fails here; tests/unit/test_guard_subfleet_root.py
     rebuilds the original from this one."""
     repo = Path(__file__).resolve().parents[2]
     directory = repo / "private/guard"
     expected = {
-        "never-rules-hook.sh": "af5e723943b1f7462c19a4cbc5007e70b3c228c050c30f470f204d2f81c1398f",
-        "TRUST": "9fb9bcf7beecb09d79e2ce0729c807ef08577fa827121d8281a5ce14017cb7d2",
+        "never-rules-hook.sh": "4bfd33da3949f985d7e438008cbc310d300c5a2bc1ffa56f6e729e9c6676ac8e",
+        "TRUST": "89fe360674743e08c8483b309a75c781fd75c9523e15f5ae4805b08f8614d3ac",
     }
     for name, digest in expected.items():
         assert hashlib.sha256((directory / name).read_bytes()).hexdigest() == digest
         assert not (repo / "subfleet/guard" / name).exists()
-    guard.load_guard(hook_path=directory / "never-rules-hook.sh", trust_path=directory / "TRUST")
+    guard.load_guard(state_root=directory.parent, hook_path=directory / "never-rules-hook.sh",
+                     trust_path=directory / "TRUST")
     assert subprocess.run(["/bin/bash", "-n", str(directory / "never-rules-hook.sh")]).returncode == 0
 
 

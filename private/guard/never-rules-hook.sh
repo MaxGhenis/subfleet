@@ -1,11 +1,11 @@
 #!/bin/bash
 # subfleet-guard-hook — Codex CLI PreToolUse hook: the never-rules guard for
-# subfleet codex lanes. Denies the nine standing NEVER rules that
+# subfleet codex lanes. Denies the eleven standing NEVER rules that
 # ~/.claude/hooks/guard-never-rules.sh enforces for Claude Code sessions.
 #
 # SOURCE OF TRUTH: ~/.claude/hooks/guard-never-rules.sh (and its harness,
 # ~/.claude/tests/guard-never-rules-test.sh). Two sync contracts:
-#   - The seven Bash rule blocks below are copied from that file BYTE-FOR-BYTE,
+#   - The nine Bash rule blocks below are copied from that file BYTE-FOR-BYTE,
 #     each from its column-0 "# --- <rule>:" header line up to (not including)
 #     the next column-0 "# --- " (or "# >>>") line — comments, blank lines and
 #     `block "…"` calls included; `block` is this hook's deny, so the ported
@@ -13,7 +13,14 @@
 #     then re-extract here (~/.cache/subfleet-guard-v2-port/proto/
 #     extract_blocks.sh); never edit only one side.
 #     tests/test_guard_never_rules.py::DriftTests pins the per-rule byte
-#     identity, the prefilter literal, and the hf-dest literals.
+#     identity, the prefilter literal, and the hf-dest literals. In this
+#     repository tests/unit/test_guard_sync.py::DriftTests pins each block
+#     held in tests/fixtures/guard/claude-blocks/ and the prefilter literal.
+#     The guard sync r2 (2026-11-11) ported axiom-brief-regime and
+#     hand-authored-rulespec, which follow trust-root in the Claude hook;
+#     its fix r1 (2026-11-15) rewrote both blocks' command parsing, batched
+#     the rulespec index reads and pinned core.fsmonitor off. The hub makes
+#     the same three edits in the Claude hook.
 #   - The unscoped-search rule is the region between the marker lines
 #         (# >>> unscoped-search: shared region begin … >>>)
 #         (# <<< unscoped-search: shared region end <<<)
@@ -72,6 +79,10 @@
 #   tg-getupdates    Telegram getUpdates polling steals the OpenClaw gateway's updates
 #   keychain-dump    security dump-keychain -d on the login keychain (prompt storm)
 #   trust-root       mutating AXIOM_*PUBLIC_KEY org variables (org-wide trust anchors)
+#   axiom-brief-regime  a subfleet run into TheAxiomFoundation whose brief names
+#                    RuleSpec or encoding but carries no ENCODING REGIME block
+#   hand-authored-rulespec  a git commit in a TheAxiomFoundation/rulespec-* checkout
+#                    staging rule YAML with no encoder apply manifest
 #   corpus-squash    squash-merging PRs in axiom-corpus / rulespec-* (.github#39 rule 6)
 #   corpus-push      pushing axiom-corpus main directly (.github#39 rule 6)
 #   stash-shared     git stash in a repo with >1 worktree (stash stack is repo-global)
@@ -93,14 +104,16 @@
 #            "permissionDecision":"deny","permissionDecisionReason":"..."}}, exit 0
 # Any parse failure, missing jq, or a tool other than Bash/apply_patch -> allow
 # (fail-open, like the Claude hook). The hook runs on the host, outside the
-# sandbox, so `git -C "$cwd" ...` works in read-only lanes too.
+# sandbox, so `git -C "$cwd" ...` works in read-only lanes too; for that
+# reason every git call runs with core.fsmonitor pinned off (see below).
 # Telemetry: each denial appends one line to
 #   ${CODEX_GUARD_LOG:-$HOME/.cache/subfleet-codex/guard-denials.log}
 #   <ISO8601>\t<cwd>\t<command-or-patch, first 300 chars, tabs/newlines -> spaces>
 # and logging failures never change the decision.
 # Codex-only code is the hf-dest adapter (its helpers and the apply_patch
 # branch) plus the fenced "codex-lane additions (hf-dest via shell heredoc)"
-# step after the shared region; everything else is Claude-hook text verbatim.
+# step after the shared region. The overlay also squeezes empty lines for the
+# early Bash grep checks, and restores the original text for the Axiom blocks.
 set -u
 # carpool → subfleet rename (2026-08-23): honour legacy CARPOOL_* names for a while.
 for _legacy in $(env | sed -n 's/^\(CARPOOL_[A-Z0-9_]*\)=.*/\1/p') CLAUDE_LANE_CARPOOL DELEGATE_CARPOOL; do
@@ -114,6 +127,13 @@ export PATH="/usr/bin:/bin:${PATH:-/usr/sbin:/sbin}"
 : "${HOME:=/var/empty}"
 
 input=$(cat 2>/dev/null) || input=""
+# Every git call below runs with core.fsmonitor pinned off (the guard sync fix r1,
+# 2026-11-15): reading a repository's index makes git run that repository's
+# core.fsmonitor command, and this hook runs on the host, outside the lane
+# sandbox. Command-scope config outranks the system, global and repository
+# files. The Claude hook carries the same line after its own input read
+# (tests/fixtures/guard/claude-blocks/git-config-pin.txt).
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false
 
 JQ=""
 if command -v jq >/dev/null 2>&1; then JQ=$(command -v jq)
@@ -133,8 +153,9 @@ case "$tool" in Bash|apply_patch) ;; *) exit 0 ;; esac
 command=$(printf '%s' "$input" | "$JQ" -r '.tool_input.command // empty | if type=="array" then map(tostring) | join(" ") else tostring end' 2>/dev/null) || exit 0
 [ -z "$command" ] && exit 0
 cwd=$(printf '%s' "$input" | "$JQ" -r '.cwd // empty' 2>/dev/null) || cwd=""
+guard_full_command=$command
 
-# block: every rule (the seven verbatim Claude blocks, the shared region, and
+# block: every rule (the nine verbatim Claude blocks, the shared region, and
 # the hf-dest adapter) calls this with its reason; here it is a Codex
 # PreToolUse deny (the Claude hook's block() prints {decision:"block",reason}).
 # When a Bash command carries an apply_patch patch body, the patch text was
@@ -142,8 +163,9 @@ cwd=$(printf '%s' "$input" | "$JQ" -r '.cwd // empty' 2>/dev/null) || cwd=""
 # heredocs); the deny suffix says so, keeping the Claude reason a
 # byte-identical prefix (the parity tests assert startswith).
 block() {
-  local reason=$1
-  if [ "$tool" = "Bash" ] && printf '%s' "$command" | grep -qE '\*\*\* Begin Patch'; then
+  local reason=$1 command="$guard_full_command"
+  shopt -u nocasematch  # Match the patch marker with its exact case.
+  if [ "$tool" = "Bash" ] && [[ "$command" == *'*** Begin Patch'* ]]; then
     reason="${reason} [codex lane: this shell command carries an apply_patch body; the patch text was judged as shell text, as the Claude hook judges Bash heredocs. Use the apply_patch tool for file edits.]"
   fi
   # Telemetry first, fully fail-safe; then the decision.
@@ -309,10 +331,23 @@ if [ "$tool" = "apply_patch" ]; then
   exit 0
 fi
 
+# The early grep checks need a keyword on a nonempty line. Squeeze runs of
+# empty lines for those checks.
+if [[ "$command" == *$'\n\n'* ]]; then
+  command=$(printf '%s' "$command" | LC_ALL=C tr -s '\n') || command=$guard_full_command
+fi
+
 # ---------- Bash branch ----------
 # Cheap prefilter: bail immediately unless a rule keyword appears. The first
-# grep literal is BYTE-IDENTICAL to the Claude hook's prefilter (its tail is
-# the searcher term the drift tests pin in both hooks); the second is the
+# grep literal is BYTE-IDENTICAL to the Claude hook's prefilter line (the
+# guard sync r2, 2026-11-11, re-copied it: it adds `subfleet run` and the
+# `git [-C <dir>] commit` term the two Axiom blocks need, words of
+# Claude-only rules that no block here reads, and a wider searcher term at
+# its tail; tests/unit/test_guard_sync.py pins it against
+# tests/fixtures/guard/claude-blocks/prefilter.txt; the fix r1, 2026-11-15,
+# widened its git term to `git <words> commit` on one line, or a line
+# ending in a continuation, so git -c, --no-pager and the like reach the
+# hand-authored-rulespec block); the second is the
 # codex addition that lets the fenced hf-dest heredoc scan below run; the
 # third (D-LANE-SCOPE1 r3c) lets a searcher named by a path, after a quote or
 # a backslash, through $(which …), or as egrep, fgrep, rgrep or ugrep reach the
@@ -320,7 +355,7 @@ fi
 # backslash inside its name (r''g, f\ind, $'rg'), and a $'...' holding an
 # escape, which may spell one; the sixth (r5) zsh's =rg, =find and =grep,
 # also right after a backtick (r6).
-printf '%s' "$command" | grep -qE 'stash|AXIOM_|getUpdates|get_updates|dump-keychain|checkout[[:space:]]+-b|switch[[:space:]]+-c|pr[[:space:]]+merge|git[[:space:]]+push|(^|[[:space:];&|(])(find|rg|grep)[[:space:]]' \
+printf '%s' "$command" | grep -qE 'pending_deployments|deployment_protection_rule|approveDeployments|pkill|killall|pgrep|stash|AXIOM_|getUpdates|get_updates|dump-keychain|checkout[[:space:]]+-b|switch[[:space:]]+-c|pr[[:space:]]+merge|git[[:space:]]+push|subfleet[[:space:]]+run|git[[:space:]].*(commit|\\$)|(^|[^[:alnum:]_.-])(find|gfind|bfs|fd|fdfind|rg|grep|egrep|fgrep|rgrep|ggrep|ugrep)([^[:alnum:]_.-]|$)' \
   || printf '%s' "$command" | grep -qE '\*\*\* Begin Patch' \
   || printf '%s' "$command" | grep -qE "(^|[[:space:];&|(/\\\\'\"\`])(find|rg|[efru]?grep)[\`'\")]?([[:space:]]|\$)" \
   || printf '%s' "$command" | LC_ALL=C tr -d "\\\\'\"\$" | grep -qE "(^|[[:space:];&|(/\`])(find|rg|[efru]?grep)[\`)]?([[:space:]]|\$)" \
@@ -340,7 +375,7 @@ fi
 if printf '%s' "$command" | grep -qE 'dump-keychain' && printf '%s' "$command" | grep -qE '(^|[[:space:]])-d([[:space:]]|$)'; then
   named=$(printf '%s' "$command" | grep -oE '[^[:space:]]+\.keychain(-db)?' | grep -v 'login' | head -1)
   if [ -z "$named" ]; then
-    block "[keychain-dump] Do not run 'security dump-keychain -d' against the login keychain — it triggers a macOS prompt storm and touches unrelated credentials (CLAUDE.md). Use 'agent-secret' / 'security find-generic-password -s <item>' for specific secrets."
+    block "[keychain-dump] Do not run 'security dump-keychain -d' against the login keychain — it triggers a macOS prompt storm and touches unrelated credentials (CLAUDE.md). Read one secret with 'agent-secret get <service>'; 'agent-secret search <query>' finds its name. A bare 'security find-generic-password' on the agent-secrets keychain raises a password dialog while that keychain stays locked."
   fi
 fi
 
@@ -349,6 +384,363 @@ if printf '%s' "$command" | grep -qE 'AXIOM_[A-Z_]*PUBLIC_KEY'; then
   if printf '%s' "$command" | grep -qE 'variable[[:space:]]+(set|delete)|-X[[:space:]]+(PATCH|POST|PUT|DELETE)|--method[[:space:]]+(PATCH|POST|PUT|DELETE)|-f[[:space:]]+value='; then
     block "[trust-root] NEVER mutate AXIOM_*PUBLIC_KEY org variables — they are org-wide trust anchors; all nine encoding repos verify signed release objects against them, and rotation breaks every validate CI simultaneously (7/14 incident, feedback_never_rotate_axiom_trust_roots). Rotation is a coordinated re-sign-everything migration Max authorizes, never an in-flight swap. Reading the vars is fine."
   fi
+fi
+
+# >>> Codex Bash prefilter ends. Restore the command for the Axiom blocks. >>>
+command=$guard_full_command
+
+# --- axiom-brief-regime: every lane brief that can touch RuleSpec carries the encoding regime ---
+# Max (2026-09-06): "it must always use the encoder agent … if this isn't basically impossible
+# to mess up again we need to fix it." A brief dispatched into the Axiom mirror that mentions
+# RuleSpec/rulespec/encoding must carry the ENCODING REGIME block verbatim (ops/il-lane/COMMON-RULES.md
+# / TheAxiomFoundation/CLAUDE.md). Lanes do not read CLAUDE.md; the brief is their law.
+# Guard sync fix r1 (2026-11-15): every `subfleet run` in the command is judged, from each folder the shell
+# can be in there (the payload cwd and every cd/pushd target before it). Every -C and -p counts, attached
+# (-Cdir, -pfile, -p=file) or not, and a relative one resolves against that folder, as subfleet resolves
+# it; more than 16 briefs to read is refused.
+# Guard sync fix r2 (2026-11-17): a path's `.` and repeated `/` collapse, and each brief's folder is
+# resolved (cd -P, pwd -P) before the brief is read, so every spelling that resolves to one brief is read
+# once. More than 64 paths to resolve, or more than 16 distinct briefs, is refused.
+# Guard sync fix r3 (2026-11-26): join splits each new target word and appends it to the normalized folder.
+# A cd/pushd target's `..` takes off the word before it, as bash and zsh do by default; where its physical
+# spelling (`..` kept, as cd -P, set -P or zsh's
+# CHASE_LINKS resolve it) differs, that folder is read from too, and both count toward the 64. -C and -p keep
+# `..` as written, as subfleet resolves them. More than 4096 folders to examine (each folder for each
+# subfleet run after it, once more for each -C and -p) is refused.
+# Guard sync fix r4 (2026-11-28): refuse past 4000000 bytes of folder spellings, joined or normalized
+# option paths and option words scanned (each word counted with one separator byte).
+# Commands over 65536 bytes are refused before awk reads and splits the text.
+# Squeeze empty lines for the keyword check. The size check and awk use the full text.
+if printf '%s' "$command" | LC_ALL=C tr -s '\n' | grep -qE 'subfleet[[:space:]]+run'; then
+  (LC_ALL=C; [ "${#command}" -le 65536 ]) || block "[axiom-brief-regime] This command exceeds the 65536-byte parsing limit. Dispatch one subfleet run per command."
+  ab_list=$(printf '%s' "$command" | LC_ALL=C awk -v cwd="$cwd" -v home="$HOME" '
+    function expand(p) {
+      if (p == "~" || p == "$HOME") return home
+      if (substr(p, 1, 2) == "~/") return home substr(p, 2)
+      if (substr(p, 1, 6) == "$HOME/") return home substr(p, 6)
+      return p
+    }
+    # the same path with each `.` and empty component dropped; `..` stays for the shell to resolve, and a
+    # file path keeps a trailing `/`, which only a folder passes
+    function norm(p, file,   a, n, i, o) {
+      n = split(p, a, "/"); o = ""
+      for (i = 1; i <= n; i++) if (a[i] != "" && a[i] != ".") o = o "/" a[i]
+      if (substr(p, 1, 1) != "/") o = "." o
+      else if (o == "") o = "/"
+      if (file && o != "/" && p ~ /\/\.?$/) o = o "/"
+      return o
+    }
+    # norm(base "/" p, file) for a folder base already in the form norm gives, or norm(p, file) for an absolute p:
+    # only the words of p are split, and the resulting folder can still grow with the chain
+    function join(base, p, file,   a, n, i, r) {
+      p = expand(p)
+      if (substr(p, 1, 1) == "/") base = "/"
+      n = split(p, a, "/"); r = ""
+      for (i = 1; i <= n; i++) if (a[i] != "" && a[i] != ".") r = r "/" a[i]
+      if (r != "") base = (base == "/" ? "" : base) r
+      if (file && base != "/" && ("/" p) ~ /\/\.?$/) base = base "/"
+      return base
+    }
+    # where a logical cd or pushd (the default in bash and zsh) lands: join, but each `..` takes off the word
+    # before it, by name, as the shell does before it enters the folder; at `/` it does nothing, after `.` or `..`
+    # it stays
+    function cdl(base, p,   a, n, i, st, t, e, s, w, r) {
+      p = expand(p)
+      if (substr(p, 1, 1) == "/") base = "/"
+      n = split(p, a, "/"); t = 0; e = length(base)
+      for (i = 1; i <= n; i++) {
+        w = a[i]
+        if (w == "" || w == ".") continue
+        if (w != "..") { st[++t] = w; continue }
+        if (t && st[t] != "..") { t--; continue }
+        if (!t) {
+          for (s = e; s > 0 && substr(base, s, 1) != "/"; s--) ;
+          w = substr(base, s + 1, e - s)
+          if (w == "") continue
+          if (w != "." && w != "..") { e = s > 1 ? s - 1 : 1; continue }
+        }
+        st[++t] = ".."
+      }
+      base = substr(base, 1, e); r = ""
+      for (i = 1; i <= t; i++) r = r "/" st[i]
+      return r == "" ? base : (base == "/" ? r : base r)
+    }
+    function charge(n) { if ((path_bytes += n) > 4000000) { print "TOOMANY"; exit } }
+    { text = text $0 "\n" }
+    END {
+      if (cwd == "") cwd = "."
+      cwd = norm(cwd); if (home != "") home = norm(home)
+      charge(length(cwd) + length(home))
+      gsub(/\\\n/, "", text); gsub(/\$\{HOME\}/, "$HOME", text); gsub(/["'\''\\]/, "", text)
+      gsub(/[;&|()`{}<>\n]/, " ; ", text)
+      n = split(text, w, /[ \t]+/)
+      nd = 1; dirs[1] = cwd; known[cwd] = 1; cur = cwd; prev = cwd; pcur = cwd; pprev = cwd; no = 0; wk = 0
+      for (i = 1; i <= n; i++) {
+        t = w[i]
+        if (t == "cd" || t == "pushd" || t == "popd") {
+          for (k = i + 1; k <= n; k++) {
+            o = w[k]; charge(length(o) + 1)
+            if (o !~ /^-[LPe@]+$/ && o != "--") break
+          }
+          v = (t == "popd") ? "-" : w[k]
+          if (v == "-") {
+            v = cur; cur = prev; prev = v; v = pcur; pcur = pprev; pprev = v
+            charge(length(cur) + length(pcur))
+            continue
+          }
+          # cur: where the shell lands resolving `..` by name; pcur: resolving links first, `..` kept for cd -P
+          prev = cur; pprev = pcur
+          if (k > n || v == ";" || v == "") cur = pcur = home
+          else { cur = cdl(cur, v); pcur = join(pcur, v) }
+          charge(length(cur) + length(pcur))
+          if (!(cur in known)) { known[cur] = 1; dirs[++nd] = cur }
+          if (!(pcur in known)) { known[pcur] = 1; dirs[++nd] = pcur }
+          continue
+        }
+        if ((t != "subfleet" && t !~ /\/subfleet$/) || w[i + 1] != "run") continue
+        nc = 0; np = 0
+        for (j = i + 2; j <= n; j++) {
+          o = w[j]; charge(length(o) + 1)
+          if (o == ";") break
+          if (o == "-C" || o == "-p") {
+            v = w[++j]; if (j <= n) charge(length(v) + 1)
+            if (v == ";") break
+          }
+          else if (o ~ /^-[Cp]=/) v = substr(o, 4)
+          else if (o ~ /^-[Cp]./) v = substr(o, 3)
+          else continue
+          if (substr(o, 2, 1) == "C") cs[++nc] = v; else ps[++np] = v
+        }
+        for (k = 1; k <= nd && np; k++) {
+          if ((wk += 1 + nc + np) > 4096) { print "TOOMANY"; exit }
+          ax = !nc && index(dirs[k], "TheAxiomFoundation")
+          for (c = 1; c <= nc; c++) {
+            d = join(dirs[k], cs[c]); charge(length(d))
+            if (index(d, "TheAxiomFoundation")) ax = 1
+          }
+          if (!ax) continue
+          for (q = 1; q <= np; q++) {
+            f = join(dirs[k], ps[q], 1); charge(length(f))
+            if (f in seen) continue
+            seen[f] = 1
+            if (++no > 64) { print "TOOMANY"; exit }
+            out[no] = f
+          }
+        }
+      }
+      for (k = 1; k <= no; k++) print out[k]
+    }')
+  ab_many="[axiom-brief-regime] This command names more than 16 briefs to read, or more than 64 paths to them (each -p from each folder the shell can be in), or more than 4096 folders to examine (each folder for each subfleet run after it, once more for each -C and -p), or exceeds the 4000000-byte parsing budget; the guard cannot read them all in time. Dispatch one subfleet run per command."
+  [ "$ab_list" != "TOOMANY" ] || block "$ab_many"
+  # Each brief is keyed by its folder's physical path (the trailing x keeps a newline that ends it) and
+  # its name; a brief that is not a file is not read, as before.
+  ab_n=0
+  while IFS= read -r ab_p; do
+    [ -n "$ab_p" ] || continue
+    ab_dir=${ab_p%/*}
+    pf_abs=$(CDPATH= cd -P -- "${ab_dir:-/}" 2>/dev/null || exit 1; { pwd -P || printf '%s\n' "${ab_dir:-/}"; } 2>/dev/null; echo x) || continue
+    pf_abs=${pf_abs%$'\n'x}
+    pf_abs=${pf_abs%/}/${ab_p##*/}
+    [ -f "$pf_abs" ] || continue
+    ab_i=0
+    while [ "$ab_i" -lt "$ab_n" ] && [ "${ab_files[ab_i]}" != "$pf_abs" ]; do ab_i=$((ab_i + 1)); done
+    [ "$ab_i" -eq "$ab_n" ] || continue
+    [ "$ab_n" -lt 16 ] || block "$ab_many"
+    ab_files[ab_n]=$pf_abs; ab_n=$((ab_n + 1))
+  done <<< "$ab_list"
+  ab_i=0
+  while [ "$ab_i" -lt "$ab_n" ]; do
+    pf_abs=${ab_files[ab_i]}; ab_i=$((ab_i + 1))
+    if grep -qiE 'rulespec|RuleSpec|encod' "$pf_abs" && ! grep -q 'ENCODING REGIME' "$pf_abs"; then
+      block "[axiom-brief-regime] This brief touches RuleSpec/encoding but has no ENCODING REGIME block. Modules come only from 'axiom-encode encode --apply' with apply manifests; hand-authored YAML is never a module (Max 9/6). Prepend the block from ~/TheAxiomFoundation/ops/il-lane/COMMON-RULES.md (or TheAxiomFoundation/CLAUDE.md 'Encoding regime') verbatim, then dispatch."
+    fi
+  done
+fi
+
+# --- hand-authored-rulespec: rule YAML staged in a rulespec-* checkout needs its encoder apply manifest ---
+# Companion tests (*.test.yaml) and composed pipelines (…/composed/…) are exempt; everything else under
+# <cc>/(statutes|regulations|policies|legislation|programs)/ must have .axiom/encoding-manifests/<mirror>.json
+# staged or tracked. The CI guard is the second wall; this is the first.
+# Guard sync fix r1 (2026-11-15): every `git … commit` in the command is judged. git's global options (-C, -c,
+# --no-pager, --git-dir, …) may come before `commit`, and GIT_DIR=… before git. Its folder is each one the
+# shell can be in there: the payload cwd and every cd/pushd target before it (a relative one resolved
+# against the folder before it), with each -C applied. One cat-file --batch-check reads every manifest, so a
+# large index costs a few processes, not four per file; a folder that is not there costs none.
+# Guard sync fix r2 (2026-11-17): a path's `.` and repeated `/` collapse, and each folder is resolved (cd -P,
+# pwd -P) before git runs, so every spelling that resolves to one folder is checked once (a subfolder of a
+# checkout is a folder of its own); more than 64 paths to resolve is refused. The git work is bounded by time:
+# before each git call for a third or later folder, the block denies once 15 s have passed since it began,
+# and never allows (the hook's 60 s timeout allows). The first two folders are checked in full: the first two
+# distinct (resolved folder, --git-dir) keys that exist, in the awk's order (each git … commit in command
+# order, from each folder met before it, the payload cwd first and then each cd/pushd target, with that
+# commit's -C applied); a folder that is not there is skipped and not counted. So `cd a && cd b && git commit`
+# can be refused under load: b is the third. Staged names are read raw (-z, --no-relative), so
+# each name under the anchor is looked up with its own bytes, and one holding a newline is denied.
+# Guard sync fix r3 (2026-11-26): join splits each new target word and appends it to the normalized folder.
+# A cd/pushd target's `..` takes off the word before it, as bash and zsh do by default; where its physical
+# spelling (`..` kept, as cd -P, set -P or zsh's
+# CHASE_LINKS resolve it) differs, that folder is checked too, and both count toward the 64. -C, --git-dir and
+# GIT_DIR= keep `..` as written, as git resolves them. More than 4096 folders to examine (each folder for each
+# git … commit after it, once more for each -C) is refused.
+# Guard sync fix r4 (2026-11-28): refuse past 4000000 bytes of folder spellings, joined or normalized
+# option paths and option words scanned (each word counted with one separator byte).
+# Commands over 65536 bytes are refused before awk reads and splits the text.
+# Squeeze empty lines for the keyword check. The size check and awk use the full text.
+if printf '%s' "$command" | LC_ALL=C tr -s '\n' | grep -qE 'git[[:space:]].*(commit|\\$)'; then
+  (LC_ALL=C; [ "${#command}" -le 65536 ]) || block "[hand-authored-rulespec] This command exceeds the 65536-byte parsing limit. Commit from one checkout per command."
+  hr_t0=$SECONDS
+  hr_list=$(printf '%s' "$command" | LC_ALL=C awk -v cwd="$cwd" -v home="$HOME" '
+    function expand(p) {
+      if (p == "~" || p == "$HOME") return home
+      if (substr(p, 1, 2) == "~/") return home substr(p, 2)
+      if (substr(p, 1, 6) == "$HOME/") return home substr(p, 6)
+      return p
+    }
+    # the same path with each `.` and empty component dropped; `..` stays for the shell to resolve, and a
+    # file path keeps a trailing `/`, which only a folder passes
+    function norm(p, file,   a, n, i, o) {
+      n = split(p, a, "/"); o = ""
+      for (i = 1; i <= n; i++) if (a[i] != "" && a[i] != ".") o = o "/" a[i]
+      if (substr(p, 1, 1) != "/") o = "." o
+      else if (o == "") o = "/"
+      if (file && o != "/" && p ~ /\/\.?$/) o = o "/"
+      return o
+    }
+    # norm(base "/" p) for a folder base already in the form norm gives, or norm(p) for an absolute p: only the
+    # words of p are split, and the resulting folder can still grow with the chain
+    function join(base, p,   a, n, i, r) {
+      p = expand(p)
+      if (substr(p, 1, 1) == "/") base = "/"
+      n = split(p, a, "/"); r = ""
+      for (i = 1; i <= n; i++) if (a[i] != "" && a[i] != ".") r = r "/" a[i]
+      return r == "" ? base : (base == "/" ? r : base r)
+    }
+    # where a logical cd or pushd (the default in bash and zsh) lands: join, but each `..` takes off the word
+    # before it, by name, as the shell does before it enters the folder; at `/` it does nothing, after `.` or `..`
+    # it stays
+    function cdl(base, p,   a, n, i, st, t, e, s, w, r) {
+      p = expand(p)
+      if (substr(p, 1, 1) == "/") base = "/"
+      n = split(p, a, "/"); t = 0; e = length(base)
+      for (i = 1; i <= n; i++) {
+        w = a[i]
+        if (w == "" || w == ".") continue
+        if (w != "..") { st[++t] = w; continue }
+        if (t && st[t] != "..") { t--; continue }
+        if (!t) {
+          for (s = e; s > 0 && substr(base, s, 1) != "/"; s--) ;
+          w = substr(base, s + 1, e - s)
+          if (w == "") continue
+          if (w != "." && w != "..") { e = s > 1 ? s - 1 : 1; continue }
+        }
+        st[++t] = ".."
+      }
+      base = substr(base, 1, e); r = ""
+      for (i = 1; i <= t; i++) r = r "/" st[i]
+      return r == "" ? base : (base == "/" ? r : base r)
+    }
+    function charge(n) { if ((path_bytes += n) > 4000000) { print "TOOMANY"; exit } }
+    { text = text $0 "\n" }
+    END {
+      if (cwd == "") cwd = "."
+      cwd = norm(cwd); if (home != "") home = norm(home)
+      charge(length(cwd) + length(home))
+      gsub(/\\\n/, "", text); gsub(/\$\{HOME\}/, "$HOME", text); gsub(/["'\''\\]/, "", text)
+      gsub(/[;&|()`{}<>\n]/, " ; ", text)
+      n = split(text, w, /[ \t]+/)
+      nd = 1; dirs[1] = cwd; known[cwd] = 1; cur = cwd; prev = cwd; pcur = cwd; pprev = cwd; gd_env = ""; no = 0; wk = 0
+      for (i = 1; i <= n; i++) {
+        t = w[i]
+        if (t == ";") { gd_env = ""; continue }
+        if (t == "cd" || t == "pushd" || t == "popd") {
+          for (k = i + 1; k <= n; k++) {
+            o = w[k]; charge(length(o) + 1)
+            if (o !~ /^-[LPe@]+$/ && o != "--") break
+          }
+          v = (t == "popd") ? "-" : w[k]
+          if (v == "-") {
+            v = cur; cur = prev; prev = v; v = pcur; pcur = pprev; pprev = v
+            charge(length(cur) + length(pcur))
+            continue
+          }
+          # cur: where the shell lands resolving `..` by name; pcur: resolving links first, `..` kept for cd -P
+          prev = cur; pprev = pcur
+          if (k > n || v == ";" || v == "") cur = pcur = home
+          else { cur = cdl(cur, v); pcur = join(pcur, v) }
+          charge(length(cur) + length(pcur))
+          if (!(cur in known)) { known[cur] = 1; dirs[++nd] = cur }
+          if (!(pcur in known)) { known[pcur] = 1; dirs[++nd] = pcur }
+          continue
+        }
+        if (t ~ /^GIT_DIR=/) { gd_env = substr(t, 9); continue }
+        if (t != "git" && t !~ /\/git$/) continue
+        nc = 0; gd = gd_env
+        for (j = i + 1; j <= n; j++) {
+          o = w[j]; charge(length(o) + 1)
+          if (o == "-C" || o == "--git-dir") {
+            v = w[++j]; if (j <= n) charge(length(v) + 1)
+            if (o == "-C") cs[++nc] = v; else gd = v
+            continue
+          }
+          if (o ~ /^--git-dir=/) { gd = substr(o, 11); continue }
+          if (o == "-c" || o == "--work-tree" || o == "--namespace" || o == "--config-env" || o == "--attr-source") {
+            if (++j <= n) charge(length(w[j]) + 1)
+            continue
+          }
+          if (o !~ /^-/) break
+        }
+        if (w[j] != "commit") continue
+        if (gd != "") { gd = norm(expand(gd), 1); charge(length(gd)) }
+        for (k = 1; k <= nd; k++) {
+          if ((wk += 1 + nc) > 4096) { print "TOOMANY"; exit }
+          d = dirs[k]
+          for (c = 1; c <= nc; c++) if (cs[c] != "" && cs[c] != ";") {
+            d = join(d, cs[c]); charge(length(d))
+          }
+          key = d "\037" gd
+          if (key in seen) continue
+          seen[key] = 1
+          if (++no > 64) { print "TOOMANY"; exit }
+          out[no] = key
+        }
+      }
+      for (k = 1; k <= no; k++) print out[k]
+    }')
+  if [ "$hr_list" = "TOOMANY" ]; then
+    block "[hand-authored-rulespec] This command names more than 64 folders to commit from (each cd/pushd target, with each git -C applied), or more than 4096 folders to examine (each folder for each git commit after it, once more for each -C), or exceeds the 4000000-byte parsing budget; the guard cannot check them all in time. Commit from one checkout per command."
+  fi
+  hr_late="[hand-authored-rulespec] The guard's 15 s budget for checking staged indexes ran out before it checked every folder this command commits from; it does not let an unchecked commit through. Commit from one checkout per command, or retry when the host is less busy."
+  # Each folder is keyed by its physical path (the trailing x keeps a newline that ends it) and its git dir,
+  # compared whole; a folder that is not there costs no git process.
+  hr_n=0
+  while IFS=$'\037' read -r hr_d hr_gd; do
+    [ -n "$hr_d" ] || continue
+    gdir=$(CDPATH= cd -P -- "$hr_d" 2>/dev/null || exit 1; { pwd -P || printf '%s\n' "$hr_d"; } 2>/dev/null; echo x) || continue
+    gdir=${gdir%$'\n'x}
+    hr_i=0
+    while [ "$hr_i" -lt "$hr_n" ] && { [ "${hr_dirs[hr_i]}" != "$gdir" ] || [ "${hr_gds[hr_i]}" != "$hr_gd" ]; }; do hr_i=$((hr_i + 1)); done
+    [ "$hr_i" -eq "$hr_n" ] || continue
+    hr_dirs[hr_n]=$gdir; hr_gds[hr_n]=$hr_gd; hr_n=$((hr_n + 1))
+    [ "$hr_n" -le 2 ] || [ $((SECONDS - hr_t0)) -lt 15 ] || block "$hr_late"
+    origin_url=$(git -C "$gdir" ${hr_gd:+"--git-dir=$hr_gd"} remote get-url origin 2>/dev/null)
+    printf '%s' "$origin_url" | grep -qiE 'TheAxiomFoundation/rulespec-' || continue
+    [ "$hr_n" -le 2 ] || [ $((SECONDS - hr_t0)) -lt 15 ] || block "$hr_late"
+    hr_files=$(git -C "$gdir" ${hr_gd:+"--git-dir=$hr_gd"} diff --cached --name-only -z --no-relative --diff-filter=ACMR 2>/dev/null \
+      | LC_ALL=C tr '\n\0' '\001\n' \
+      | LC_ALL=C awk '/\.test\.yaml$/ || /\/composed\// || /^\.axiom\// { next }
+          /^[a-z][a-z](-[a-z0-9-]+)?\/(statutes|regulations|policies|legislation|programs)\/.+\.ya?ml$/')
+    [ -n "$hr_files" ] || continue
+    [ "$hr_n" -le 2 ] || [ $((SECONDS - hr_t0)) -lt 15 ] || block "$hr_late"
+    missing=$( { printf '%s\n--\n' "$hr_files"
+                 printf '%s\n' "$hr_files" \
+                   | LC_ALL=C awk '{ sub(/\.[^.]*$/, ""); print ":.axiom/encoding-manifests/" $0 ".json"; print "HEAD:.axiom/encoding-manifests/" $0 ".json" }' \
+                   | git -C "$gdir" ${hr_gd:+"--git-dir=$hr_gd"} cat-file --batch-check 2>/dev/null; } \
+      | LC_ALL=C awk '!s { if ($0 == "--") s = 1; else f[++n] = $0; next } { r[++k] = $0 }
+          END { for (i = 1; i <= n; i++) if (f[i] ~ /\001/ || (r[2 * i - 1] !~ /^[0-9a-f]+ / && r[2 * i] !~ /^[0-9a-f]+ /)) { g = f[i]; gsub(/[\001-\037\177]/, "?", g); printf " %s", g } }')
+    if [ -n "$missing" ]; then
+      block "[hand-authored-rulespec] Staged RuleSpec content with no encoder apply manifest:$missing. RuleSpec modules come only from 'axiom-encode encode <corpus citation> --backend codex --apply', which writes .axiom/encoding-manifests/<mirror path>.json; hand-authored YAML is never a module (Max 9/6). Repairs go through --review-findings / --repair-candidate-* replay. Unstage the files and run the encoder."
+    fi
+  done <<< "$hr_list"
 fi
 
 # --- corpus-squash: signed-manifest repos merge-commit, never squash ---
@@ -5304,7 +5696,7 @@ fi
 # standalone executable (apply-patch/src/standalone_executable.rs) applies
 # argv[1]-or-stdin against the shell's cwd. So `cd dir; apply_patch <<'EOF'`,
 # `pushd dir && apply_patch …`, and `apply_patch <<'EOF' … EOF && git add -A`
-# all run for real. Runs AFTER the seven Bash rules and the shared region;
+# all run for real. Runs AFTER the nine Bash rules and the shared region;
 # scans the patch's added lines against every base (payload cwd + every
 # cd/pushd target in the command — hf_dest_bases).
 if printf '%s' "$command" | grep -qE '\*\*\* Begin Patch'; then
