@@ -114,6 +114,15 @@ that names `card_lines`, `status_json`, `card_condition`, `lost_since`, `claude_
 the contract readers, ran as 24 modules and passed 2,029 of 2,029. After the review fixes, at d7f1cbddf, the
 first set passed 234 of 234 and the same 24 modules passed 2,039 of 2,039.
 
+The #383 review fixes in `f3ad825bf` give caller refusals and unknown card use precedence over historical grant
+labels in compact `status`. A failed read stays on the login's row when its cards are unreadable or a card's use
+is unknown. The usage response's observation time determines card expiry and dates the listing. The sensor
+discards grants from caller-refused blocks in both fresh responses and older snapshots, and shows earlier eligible
+listings as of their listing time. A refusal carrying grants remains inferred. The observed `surface` refusal carried
+an empty grant list. Follow-up tests cover expiry exactly at the observation time and confirm that a later read
+records no loss from a discarded grant in an older snapshot. The final four-module run had 209 passes,
+0 failures and 35 skips under the build limits. One launch-environment test used a synthetic kernel file limit.
+
 ## Follow-ups (not in this change)
 
 - Can the genuine `claude` binary report reset cards headlessly? A documented path would restore the listing

@@ -1634,7 +1634,7 @@ def _oracle_answers(kind):
 def _card_losses_by_the_contract(reads):
     """C-9.10's rule for the one card, written from its words, not from the code. A card the last
     listing read held unused, live at that listing, is recorded once: `expired` by the next listing
-    read after its end (the end as that read gives it, else as last seen) that still shows it unused
+    read at or after its end (the end as that read gives it, else as last seen) that still shows it unused
     or no longer lists it, unless an `ok` read since that listing listed none and this one no longer
     lists it (D-CARDS-UA1: its use is unknown); or, by the read that finds the plan lapsed, `expired`
     when its end as last seen has passed by then and `lapse` when it has not, except that after an
@@ -1657,7 +1657,7 @@ def _card_losses_by_the_contract(reads):
         if kind in _LISTED_ENDS:
             now_card = None if kind == "absent" else (0 if kind == "used" else 1, _LISTED_ENDS[kind])
             judged = now_card or card
-            if held and cc.parse_time(judged[1]) < when and judged[0] > 0 and not (unlisted and now_card is None):
+            if held and cc.parse_time(judged[1]) <= when and judged[0] > 0 and not (unlisted and now_card is None):
                 out.append((CARD, cc.iso_utc(when), "expired"))
             card, listed_at, unlisted = now_card, when, False
     return out
@@ -1938,6 +1938,23 @@ def test_card_expiry_uses_the_usage_response_time(tmp_path):
     assert "card-lost" in kinds(view["warnings"])
 
 
+def test_card_expiry_at_the_usage_response_time(tmp_path):
+    ends = NOW + timedelta(days=1)
+    grant_id = "sf383-test-boundary-grant"
+    answers = _blind({"eligible": True, "grants": [
+        {"id": grant_id, "resets_left": 1, "ends_at": cc.iso_utc(ends)},
+        {"id": "sf383-test-undated-grant", "resets_left": 1},
+    ]})
+    login = Login(expires_in_s=90 * 86400)
+    listed = _pass(login, Wire(answers), NOW, None, tmp_path)
+    expired = _pass(login, Wire(answers), ends, listed, tmp_path)
+    assert expired["accounts"][0]["lost"] == [{"grant": grant_id, "at": cc.iso_utc(ends), "reason": "expired"}]
+    view = cc.view(expired, ends, warn_days=5)
+    card, undated = view["accounts"][0]["cards"]["grants"]
+    assert card["ended"] and not card["use_unknown"] and not undated["ended"]
+    assert "card-lost" in kinds(view["warnings"])
+
+
 @pytest.mark.parametrize("source", ["first-response", "older-snapshot", "kept-listing"])
 def test_a_caller_refused_block_contributes_no_grants(tmp_path, source):
     from subfleet import render, status_json
@@ -1969,6 +1986,13 @@ def test_a_caller_refused_block_contributes_no_grants(tmp_path, source):
         if source == "first-response":
             assert snapshot["accounts"][0]["cards"]["grants"] == []
     assert "grant-from-refusal" not in full
+    if source == "older-snapshot":
+        after_end = cc.parse_time(grant["ends_at"]) + timedelta(seconds=1)
+        answers = _blind({"eligible": True, "grants": []})
+        later = _pass(login, Wire(answers), after_end, snapshot, tmp_path)
+        [row] = later["accounts"]
+        assert row["status"] == "ok" and "lost" not in row
+        assert "card-lost" not in kinds(cc.view(later, after_end, warn_days=5)["warnings"])
 
 
 def test_cards_unlisted_since_falls_back_to_a_legacy_rows_at(tmp_path):

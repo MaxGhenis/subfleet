@@ -553,7 +553,7 @@ def lost_since(previous: Mapping[str, Any] | None, current: Mapping[str, Any],
     `lapse` with `use_unknown`, `listed_at` and `cards_readable`, since it went
     with the plan only if it was not used since.
 
-    `expired`: an `ok` read now, after a card's or credit's end, still shows the
+    `expired`: an `ok` read now, at or after a card's or credit's end, still shows the
     card unused or no longer lists it, or shows the credit with money left or no
     longer lists it. A read that is not `ok` says nothing about use, so it
     records no expiry. Nor does a listing that no longer shows a card whose end
@@ -608,13 +608,14 @@ def lost_since(previous: Mapping[str, Any] | None, current: Mapping[str, Any],
         # ended after it. When the reads since that listing listed none, nothing saw the card at
         # its end; a listing that now omits it shows only that it is gone, not that it went
         # unused, so its use is unknown and no expiry is recorded. A listing that still shows it
-        # past its end with a reset left is the server's own word, and is recorded.
+        # at or past its end with a reset left is the server's own word, and is recorded.
         unseen = bool(previous.get("cards_unlisted"))
         # Each thing is judged by its end as the read now gives it, when it is
         # still listed (an end can move), else by the end last seen.
         held = [grant for grant in held if listing
                 and not (unseen and grant["id"] not in grants_now)
-                and (parse_time(grants_now.get(grant["id"], grant).get("ends_at")) or cards_at) < cards_at
+                and (ends := parse_time(grants_now.get(grant["id"], grant).get("ends_at"))) is not None
+                and ends <= cards_at
                 and grants_now.get(grant["id"], grant).get("resets_left", 0) > 0]
         money = [credit for credit in money
                  if (ends := parse_time(credits_now.get(credit["key"], credit).get("expires_at"))) is not None
