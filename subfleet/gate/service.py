@@ -293,8 +293,15 @@ class GateService:
 
     def _submit(self, state):
         record = state["rounds"][-1]
+        # A crash can leave a committed job without its round-submitted
+        # entry. Reuse it even if a new policy would change the submit hash.
+        # Check the round as well as its unique request id (C-6.2).
+        args = record["submit_args"]
+        held = self.store.one("SELECT job_id FROM jobs WHERE request_id=? "
+                              "AND kind='gate-review' AND round_lease=?",
+                              (args["request_id"], args["round_lease"]))
         try:
-            job = self.daemon.submit(SubmitArgs(**record["submit_args"]))
+            job = held if held is not None else self.daemon.submit(SubmitArgs(**args))
         except Exception as exc:
             # Durable prepared inputs allow safe inspection; no provider output counts.
             record.update(status="blocked", error=f"peer submission failed: {exc}", finished_at=utc_now())
@@ -356,6 +363,13 @@ class GateService:
                 return self._action_result(state, result)
             if state["status"] != "reviewing":
                 self._project(state)
+                if state["status"] == "ready":
+                    # The start died before it reserved a round. A poll
+                    # cannot supply the missing approval.
+                    expected = ("--expect-sha256 SHA256" if state["kind"] == "plan"
+                                else "--expect-head HEAD --expect-base BASE")
+                    return self._result(state, 4, "the gate has no peer round to poll. Start one with "
+                                        f"subfleet gate continue {state['id']} --main-approve {expected}")
                 return self._result(state)
             record = state["rounds"][-1]
             if not record.get("peer_run_id"):
@@ -502,6 +516,11 @@ class GateService:
             return self._reserve(state, expected, read_context(args.response, "main response"), account, exclusions)
 
 
+# C-15.4: no gate operation has run. Keep code 1 for older clients.
+RECOVERING = {"code": 1, "status": "error", "recovering": True,
+              "message": "daemon recovery is in progress; retry the gate command"}
+
+
 def dispatch(daemon, op: str, args: dict) -> dict:
     # D-ENV2 (review r2 of #248, P3-2): gate helpers withhold the daemon's names too.
     with helper_policy(daemon.policy, withheld=getattr(daemon, "_helper_withheld", None)):
@@ -511,7 +530,7 @@ def dispatch(daemon, op: str, args: dict) -> dict:
 def _dispatch(daemon, op: str, args: dict) -> dict:
     recovery = getattr(daemon, "_recovery_complete", None)
     if recovery is not None and not recovery.is_set():
-        return {"code": 1, "status": "error", "message": "daemon recovery is in progress; retry the gate command"}
+        return dict(RECOVERING)
     with _INIT_LOCK:
         if not hasattr(daemon, "_gate_service"):
             daemon._gate_service = GateService(daemon)

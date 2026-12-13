@@ -1,12 +1,13 @@
 # Agreement gates
 
-`subfleet gate plan|pr|continue` and `subfleet-gate plan|pr|continue` use the same native implementation. Main approval always names the exact reviewed plan SHA-256 or the full PR head and base OIDs. Selecting the complementary peer is the caller's family attestation, as in v1; optional `--main-model` checks an explicit model against the peer's family.
+`subfleet gate plan|pr|continue|poll` and `subfleet-gate plan|pr|continue|poll` use the same native implementation. Main approval always names the exact reviewed plan SHA-256 or the full PR head and base OIDs. Selecting the complementary peer is the caller's family attestation, as in v1; optional `--main-model` checks an explicit model against the peer's family.
 
 ```sh
 subfleet gate plan plan.md --peer sol62 --dry-run
 subfleet gate plan plan.md --peer sol62 --main-approve --expect-sha256 <sha256>
 subfleet gate pr 42 --peer sol62 --main-approve --expect-head <head> --expect-base <base> --on-agreement merge --merge-method squash
 subfleet gate continue <gate-id> --main-approve --expect-sha256 <new-sha256> --response response.md
+subfleet gate poll <gate-id>
 ```
 
 `--peer sol` resolves through the policy's `retired` map (C-11.1), which ships with `sol` set to `sol62`. With that map, select `--peer astra` explicitly to use Astra. Fable accepts per-dispatch `--peer-account` and repeated `--exclude-account`; repeat these on continuation when needed. PR methods are `merge` and `squash`. `--dry-run` reads the artifact and prints the revision and its canonical fingerprint, without opening a writable store, changing state, or submitting a job/action.
@@ -29,6 +30,12 @@ A peer round is an ordinary `gate-review` job, pinned to the selected model with
 Schema 3 adds `isolated_review`, `review_root`, and `round_lease` to jobs. The ordinary attempt admission transaction reserves `gate:<id>:round:<n>` with holder `gate-round:<job-id>`. The distinct holder survives normal terminal export. Gate consumption checks the accepted attempt's model attestation and artifact hash, re-captures the artifact revision, then checks and releases the round lease in the same transaction that records the verdict. A missing or replaced lease discards the output. A client disconnect does not cancel its durable peer job.
 
 Under C-23.43, a round can count when its peer is attested for the requested model or when a Codex peer (Astra or `sol62`) is unattested. The round record preserves the attestation status. Unattested Claude rounds, mismatches on either provider and rounds carrying downgrade records are discarded and re-run. Each physical round consumes the policy budget. `caps.gate_max_rounds` defaults to 4. A CLI `--max-rounds` can reduce that limit, and the v1 spelling `0` uses the policy limit. A stopped gate names the last verdict or explains why output was not a verdict.
+
+## Restarts and resuming
+
+After contact, the CLI retries interrupted gate polls for up to 300 seconds per outage. A daemon still completing startup recovery can explicitly ask the CLI to retry a request it has not acted on. The CLI never repeats a start or continuation whose answer was lost.
+
+Use `subfleet gate poll <gate-id>` to resume polling after an interruption. This supplies no new approval. Polling can advance a previously approved round or merge, using the gate journal and the existing operation key. A gate with no reserved round returns 4 and names the continuation command. If polling gives up, the CLI exits 1 and prints the resume command. See [the gate decision](decisions/2026-10-10-gate-survives-restart.md).
 
 ## Merge actions
 
