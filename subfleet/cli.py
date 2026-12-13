@@ -1779,6 +1779,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
         """C-15.4: report the jobs that did end. If the daemon was lost and not a
         refusal, the rest are in a state this wait doesn't know."""
         report_finished()
+        if refused and finished:
+            _offer_waited(client, finished.values())     # C-15.3: the daemon is up to mark them
         if reached and not refused:
             _wait_unknown(pending, mine, last)
 
@@ -1813,6 +1815,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 now = time.monotonic()
                 if deadline_at is not None and now >= deadline_at:
                     timed_out = True
+                    if isinstance(exc, DaemonError):
+                        window.answered()       # too late for the wait, but no outage now
                     break
                 if isinstance(exc, DaemonError):
                     # C-15.10: older daemons report a retired resolver job as
@@ -1861,13 +1865,16 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 continue
             except OSError as exc:
                 # The client lets some transport errors out raw (e.g. creating the
-                # socket in _call_once). Add these lines before main reports it.
+                # socket in _call_once). Report it here as `main` would, so the last
+                # line is still the one about the jobs.
                 _note_retired_before_error(retired, retired_in_answers, exc)
+                code = fail(Exit.OPERATIONAL, str(exc))
                 end_early()
-                raise
+                return code
             now = time.monotonic()
             if deadline_at is not None and now > deadline_at:
                 timed_out = True
+                window.answered()
                 break
             busy, streak, reached, answered_at = None, 0, True, now
             identity = _wait_answered(window, client, identity)

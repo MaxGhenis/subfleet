@@ -722,13 +722,50 @@ def test_c15_4_every_way_to_lose_the_daemon_says_the_state_is_unknown(monkeypatc
     assert "state is unknown" in capsys.readouterr().err.splitlines()[-1]
 
 
-def test_c15_4_a_raw_socket_error_says_the_state_is_unknown_before_main_reports_it(monkeypatch, capsys):
-    with pytest.raises(OSError, match="no buffer space"):
-        scripted_wait(monkeypatch, [STILL_RUNNING, OSError(55, "no buffer space")])
-    assert "state is unknown" in capsys.readouterr().err.splitlines()[-1]
-    with pytest.raises(OSError, match="no buffer space"):
-        scripted_wait(monkeypatch, [OSError(55, "no buffer space")])
-    assert "state is unknown" not in capsys.readouterr().err
+def test_c15_4_a_raw_socket_error_ends_by_saying_the_state_is_unknown(monkeypatch, capsys):
+    """The same order as every other early end: the error, then the line about the jobs."""
+    code, _ = scripted_wait(monkeypatch, [STILL_RUNNING, OSError(55, "no buffer space")])
+    error, unknown = capsys.readouterr().err.splitlines()
+    assert code == 1 and "no buffer space" in error and "state is unknown" in unknown
+    code, _ = scripted_wait(monkeypatch, [OSError(55, "no buffer space")])
+    assert code == 1 and "state is unknown" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("late", [DaemonError(2, f"unknown job {JOB!r}", "check the id"), STILL_RUNNING],
+                         ids=["refused", "running"])
+def test_c15_4_an_answer_just_after_the_deadline_ends_the_outage(monkeypatch, capsys, late):
+    """The answer is too late to change what the wait returns, but the daemon isn't silent."""
+    replies = iter([STILL_RUNNING, unavailable(FileNotFoundError(2, "gone")), late])
+    clock = Clock()
+
+    def call(op, args, *, timeout, **kwargs):
+        reply = next(replies)
+        if reply is late:
+            clock.now += timeout + 0.1
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    code = cli.wait_jobs(SimpleNamespace(json=True), (JOB,), timeout=20)
+    out, err = capsys.readouterr()
+    assert code == 124 and json.loads(out)["state"] == "running"
+    assert "has not answered" not in err and "state is unknown" not in err
+
+
+def test_c15_3_a_refused_wait_marks_the_results_it_printed(monkeypatch, capsys):
+    """The daemon is up, so a wake would otherwise repeat a result the caller just read.
+    When the daemon is gone there is nothing to ask."""
+    offered = []
+    monkeypatch.setattr(cli, "_offer_waited", lambda client, jobs: offered.append([j["job_id"] for j in jobs]))
+    ended = {"timeout": True, "jobs": [{"job_id": JOBS[0], "state": "failed", "rc": 3},
+                                       {"job_id": JOB, "state": "running"}]}
+    code, _ = scripted_wait(monkeypatch, [ended, DaemonError(2, f"unknown job {JOB!r}", "check the id")],
+                            ids=(JOB, JOBS[0]))
+    assert code == 2 and offered == [[JOBS[0]]]
+    code, _ = scripted_wait(monkeypatch, [ended, unavailable(FileNotFoundError(2, "gone"))], ids=(JOB, JOBS[0]))
+    assert code == 69 and len(offered) == 1
 
 
 @pytest.mark.parametrize("as_json", [False, True])

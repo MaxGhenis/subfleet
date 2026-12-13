@@ -471,7 +471,9 @@ def test_c15_4_a_gate_without_a_round_ends_at_once_on_an_older_daemon(fake, tmp_
     fake.start(original_process())
     rc, out, err = gate(fake, tmp_path, "poll", GATE, "--json")
     assert rc == 4 and fake.gate.executed == 1, err
-    assert f"subfleet gate continue {GATE} --main-approve" in json.loads(out)["message"]
+    message = json.loads(out)["message"]
+    assert f"subfleet gate continue {GATE} --main-approve" in message
+    assert "--expect-sha256 SHA256" in message and "--expect-head HEAD --expect-base BASE" in message
 
 
 def test_c15_4_every_exit_1_of_a_continue_names_the_poll(fake, tmp_path, monkeypatch):

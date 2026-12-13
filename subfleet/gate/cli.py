@@ -148,9 +148,10 @@ def follow(client, gate_id: str, *, poll_interval: float = .25, reached: bool = 
                     return result
                 if result.get("status") == "ready":
                     # A daemon from before this clause answers a gate without a round
-                    # with no code, for ever. The daemon's own answer names the flags.
+                    # with no code, for ever, and doesn't say what kind of gate it is.
                     return {**result, "code": 4, "message": "the gate has no peer round to poll. Start one "
-                            f"with subfleet gate continue {gate_id} --main-approve"}
+                            f"with subfleet gate continue {gate_id} --main-approve and --expect-sha256 SHA256 "
+                            "for a plan, or --expect-head HEAD --expect-base BASE otherwise"}
                 streak = 0
                 time.sleep(poll_interval)
                 continue
