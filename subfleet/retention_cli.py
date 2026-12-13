@@ -45,6 +45,8 @@ def add_verbs(sub) -> None:
                         help="estimate from N sampled jobs what retirement frees versus archives (read-only)")
     survey.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     offload = verbs.add_parser("offload", help="move settled archives' stored files and bundles to another volume")
+    offload.add_argument("--cleared", type=Path, metavar="FILE",
+                         help="required JSON object with repositories (Git common paths) and optional patterns")
     offload.add_argument("--to", type=Path, required=True, metavar="DIR",
                          help="a folder on an encrypted local volume; archives go to DIR/subfleet-archive/<source>/<name>")
     offload.add_argument("--limit", type=int, metavar="N", help="archives per run (largest first)")
@@ -174,7 +176,8 @@ def _offload(root: Path, args: argparse.Namespace, as_json: bool) -> int:
     if args.max_files is not None and args.max_files < 0:
         return fail(Exit.INVALID_INPUT, "retention offload: --max-files must be non-negative")
     try:
-        report = rof.offload(root, args.to, limit=args.limit, min_bytes=args.min_bytes, max_files=args.max_files,
+        report = rof.offload(root, args.to, cleared=args.cleared, limit=args.limit,
+                             min_bytes=args.min_bytes, max_files=args.max_files,
                              keep_internal=args.keep_internal, dry_run=args.dry_run,
                              allow_unencrypted=args.allow_unencrypted)
     except OSError as exc:
@@ -185,12 +188,17 @@ def _offload(root: Path, args: argparse.Namespace, as_json: bool) -> int:
         emit(report)
         return int(code)
     t = report["target"]
-    if "uuid" in t:
+    if t and "uuid" in t:
         encrypted = {True: "encrypted", False: "not encrypted", None: "encryption unknown"}[t.get("encrypted")]
         out(f"target {t['dir']} on volume {t['name']} ({t['uuid']}), {t['fstype']}, {encrypted}, "
             f"{t['free']:,} B free")
     for reason in report["refused"]:
         out(f"refused: {reason}")
+    for rule, detail in report["screen"].items():
+        if detail["count"]:
+            out(f"screen {rule} ({detail['count']})  {detail['reason']}")
+    if report["screen_omitted"]:
+        out(f"{report['screen_omitted']} further screening skips included in the counts")
     for skip in report["skipped"]:
         out(f"skip {skip['archive']}: {skip['reason']}")
     verb = "would offload" if report["dry_run"] else "batch"

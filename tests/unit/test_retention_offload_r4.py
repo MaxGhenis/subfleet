@@ -12,6 +12,7 @@ import signal
 import stat
 import time
 import weakref
+import zlib
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -26,9 +27,11 @@ from subfleet import retention_volume as rvol
 
 NAME = "nonexistent-offload-job"
 BUNDLE = "commits.bundle"
-HEAD = "1" * 40
+# A minimal valid self-contained tree bundle, made without any Git writes.
+HEAD = hashlib.sha1(b"tree 0\0").hexdigest()
+PACK = b"PACK\0\0\0\2\0\0\0\1\x20" + zlib.compress(b"")
 REF = "refs/heads/nonexistent-offload-fixture"
-PAYLOAD = f"# v2 git bundle\n{HEAD} {REF}\n\nsynthetic bytes\n".encode()
+PAYLOAD = f"# v2 git bundle\n{HEAD} {REF}\n\n".encode() + PACK + hashlib.sha1(PACK).digest()
 
 
 @dataclass
@@ -47,8 +50,15 @@ class Archive:
     def external(self) -> Path:
         return self.target / rof.FOLDER / rof._source(self.root) / self.name
 
+    @property
+    def cleared(self) -> Path:
+        return self.root / "cleared.json"
+
+    def rows(self, **fields) -> dict:
+        return {"schema": rarch.SCHEMA, "job_id": self.name, "rows": {"jobs": [{"job_id": self.name, **fields}]}}
+
     def offload(self, **kwargs) -> dict:
-        report = rof.offload(self.root, self.target, **kwargs)
+        report = rof.offload(self.root, self.target, cleared=self.cleared, **kwargs)
         assert not report["refused"], report
         return (report["results"] or report["skipped"])[0]
 
@@ -64,7 +74,7 @@ def _volume(path: Path, uuid_suffix: str) -> rvol.Volume:
 
 @pytest.fixture
 def synthetic(tmp_path, monkeypatch):
-    """Write manifests and bytes directly. No repositories or volume probes."""
+    """Write synthetic archives and empty Git directories directly. No volume probes."""
     # Exercise the real fullsync path, including the strict target probe,
     # without asking the host drive to flush its entire cache.
     command = getattr(fcntl, "F_FULLFSYNC", 51)
@@ -116,12 +126,21 @@ def synthetic(tmp_path, monkeypatch):
             store = rfs.sig_key(path.stat())
             path.rename(files / store)
             archive.payloads[f"files/{store}"] = data
-            entries.append({"store": store, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-        manifest = {"job_id": archive.name, "trees": {"job": {"entries": entries}}}
+            entries.append({"p": f"nonexistent-file-{index}", "store": store, "size": len(data),
+                            "sha256": hashlib.sha256(data).hexdigest()})
+        common = root / "nonexistent-repository.git"
+        if beside is None:
+            (common / "objects").mkdir(parents=True)
+            (common / "refs").mkdir()
+            (common / "HEAD").write_text(f"ref: {REF}\n")
+            archive.cleared.write_text(json.dumps({"repositories": [str(common)]}))
+        (archive.internal / "rows.json").write_text(json.dumps(archive.rows()))
+        manifest = {"schema": rarch.SCHEMA, "job_id": archive.name, "trees": {"job": {"entries": entries}},
+                    "git": {"common": str(common)}}
         if bundle:
             (archive.internal / BUNDLE).write_bytes(PAYLOAD)
             archive.payloads[BUNDLE] = PAYLOAD
-            manifest["git"] = {"bundle": BUNDLE, "bundle_heads": {REF: HEAD}, "bundle_bytes": len(PAYLOAD)}
+            manifest["git"].update(bundle=BUNDLE, bundle_heads={REF: HEAD}, bundle_bytes=len(PAYLOAD))
         raw = json.dumps(manifest).encode()
         (archive.internal / "manifest.json").write_bytes(raw)
         (archive.internal / "summary.json").write_text(json.dumps({
@@ -722,7 +741,7 @@ def test_macos_requires_target_folder_flush_even_on_dry_run(synthetic, monkeypat
     monkeypatch.setattr(fcntl, "fcntl", refuse)
     monkeypatch.setattr(rof, "sweep_stale_locks", lambda root: pytest.fail("lock sweep before refusal"))
     for dry in (True, False):
-        report = rof.offload(archive.root, archive.target, dry_run=dry)
+        report = rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=dry)
         assert not report["results"]
         assert any("F_FULLFSYNC" in reason and str(archive.target) in reason for reason in report["refused"])
         assert not list(archive.target.iterdir())
@@ -1018,14 +1037,15 @@ def test_max_files_skips_before_planning_and_limits_the_eligible_archives(synthe
     planned = []
     plan = rof.plan
 
-    def track(root, name):
+    def track(root, name, **kwargs):
         planned.append(name)
-        return plan(root, name)
+        return plan(root, name, **kwargs)
 
     monkeypatch.setattr(rof, "plan", track)
     parser = argparse.ArgumentParser()
     retention_cli.add_verbs(parser.add_subparsers())
     args = parser.parse_args(["retention", "offload", "--to", str(large.target), "--dry-run",
+                              "--cleared", str(large.cleared),
                               "--min-bytes", str(minimum), "--max-files", "3"])
     assert retention_cli._offload(large.root, args, as_json=True) == 0
     report = json.loads(capsys.readouterr().out)
@@ -1038,7 +1058,7 @@ def test_max_files_skips_before_planning_and_limits_the_eligible_archives(synthe
     assert f"2 archives, 5 files, {total} B" in capsys.readouterr().out
     assert not list(large.target.iterdir())
     assert not list(large.internal.parent.glob("*/offload.json"))
-    limited = rof.offload(large.root, large.target, min_bytes=minimum, max_files=3, limit=1)
+    limited = rof.offload(large.root, large.target, cleared=large.cleared, min_bytes=minimum, max_files=3, limit=1)
     assert limited["batch"] == report["batch"][:1] and limited["not_examined"] == 2
     assert [r["outcome"] for r in limited["results"]] == ["offloaded"]
     _verify_payloads(boundary, boundary.external)
@@ -1054,16 +1074,16 @@ def test_max_files_requires_a_valid_summary_count_only_when_requested(synthetic,
     else:
         summary["stored_files"] = count
     path.write_text(json.dumps(summary))
-    report = rof.offload(archive.root, archive.target, dry_run=True, max_files=1)
+    report = rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=True, max_files=1)
     assert not report["batch"]
     reason = report["skipped"][0]["reason"]
     assert "stored_files" in reason and "--max-files" in reason
-    assert rof.offload(archive.root, archive.target, dry_run=True)["batch_files"] == 1
+    assert rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=True)["batch_files"] == 1
 
 
 def test_zero_max_files_includes_a_bundle_without_stored_files(synthetic):
     archive = synthetic(0)
-    report = rof.offload(archive.root, archive.target, dry_run=True, max_files=0)
+    report = rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=True, max_files=0)
     assert (report["batch_archives"], report["batch_files"], report["batch_bytes"]) == (1, 0, len(PAYLOAD))
 
 
@@ -1075,9 +1095,9 @@ def test_max_files_rechecks_an_understated_summary_under_lock(synthetic, monkeyp
     planned = []
     plan = rof.plan
 
-    def track(root, name):
+    def track(root, name, **kwargs):
         planned.append((archive.internal.parent / f".lock.{name}").exists())
-        return plan(root, name)
+        return plan(root, name, **kwargs)
 
     monkeypatch.setattr(rof, "plan", track)
     result = archive.offload(max_files=2)
@@ -1112,7 +1132,7 @@ def test_space_check_uses_only_selected_manifests_plus_headroom(synthetic, monke
             return replace(archive.volume, free=free) if path == archive.target else volume_of(path)
 
         monkeypatch.setattr(rvol, "volume_of", volume)
-        report = rof.offload(archive.root, archive.target, dry_run=True, max_files=1)
+        report = rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=True, max_files=1)
         assert report["batch_bytes"] == size
         assert bool(report["refused"]) == (free < need)
 
@@ -1129,13 +1149,13 @@ def test_space_counts_each_target_allocation_and_record(synthetic, monkeypatch, 
 
     monkeypatch.setattr(rvol, "volume_of", volume)
     free = need - 1
-    report = rof.offload(archive.root, archive.target)
+    report = rof.offload(archive.root, archive.target, cleared=archive.cleared)
     assert report["batch_bytes"] == size * count
     assert any(str(need) in reason and "plus 10%" in reason for reason in report["refused"])
     assert not report["results"] and not list(archive.target.iterdir())
     assert not (archive.internal / rof.STUB).exists()
     free = need
-    assert not rof.offload(archive.root, archive.target, dry_run=True)["refused"]
+    assert not rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=True)["refused"]
 
 
 def test_negative_max_files_is_invalid(synthetic, capsys):
@@ -1153,17 +1173,17 @@ def test_unlimited_batch_keeps_one_live_plan(synthetic, monkeypatch):
     live = weakref.WeakValueDictionary()
     calls = peak = 0
 
-    def track(root, name):
+    def track(root, name, **kwargs):
         nonlocal calls, peak
         calls += 1
-        found = plan(root, name)
+        found = plan(root, name, **kwargs)
         live[calls] = found
         peak = max(peak, len(live))
         return found
 
     monkeypatch.setattr(rof, "plan", track)
     monkeypatch.setattr(rfs, "fullsync", lambda fd: None)
-    report = rof.offload(archive.root, archive.target)
+    report = rof.offload(archive.root, archive.target, cleared=archive.cleared)
     assert report["batch_archives"] == len(report["results"]) == 40
     assert all(r["outcome"] == "offloaded" for r in report["results"])
     assert calls == 80 and peak == 1
@@ -1173,8 +1193,8 @@ def test_replanning_refuses_a_new_manifest_even_with_updated_summary(synthetic, 
     archive = synthetic()
     plan = rof.plan
 
-    def change_after_first_plan(root, name):
-        original = plan(root, name)
+    def change_after_first_plan(root, name, **kwargs):
+        original = plan(root, name, **kwargs)
         manifest = archive.internal / "manifest.json"
         raw = manifest.read_bytes() + b"\n"
         manifest.write_bytes(raw)

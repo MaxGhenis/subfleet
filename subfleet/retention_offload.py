@@ -9,7 +9,8 @@ and its records stay here. Recall brings the bulky part back.
 
 Offload, for one archive, under an exclusive lock (``<state>/archive/.lock.<name>``):
 
-1. the stub is written as ``copying`` (format, target volume UUID and name,
+1. recheck the batch's manifest and clearance under lock. The stub is
+   written as ``copying`` (screen result and policy digest, format, target volume UUID and name,
    the path under the volume, the manifest's SHA-256, file count and bytes,
    the bundle's SHA-256 read before any byte is copied, the original modes,
    time, Subfleet version);
@@ -77,6 +78,7 @@ import stat
 import sys
 import time
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -85,6 +87,7 @@ from . import __version__
 from . import retention_archive as rarch
 from . import retention_fs as rfs
 from . import retention_git as rgit
+from . import retention_screen as screen
 from . import retention_volume as rvol
 
 FORMAT = 1
@@ -304,6 +307,8 @@ class Plan:
     bundle: str | None
     bundle_heads: dict[str, str]
     bundle_bytes: int
+    manifest: dict[str, Any]
+    summary: dict[str, Any]
 
     @property
     def files_bytes(self) -> int:
@@ -323,7 +328,10 @@ def _valid_relative(path: Any) -> bool:
 def read_summary(root: Path, name: str) -> dict[str, Any]:
     folder_fd = _archive_fd(root, name)
     try:
-        summary = json.loads(_read_at(folder_fd, "summary.json", 1 << 20))
+        try:
+            summary = screen.decode(_read_at(folder_fd, "summary.json", 1 << 20))
+        except screen.Hold:
+            raise ValueError("invalid summary.json") from None
     finally:
         os.close(folder_fd)
     if not isinstance(summary, dict):
@@ -331,20 +339,20 @@ def read_summary(root: Path, name: str) -> dict[str, Any]:
     return summary
 
 
-def plan(root: Path, name: str) -> Plan:
+def plan(root: Path, name: str, *, for_offload: bool = False) -> Plan:
     """What the archive's manifest says it stores; ValueError if it won't parse."""
     base = root.resolve() / "archive" / name
     summary = read_summary(root, name)
     folder_fd = _archive_fd(root, name)
     try:
-        raw = _read_at(folder_fd, "manifest.json", 4 << 30)
+        raw = _read_at(folder_fd, "manifest.json", screen.MANIFEST_LIMIT if for_offload else 4 << 30)
     finally:
         os.close(folder_fd)
     digest = hashlib.sha256(raw).hexdigest()
     if summary.get("manifest_sha256") and summary["manifest_sha256"] != digest:
         raise ValueError("manifest.json is not the one summary.json recorded")
     try:
-        manifest = json.loads(raw)
+        manifest = screen.decode(raw) if for_offload else json.loads(raw)
         stores: dict[str, tuple[int, str]] = {}
         for _, entry in rarch.iter_entries(manifest):
             store = entry.get("store")
@@ -362,7 +370,8 @@ def plan(root: Path, name: str) -> Plan:
         heads = dict(git.get("bundle_heads") or {}) if bundle else {}
         return Plan(name=name, base=base, job_id=str(manifest.get("job_id") or job_of(name)),
                     manifest_sha256=digest, stores=stores, bundle=bundle, bundle_heads=heads,
-                    bundle_bytes=int(git.get("bundle_bytes") or 0) if bundle else 0)
+                    bundle_bytes=int(git.get("bundle_bytes") or 0) if bundle else 0,
+                    manifest=manifest, summary=summary)
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"manifest.json: {exc!r}") from exc
 
@@ -1123,8 +1132,8 @@ def _offload_skip(root: Path, name: str, where: Target | None, keep_internal: bo
         return f"its job has a retention folder ({folder}): not settled", None
     try:
         stub = read_stub(root, name)
-    except (OSError, ValueError) as exc:
-        return f"{STUB} unreadable: {exc}", None
+    except (OSError, ValueError, RecursionError):
+        return f"{STUB} unreadable", None
     if stub is None:
         return None, None
     volume = stub["volume"]
@@ -1187,8 +1196,17 @@ class _BatchItem:
         return cls(found.name, len(found.stores), found.total, allocated, found.manifest_sha256)
 
 
-def _offload_candidates(root: Path, where: Target, keep_internal: bool,
-                        skipped: list[dict[str, str]]) -> list[tuple[int, str, str | None, int | None]]:
+def _held(report: dict, name: str, rule: str, reason: str | None = None) -> None:
+    entry = report["screen"][rule]
+    entry["count"] += 1
+    if entry["count"] <= 100:
+        report["skipped"].append({"archive": name, "rule": rule, "reason": reason or entry["reason"]})
+    else:
+        report["screen_omitted"] += 1
+
+
+def _offload_candidates(root: Path, where: Target, keep_internal: bool, policy: screen.Policy,
+                        report: dict) -> list[tuple[int, str, str | None, int | None]]:
     """Sort by summary size without retaining stubs and their per-file modes."""
     base = root / "archive"
     try:
@@ -1199,7 +1217,14 @@ def _offload_candidates(root: Path, where: Target, keep_internal: bool,
     for name in names:
         if not valid_name(name) or not os.path.isdir(base / name) or os.path.islink(base / name):
             continue
-        reason, stub = _offload_skip(root, name, where, keep_internal)
+        if policy.names.search(name):
+            _held(report, "[withheld]", "name")
+            continue
+        try:
+            reason, stub = _offload_skip(root, name, where, keep_internal)
+        except Exception:
+            _held(report, name, "unreadable")
+            continue
         if reason is None:
             try:
                 summary = read_summary(root, name)
@@ -1207,29 +1232,75 @@ def _offload_candidates(root: Path, where: Target, keep_internal: bool,
                 count = summary.get("stored_files")
                 if type(count) is not int or count < 0:
                     count = None
-            except (OSError, ValueError, TypeError) as exc:
-                reason = f"summary.json unreadable: {exc}"
+            except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+                reason = "summary.json unreadable"
         if reason is not None:
-            skipped.append({"archive": name, "reason": reason})
+            if reason.startswith(("summary.json unreadable", "offload.json unreadable")):
+                _held(report, name, "unreadable", reason)
+            elif policy.names.search(reason):
+                _held(report, name, "name")
+            else:
+                report["skipped"].append({"archive": name, "reason": reason})
             continue
         sized.append((size, name, stub["state"] if stub else None, count))
     sized.sort(key=lambda item: (-item[0], item[1]))
     return sized
 
 
-def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 0, max_files: int | None = None,
+def _screen(root: Path, found: Plan, where: Target, stub: dict | None, policy: screen.Policy) -> str | None:
+    """Pin the internal records and whichever copy is authoritative for the payload."""
+    with ExitStack() as stack:
+        archive = _archive_fd(root, found.name)
+        stack.callback(os.close, archive)
+
+        def external() -> int:
+            folder = _open_below(where.volume.mount, where.path_of(found.name))
+            stack.callback(os.close, folder)
+            _ownership(folder, stub, found, create=False)
+            return folder
+
+        if stub and (stub["path"] != where.path_of(found.name)
+                     or stub.get("manifest_sha256") != found.manifest_sha256):
+            raise screen.Hold("unreadable")
+        if stub and found.bundle and not stub.get("bundle_sha256"):
+            raise screen.Hold("checksum")
+        payload = external() if stub and external_authoritative(stub) else archive
+        return screen.check(policy, found, archive, payload, stub and stub.get("bundle_sha256"),
+                            external if stub and stub["state"] == "copying" else None)
+
+
+def _select(root: Path, name: str, where: Target, policy: screen.Policy) -> _BatchItem | None:
+    """Drop this archive's parsed manifest before opening another."""
+    found = plan(root, name, for_offload=True)
+    item = _BatchItem.from_plan(found, where.volume.block_size)
+    if item is not None:
+        _screen(root, found, where, read_stub(root, name), policy)
+    return item
+
+
+def offload(root: Path, to: Path, *, cleared: Path | None = None,
+            limit: int | None = None, min_bytes: int = 0, max_files: int | None = None,
             keep_internal: bool = False, dry_run: bool = False, allow_unencrypted: bool = False) -> dict[str, Any]:
     """Move settled archives' stored files and bundles to `to`, largest first."""
     report: dict[str, Any] = {"dry_run": dry_run, "keep_internal": keep_internal, "target": None, "refused": [],
                               "batch": [], "batch_archives": 0, "batch_files": 0, "batch_bytes": 0,
                               "skipped": [], "results": [], "not_examined": 0}
+    report["screen_omitted"] = 0
+    report["screen"] = {rule: {"reason": reason, "count": 0} for rule, reason in screen.REASONS.items()}
+    try:
+        policy = screen.load(cleared)
+    except screen.Hold as hold:
+        report["refused"] = [str(hold)]
+        report["screen"][hold.rule]["count"] += 1
+        return report
+    report["cleared_sha256"] = policy.sha256
     where, refused = target(root, to, allow_unencrypted=allow_unencrypted)
     report["target"] = where.describe() if where is not None else {"dir": str(to)}
     if where is None:
         report["refused"] = refused
         return report
     batch: list[_BatchItem] = []
-    for size, name, resume, count in _offload_candidates(root, where, keep_internal, report["skipped"]):
+    for size, name, resume, count in _offload_candidates(root, where, keep_internal, policy, report):
         if limit is not None and len(batch) >= limit:
             report["not_examined"] += 1
             continue
@@ -1242,9 +1313,21 @@ def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 
             report["skipped"].append({"archive": name, "reason": reason})
             continue
         try:
-            item = _BatchItem.from_plan(plan(root, name), where.volume.block_size)
-        except (OSError, ValueError) as exc:
-            report["skipped"].append({"archive": name, "reason": f"manifest.json unreadable: {exc}"})
+            item = _select(root, name, where, policy)
+        except screen.Hold as hold:
+            if resume and not dry_run and hold.rule in ("integrity", "checksum"):
+                # Damage to a previously selected copy remains a failure,
+                # even when caught earlier by screening on a retry.
+                report["screen"][hold.rule]["count"] += 1
+                report["results"].append({"archive": name, "outcome": "failed",
+                                          "rule": hold.rule, "error": str(hold)})
+            else:
+                _held(report, name, hold.rule)
+            continue
+        except Exception as exc:
+            # Parser errors can contain the excluded path or record itself.
+            reason = "manifest.json is not the one summary.json recorded"
+            _held(report, name, "unreadable", reason if str(exc) == reason else "manifest.json unreadable")
             continue
         if item is None:
             report["skipped"].append({"archive": name, "reason": "no stored files and no bundle: nothing to move"})
@@ -1260,23 +1343,29 @@ def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 
         refused.append(f"volume {where.volume.name!r} has {where.volume.free} bytes free; the batch needs "
                        f"{allocated} bytes for data blocks and file records plus 10% ({need})")
     report["refused"] = refused
-    if refused or dry_run:
+    if refused or dry_run or not batch:
         return report
     sweep_stale_locks(root)
     for item in batch:
-        report["results"].append(_offload_locked(root, item, where, keep_internal, max_files))
+        result = _offload_locked(root, item, where, keep_internal, max_files, policy)
+        if "rule" in result:
+            report["screen"][result["rule"]]["count"] += 1
+        report["results"].append(result)
     return report
 
 
 def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: bool,
-                    max_files: int | None) -> dict[str, Any]:
+                    max_files: int | None, policy: screen.Policy) -> dict[str, Any]:
     name = item.name
     result: dict[str, Any] = {"archive": name, "files": item.files, "bytes": item.total}
     try:
         with ArchiveLock(root, name):
             try:
                 # Planning precedes the lock; the archive may have changed meanwhile.
-                found = plan(root, name)
+                try:
+                    found = plan(root, name, for_offload=True)
+                except Exception:
+                    raise screen.Hold("unreadable") from None
                 if found.manifest_sha256 != item.manifest_sha256:
                     raise Failed("manifest.json changed after planning")
                 if max_files is not None and len(found.stores) > max_files:
@@ -1285,7 +1374,17 @@ def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: 
                 reason, stub = _offload_skip(root, name, where, keep_internal)
                 if reason is not None:
                     return {**result, "outcome": "skipped", "reason": reason}
-                result.update(_offload_one(root, found, where, keep_internal, stub))
+                try:
+                    policy.confirm()
+                    digest = _screen(root, found, where, stub, policy)
+                    policy.confirm()
+                except screen.Hold:
+                    raise
+                except Exception:
+                    raise screen.Hold("unreadable") from None
+                result.update(_offload_one(root, found, where, keep_internal, stub, digest, policy))
+            except screen.Hold as hold:
+                return {**result, "outcome": "skipped", "rule": hold.rule, "reason": str(hold)}
             except (Failed, OSError, ValueError, rgit.GitError, rfs.TreeError) as exc:
                 result.update(outcome="failed", error=str(exc))
             try:
@@ -1300,26 +1399,29 @@ def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: 
 
 
 def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
-                 stub: dict[str, Any] | None) -> dict[str, Any]:
+                 stub: dict[str, Any] | None, digest: str | None, policy: screen.Policy) -> dict[str, Any]:
     name, base = found.name, found.base
     _clean_stub_temps(base)
+    proof = {"result": "cleared", "cleared_sha256": policy.sha256, "manifest_sha256": found.manifest_sha256}
     if stub is None:
-        # The bundle's SHA-256 is read once, before any byte is copied; every
-        # later step, resume and recall compares against this value.
+        # Bind all later verification to the bytes screened under this lock.
         stub = {"format": FORMAT, "archive": name, "job_id": found.job_id, "state": "copying",
                 "volume": {"uuid": where.volume.uuid, "name": where.volume.name, "fstype": where.volume.fstype,
                            "encrypted": where.volume.encrypted},
                 "path": where.path_of(name), "manifest_sha256": found.manifest_sha256,
                 "files": len(found.stores), "bytes": found.files_bytes, "bundle": found.bundle,
-                "bundle_bytes": found.bundle_bytes, "bundle_sha256": _bundle_sha(root, found),
+                "bundle_bytes": found.bundle_bytes, "bundle_sha256": digest, "screen": proof,
                 "modes": _modes(base, found), "keep_internal": keep_internal, "removing": False,
                 "started_at": _now(), "subfleet_version": __version__}
         _save(root, name, stub)
         _step("stub-copying")
     elif stub.get("manifest_sha256") != found.manifest_sha256:
         raise Failed(f"{STUB} names another manifest than the archive holds")
+    elif stub.get("screen") != proof:
+        _save(root, name, stub, screen=proof)
     if found.bundle and not stub.get("bundle_sha256"):
         raise Failed(f"{found.bundle}: {STUB} records no checksum; nothing copied or removed")
+    policy.confirm()
     folder = where.volume.mount / stub["path"]
     if stub["state"] == "copying":
         folder_fd = _open_below(where.volume.mount, stub["path"], create=True, private=True)
@@ -1388,24 +1490,6 @@ def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
     _save(root, name, stub, state="offloaded", offloaded_at=_now(), left_internal=left)
     _step("offloaded")
     return {"outcome": "offloaded", "left_internal": left}
-
-
-def _bundle_sha(root: Path, found: Plan) -> str | None:
-    """The internal bundle's SHA-256 (None without one), read before offload
-    copies anything; `Failed` if it is not the bundle the manifest records."""
-    if not found.bundle:
-        return None
-    folder_fd = _archive_fd(root, found.name)
-    try:
-        digest = _digest_at(folder_fd, found.bundle, found.bundle_bytes)
-        if digest is None:
-            raise Failed(f"{found.bundle} is missing or not the {found.bundle_bytes} bytes the manifest records")
-        if not _heads_ok(folder_fd, found.bundle, found.bundle_heads) \
-                or _digest_at(folder_fd, found.bundle, found.bundle_bytes) != digest:
-            raise Failed(f"{found.bundle} does not hold the heads the manifest records")
-    finally:
-        os.close(folder_fd)
-    return digest
 
 
 def _file_groups(found: Plan) -> Iterator[list[str]]:

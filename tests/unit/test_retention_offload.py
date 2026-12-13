@@ -199,6 +199,10 @@ class Env:
     target: Path            # DIR, on the stand-in volume
     volume: rvol.Volume
 
+    @property
+    def cleared(self) -> Path:
+        return self.base / "cleared.json"
+
     def archive(self, name: str) -> Path:
         return self.root / "archive" / name
 
@@ -219,6 +223,8 @@ def fresh(parent: Path, volumes: Volumes, **volume) -> Env:
 def install(src: Path, env: Env, name: str | None = None) -> str:
     name = name or src.name
     shutil.copytree(src, env.archive(name), symlinks=True)
+    common = json.loads((src / "manifest.json").read_bytes())["git"]["common"]
+    env.cleared.write_text(json.dumps({"repositories": [common]}))
     return name
 
 
@@ -266,7 +272,7 @@ def final_state(env: Env, name: str) -> dict:
 
 
 def offload(env: Env, **kwargs) -> dict:
-    return rof.offload(env.root, env.target, **kwargs)
+    return rof.offload(env.root, env.target, cleared=env.cleared, **kwargs)
 
 
 def outcomes(report: dict) -> dict[str, str]:
@@ -601,7 +607,7 @@ def test_a_damaged_external_copy_with_nothing_left_inside_fails_loudly(archives,
     victim.write_bytes(b"damaged after the internal copy went")
     report = offload(env)
     assert outcomes(report) == {name: "failed"}
-    assert "no internal copy is left" in report["results"][0]["error"]
+    assert report["results"][0]["rule"] == "integrity"
     stub = rof.read_stub(env.root, name)
     assert stub["state"] == "verified" and stub["removing"]
     assert not rarch.check_archive(env.root, name)["ok"]
@@ -683,7 +689,7 @@ def test_an_offload_in_progress_to_another_target_is_left_for_that_target(archiv
     other = tmp_path / "vol-b"
     other.mkdir()
     volumes.mount(other, uuid="0D9C0A44-6E21-4C44-8F5B-4B1C2B0B6E11", name="Other")
-    report = rof.offload(env.root, other)
+    report = rof.offload(env.root, other, cleared=env.cleared)
     assert "run it with that target" in skips(report)[name] and report["results"] == []
 
 
@@ -777,7 +783,7 @@ def test_the_state_roots_own_volume_and_a_missing_folder_are_refused(archives, e
     volumes.reset()                  # the target folder is now on the state root's volume
     report = offload(env)
     assert any("state root's own volume" in r for r in report["refused"])
-    report = rof.offload(env.root, env.base / "missing")
+    report = rof.offload(env.root, env.base / "missing", cleared=env.cleared)
     assert report["refused"] == [f"{env.base / 'missing'} is not an existing folder"]
 
 
@@ -943,10 +949,11 @@ def test_cli_offload_list_check_recall(archives, env, monkeypatch, capsys):
     from subfleet import cli
     name = install(archives.build(RICH), env)
     monkeypatch.setenv("SUBFLEET_HOME", str(env.root))
-    assert cli.main(["retention", "offload", "--to", str(env.target), "--dry-run", "--json"]) == 0
+    options = ["retention", "offload", "--cleared", str(env.cleared), "--to", str(env.target)]
+    assert cli.main([*options, "--dry-run", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert [b["archive"] for b in report["batch"]] == [name] and report["dry_run"]
-    assert cli.main(["retention", "offload", "--to", str(env.target)]) == 0
+    assert cli.main(options) == 0
     text = capsys.readouterr().out
     assert f"target {os.path.realpath(env.target)} on volume Backup ☃ ({EXT_UUID})" in text
     assert f"{name}: offloaded" in text
@@ -962,7 +969,7 @@ def test_cli_offload_list_check_recall(archives, env, monkeypatch, capsys):
     assert cli.main(["retention", "recall"]) == 2
     capsys.readouterr()
     monkeypatch.setattr(rvol, "volumes", Volumes())     # the target is now the state root's own volume
-    assert cli.main(["retention", "offload", "--to", str(env.target)]) == 7
+    assert cli.main(options) == 7
     assert "refused:" in capsys.readouterr().out
 
 
