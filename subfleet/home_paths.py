@@ -41,6 +41,7 @@ SAFE_HOME_PATHS = {
     "CLAUDE_CONFIG_DIR": "claude-config",
     "SUBFLEET_CLAUDE_SETTINGS": "claude/settings.json",
     "SUBFLEET_CODEX_APP_HOME": "codex",
+    "SUBFLEET_LOGPILE": "bin/logpile",
     "SUBFLEET_DESKTOP_LOGIN": "claude.json",
     "SUBFLEET_PROVIDER_HOME": "providers",
     "SUBFLEET_V1_STATE": "legacy/state",
