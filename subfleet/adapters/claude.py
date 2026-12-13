@@ -103,15 +103,18 @@ def resolve_scoped_model_ids(policy: Mapping[str, Any] | None = None) -> dict[st
         if family in models:
             resolved[family] = models[family]["id"]
             continue
-        named = next((model["id"] for short, model in models.items()
-                      if family in (short.lower(), (model.get("scope") or "").lower())), None)
-        if named is not None:
-            resolved[family] = named
-            continue
         prefix = f"claude-{family}-"
-        resolved[family] = next((model["id"] for model in models.values()
-                                 if model["id"].startswith(prefix) and len(model["id"]) > len(prefix)),
-                                resolved[family])
+        # An ordinary prefix match also beats a resume-only scope match.
+        for legacy in (False, True):
+            candidates = {name: model for name, model in models.items()
+                          if model.get("resume_only", False) == legacy}
+            named = next((model["id"] for short, model in candidates.items()
+                          if family in (short.lower(), (model.get("scope") or "").lower())), None)
+            match = named or next((model["id"] for model in candidates.values()
+                                   if model["id"].startswith(prefix) and len(model["id"]) > len(prefix)), None)
+            if match:
+                resolved[family] = match
+                break
     return resolved
 
 

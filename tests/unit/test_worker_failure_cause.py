@@ -198,7 +198,8 @@ def test_c5_10_names_every_paced_worker_key():
             keys.add("<attempt_id>")
         else:
             keys.add(ast.literal_eval(key))
-    assert keys and not {key for key in keys if f"`{key}`" not in clause}
+    listed = clause.split("The paced keys are ", 1)[1].split(".", 1)[0]
+    assert keys and keys == set(listed.split("`")[1::2])
 
 
 def test_caller_wake_scan_gate_preserves_failure_streak(monkeypatch):

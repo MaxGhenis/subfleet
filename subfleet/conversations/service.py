@@ -37,7 +37,8 @@ from ..adapters.base import AdapterError
 from ..adapters.claude import resolve_scoped_model_ids
 from ..contracts import Exit
 from ..ids import holds_credential
-from ..policy import CONVERSATION_DEFAULT_EFFORT, CONVERSATION_DEFAULTS, default_model, fresh_models
+from ..policy import (CONVERSATION_DEFAULT_EFFORT, CONVERSATION_DEFAULTS, PolicyError,
+                      default_model, fresh_models, resolve_model)
 from ..relay import FRAME_MAX as RELAY_FRAME_MAX
 from ..retention_git import discard_registration
 from ..salvage import SalvageError
@@ -3424,14 +3425,11 @@ class ConversationService:
 def policy_model(policy: dict, provider: str, value: str) -> str:
     """A conversation's model value to the policy model admission routes (D-19)."""
     base = value[:-4] if value.endswith("[1m]") else value
-    models = policy["models"]
-    if base in models and models[base]["provider"] == provider:
-        return base
-    for short, entry in models.items():
-        if entry["provider"] == provider and entry["id"] == base:
-            return short
-    raise ConversationError("unknown-model", "model must name a known alias or model id this fleet routes",
-                            fix="pick a model from models.list")
+    try:
+        return resolve_model(policy, base, provider=provider, note=False)
+    except PolicyError:
+        raise ConversationError("unknown-model", "model must name a known alias or model id this fleet routes",
+                                fix="pick a model from models.list") from None
 
 
 def _refusal(exc: BaseException) -> tuple[bool, str]:

@@ -699,8 +699,8 @@ def _higher_model_scopes(policy: Mapping[str, Any], short: str) -> set[str]:
                 break
     priority = model.get("priority")
     if priority is not None:
-        higher.update(name for name, other in policy["models"].items()
-                      if other.get("priority", -1) > priority)
+        higher.update(name for name in fresh_models(policy, model["provider"])
+                      if policy["models"][name].get("priority", -1) > priority)
     return {policy["models"][name]["id"] for name in higher if name != short
             and policy["models"][name]["provider"] == model["provider"]}
 

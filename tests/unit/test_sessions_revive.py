@@ -325,13 +325,12 @@ def test_an_explicit_model_is_used_and_the_substitution_is_recorded(world, polic
     assert "substituted opus for claude-fable-5-1" in result.reason
 
 
-def test_a_retired_pin_revives_on_the_current_id_of_that_tier(world, policy, tmp_path):
-    """C-23.39: a session last served by a retired pin never revives on it."""
-    cold_session(world, model="claude-fable-5")
+def test_revive_sends_the_recorded_id_even_when_retired(world, policy, tmp_path):
+    """C-23.39: let the daemon check the exact ID against the session."""
+    cold_session(world, model="claude-fable-5-1")
     daemon = fx.FakeSessions()
     result = attempt(daemon, policy, COLD, tmp_path, opt_in=True)
-    assert result.model == "fable"
-    assert "is retired" in result.reason
+    assert result.model == daemon.submits[0].pinned_model == "claude-fable-5-1"
 
 
 def test_a_session_with_no_recorded_model_is_routed_by_task_and_tier(world, policy, tmp_path):
@@ -417,7 +416,7 @@ def test_a_dry_run_decides_everything_and_submits_nothing(world, policy, tmp_pat
     daemon = fx.FakeSessions()
     result = attempt(daemon, policy, COLD, tmp_path, opt_in=True, dry_run=True)
     assert daemon.submits == []
-    assert result.reason == "would revive on fable: claude-fable-5-1 is retired; its tier is now fable"
+    assert result.reason == "would revive on claude-fable-5-1: the session's own recorded model"
 
 
 # --- the cold sweep -----------------------------------------------------------
