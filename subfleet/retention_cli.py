@@ -49,6 +49,8 @@ def add_verbs(sub) -> None:
                          help="a folder on an encrypted local volume; archives go to DIR/subfleet-archive/<source>/<name>")
     offload.add_argument("--limit", type=int, metavar="N", help="archives per run (largest first)")
     offload.add_argument("--min-bytes", type=int, default=0, metavar="B", help="skip archives smaller than B bytes")
+    offload.add_argument("--max-files", type=int, metavar="N",
+                         help="skip archives with more than N stored files or no valid count in summary.json")
     offload.add_argument("--keep-internal", action="store_true",
                          help="copy and verify only: a backup that deletes nothing")
     offload.add_argument("--dry-run", action="store_true", help="write nothing; list what would move")
@@ -169,8 +171,10 @@ def _offload(root: Path, args: argparse.Namespace, as_json: bool) -> int:
     from .cli import emit, fail, out
     if args.limit is not None and args.limit < 1:
         return fail(Exit.INVALID_INPUT, "retention offload: --limit must be at least 1")
+    if args.max_files is not None and args.max_files < 0:
+        return fail(Exit.INVALID_INPUT, "retention offload: --max-files must be non-negative")
     try:
-        report = rof.offload(root, args.to, limit=args.limit, min_bytes=args.min_bytes,
+        report = rof.offload(root, args.to, limit=args.limit, min_bytes=args.min_bytes, max_files=args.max_files,
                              keep_internal=args.keep_internal, dry_run=args.dry_run,
                              allow_unencrypted=args.allow_unencrypted)
     except OSError as exc:
@@ -198,7 +202,7 @@ def _offload(root: Path, args: argparse.Namespace, as_json: bool) -> int:
         out(f"{r['archive']}: {r['outcome']}{': ' + detail if detail else ''}")
     if report["not_examined"]:
         out(f"{report['not_examined']} more archives not examined (--limit)")
-    out(f"{len(report['batch'])} archives, {report['batch_bytes']:,} B"
+    out(f"{report['batch_archives']} archives, {report['batch_files']:,} files, {report['batch_bytes']:,} B"
         + (" (dry run: nothing written)" if report["dry_run"] else ""))
     return int(code)
 

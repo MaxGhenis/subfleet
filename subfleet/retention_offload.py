@@ -17,10 +17,14 @@ Offload, for one archive, under an exclusive lock (``<state>/archive/.lock.<name
    The synced ownership marker binds the directory, source, archive, manifest
    and volume UUID. Create entries exclusively under reserved temporary names
    in that folder. Set their final modes and timestamps, check copied bytes
-   against the manifest or stub, and full-sync each staged inode. Flush any
-   unlink of a damaged owned entry before recording its successor. Append and
-   full-sync a checksummed batch of claims (inode and birth time) in the
-   marker before renaming any of the batch into place without replacement.
+   against the manifest or stub, then fsync each payload, including matches
+   on resume. Group at most 128 files and 64 MiB together (one larger file
+   alone, the bundle separately). On macOS we rely on F_FULLFSYNC on the
+   last file flushing the drive's entire write cache, including other files'
+   bytes already handed to it by fsync. Only after this flush and a sync of
+   any unlink of a damaged owned entry, append and full-sync the group's
+   checksummed claims (inode and birth time) in the marker. Only then rename
+   the staged entries into place without replacement.
    Full-sync the final directories, then compact the journal through a
    full-synced snapshot, atomic replacement, and another directory sync;
 3. the copy is read back: each stored file's SHA-256 against the manifest,
@@ -65,7 +69,7 @@ import re
 import stat
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -88,6 +92,7 @@ OWNER = ".owner.json"
 _OWNER_TEMP = re.compile(r"^\.owner\.[0-9]+\.[0-9]+\.tmp$")
 _ENTRY_TEMP = re.compile(r"^\.offload-(file|dir)\.[0-9]+\.[0-9]+\.tmp$")
 _CLAIM_BATCH = 128
+_GROUP_BYTES = 64 << 20
 _RECALL = ".recall."
 _STUB_TEMP = re.compile(r"^\.offload\.json\.[0-9]+\.tmp$")
 _SUFFIX = re.compile(r"^(.+)\.([0-9]+)$")
@@ -707,10 +712,18 @@ def _ownership(folder_fd: int, stub: dict[str, Any], planned: Plan, *,
     return owner
 
 
+def _sync_payload(fd: int, last: bool) -> None:
+    """Hand this file to the drive, then drain the whole group on its last file."""
+    os.fsync(fd)
+    if last:
+        rfs.fullsync(fd)
+        _step("group-flushed")
+
+
 def _copy_into(src_dir_fd: int, name: str, dst_dir_fd: int, dst_name: str, mode: int,
-               *, staged: bool = False, sha256: str | None = None) -> list[int]:
+               *, staged: bool = False, sha256: str | None = None, last: bool = True) -> list[int]:
     """Copy one regular file into a new path (created exclusively), with its
-    mtime, `mode`, and a full sync. Return its final inode and birth time."""
+    mtime and `mode`. Return its final inode and birth time."""
     src = os.open(name, rfs.O_FILE, dir_fd=src_dir_fd)
     try:
         st = os.fstat(src)
@@ -740,7 +753,10 @@ def _copy_into(src_dir_fd: int, name: str, dst_dir_fd: int, dst_name: str, mode:
             os.fchmod(dst, mode)
             # Darwin can lower birth time when mtime is set earlier.
             os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
-            rfs.fullsync(dst)
+            if staged:
+                _sync_payload(dst, last)
+            else:
+                rfs.fullsync(dst)  # Recall promotes each file independently.
             return _identity(os.fstat(dst))
         finally:
             os.close(dst)
@@ -796,7 +812,7 @@ def _publish(owner: Owner, dest_fd: int, batch: list[Staged], *, copied: str | N
 
 
 def _place(src_dir_fd: int | None, name: str, dst_dir_fd: int, size: int, sha256: str,
-           *, owner: Owner, relative: str) -> Staged | None:
+           *, owner: Owner, relative: str, last: bool) -> Staged | None:
     """Keep a verified owned entry, or stage its replacement in the archive folder."""
     st = _lstat_at(dst_dir_fd, name)
     if st is not None:
@@ -806,14 +822,14 @@ def _place(src_dir_fd: int | None, name: str, dst_dir_fd: int, size: int, sha256
             try:
                 owner.check(relative, os.fstat(fd))
                 os.fchmod(fd, STORED_MODE)
-                rfs.fullsync(fd)
+                _sync_payload(fd, last)
             finally:
                 os.close(fd)
             return None
     if src_dir_fd is None or _lstat_at(src_dir_fd, name) is None:
         raise Failed(f"{name}: the external copy does not hold it and no internal copy is left to copy")
     temporary = _owner_temp("offload-file")
-    identity = _copy_into(src_dir_fd, name, owner.fd, temporary, STORED_MODE, staged=True, sha256=sha256)
+    identity = _copy_into(src_dir_fd, name, owner.fd, temporary, STORED_MODE, staged=True, sha256=sha256, last=last)
     return Staged(name, relative, temporary, identity, replaces=st is not None)
 
 
@@ -1116,22 +1132,31 @@ def sweep_stale_locks(root: Path) -> None:
             continue
 
 
-def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 0, keep_internal: bool = False,
-            dry_run: bool = False, allow_unencrypted: bool = False) -> dict[str, Any]:
-    """Move settled archives' stored files and bundles to `to`, largest first."""
-    report: dict[str, Any] = {"dry_run": dry_run, "keep_internal": keep_internal, "target": None, "refused": [],
-                              "batch": [], "batch_bytes": 0, "skipped": [], "results": [], "not_examined": 0}
-    where, refused = target(root, to, allow_unencrypted=allow_unencrypted)
-    report["target"] = where.describe() if where is not None else {"dir": str(to)}
-    if where is None:
-        report["refused"] = refused
-        return report
+@dataclass(frozen=True, slots=True)
+class _BatchItem:
+    """Only the totals and the identity to recheck under the archive lock."""
+
+    name: str
+    files: int
+    total: int
+    manifest_sha256: str
+
+    @classmethod
+    def from_plan(cls, found: Plan) -> _BatchItem | None:
+        if not found.stores and not found.bundle:
+            return None
+        return cls(found.name, len(found.stores), found.total, found.manifest_sha256)
+
+
+def _offload_candidates(root: Path, where: Target, keep_internal: bool,
+                        skipped: list[dict[str, str]]) -> list[tuple[int, str, str | None, int | None]]:
+    """Sort by summary size without retaining stubs and their per-file modes."""
     base = root / "archive"
     try:
         names = sorted(n for n in os.listdir(base) if not n.startswith("."))
     except FileNotFoundError:
         names = []
-    sized: list[tuple[int, str, dict | None]] = []
+    sized: list[tuple[int, str, str | None, int | None]] = []
     for name in names:
         if not valid_name(name) or not os.path.isdir(base / name) or os.path.islink(base / name):
             continue
@@ -1140,33 +1165,56 @@ def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 
             try:
                 summary = read_summary(root, name)
                 size = int(summary.get("archived_bytes") or 0) + int(summary.get("bundle_bytes") or 0)
+                count = summary.get("stored_files")
+                if type(count) is not int or count < 0:
+                    count = None
             except (OSError, ValueError, TypeError) as exc:
                 reason = f"summary.json unreadable: {exc}"
         if reason is not None:
-            report["skipped"].append({"archive": name, "reason": reason})
+            skipped.append({"archive": name, "reason": reason})
             continue
-        sized.append((size, name, stub))
+        sized.append((size, name, stub["state"] if stub else None, count))
     sized.sort(key=lambda item: (-item[0], item[1]))
-    batch: list[tuple[Plan, dict | None]] = []
-    for size, name, stub in sized:
+    return sized
+
+
+def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 0, max_files: int | None = None,
+            keep_internal: bool = False, dry_run: bool = False, allow_unencrypted: bool = False) -> dict[str, Any]:
+    """Move settled archives' stored files and bundles to `to`, largest first."""
+    report: dict[str, Any] = {"dry_run": dry_run, "keep_internal": keep_internal, "target": None, "refused": [],
+                              "batch": [], "batch_archives": 0, "batch_files": 0, "batch_bytes": 0,
+                              "skipped": [], "results": [], "not_examined": 0}
+    where, refused = target(root, to, allow_unencrypted=allow_unencrypted)
+    report["target"] = where.describe() if where is not None else {"dir": str(to)}
+    if where is None:
+        report["refused"] = refused
+        return report
+    batch: list[_BatchItem] = []
+    for size, name, resume, count in _offload_candidates(root, where, keep_internal, report["skipped"]):
         if limit is not None and len(batch) >= limit:
             report["not_examined"] += 1
             continue
         if size < min_bytes:
             report["skipped"].append({"archive": name, "reason": f"{size} bytes, under --min-bytes {min_bytes}"})
             continue
+        if max_files is not None and (count is None or count > max_files):
+            reason = (f"summary.json has missing or invalid stored_files for --max-files {max_files}"
+                      if count is None else f"{count} files, over --max-files {max_files}")
+            report["skipped"].append({"archive": name, "reason": reason})
+            continue
         try:
-            found = plan(root, name)
+            item = _BatchItem.from_plan(plan(root, name))
         except (OSError, ValueError) as exc:
             report["skipped"].append({"archive": name, "reason": f"manifest.json unreadable: {exc}"})
             continue
-        if not found.stores and not found.bundle:
+        if item is None:
             report["skipped"].append({"archive": name, "reason": "no stored files and no bundle: nothing to move"})
             continue
-        batch.append((found, stub))
-        report["batch"].append({"archive": name, "files": len(found.stores), "bytes": found.total,
-                                "resume": stub["state"] if stub else None})
-    report["batch_bytes"] = sum(p.total for p, _ in batch)
+        batch.append(item)
+        report["batch"].append({"archive": name, "files": item.files, "bytes": item.total, "resume": resume})
+        report["batch_files"] += item.files
+        report["batch_bytes"] += item.total
+    report["batch_archives"] = len(batch)
     need = report["batch_bytes"] + int(report["batch_bytes"] * HEADROOM)
     if batch and where.volume.free < need:
         refused.append(f"volume {where.volume.name!r} has {where.volume.free} bytes free; the batch needs "
@@ -1175,22 +1223,21 @@ def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 
     if refused or dry_run:
         return report
     sweep_stale_locks(root)
-    for found, _ in batch:
-        report["results"].append(_offload_locked(root, found, where, keep_internal))
+    for item in batch:
+        report["results"].append(_offload_locked(root, item, where, keep_internal))
     return report
 
 
-def _offload_locked(root: Path, found: Plan, where: Target, keep_internal: bool) -> dict[str, Any]:
-    name = found.name
-    result: dict[str, Any] = {"archive": name, "files": len(found.stores), "bytes": found.total}
+def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: bool) -> dict[str, Any]:
+    name = item.name
+    result: dict[str, Any] = {"archive": name, "files": item.files, "bytes": item.total}
     try:
         with ArchiveLock(root, name):
             try:
                 # Planning precedes the lock; the archive may have changed meanwhile.
-                fresh = plan(root, name)
-                if fresh.manifest_sha256 != found.manifest_sha256:
+                found = plan(root, name)
+                if found.manifest_sha256 != item.manifest_sha256:
                     raise Failed("manifest.json changed after planning")
-                found = fresh
                 reason, stub = _offload_skip(root, name, where, keep_internal)
                 if reason is not None:
                     return {**result, "outcome": "skipped", "reason": reason}
@@ -1306,6 +1353,22 @@ def _bundle_sha(root: Path, found: Plan) -> str | None:
     return digest
 
 
+def _file_groups(found: Plan) -> Iterator[list[str]]:
+    """Limit work since the last flush, including already-matching files."""
+    group: list[str] = []
+    total = 0
+    for store in sorted(found.stores):
+        size, _ = found.stores[store]
+        if group and (len(group) == _CLAIM_BATCH or total + size > _GROUP_BYTES):
+            yield group
+            group = []
+            total = 0
+        group.append(store)
+        total += size
+    if group:
+        yield group
+
+
 def _copy_all(base: Path, folder_fd: int, found: Plan, bundle_sha: str | None, *, owner: Owner) -> None:
     """Make the external folder hold the stored files and the bundle, copying
     what it lacks from the internal archive: stored files against the
@@ -1337,17 +1400,17 @@ def _copy_all(base: Path, folder_fd: int, found: Plan, bundle_sha: str | None, *
             finally:
                 os.close(archive_fd)
             try:
-                batch: list[Staged] = []
-                for store, (size, sha) in sorted(found.stores.items()):
-                    entry = _place(source, store, files_fd, size, sha, owner=owner, relative=f"files/{store}")
-                    if entry is None:
-                        _step("copy-file")
-                        continue
-                    batch.append(entry)
-                    if len(batch) == _CLAIM_BATCH:
-                        _publish(owner, files_fd, batch, copied="copy-file")
-                        batch.clear()
-                _publish(owner, files_fd, batch, copied="copy-file")
+                for group in _file_groups(found):
+                    batch: list[Staged] = []
+                    for store in group:
+                        size, sha = found.stores[store]
+                        entry = _place(source, store, files_fd, size, sha, owner=owner,
+                                       relative=f"files/{store}", last=store == group[-1])
+                        if entry is None:
+                            _step("copy-file")
+                        else:
+                            batch.append(entry)
+                    _publish(owner, files_fd, batch, copied="copy-file")
             finally:
                 if source is not None:
                     os.close(source)
@@ -1360,7 +1423,7 @@ def _copy_all(base: Path, folder_fd: int, found: Plan, bundle_sha: str | None, *
         source = _archive_fd(base.parent.parent, base.name)
         try:
             entry = _place(source, found.bundle, folder_fd, found.bundle_bytes, bundle_sha,
-                           owner=owner, relative=found.bundle)
+                           owner=owner, relative=found.bundle, last=True)
             if entry is None:
                 _step("copy-bundle")
             else:

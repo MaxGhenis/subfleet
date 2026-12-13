@@ -24,6 +24,7 @@ from tests.unit.test_retention_offload import (
     offload,
     outcomes,
     quick_flushes,
+    record_flushes,
     sha,
     tree_state,
     volumes,
@@ -119,13 +120,7 @@ def test_resumed_matching_external_files_are_fullsynced(archives, env, monkeypat
     name = install(archives.build(RICH), env)
     outside = _interrupted(env, name, monkeypatch, step)
     expected = {_inode(path) for path in outside.rglob("*") if path.is_file()}
-    flushed: set[tuple[int, int]] = set()
-
-    def record(fd: int) -> None:
-        found = os.fstat(fd)
-        flushed.add((found.st_dev, found.st_ino))
-
-    monkeypatch.setattr(rfs, "fullsync", record)
+    flushed = record_flushes(monkeypatch)
     assert outcomes(offload(env)) == {name: "offloaded"}
     assert expected <= flushed
 

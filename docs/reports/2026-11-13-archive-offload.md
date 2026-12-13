@@ -17,7 +17,7 @@ I couldn't finish the requested test runs, and two existing retention tests fail
   - `check_archive` and `restore` take the archive's lock and read through `contents`; the unlocked `_check_archive` and `_restore` sit behind them.
   - Results gain `offloaded_to` when the files are external.
 - **`subfleet/retention_cli.py`**:
-  - New verbs `offload --to DIR [--limit N] [--min-bytes B] [--keep-internal] [--dry-run] [--allow-unencrypted] [--json]` and `recall NAME | --all-on DIR [--drop-external] [--json]`.
+  - New verbs `offload --to DIR [--limit N] [--min-bytes B] [--max-files N] [--keep-internal] [--dry-run] [--allow-unencrypted] [--json]` and `recall NAME | --all-on DIR [--drop-external] [--json]`.
   - `archives` prints "offloaded to <volume name> (<UUID>)". A refused target exits 7; a failed archive exits 1.
 - **`docs/acceptance-contract.md`**: clause **C-8.8** after C-8.4, one change-log line, and C-17.1's verb list updated.
 - **`tests/unit/test_retention_offload.py`** (new): 43 tests, 5 of them Hypothesis properties.
@@ -473,3 +473,39 @@ The ledger cost test counts successful writes and sync calls on the ledger and i
 | 66,640 (projected without a bundle) | 12,831,381 | 524 | 0.2058 |
 
 Four times as many files wrote 3.99 times as many ledger bytes. The projection fits a line through the two measurements for bytes and writer CPU. The sync count follows from 521 batches of file claims, one directory claim batch and two snapshots. Writer CPU covers the ledger routines only. Copy and read-back costs and device wait time are outside that figure.
+
+## Grouped drive flushes and archive selection (2026-12-13)
+
+The supplied inventory puts 158 GB in 22,132 archives with at most 2,000 stored files each. That subset accounts for about 0.9 million of the 20.4 million files. `--max-files 2000` selects that size class while preserving largest-first order and the existing eligibility checks. The dry run sums the selected manifests. Its JSON fields are `batch_archives`, `batch_files` and `batch_bytes`. Bundles contribute bytes only. Resumed archives count in full, consistent with the free-space check.
+
+The filter reads `stored_files` from `summary.json` before opening a manifest. It reports a skip if the count exceeds the ceiling, is missing, or is anything other than a non-negative JSON integer. Without the option, a missing count has no effect. Both the file ceiling and the byte floor are inclusive. Only selected archives count toward `--limit`.
+
+The size ranking retains only the resume state from each stub. The selection pass reduces each plan to the archive name, totals and manifest digest. The locked pass reconstructs the plan and rejects a changed digest even if the summary was updated too. The unlimited 40-archive test observed one live `Plan` at peak across 80 planning calls. The ranking and report still scale with archive count.
+
+### Durability and restart
+
+Each payload receives `fsync` after its mode and timestamps are set. The last file in a group receives `F_FULLFSYNC` as well. This relies on macOS asking the drive to drain its entire cache, including the earlier files' writes handed over by `fsync`. Groups include matching files on resume. A group ends at 128 files or before the next file would take it over 64 MiB. A larger file goes alone and the bundle forms its own group.
+
+After the data flush, offload makes any replacement unlink durable, appends and full-syncs the claims, then publishes with exclusive renames. The final directories and compacted ledger are synced before the full external read-back. Internal removal still requires that read-back and the individual checks at removal. Recall retains its independent file syncs.
+
+### Measured flush requests
+
+For a fresh offload of 66,640 one-byte stored files without a bundle, **full-sync calls fell from 67,186 to 1,067** across both volumes, a 98.4% reduction. These counts include removal, the stub transitions and the log. Larger payloads can reach the byte cap before the file cap.
+
+| Calls during the full run | `cfd1362be518` | Grouped |
+| --- | ---: | ---: |
+| Plain payload `fsync` | 0 | 66,640 |
+| Payload full syncs | 66,640 | 521 |
+| Claim full syncs, including the directory claim | 522 | 522 |
+| All other full syncs | 24 | 24 |
+| **Total full syncs** | **67,186** | **1,067** |
+
+I ran both versions of `offload` on the same synthetic layout with counters replacing `rfs.fullsync` and `os.fsync`. Both runs processed all 66,640 distinct manifest entries, published the same number of files, verified the copy and finished internal removal. The manifest, summary, stub, journal, directories and log used scratch storage. Payload inodes, bytes and their filesystem operations were simulated in memory. The baseline source matched the starting commit byte for byte. No real archive or USB device was used. These counts measure requests to flush. They do not establish physical durability or elapsed time on the drive.
+
+The independent 1,000-file test used actual scratch files and counted **41 full syncs** on a fresh offload. Its bound is two calls per group of 128 or fewer plus 25 fixed calls. Copying with internal files kept took 35, and completing that verified copy on a matching resume took 21.
+
+### Verification
+
+The final group passed 49 tests with zero failures and zero skips. It covered the synthetic offload and volume suites plus seven earlier sync and permission cases run with synthetic archives in place of the Git-backed fixture. The SIGKILL sweep covered 42 fresh-copy, 14 verified-resume and 24 repair steps. Separate kills after the data flush and after the claim sync left the internal archive intact and retryable. A two-drive simulation kept only each drive's last full-sync image at every checked interruption. Before any internal removal the external image had to contain all payloads and claims and pass full read-back.
+
+Two preliminary disk-backed measurement attempts were stopped for time. The first in-memory harness intercepted the stub rename by mistake. After restricting that interception to payload publication, both measured runs completed. The full legacy suites, real volume probes and hardware power cuts were outside this synthetic run.

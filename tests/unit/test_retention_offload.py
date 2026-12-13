@@ -494,16 +494,30 @@ def test_the_stub_moves_copying_verified_offloaded(archives, env, monkeypatch):
     assert [(r["op"], r["archive"], r["outcome"]) for r in log] == [("offload", name, "offloaded")]
 
 
-def test_every_external_file_and_folder_is_flushed(archives, env, monkeypatch):
-    """Each file and folder offload creates on the target gets `rfs.fullsync`
-    (`F_FULLFSYNC`), as does the stub's folder."""
-    name = install(archives.build(RICH), env)
+def record_flushes(monkeypatch) -> set[tuple[int, int]]:
+    """Credit fsynced payloads only once the group receives a full sync."""
     flushed: set[tuple[int, int]] = set()
+    pending: set[tuple[int, int]] = set()
+
+    def hand_over(fd: int) -> None:
+        st = os.fstat(fd)
+        pending.add((st.st_dev, st.st_ino))
 
     def record(fd: int) -> None:
         st = os.fstat(fd)
         flushed.add((st.st_dev, st.st_ino))
+        if (st.st_dev, st.st_ino) in pending:
+            flushed.update(pending)
+            pending.clear()
+    monkeypatch.setattr(os, "fsync", hand_over)
     monkeypatch.setattr(rfs, "fullsync", record)
+    return flushed
+
+
+def test_every_external_file_and_folder_is_flushed(archives, env, monkeypatch):
+    """Directories, the marker and the stub's folder still get full syncs."""
+    name = install(archives.build(RICH), env)
+    flushed = record_flushes(monkeypatch)
     assert outcomes(offload(env)) == {name: "offloaded"}
     made = [env.external(name), env.target / rof.FOLDER, env.archive(name)]
     made += [Path(d) / n for d, dirs, names in os.walk(env.external(name)) for n in dirs + names]
