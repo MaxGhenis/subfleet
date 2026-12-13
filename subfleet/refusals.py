@@ -79,11 +79,15 @@ FULL_ACCESS_RESUME_FIX = ('add the task to full_access.tasks in policy.json ("*"
                           'or submit the work as a new dispatch with -s workspace-write')
 FULL_ACCESS_RESUME = "full_access_resume"
 FULL_ACCESS_ISOLATED = "full_access_isolated"
+FULL_ACCESS_UNSUPPORTED = "full_access_unsupported"
+FULL_ACCESS_KIND_FIX = "use the sandbox supported by this job"
 
 
 def full_access_policy_fix(details: dict) -> str:
     if details.get(FULL_ACCESS_ISOLATED) is True:
         return "use read-only access for an isolated review or gate round"
+    if details.get(FULL_ACCESS_UNSUPPORTED) is True:
+        return FULL_ACCESS_KIND_FIX
     return FULL_ACCESS_RESUME_FIX if details.get(FULL_ACCESS_RESUME) is True else FULL_ACCESS_FIX
 
 
@@ -95,6 +99,7 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
                     "send a message with message.submit"),
     "turn-block": ("a turn job needs its conversation's turn block", None),
     "unknown-pinned-model": ("unknown pinned model {model}", "pin a model from the live policy"),
+    "resume-only-model": ("the pinned model is resume-only", "use {model} for new jobs and turns"),
     "needs-shell": ("needs a shell: {model} runs {sandbox} jobs without one",
                     "pass -s workspace-write, or pin a Codex model"),
     "list-kind": ("kind must name a job kind", None),
@@ -277,8 +282,7 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     # C-12.12, D-FULL-ACCESS1: a full-access request the daemon or the Codex launch refuses.
     "codex-full-access-refused": ("full access requires a writable, non-isolated job of a supported kind",
                                   "use the sandbox supported by this job"),
-    "full-access-kind": ("this job kind does not support full access",
-                         "use the sandbox supported by this job"),
+    "full-access-kind": ("this job kind does not support full access", FULL_ACCESS_KIND_FIX),
     "full-access-isolated": ("an isolated review reads only, never with full access",
                              "pass -s read-only for an isolated review"),
     # Legacy reason retained in the handler vocabulary (C-16.2).
@@ -458,6 +462,7 @@ LESS_SPECIFIC: dict[str, tuple[tuple[str, str | None], ...]] = {
     "unknown-job": (("unknown job", None),),
     "different-payload": (("request id already used with a different payload", None),),
     "unknown-pinned-model": (("unknown pinned model", HANDLER_MESSAGES["unknown-pinned-model"][1]),),
+    "resume-only-model": (("the pinned model is resume-only", "choose a model from models.list for new work"),),
     "needs-shell": (("needs a shell: the pinned launch runs without one", HANDLER_MESSAGES["needs-shell"][1]),),
     "full-access-policy": (("the policy does not allow full access for this job", FULL_ACCESS_FIX),),
     "policy-workdir": (("these jobs write by policy, and {repository}", HANDLER_MESSAGES["policy-workdir"][1]),
@@ -682,6 +687,18 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
         message = f"{message} ({task} jobs write by policy)"
         fix = (fix + "; or " if fix else "") + _BY_POLICY_FIX
     return message, fix
+
+
+def check_fresh_model(policy: dict, short: str) -> None:
+    """C-11.11: a new job or turn must use a model available for fresh work."""
+    from .adapters.base import AdapterError
+    from .policy import default_model
+
+    entry = policy["models"][short]
+    if entry.get("resume_only"):
+        details = {"model": default_model(policy, entry["provider"])}
+        message, fix = render("resume-only-model", details)
+        raise AdapterError(message, code=7, fix=fix, reason="resume-only-model", details=details)
 
 
 def handler_refusal(error: BaseException) -> tuple[str, str | None]:

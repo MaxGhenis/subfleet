@@ -77,6 +77,32 @@ def flatten_chain(chain: Sequence[str | list[str]], tier_index: int = 0) -> list
                              for name in (entry if isinstance(entry, list) else [entry])))
 
 
+def fresh_models(policy: Mapping[str, Any], provider: str | None = None) -> list[str]:
+    """C-11.11: policy order for new work. Native resumes can still resolve every entry."""
+    return [name for name, entry in policy["models"].items()
+            if not entry.get("resume_only") and (provider is None or entry["provider"] == provider)]
+
+
+def default_model(policy: Mapping[str, Any], provider: str) -> str | None:
+    """The short name models.list recommends for this provider, also used in pin repairs."""
+    models = policy["models"]
+    retired = policy.get("retired") or {}
+    offered = [name for name in fresh_models(policy, provider)
+               if name not in retired and models[name]["id"] not in retired]
+    if not offered:
+        return None
+    tiers = policy.get("tiers") or []
+    if provider == "claude" and "opus" in offered:
+        return "opus"
+    if provider == "codex" and "hard" in tiers:
+        hard = tiers.index("hard")
+        for chain in (policy.get("chains") or {}).values():
+            for name in flatten_chain(chain[hard:hard + 1]):
+                if name in offered:
+                    return name
+    return next((name for name in offered if not models[name].get("scope")), offered[0])
+
+
 #: C-6.23: each caller family's first reviewer, from the other family, at every
 #: tier (Max, d2937 item 3: "a Claude caller gets Sol first"). Older operator
 #: policies need no new key; `load_policy` checks these as it checks the key.
@@ -88,6 +114,8 @@ def _usable_review_default(models: Mapping[str, Any], family: str, name: Any) ->
     """Why `name` cannot be `family`'s default reviewer, or None when it can."""
     if not isinstance(name, str) or name not in models:
         return f"unknown model {name!r}; expected a models key"
+    if models[name].get("resume_only"):
+        return f"model {name!r} is resume-only"
     if models[name].get("provider") == family:
         return "reviewer must be from the other model family"
     return None
@@ -619,6 +647,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
             fail(f"{key}.provider", f"must be one of {', '.join(PROVIDERS)}")
         if not _name(model.get("id")):
             fail(f"{key}.id", "must be a nonempty model id")
+        if "resume_only" in model and type(model["resume_only"]) is not bool:
+            fail(f"{key}.resume_only", "must be a boolean")
         for optional in ("effort", "scope"):
             if optional in model and not _name(model[optional]):
                 fail(f"{key}.{optional}", "must be a nonempty string when provided")
@@ -655,6 +685,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
                 model_key = f"{entry_key}[{offset}]" if isinstance(entry, list) else entry_key
                 if not _name(model) or model not in models:
                     fail(model_key, f"unknown model {model!r}; expected a models key")
+                if models[model].get("resume_only"):
+                    fail(model_key, f"model {model!r} is resume-only")
                 if model in names[:offset]:
                     fail(model_key, f"duplicate model {model!r}")
     if value["fallback"] != "upward-only":
@@ -699,6 +731,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
             fail(f"retired.{alias}", "alias must not shadow a current model short name")
         if not _name(target) or target not in models:
             fail(f"retired.{alias}", f"unknown model {target!r}; expected a models key")
+        if models[target].get("resume_only"):
+            fail(f"retired.{alias}", f"model {target!r} is resume-only")
 
     if not isinstance(value["caps"], dict):
         fail("caps", "must be a map of positive admission bounds")

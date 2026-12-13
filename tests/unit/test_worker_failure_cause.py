@@ -7,10 +7,12 @@ so rendering a hostile exception cannot silently escape ``done``.
 
 from __future__ import annotations
 
+import ast
 import io
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 from hypothesis import given, settings, strategies as st
@@ -177,6 +179,26 @@ def test_retention_error_is_type_only_and_deferred_keeps_count():
     assert "retention" not in service._worker_retry_at
     schedule(service, lambda: None, key="retention")
     assert not service._worker_failures
+
+
+def test_c5_10_names_every_paced_worker_key():
+    source = Path(daemon_module.__file__)
+    contract = (source.parents[1] / "docs/acceptance-contract.md").read_text()
+    clause = next(line for line in contract.splitlines() if line.startswith("- **C-5.10**"))
+    keys = set()
+    for call in ast.walk(ast.parse(source.read_text())):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "_schedule" and any(kw.arg == "paced" and ast.literal_eval(kw.value)
+                                                         for kw in call.keywords)):
+            continue
+        key = call.args[0]
+        if isinstance(key, ast.BinOp) and isinstance(key.op, ast.Add) and ast.unparse(key.right) == "job_id":
+            keys.add(ast.literal_eval(key.left) + "<job>")
+        elif isinstance(key, ast.Subscript) and ast.literal_eval(key.slice) == "attempt_id":
+            keys.add("<attempt_id>")
+        else:
+            keys.add(ast.literal_eval(key))
+    assert keys and not {key for key in keys if f"`{key}`" not in clause}
 
 
 def test_caller_wake_scan_gate_preserves_failure_streak(monkeypatch):

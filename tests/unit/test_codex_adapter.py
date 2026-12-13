@@ -186,7 +186,7 @@ def test_d260_only_a_writable_job_the_policy_allows_reaches_the_network(tmp_path
                                          "hooks={}")
     overrides = [launch.argv[i + 1] for i, value in enumerate(launch.argv) if value == "-c"]
     assert ("sandbox_workspace_write.network_access=true" in overrides) is expected
-    # C-23.6: with the network open, write_stdin (unseen by the guard) is closed.
+    # C-23.6 requests unified exec off. Codex 0.177.3 still offers write_stdin.
     assert ("features.unified_exec=false" in overrides) is expected
 
 

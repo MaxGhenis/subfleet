@@ -9,7 +9,7 @@ from subfleet import daemon as module, protocol
 from subfleet.adapters.base import AdapterError
 from subfleet.adapters.claude import ClaudeAdapter
 from subfleet.adapters.registry import register
-from subfleet.contracts import Credential, Reading, ReadingLabel, Sandbox
+from subfleet.contracts import Credential, Outcome, OutcomeClass, Reading, ReadingLabel, Sandbox
 from subfleet.daemon import Daemon, after, native_session_lease_key, utcnow
 from subfleet.procs import Containment
 from subfleet.policy import load_policy
@@ -206,6 +206,61 @@ def reload_policy(daemon):
     policy_path = daemon.root / "policy.json"
     policy_path.write_text(json.dumps(daemon.policy))
     daemon.policy = load_policy(policy_path)
+
+
+@pytest.mark.parametrize("pin", ["nonexistent-legacy", "nonexistent-model-id", "nonexistent-unknown"])
+def test_resume_only_is_refused_for_fresh_pins_and_omitted_from_choices(state_daemon, pin):
+    daemon, harness = state_daemon
+    daemon.policy["models"]["nonexistent-legacy"] = {
+        "provider": "codex", "id": "nonexistent-model-id", "resume_only": True}
+    daemon.policy["models"]["nonexistent-normal"] = {"provider": "codex", "id": "nonexistent-current-id"}
+    daemon.policy["chains"]["lookup"][-1] = "nonexistent-normal"
+    reload_policy(daemon)
+    with pytest.raises(AdapterError) as raised:
+        daemon.dispatch("submit", harness.submit_args(pinned_model=pin))
+    error = raised.value
+    assert error.code == 7 and daemon.store.list_jobs() == []
+    if pin == "nonexistent-unknown":
+        assert error.reason == "unknown-pinned-model"
+        assert "nonexistent-normal" in str(error) and "nonexistent-legacy" not in str(error)
+    else:
+        reply = protocol.refuse("nonexistent-request", error).error
+        assert "resume-only" in reply.message
+        assert "nonexistent-normal" in reply.fix == error.fix
+
+
+@pytest.mark.parametrize("rollover", [False, True], ids=["recorded-alias", "source-id"])
+def test_resume_only_source_survives_a_transient_retry(state_daemon, monkeypatch, rollover):
+    """C-11.11: only the source attempt can authorize the legacy pin, including on retry."""
+    daemon, harness = state_daemon
+    old_id = "nonexistent-legacy-id"
+    daemon.policy["models"]["nonexistent-source"] = {"provider": "codex", "id": old_id}
+    source, attempt = finished_source(daemon, harness, pinned_model="nonexistent-source")
+    assert attempt["model_requested"] == old_id
+    models = daemon.policy["models"]
+    name = "nonexistent-source"
+    if rollover:
+        models[name]["id"] = "nonexistent-new-id"
+        # A retired spelling can shadow the old id. Resuming and retrying
+        # must stick to the id recorded on the attempt.
+        daemon.policy["retired"][old_id] = name
+        name = "nonexistent-legacy"
+    models[name] = {"provider": "codex", "id": old_id, "effort": "high", "resume_only": True}
+    reload_policy(daemon)
+    assert module._resume_pin(daemon.policy, "nonexistent-source", old_id) == name
+    resumed, first, adir = reserve(daemon, harness, kind="resume", parent_job_id=source)
+    assert daemon.store.get_job(resumed)["pinned_model"] == name
+    assert first["model_requested"] == old_id
+
+    monkeypatch.setattr(FakeAdapter, "classify", lambda *_: Outcome(OutcomeClass.TRANSIENT, "fixture"))
+    daemon._finalize(receipt_fixture(daemon, first, adir, rc=1))
+    daemon.store.update_job(resumed, next_check_at=None)
+    daemon._admit()
+    _, retry = daemon.store.list_attempts(resumed)
+    assert (retry["lane_id"], retry["model_requested"]) == (first["lane_id"], old_id)
+    assert json.loads(retry["evidence_json"])["model_short"] == name
+    with pytest.raises(AdapterError, match="resume-only"):
+        daemon.dispatch("submit", harness.submit_args(pinned_model=name))
 
 
 @pytest.mark.parametrize("model_short", ["Astra", "astra-v1-only-name", None, "astra", "gpt-6-astra"])

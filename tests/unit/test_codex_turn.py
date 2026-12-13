@@ -486,7 +486,7 @@ def test_c23_6_a_turn_whose_shell_reaches_the_network_asks_for_unified_exec_off(
     assert command[-2 - len(shell):] == ["-c", "features.unified_exec=false", *shell]
 
 
-def test_c23_6_the_service_launches_network_turns_with_unified_exec_off(tmp_path, monkeypatch):
+def test_c23_6_the_service_passes_the_unified_exec_off_argument_for_network_turns(tmp_path, monkeypatch):
     """The wiring, not the helper alone: the conversation service's launch of a
     Codex turn passes the switch to the server's command and to the turn spec for
     a bypass turn granted the network, and not for one without it or under ask."""

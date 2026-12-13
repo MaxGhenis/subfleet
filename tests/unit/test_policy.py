@@ -25,6 +25,37 @@ def write_policy(tmp_path, value):
     return path
 
 
+@pytest.mark.parametrize("value", [None, 0, 1, "false", [], {}])
+def test_resume_only_requires_a_boolean(tmp_path, policy_data, value):
+    policy_data["models"]["astra"]["resume_only"] = value
+    with pytest.raises(PolicyError) as error:
+        load_policy(write_policy(tmp_path, policy_data))
+    assert error.value.key == "models.astra.resume_only"
+
+
+@pytest.mark.parametrize("key", ["chains.lookup[0]", "chains.review[3][1]",
+                                 "review_family_defaults.claude", "retired.nonexistent"])
+def test_resume_only_cannot_be_a_route(tmp_path, policy_data, key):
+    name = "nonexistent-legacy"
+    model = policy_data["models"][name] = {"provider": "codex", "id": "nonexistent-model-id"}
+    if key == "chains.lookup[0]":
+        policy_data["chains"]["lookup"][0] = name
+    elif key == "chains.review[3][1]":
+        policy_data["chains"]["review"][3] = ["astra", name]
+    elif key == "review_family_defaults.claude":
+        policy_data["review_family_defaults"]["claude"] = name
+    else:
+        policy_data["retired"]["nonexistent"] = name
+    for flag in (None, False):
+        if flag is not None:
+            model["resume_only"] = flag
+        assert resolve_model(load_policy(write_policy(tmp_path, policy_data)), model["id"]) == name
+    model["resume_only"] = True
+    with pytest.raises(PolicyError, match="resume.only") as error:
+        load_policy(write_policy(tmp_path, policy_data))
+    assert error.value.key == key
+
+
 #: D-PROBE-DEADLINE1 r2: what the loader says for every refused `probe_deadline_s`.
 WHOLE_SECONDS = "must be a whole number of seconds from 1 to 900"
 

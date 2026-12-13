@@ -78,7 +78,7 @@ from .frozen_stream import InvalidFrozenStream, freeze_stream, read_freeze_recei
 from .lockwatch import LockWatch
 from .waits import WaitHub
 from .policy import (RETENTION_DEFAULTS, PolicyError, admission_settings, cap as policy_cap, check_lane_credentials,
-                     disk_settings, flatten_chain, load_policy, policy_hash, ramp_settings, startup_notes,
+                     disk_settings, flatten_chain, fresh_models, load_policy, policy_hash, ramp_settings, startup_notes,
                      resolve_model, turn_cap)
 from .retention import RetentionState, maintenance
 from .retention_notices import expire_outcomes
@@ -3145,6 +3145,12 @@ class Daemon:
         pin = ({**job, "pinned_lane": last["lane_id"], "pinned_model": last["model_requested"]}
                if last and last["outcome_class"] == "transient" and transient[lane_of[last["lane_id"]]] == 1
                and not _capacity_steer_of(last["evidence_json"]) and self._retry_pair_routable(last) else None)
+        if pin and job.get("kind") == "resume":
+            # A retired spelling can shadow the provider ID. Keep the source's
+            # resume-only entry (and its effort) on the same-lane retry.
+            short = _resume_pin(self.policy, job["pinned_model"], last["model_requested"])
+            if self.policy["models"].get(short, {}).get("resume_only"):
+                pin["pinned_model"] = short
         return previous, exclusions, pin
 
     def _capacity_steer(self, job: dict, previous: list[dict], now: datetime | None = None) -> dict[str, str]:
@@ -3497,12 +3503,14 @@ class Daemon:
                         # C-12.4: a resume's pin is its source attempt's model, which its
                         # caller cannot change (`_resume_submission`): its repair is a fresh job.
                         raise AdapterError(f"unknown pinned model {pin!r}; policy models: "
-                                           + ", ".join(self.policy["models"]), code=7,
+                                           + ", ".join(fresh_models(self.policy)), code=7,
                                            fix=refusals.RESUME_PIN_FIX if resume is not None
                                            else "pin a model from the live policy",
                                            reason="unknown-pinned-model",
                                            details={"model": pin, **({refusals.RESUME_PIN: True}
                                                                      if resume is not None else {})}) from pin_error
+                    if resume is None:
+                        refusals.check_fresh_model(self.policy, model)
                 if args.needs_shell is not None and type(args.needs_shell) is not bool:
                     raise ValueError("needs_shell must be true or false")
                 if args.provider_qos is not None and (type(args.provider_qos) is not str
@@ -3589,7 +3597,7 @@ class Daemon:
                         allow_same_family=args.allow_same_family), {"mcp_servers": mcp_servers})
                     task_model = chain[0] if chain else None
                 else:
-                    task_model = next((k for k, v in self.policy["models"].items() if v["provider"] == lane.provider), None)
+                    task_model = next(iter(fresh_models(self.policy, lane.provider)), None)
                 if mcp_servers:
                     self._refuse_mcp(mcp_servers, sandbox, task_model, lane, turn)
                 # C-6.23: a review whose policy names no other-family reviewer
@@ -7102,22 +7110,24 @@ class Daemon:
 
     def _refuse_full_access(self, args: protocol.SubmitArgs) -> None:
         """C-12.12: an eligible explicit request must also support a writable launch."""
-        self._refuse_full_access_policy(args.task, resume=args.kind == "resume",
+        unsupported = args.kind not in FULL_ACCESS_JOB_KINDS
+        self._refuse_full_access_policy(args.task, resume=args.kind == "resume", unsupported=unsupported,
                                         isolated=args.isolated_review or args.kind == "gate-review")
-        if args.kind not in FULL_ACCESS_JOB_KINDS:
+        if unsupported:
             message, fix = refusals.HANDLER_MESSAGES["full-access-kind"]
             raise AdapterError(message, code=7, fix=fix, reason="full-access-kind")
         if args.isolated_review:
             message, fix = refusals.HANDLER_MESSAGES["full-access-isolated"]
             raise AdapterError(message, code=7, fix=fix, reason="full-access-isolated")
 
-    def _refuse_full_access_policy(self, task: str | None, *, resume: bool, isolated: bool = False) -> None:
+    def _refuse_full_access_policy(self, task: str | None, *, resume: bool, isolated: bool = False,
+                                   unsupported: bool = False) -> None:
         """C-12.12: admission to full access also depends on the current policy
         at every attempt launch, not just the policy at submission."""
         if not full_access_permitted(self.policy, task):
             what = f"{task} jobs" if task else "a job with no task"
             details = {"task": task, refusals.FULL_ACCESS_RESUME: resume,
-                       refusals.FULL_ACCESS_ISOLATED: isolated}
+                       refusals.FULL_ACCESS_ISOLATED: isolated, refusals.FULL_ACCESS_UNSUPPORTED: unsupported}
             raise AdapterError(f"the policy does not allow full access for {what}", code=7,
                                fix=refusals.full_access_policy_fix(details), reason="full-access-policy",
                                details=details)

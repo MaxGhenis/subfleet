@@ -37,7 +37,7 @@ from ..adapters.base import AdapterError
 from ..adapters.claude import resolve_scoped_model_ids
 from ..contracts import Exit
 from ..ids import holds_credential
-from ..policy import CONVERSATION_DEFAULT_EFFORT, CONVERSATION_DEFAULTS, flatten_chain
+from ..policy import CONVERSATION_DEFAULT_EFFORT, CONVERSATION_DEFAULTS, default_model, fresh_models
 from ..relay import FRAME_MAX as RELAY_FRAME_MAX
 from ..retention_git import discard_registration
 from ..salvage import SalvageError
@@ -411,9 +411,8 @@ class ConversationService:
         observed = self._catalog_cache()
         retired = policy.get("retired") or {}
         models = []
-        for short, entry in policy["models"].items():
-            if provider and entry["provider"] != provider:
-                continue
+        for short in fresh_models(policy, provider or None):
+            entry = policy["models"][short]
             seen = observed.get(entry["provider"], {}).get(entry["id"], {})
             # `default` is whatever one account's settings pick; a conversation names a model.
             values = [v for v in seen.get("values") or [] if v != "default"]
@@ -429,20 +428,11 @@ class ConversationService:
                                     "billing": "usage credits" if entry["provider"] == "claude" else "plan limits"},
                            "image_input": seen.get("image_input"), "observed_at": seen.get("observed_at")})
         defaults = {}
-        hard = (policy.get("tiers") or []).index("hard") if "hard" in (policy.get("tiers") or []) else None
-        hard_models = [short for chain in (policy.get("chains") or {}).values()
-                       if hard is not None and len(chain) > hard
-                       for short in flatten_chain(chain[hard:hard + 1])]
         for name in ("claude", "codex"):
-            offered = [m for m in models if m["provider"] == name and not m["retired"]]
-            preferred = ["opus"] if name == "claude" else hard_models
-            default = next((m for short in preferred for m in offered if m["short"] == short), None)
-            # Retirement is defined by the loaded policy, for every model id.
-            fallback = offered
-            if default is None and fallback:
-                default = next((m for m in fallback if not policy["models"][m["short"]].get("scope")), fallback[0])
-            if default:
-                defaults[name] = default["id"]
+            if not provider or provider == name:
+                default = default_model(policy, name)
+                if default:
+                    defaults[name] = policy["models"][default]["id"]
         return {"models": models, "default_models": defaults,
                 "source": "policy, and each provider's catalog as a turn last reported it"}
 
@@ -2962,6 +2952,7 @@ class ConversationService:
         # Recheck persisted/native conversations and paths that changed since creation.
         self._check_workspace(provider, conversation["workspace"], settings)
         short = policy_model(daemon.policy, provider, settings["model"])
+        refusals.check_fresh_model(daemon.policy, short)
         effort_default = None
         if not settings.get("effort"):
             effort_default = self._default_effort(provider, daemon.policy["models"][short]["id"])
@@ -3464,7 +3455,10 @@ def _refusal(exc: BaseException) -> tuple[bool, str]:
     if isinstance(exc, ConversationError):
         return exc.code != int(Exit.OPERATIONAL), exc.reason
     if isinstance(exc, (AdapterError, protocol.ProtocolError)):
-        return int(exc.code) != int(Exit.OPERATIONAL), protocol.refusal_text(exc)[0]
+        message, fix = protocol.refusal_text(exc)
+        if exc.reason == "resume-only-model" and fix:
+            message = f"{message}. {fix}"
+        return int(exc.code) != int(Exit.OPERATIONAL), message
     return False, refusals.fixed_error(exc)
 
 

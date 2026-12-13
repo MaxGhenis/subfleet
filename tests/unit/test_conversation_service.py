@@ -1169,6 +1169,22 @@ def test_a_permanent_refusal_fails_the_message_with_its_reason(svc, refusal, rea
     assert len(svc.daemon.submits) == 1
 
 
+@pytest.mark.parametrize("pin", ["nonexistent-legacy", "nonexistent-model-id", "nonexistent-model-id[1m]"])
+def test_resume_only_model_is_hidden_and_refused_before_turn_submit(svc, pin):
+    svc.daemon.policy["models"]["nonexistent-legacy"] = {
+        "provider": "claude", "id": "nonexistent-model-id", "resume_only": True}
+    cid = conversation(svc)
+    mid = str(uuid.uuid4())
+    svc.store.submit_message(conversation_id=cid, message_id=mid, after_message_id=None, text="x", attachments=[],
+                             settings={**SETTINGS, "model": pin})
+    svc._dispatch()
+    message = svc.store.message(mid)
+    assert message["state"] == "failed" and not svc.daemon.submits
+    assert "resume-only" in message["state_reason"] and "opus" in message["state_reason"]
+    listed = svc.handle("models.list", {}, None)
+    assert [model["short"] for model in listed["models"]] == ["opus"]
+
+
 def test_an_unknown_model_fails_before_submit(svc):
     """C-26.8: a model this fleet does not route is refused before any job exists."""
     cid = conversation(svc)

@@ -162,6 +162,8 @@ def test_task_policy_and_explicit_access_across_submissions(state_daemon, kind, 
             reply = _submit_on_wire(daemon, ask)
             assert not reply.ok and reply.error.code == 7
             assert reply.error.reason == reason and reply.error.details is None
+            if isolated and reason == "full-access-policy":
+                assert reply.error.fix == "use read-only access for an isolated review or gate round"
             assert _resume_snapshot(daemon) == before
             return
     result = daemon.dispatch("submit", ask)
@@ -261,7 +263,21 @@ def _submit_on_wire(daemon, args):
             return protocol.decode_response(stream.readline())
 
 
-@pytest.mark.parametrize("kind", ["dispatch", "resume"])
+@pytest.mark.parametrize("kind", ["turn", "probe"])
+@pytest.mark.parametrize("allowed", [True, False])
+def test_unsupported_kind_never_suggests_adding_a_task(state_daemon, kind, allowed):
+    daemon, harness = state_daemon
+    if allowed:
+        _allow(daemon, "*")
+    args = protocol.SubmitArgs(**harness.submit_args(kind=kind, task="build", sandbox=FULL_ACCESS))
+    with pytest.raises(AdapterError) as error:
+        daemon.submit(args, turn={} if kind == "turn" else None)
+    assert error.value.reason == ("full-access-kind" if allowed else "full-access-policy")
+    assert protocol.refusal_text(error.value)[1] == error.value.fix == "use the sandbox supported by this job"
+    assert daemon.store.list_jobs() == []
+
+
+@pytest.mark.parametrize("kind", ["dispatch", "resume", "handoff", "revive"])
 def test_queued_full_access_is_refused_if_the_current_policy_withdraws_it(state_daemon, monkeypatch, kind):
     """C-12.12: a queue entry does not confer access under a later policy."""
     from dataclasses import replace
@@ -277,9 +293,16 @@ def test_queued_full_access_is_refused_if_the_current_policy_withdraws_it(state_
     if kind == "resume":
         source = _finished(daemon, harness, **ask)
         ask.update(kind="resume", parent_job_id=source, sandbox=protocol.POLICY_SANDBOX)
+    else:
+        ask.update(kind=kind, no_preamble=kind == "revive")
+    if kind == "revive":
+        # Revives always require a probe, even with measured usage. Supply
+        # its same-pass approval without starting a provider.
+        monkeypatch.setattr(daemon, "_prepare_route", lambda *_: ({("codex-1", "astra")}, daemon._desktop_identity()))
     daemon.dispatch("lanes", {"action": "hold", "lane_id": "codex-1", "until": after(3600)})
     job_id = daemon.dispatch("submit", harness.submit_args(**ask))["job_id"]
-    assert daemon.store.get_job(job_id)["full_access"] is True
+    job = daemon.store.get_job(job_id)
+    assert job["kind"] == kind and job["full_access"] is True
     daemon._admit()
     assert daemon.store.get_job(job_id)["state"] in ("queued", "waiting")
     assert daemon.store.list_attempts(job_id) == []

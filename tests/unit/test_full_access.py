@@ -130,15 +130,19 @@ def test_submit_response_reports_access_and_worktree(tmp_path, capsys, sandbox, 
         assert f"  {location} {worktree} (a copy of this repository's HEAD" in captured.err
 
 
-@pytest.mark.parametrize("resume", [False, True], ids=["dispatch", "resume"])
-def test_full_access_policy_refusal_explains_the_available_repair(resume):
+@pytest.mark.parametrize("details,fix", [
+    ({}, 'add the task to full_access.tasks in policy.json ("*" allows every job), or pass -s workspace-write'),
+    ({"full_access_resume": True}, 'add the task to full_access.tasks in policy.json ("*" allows every job), '
+                                   'or submit the work as a new dispatch with -s workspace-write'),
+    ({"full_access_isolated": True}, "use read-only access for an isolated review or gate round"),
+], ids=["dispatch", "resume", "isolated"])
+def test_full_access_policy_refusal_explains_the_available_repair(details, fix):
     error = protocol.ProtocolError("private diagnostic", code=7, reason="full-access-policy",
-                                   details={"task": "no-such-task", "full_access_resume": resume})
+                                   details={"task": "no-such-task", **details})
     reply = json.loads(protocol.encode(protocol.refuse("no-such-request", error)))
-    repair = "submit the work as a new dispatch with -s workspace-write" if resume else "pass -s workspace-write"
     assert reply["error"] == {
         "code": 7, "reason": "full-access-policy", "message": "the policy does not allow full access for no-such-task jobs",
-        "fix": f'add the task to full_access.tasks in policy.json ("*" allows every job), or {repair}',
+        "fix": fix,
     }
 
 
@@ -320,8 +324,10 @@ def test_a_plain_writer_launches_exactly_as_before(tmp_path, network):
 @pytest.mark.parametrize("changes", [
     {"sandbox": Sandbox.READ_ONLY},
     {"kind": "gate-review"},
+    {"kind": "turn"},
+    {"kind": "probe"},
     {"isolated_review": True},
-], ids=["read-only", "gate-round", "isolated"])
+], ids=["read-only", "gate-round", "turn", "probe", "isolated"])
 def test_a_launch_never_widens_a_job_submit_would_refuse(tmp_path, changes):
     with pytest.raises(AdapterError) as error:
         _codex(tmp_path, _writer(tmp_path, full_access=True, **changes))
@@ -530,10 +536,13 @@ def test_status_json_lists_the_requested_sandbox(root, daemon, request, capsys, 
     assert "full_access" not in row
 
 
-def test_wait_answer_lists_the_requested_sandbox(state_daemon):
+@pytest.mark.parametrize("full_access", [True, False], ids=["full-access", "plain"])
+def test_wait_json_lists_the_requested_sandbox(state_daemon, daemon, capsys, full_access):
     service, _ = state_daemon
-    _add_job(service.store, full_access=True)
+    _add_job(service.store, full_access=full_access)
     service.store.update_job("job", state="succeeded")
-    row, = service._wait_answer(["job"])["jobs"]
-    assert row["sandbox"] == FULL_ACCESS
+    daemon({"wait": lambda req: service._wait_answer(req.args["job_ids"])})
+    assert cli.main(["wait", "job", "--json"]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["sandbox"] == (FULL_ACCESS if full_access else "workspace-write")
     assert "full_access" not in row

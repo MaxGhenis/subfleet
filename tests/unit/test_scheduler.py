@@ -66,6 +66,14 @@ def view(lanes, readings=(), closures=(), attempts=(), jobs=()):
     return build_view(lanes, readings, closures, attempts, jobs, now=NOW)
 
 
+@pytest.mark.parametrize("pin", [None, "codex-1"])
+def test_resume_only_is_never_an_implicit_lane_default(policy, pin):
+    legacy = {"id": "nonexistent-model-id", "provider": "codex", "resume_only": True}
+    policy["models"] = {"nonexistent-legacy": legacy, **policy["models"]}
+    selection = evaluate(policy, view([lane("codex-1"), lane()]), job(task=None, pinned_lane=pin))
+    assert selection.chosen_model == ("astra" if pin else "fable")
+
+
 @pytest.fixture
 def observed_0633():
     return view(

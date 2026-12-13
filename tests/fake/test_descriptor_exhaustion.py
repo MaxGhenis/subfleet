@@ -97,25 +97,43 @@ CHAINED = ("The above exception was the direct cause of the following exception:
 
 
 def stray_tracebacks(text: str) -> list[tuple[str, str]]:
-    """Report the owner and either the exception line or the grouped heading.
+    """Report the owner and the offending exception or group line.
 
     Only plain tracebacks from C-5.10 cause records of descriptor exhaustion pass.
     A chained traceback keeps the owner of its first traceback. Every exception in
     the chain must be exhaustion.
     """
     lines = text.splitlines()
+    nonblank = [i for i, line in enumerate(lines) if line.strip()]
     stray, owner = [], ""
-    for at, line in enumerate(lines):
+    checked = -1
+    for pos, at in enumerate(nonblank):
+        if at <= checked:
+            continue
+        line = lines[at]
+        chained = pos > 0 and lines[nonblank[pos - 1]] in CHAINED
         grouped = line.lstrip(" \t+|") == "Exception Group Traceback (most recent call last):"
-        if not grouped and line != "Traceback (most recent call last):":
-            continue
-        before = [earlier for earlier in lines[:at] if earlier.strip()]
-        if not (before and before[-1] in CHAINED):
-            owner = lines[at - 1] if at else ""
-        if grouped:
+        # CPython omits the heading for an unraised group. Match the margin
+        # and exception count, so source lines starting with operators pass.
+        if grouped or re.match(r"^[ \t]*\| .*\(\d+ sub-exceptions?\)$", line):
+            if not chained:
+                owner = lines[at - 1] if at else ""
             stray.append((owner, line))
+            checked = at
+            while checked + 1 < len(lines) and re.match(r"^[ \t]*[+|][ -]", lines[checked + 1]):
+                checked += 1
             continue
-        raised = next((later for later in lines[at + 1:] if later[:1] not in (" ", "\t")), "")
+        if line == "Traceback (most recent call last):":
+            checked = next((i for i in range(at + 1, len(lines))
+                            if not lines[i].startswith((" ", "\t"))), len(lines))
+        elif chained or (pos + 1 < len(nonblank) and lines[nonblank[pos + 1]] in CHAINED):
+            # A plain cause may also have been printed without a traceback.
+            checked = at
+        else:
+            continue
+        if not chained:
+            owner = lines[at - 1] if at else ""
+        raised = lines[checked] if checked < len(lines) else ""
         if not (CAUSE_RECORD.match(owner) and raised.startswith(EXHAUSTION)):
             stray.append((owner, raised))
     return stray
@@ -320,3 +338,19 @@ def test_c16_6_grouped_traceback_is_rejected_under_a_cause_record():
     +------------------------------------
 """
     assert stray_tracebacks(grouped) == [(owner, heading)]
+
+
+@pytest.mark.parametrize("separator", CHAINED)
+@pytest.mark.parametrize("cause", [
+    "KeyError: 'nonexistent-job'",
+    """  | ExceptionGroup: x (1 sub-exception)
+  +-+---------------- 1 ----------------
+    | KeyError: 'nonexistent-job'
+    +------------------------------------""",
+])
+def test_c16_6_unraised_cause_cannot_borrow_an_earlier_exhaustion_record(separator, cause):
+    owner = "worker admission failed: OSError (1 in a row, next try in 0.5 s)"
+    tail = f"\n\n{separator}\n\nTraceback (most recent call last):\n{EXHAUSTION[0]}\n"
+    assert stray_tracebacks(CI_CAUSE + f"{owner}\n{cause}" + tail) == [(owner, cause.splitlines()[0])]
+    assert stray_tracebacks(CI_CAUSE + f"{owner}\n{EXHAUSTION[1]}" + tail) == []
+    assert stray_tracebacks(CI_CAUSE + f"uncaught\n{EXHAUSTION[1]}" + tail)
