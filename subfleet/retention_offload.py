@@ -723,10 +723,13 @@ def _ownership(folder_fd: int, stub: dict[str, Any], planned: Plan, *,
 
 
 def _sync_payload(fd: int, last: bool) -> None:
-    """Hand this file to the drive and request a cache flush on the group's last file."""
+    """Hand this file to the drive and request a cache flush on the group's last file.
+
+    The claims that follow rest on that flush, so on macOS one the drive refuses fails
+    the archive: a target folder that took the probe proves nothing about its files."""
     os.fsync(fd)
     if last:
-        rfs.fullsync(fd)
+        (rfs.flush_drive if sys.platform == "darwin" else rfs.fullsync)(fd)
         _step("group-flushed")
 
 
@@ -1281,7 +1284,10 @@ def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: 
                 result.update(_offload_one(root, found, where, keep_internal, stub))
             except (Failed, OSError, ValueError, rgit.GitError, rfs.TreeError) as exc:
                 result.update(outcome="failed", error=str(exc))
-            _log(root, {"op": "offload", **result, "volume": where.volume.uuid, "path": where.path_of(name)})
+            try:
+                _log(root, {"op": "offload", **result, "volume": where.volume.uuid, "path": where.path_of(name)})
+            except (OSError, ValueError, rfs.TreeError) as exc:
+                result["log_error"] = str(exc)      # The stub holds the outcome; the log line does not change it.
     except Busy as exc:
         return {**result, "outcome": "skipped", "reason": str(exc)}
     except (OSError, ValueError, rfs.TreeError) as exc:
@@ -1484,10 +1490,15 @@ def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path)
     names left (changed since, or not the archive's)."""
     left: list[str] = []
     folder_fd = _open_below(mount, stub["path"])
-    base_fd = None
-    external_files = None
+    root, base_fd, external_files, finished = base.parent.parent, None, None, False
+
+    def settled() -> None:
+        folder = retention_folder(root, base.name)
+        if folder is not None:
+            raise Failed(f"its job has a retention folder again ({folder}); the rest of its internal copy stays")
+
     try:
-        base_fd = _archive_fd(base.parent.parent, base.name)
+        base_fd = _archive_fd(root, base.name)
         owner = _ownership(folder_fd, stub, found, create=False)
         problems = _verify(mount / stub["path"], folder_fd, found, stub.get("bundle_sha256"))
         if problems:
@@ -1509,6 +1520,7 @@ def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path)
                         raise Failed(f"the external copy of {store} went while the internal one was removed")
                     owner.check(f"files/{store}", there)
                     if stat.S_ISREG(st.st_mode) and st.st_size == size and _digest_at(files_fd, store, size) == sha:
+                        settled()
                         os.unlink(store, dir_fd=files_fd)
                         _step("remove-file")
                     else:
@@ -1534,12 +1546,14 @@ def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path)
                         raise Failed(f"the external {found.bundle} went while the internal one was removed")
                     owner.check(found.bundle, there)
                     if _digest_at(internal, found.bundle, found.bundle_bytes) == stub.get("bundle_sha256"):
+                        settled()
                         os.unlink(found.bundle, dir_fd=internal)
                         _step("remove-bundle")
                     else:
                         left.append(found.bundle)
             finally:
                 os.close(internal)
+        finished = True
     finally:
         if external_files is not None:
             os.close(external_files)
@@ -1547,6 +1561,9 @@ def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path)
         if base_fd is not None:
             try:
                 rfs.fullsync(base_fd)
+            except OSError:
+                if finished:
+                    raise       # Otherwise what stopped the removal is the error to report.
             finally:
                 os.close(base_fd)
     return sorted(set(left))

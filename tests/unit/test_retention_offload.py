@@ -513,6 +513,7 @@ def record_flushes(monkeypatch) -> set[tuple[int, int]]:
             pending.clear()
     monkeypatch.setattr(os, "fsync", hand_over)
     monkeypatch.setattr(rfs, "fullsync", record)
+    monkeypatch.setattr(rfs, "flush_drive", record)   # The group flush, strict on macOS.
     return flushed
 
 

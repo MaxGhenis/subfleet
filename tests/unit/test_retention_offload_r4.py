@@ -549,6 +549,7 @@ def test_payload_flush_precedes_claims_and_exclusive_renames(synthetic, monkeypa
 
     monkeypatch.setattr(os, "fsync", hand_over)
     monkeypatch.setattr(rfs, "fullsync", flush)
+    monkeypatch.setattr(rfs, "flush_drive", flush)    # The group flush, strict on macOS.
     monkeypatch.setattr(rof, "_write_all", write)
     monkeypatch.setattr(rof, "_rename_exclusive", rename)
     assert archive.offload()["outcome"] == "offloaded"
@@ -770,6 +771,84 @@ def test_failed_full_flush_preserves_internal_files_and_resumes(synthetic, monke
     _verify_payloads(archive, archive.internal)
     assert archive.offload()["outcome"] == "offloaded"
     _finish(archive, point)
+
+
+@pytest.mark.parametrize("error", [errno.EINVAL, errno.ENOTSUP, errno.ENOTTY])
+def test_a_refused_group_flush_fails_the_archive_instead_of_falling_back(synthetic, monkeypatch, error):
+    """The target folder took the probe, yet the drive refuses the flush of a file."""
+    archive = synthetic()
+    steps = []
+    original = fcntl.fcntl
+
+    def refuse(fd, op, *args):
+        if op == fcntl.F_FULLFSYNC and steps and steps[-1] == "stage-entry" and stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(error, "synthetic refused group flush")
+        return original(fd, op, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rof.sys, "platform", "darwin")
+        patch.setattr(fcntl, "fcntl", refuse)
+        patch.setattr(rof, "HOOK", steps.append)
+        result = archive.offload()
+    assert result["outcome"] == "failed" and "synthetic refused group flush" in result["error"]
+    assert "group-flushed" not in steps and "removing" not in steps and _state(archive) == "copying"
+    assert not list((archive.external / "files").iterdir())
+    _verify_payloads(archive, archive.internal)
+    assert archive.offload()["outcome"] == "offloaded"
+
+
+@pytest.mark.parametrize("stop", ["removing", "remove-file"])
+def test_a_job_revived_during_the_removal_stops_it(synthetic, monkeypatch, stop):
+    archive = synthetic()
+    fence, steps = archive.root / "retention" / NAME, []
+
+    def revive(step):
+        steps.append(step)
+        if step == stop and steps.count(step) == 1:
+            fence.mkdir(parents=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rof, "HOOK", revive)
+        result = archive.offload()
+    assert result["outcome"] == "failed" and str(fence) in result["error"]
+    gone = [name for name in archive.payloads if not (archive.internal / name).exists()]
+    assert len(gone) == steps.count("remove-file") == (stop == "remove-file")
+    _verify_payloads(archive, archive.external)
+    assert str(fence) in archive.offload()["reason"]
+    fence.rmdir()
+    assert archive.offload()["outcome"] == "offloaded"
+
+
+def test_a_failed_log_line_does_not_hide_the_outcome(synthetic, monkeypatch):
+    archive = synthetic()
+    with monkeypatch.context() as patch:
+        patch.setattr(rof, "_log", lambda *_: (_ for _ in ()).throw(OSError(errno.EIO, "synthetic log failure")))
+        result = archive.offload()
+    assert result["outcome"] == "offloaded" and "synthetic log failure" in result["log_error"]
+    assert _state(archive) == "offloaded"
+
+
+def test_a_failed_last_flush_does_not_hide_why_the_removal_stopped(synthetic, monkeypatch):
+    archive = synthetic()
+    fence, steps = archive.root / "retention" / NAME, []
+    control = fcntl.fcntl
+
+    def revive(step):
+        steps.append(step)
+        if step == "removing":
+            fence.mkdir(parents=True)
+
+    def fail(fd, op, *args):
+        if op == fcntl.F_FULLFSYNC and "removing" in steps and os.path.samestat(os.fstat(fd), archive.internal.stat()):
+            steps.append("injected")
+            raise OSError(errno.EIO, "synthetic flush failure")
+        return control(fd, op, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fcntl, "fcntl", fail)
+        patch.setattr(rof, "HOOK", revive)
+        result = archive.offload()
+    assert "injected" in steps and result["outcome"] == "failed" and str(fence) in result["error"]
 
 
 def test_final_folder_flushes_follow_their_last_rename_before_compaction(synthetic, monkeypatch):

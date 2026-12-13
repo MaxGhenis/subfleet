@@ -199,6 +199,8 @@ def _offload(root: Path, args: argparse.Namespace, as_json: bool) -> int:
         out(f"{verb} {item['archive']}: {item['files']} files, {item['bytes']:,} B{resume}")
     for r in report["results"]:
         detail = r.get("error") or r.get("reason") or ""
+        if r.get("log_error"):
+            detail = "; ".join(filter(None, (detail, f"its log line was not written: {r['log_error']}")))
         out(f"{r['archive']}: {r['outcome']}{': ' + detail if detail else ''}")
     if report["not_examined"]:
         out(f"{report['not_examined']} more archives not examined (--limit)")
