@@ -79,8 +79,8 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from . import render
-from .client import (Client, DEFAULT_TIMEOUT_S, DaemonError, DaemonUnavailable,
-                     busy_pause, refused_while_busy, state_root)
+from .client import (Client, DEFAULT_TIMEOUT_S, DaemonError, DaemonStopped, DaemonUnavailable,
+                     ResponseLost, RestartWindow, busy_pause, refused_while_busy, state_root)
 from .contracts import Exit, JobState, WAIT_POLL_MAX_S
 from .protocol import ProtocolError, service_notice_on_wire
 
@@ -657,7 +657,9 @@ def _wait_and_deliver(client: Client, session: str, job_id: str, deadline: float
                       *, stderr: Any, now, sleep) -> int:
     reserve = min(_NOTICE_RESERVE_S, max(0.0, deadline - now()) / 2)
     poll_deadline = deadline - reserve
-    busy = 0
+    # The candidate lookup already reached the daemon. Retry only its wait.
+    window = RestartWindow()
+    busy, streak = False, 0
     while True:
         remaining = poll_deadline - now()
         if remaining <= 0:
@@ -667,21 +669,27 @@ def _wait_and_deliver(client: Client, session: str, job_id: str, deadline: float
         try:
             result = client.call("wait", {"job_ids": [job_id], "deadline_s": poll},
                                  timeout=min(poll + 10, remaining), retry_busy=False)
-        except (DaemonError, DaemonUnavailable) as exc:
-            # C-16.7: busy is an empty poll; ask again within the budget, and the
-            # next poll has its whole deadline (as #55 on main). A connect refused
-            # after a busy answer is that busy daemon's full backlog, not an
-            # absent daemon (review r2, P1).
-            # An unverifiable lock counts as busy here: the hook's own deadline bounds it.
-            if not ((busy and refused_while_busy(client, exc, deadline_at=poll_deadline) is not False)
-                    if isinstance(exc, DaemonUnavailable) else exc.busy):
+        except (DaemonError, DaemonUnavailable, ResponseLost) as exc:
+            if isinstance(exc, DaemonStopped):
                 return int(Exit.OK)
-            busy += 1
-            sleep(min(busy_pause(busy), max(0.0, poll_deadline - now())))
+            if isinstance(exc, DaemonError):
+                if not exc.busy:
+                    return int(Exit.OK)
+                busy = True
+                window.answered()
+            elif not (busy and isinstance(exc, DaemonUnavailable)
+                      and refused_while_busy(client, exc, deadline_at=poll_deadline) is not False):
+                # The hook's own deadline bounds an unverifiable backlog.
+                busy = False
+                if not window.lost(now()):
+                    return int(Exit.OK)
+            streak += 1
+            sleep(min(busy_pause(streak), max(0.0, poll_deadline - now())))
             continue
         except (ProtocolError, OSError):
             return int(Exit.OK)
-        busy = 0
+        window.answered()
+        busy, streak = False, 0
         if not result.get("timeout"):
             jobs = result.get("jobs")
             rows = ([row for row in jobs if isinstance(row, dict)] if isinstance(jobs, list)

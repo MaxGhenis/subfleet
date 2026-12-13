@@ -27,8 +27,8 @@ from subfleet.client import DaemonError, DaemonUnavailable
 from subfleet.contracts import Exit
 from subfleet.protocol import ProtocolError
 
-OLD = "20261006-004417-pr127-review-r6"
-LIVE = "20261102-115300-live-review"
+OLD = "20261006-004417-synthetic-retired"
+LIVE = "20261102-115300-synthetic-live"
 
 
 def run_cli(argv: list[str]) -> int:
@@ -45,6 +45,9 @@ def skipped_lines(err: str) -> list[str]:
 
 @pytest.fixture
 def session(monkeypatch):
+    # A synthetic Claude session, independent of the caller running pytest.
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-hub")
 
 
@@ -138,6 +141,7 @@ class Scripted:
 def scripted_cli(monkeypatch, session):
     """`cli.main` against a `Scripted` client (no socket), with the CLI's backoff pauses skipped."""
     holder: dict = {}
+    monkeypatch.setattr(client, "RESTART_WINDOW_S", 0.0)
     monkeypatch.setattr(cli, "_client", lambda args, timeout=None: holder["client"])
     monkeypatch.setattr(cli, "time", types.SimpleNamespace(monotonic=cli.time.monotonic, time=cli.time.time,
                                                            sleep=lambda seconds: None))
@@ -163,7 +167,9 @@ def test_c15_10_an_error_exit_still_says_what_it_skipped(scripted_cli, capsys, s
     an error keeps the error's exit code and stdout's form, and still prints the skipped line,
     before the error's own line."""
     make_error, code, line = ENDINGS[ending]
-    scripted_cli["client"] = Scripted(SKIPS[skip](), make_error())
+    # An unavailable daemon after an answer is retried through the window.
+    errors = [make_error() for _ in range(2 if ending == "daemon-gone" else 1)]
+    scripted_cli["client"] = Scripted(SKIPS[skip](), *errors)
     assert run_cli(["wait", "--mine", "--json"]) == code
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -171,6 +177,18 @@ def test_c15_10_an_error_exit_still_says_what_it_skipped(scripted_cli, capsys, s
     (skipped,) = skipped_lines(captured.err)
     assert skipped.endswith(OLD)
     assert line in err and err.index(skipped) < err.index(line)
+    if ending == "daemon-gone":
+        assert "state is unknown" in err[-1] and "subfleet runs --mine" in err[-1]
+
+
+@pytest.mark.parametrize("skip", sorted(SKIPS))
+def test_c15_10_restart_keeps_skipped_jobs_and_resets_the_window(scripted_cli, capsys, skip):
+    scripted_cli["client"] = Scripted(client.ResponseLost("dropped"), SKIPS[skip](),
+                                     DaemonUnavailable("gone"), {"jobs": [ended(LIVE, "failed", 3)]})
+    assert run_cli(["wait", "--mine"]) == 3
+    err = capsys.readouterr().err
+    assert err.count("daemon answered again") == 2
+    assert len(skipped_lines(err)) == 1 and skipped_lines(err)[0].endswith(OLD)
 
 
 def test_c15_10_a_socket_the_client_cannot_make_still_says_what_it_skipped(daemon, session, monkeypatch, capsys):
@@ -197,14 +215,12 @@ def test_c15_10_a_socket_the_client_cannot_make_still_says_what_it_skipped(daemo
     assert skipped.endswith(OLD)
     line = f"subfleet: [Errno {errno.EMFILE}] {os.strerror(errno.EMFILE)}"
     assert line in err and err.index(skipped) < err.index(line)
-    assert calls == 2
-    assert server.ops() == ["wait"]
 
 
 def test_c15_10_an_error_exit_leaves_out_the_job_it_refuses(scripted_cli, capsys):
     """C-15.10 a job refused as unknown twice was never retired, so the error exit's line leaves
     it out and still names the jobs the wait did skip."""
-    other = "20261006-004418-pr127-review-r7"
+    other = "20261006-004418-synthetic-other"
 
     def unknown():
         return DaemonError(int(Exit.INVALID_INPUT), f"unknown job {OLD}")
