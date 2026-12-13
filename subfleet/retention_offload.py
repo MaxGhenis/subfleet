@@ -13,12 +13,16 @@ Offload, for one archive, under an exclusive lock (``<state>/archive/.lock.<name
    the path under the volume, the manifest's SHA-256, file count and bytes,
    the bundle's SHA-256 read before any byte is copied, the original modes,
    time, Subfleet version);
-2. ``files/`` and the bundle are copied to ``DIR/subfleet-archive/<source>/<name>/``:
-   each path created exclusively, directories 0700, files 0600, each file and
-   directory `F_FULLFSYNC`ed; an ownership marker binds the source, archive,
-   manifest and volume UUID and records each exclusive file creation (inode
-   and birth time) before its bytes; a file is copied only from internal
-   bytes that hash to the manifest's SHA-256, or the stub's for the bundle;
+2. ``files/`` and the bundle are copied to ``DIR/subfleet-archive/<source>/<name>/``.
+   The synced ownership marker binds the directory, source, archive, manifest
+   and volume UUID. Create entries exclusively under reserved temporary names
+   in that folder. Set their final modes and timestamps, check copied bytes
+   against the manifest or stub, and full-sync each staged inode. Flush any
+   unlink of a damaged owned entry before recording its successor. Append and
+   full-sync a checksummed batch of claims (inode and birth time) in the
+   marker before renaming any of the batch into place without replacement.
+   Full-sync the final directories, then compact the journal through a
+   full-synced snapshot, atomic replacement, and another directory sync;
 3. the copy is read back: each stored file's SHA-256 against the manifest,
    the bundle's against the stub and its heads against the manifest;
    a mismatch stops the archive with the internal copy untouched;
@@ -31,11 +35,12 @@ Each step is safe to run again after a crash between steps: ``copying``
 keeps each owned external entry that matches the recorded SHA-256 and
 replaces only owned ones that do not, ``verified`` reads the external copy
 back again before it removes anything, and a half-removed internal copy
-continues once the external copy verifies again. Not yet an interruption, an
-error or a kill, between an external entry's exclusive creation and its
-ledger record: that entry is left unrecorded, and every rerun refuses it as
-one this offload did not create until it is removed by hand (review r3's
-second P2, left for the hub). `contents` is the one resolver that says where
+continues once the external copy verifies again. The original one-object
+ledger is also the journal's first line. A rerun sweeps reserved temporaries
+and can discard a final record missing its terminator after checking all
+published entries; a read-only open refuses such a tail. Each final name
+that survived an interruption already has a durable claim. `contents` is the
+one resolver that says where
 an archive's ``files/`` and bundle are: the internal folder, or the external
 folder once removal may have begun (on the mounted volume with the recorded
 UUID; its ledger is matched by inode and birth time, not the device number a
@@ -50,12 +55,15 @@ and flushes them and ``DIR``. All of it runs offline, without the daemon.
 """
 from __future__ import annotations
 
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -78,6 +86,8 @@ HEADROOM = 0.10
 STORED_MODE = 0o600
 OWNER = ".owner.json"
 _OWNER_TEMP = re.compile(r"^\.owner\.[0-9]+\.[0-9]+\.tmp$")
+_ENTRY_TEMP = re.compile(r"^\.offload-(file|dir)\.[0-9]+\.[0-9]+\.tmp$")
+_CLAIM_BATCH = 128
 _RECALL = ".recall."
 _STUB_TEMP = re.compile(r"^\.offload\.json\.[0-9]+\.tmp$")
 _SUFFIX = re.compile(r"^(.+)\.([0-9]+)$")
@@ -422,39 +432,84 @@ def _identity(st: os.stat_result) -> list[int]:
 
 @dataclass
 class Owner:
-    """The external folder's identity and the inodes this offload created.
-
-    An exclusive file creation is recorded durably before any bytes are
-    written, so a torn copy is repairable without claiming unrelated files.
-    """
+    """The external directory's identity and the inodes this offload created."""
 
     fd: int
     data: dict[str, Any]
     marker: list[int]
+    journal: bool = False
+    needs_newline: bool = False
+    torn: int | None = None
 
     def check(self, relative: str, st: os.stat_result) -> None:
         if self.data["entries"].get(relative) != _identity(st):
             raise Failed(f"{relative}: refusing an external entry this offload did not create")
 
-    def save(self) -> None:
+    def _check_marker(self) -> None:
         marker = _lstat_at(self.fd, OWNER)
         if marker is None or _identity(marker) != self.marker:
             raise Failed("the external ownership marker changed")
-        self.marker = _write_owner(self.fd, self.data, replace=True)
 
-    def claim(self, relative: str, fd: int) -> None:
-        self.data["entries"][relative] = _identity(os.fstat(fd))
-        self.save()
+    def _open_marker(self, flags: int) -> int:
+        fd = os.open(OWNER, flags | rfs.O_FILE, dir_fd=self.fd)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or _identity(opened) != self.marker:
+                raise Failed("the external ownership marker changed")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
 
-    def preflight(self) -> None:
-        """Refuse replaced entries before modifying any part of this copy."""
+    def _append(self, claims: list[tuple[str, list[int]]]) -> None:
+        payload = json.dumps(claims, separators=(",", ":")).encode()
+        line = hashlib.sha256(payload).hexdigest().encode() + b" " + payload + b"\n"
+        if self.needs_newline:
+            line = b"\n" + line
+        fd = self._open_marker(os.O_WRONLY | os.O_APPEND)
+        try:
+            _step("ledger-before-append")
+            _write_all(fd, line)
+            _step("ledger-appended")
+            rfs.fullsync(fd)
+            self._check_marker()
+            _step("ledger-synced")
+        finally:
+            os.close(fd)
+        self.data["entries"].update(claims)
+        self.journal = True
+        self.needs_newline = False
+
+    def compact(self) -> None:
+        if self.journal:
+            self._check_marker()
+            self.marker = _write_owner(self.fd, self.data, previous=self.marker)
+            self.journal = False
+            _step("ledger-compacted")
+
+    def recover_tail(self) -> None:
+        if self.torn is not None:
+            fd = self._open_marker(os.O_WRONLY)
+            try:
+                os.ftruncate(fd, self.torn)
+                rfs.fullsync(fd)
+            finally:
+                os.close(fd)
+            self.torn = None
+
+    def preflight(self, planned: Plan) -> None:
+        """Refuse unclaimed or replaced entries before using this copy."""
+        entries = set(self.data["entries"])
+        entries.update(f"files/{store}" for store in planned.stores)
+        if planned.bundle:
+            entries.add(planned.bundle)
         files = _lstat_at(self.fd, "files")
         files_fd = None
         if files is not None:
             self.check("files", files)
             files_fd = rfs.open_dir("files", dir_fd=self.fd, expect=files)
         try:
-            for relative in self.data["entries"]:
+            for relative in entries:
                 if relative == "files":
                     continue
                 if relative.startswith("files/"):
@@ -477,50 +532,138 @@ def _unlink_quietly(folder_fd: int, name: str) -> None:
         pass
 
 
-def _write_owner(folder_fd: int, data: dict[str, Any], *, replace: bool) -> list[int]:
-    """Write the ledger through a synced temporary file, linked (the first
-    write) or renamed over the ledger. An error at any point removes the
-    temporary; one a crash leaves is swept by the next `_ownership(create=True)`."""
-    temporary = f".owner.{os.getpid()}.{time.time_ns()}.tmp"
+def _write_all(fd: int, data: bytes) -> None:
+    pending = memoryview(data)
+    while pending:
+        written = os.write(fd, pending)
+        if written == 0:
+            raise OSError(errno.EIO, "writing the offload file made no progress")
+        pending = pending[written:]
+
+
+def _owner_temp(kind: str) -> str:
+    return f".{kind}.{os.getpid()}.{time.time_ns()}.tmp"
+
+
+def _write_owner(folder_fd: int, data: dict[str, Any], *, previous: list[int] | None = None) -> list[int]:
+    """Publish a synced snapshot through an exclusive link or atomic replace."""
+    temporary = _owner_temp("owner")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                  0o600, dir_fd=folder_fd)
+    identity = None
     try:
         try:
-            pending = memoryview(json.dumps(data, sort_keys=True).encode() + b"\n")
-            while pending:
-                pending = pending[os.write(fd, pending):]
+            identity = _identity(os.fstat(fd))
+            _step("ledger-temp")
+            _write_all(fd, json.dumps(data, separators=(",", ":")).encode() + b"\n")
             os.fchmod(fd, 0o600)
             rfs.fullsync(fd)
-            identity = _identity(os.fstat(fd))
         finally:
             os.close(fd)
-        if replace:
+        _step("ledger-first" if previous is None else "ledger-compact")
+        staged = _lstat_at(folder_fd, temporary)
+        if staged is None or _identity(staged) != identity:
+            raise Failed("the staged ownership marker changed")
+        if previous is not None:
+            marker = _lstat_at(folder_fd, OWNER)
+            if marker is None or _identity(marker) != previous:
+                raise Failed("the external ownership marker changed")
             os.replace(temporary, OWNER, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+            _step("ledger-replaced")
         else:
-            _step("ledger-first")
             os.link(temporary, OWNER, src_dir_fd=folder_fd, dst_dir_fd=folder_fd, follow_symlinks=False)
+            _step("ledger-linked")
             os.unlink(temporary, dir_fd=folder_fd)
     except Exception:
-        _unlink_quietly(folder_fd, temporary)
+        staged = _lstat_at(folder_fd, temporary)
+        if identity is not None and staged is not None and _identity(staged) == identity:
+            _unlink_quietly(folder_fd, temporary)
         raise
     rfs.fullsync(folder_fd)
     return identity
 
 
-def _sweep_owner_temps(folder_fd: int) -> None:
-    """Under the archive's lock: remove the ledger temporaries a crash left."""
+def _sweep_owner_temps(folder_fd: int, *, entries: bool = False) -> None:
+    """Sweep reserved ledger and staging names while holding the archive lock."""
     swept = False
     for name in os.listdir(folder_fd):
-        if _OWNER_TEMP.match(name):
-            found = _lstat_at(folder_fd, name)
-            if found is not None and stat.S_ISREG(found.st_mode):
-                _unlink_quietly(folder_fd, name)
-                swept = True
+        staged = _ENTRY_TEMP.fullmatch(name) if entries else None
+        if not staged and not _OWNER_TEMP.fullmatch(name):
+            continue
+        found = _lstat_at(folder_fd, name)
+        if found is None:
+            continue
+        if staged and staged[1] == "dir":
+            if not stat.S_ISDIR(found.st_mode):
+                continue
+            try:
+                os.rmdir(name, dir_fd=folder_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                    continue
+                raise
+        elif stat.S_ISREG(found.st_mode):
+            _unlink_quietly(folder_fd, name)
+        else:
+            continue
+        swept = True
     if swept:
         rfs.fullsync(folder_fd)
 
 
-def _ownership(folder_fd: int, stub: dict[str, Any], *, create: bool) -> Owner:
+def _valid_claim(relative: Any, identity: Any) -> bool:
+    return (_valid_relative(relative) and relative.count("/") <= 1
+            and ("/" not in relative or relative.startswith("files/"))
+            and isinstance(identity, list) and len(identity) == 2
+            and all(type(value) is int for value in identity))
+
+
+def _read_owner(fd: int, folder_fd: int, expected: dict[str, Any], archive: str) -> Owner:
+    """Read the original snapshot followed by complete, checksummed batches."""
+    def damaged(detail: str) -> Failed:
+        return Failed(f"the external ownership marker {OWNER} of {archive} is damaged "
+                      f"({detail}); left as it is")
+
+    opened = os.fstat(fd)
+    if not stat.S_ISREG(opened.st_mode) or opened.st_size > 128 << 20:
+        raise damaged("not a regular metadata file of a supported size")
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+        first = stream.readline()
+        try:
+            data = json.loads(first)
+        except ValueError as exc:
+            raise damaged(str(exc)) from None
+        if not isinstance(data, dict) or any(data.get(key) != value for key, value in expected.items()) \
+                or not isinstance(data.get("entries"), dict):
+            raise Failed("the external folder belongs to another archive or source")
+        entries = data["entries"]
+        if not all(_valid_claim(relative, identity) for relative, identity in entries.items()):
+            raise damaged("malformed ownership ledger")
+        owner = Owner(folder_fd, data, _identity(opened), needs_newline=not first.endswith(b"\n"))
+        offset = len(first)
+        for line in stream:
+            if not line.endswith(b"\n"):
+                owner.torn = offset
+                break
+            checksum, _, payload = line[:-1].partition(b" ")
+            if hashlib.sha256(payload).hexdigest().encode() != checksum:
+                raise damaged(f"invalid journal checksum at byte {offset}")
+            try:
+                claims = json.loads(payload)
+            except ValueError as exc:
+                raise damaged(f"invalid journal batch at byte {offset}: {exc}") from None
+            if not isinstance(claims, list) or not 1 <= len(claims) <= _CLAIM_BATCH or not all(
+                isinstance(claim, list) and len(claim) == 2 and _valid_claim(*claim) for claim in claims
+            ):
+                raise damaged(f"malformed journal batch at byte {offset}")
+            entries.update(claims)
+            owner.journal = True
+            offset += len(line)
+        return owner
+
+
+def _ownership(folder_fd: int, stub: dict[str, Any], planned: Plan, *,
+               create: bool, drop: bool = False) -> Owner:
     parts = stub["path"].split("/")
     source = parts[-2] if len(parts) >= 3 else ""
     if re.fullmatch(r"[0-9a-f]{64}", source) is None:
@@ -532,46 +675,32 @@ def _ownership(folder_fd: int, stub: dict[str, Any], *, create: bool) -> Owner:
     st = _lstat_at(folder_fd, OWNER)
     if st is None:
         # Only ledger temporaries (a crash in the first ledger write): unclaimed.
-        if not create or [n for n in os.listdir(folder_fd) if not _OWNER_TEMP.match(n)]:
+        if not create or any(not _OWNER_TEMP.fullmatch(n) for n in os.listdir(folder_fd)):
             raise Failed("the external folder is not owned by this archive; left as it is")
         _sweep_owner_temps(folder_fd)
         if os.listdir(folder_fd):
             raise Failed("the external folder is not owned by this archive; left as it is")
         data = {**expected, "entries": {}}
-        marker = _write_owner(folder_fd, data, replace=False)
+        owner = Owner(folder_fd, data, _write_owner(folder_fd, data))
     else:
         fd = os.open(OWNER, rfs.O_FILE, dir_fd=folder_fd)
         try:
-            opened = os.fstat(fd)
-            if not stat.S_ISREG(opened.st_mode) or opened.st_size > 64 << 20:
-                raise Failed("the external ownership marker is not a regular metadata file")
-            chunks = []
-            while chunk := os.read(fd, rfs.CHUNK):
-                chunks.append(chunk)
-            try:
-                data = json.loads(b"".join(chunks))
-            except ValueError as exc:
-                raise Failed(f"the external ownership marker {OWNER} of {stub['archive']} is damaged "
-                             f"({exc}); left as it is") from None
-            marker = _identity(opened)
-            if not isinstance(data, dict) or any(data.get(key) != value for key, value in expected.items()) \
-                    or not isinstance(data.get("entries"), dict):
-                raise Failed("the external folder belongs to another archive or source")
-            for relative, identity in data["entries"].items():
-                if not _valid_relative(relative) or len(relative.split("/")) > 2 \
-                        or ("/" in relative and not relative.startswith("files/")) \
-                        or not isinstance(identity, list) or len(identity) != 2 \
-                        or any(not isinstance(value, int) for value in identity):
-                    raise Failed("the external ownership ledger is malformed")
+            owner = _read_owner(fd, folder_fd, expected, stub["archive"])
+            owner._check_marker()
+            if _identity(st) != owner.marker:
+                raise Failed("the external ownership marker changed")
+            if owner.torn is not None and not (create or drop):
+                raise Failed(f"the external ownership marker {OWNER} has a torn final journal record")
+            owner.preflight(planned)
             if create:
                 os.fchmod(fd, 0o600)
                 rfs.fullsync(fd)
         finally:
             os.close(fd)
+        if create or drop:
+            owner.recover_tail()
         if create:
-            _sweep_owner_temps(folder_fd)
-    owner = Owner(folder_fd, data, marker)
-    owner.preflight()
+            _sweep_owner_temps(folder_fd, entries=True)
     if create:
         os.fchmod(folder_fd, 0o700)
         rfs.fullsync(folder_fd)
@@ -579,10 +708,9 @@ def _ownership(folder_fd: int, stub: dict[str, Any], *, create: bool) -> Owner:
 
 
 def _copy_into(src_dir_fd: int, name: str, dst_dir_fd: int, dst_name: str, mode: int,
-               *, created: Callable[[int], None] | None = None, sha256: str | None = None) -> None:
+               *, staged: bool = False, sha256: str | None = None) -> list[int]:
     """Copy one regular file into a new path (created exclusively), with its
-    mtime, `mode`, and a full sync. With `sha256`, the bytes read must hash to
-    it: else the new copy is removed again and `Failed` names the file."""
+    mtime, `mode`, and a full sync. Return its final inode and birth time."""
     src = os.open(name, rfs.O_FILE, dir_fd=src_dir_fd)
     try:
         st = os.fstat(src)
@@ -591,11 +719,8 @@ def _copy_into(src_dir_fd: int, name: str, dst_dir_fd: int, dst_name: str, mode:
         dst = os.open(dst_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                       dir_fd=dst_dir_fd)
         try:
-            # Darwin can lower birthtime when mtime is set earlier. Establish
-            # the final timestamps before persisting the inode's identity.
-            os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
-            if created is not None:
-                created(dst)
+            if staged:
+                _step("stage-entry")
             _nocache(dst)
             digest = hashlib.sha256()
             offset = 0
@@ -604,9 +729,7 @@ def _copy_into(src_dir_fd: int, name: str, dst_dir_fd: int, dst_name: str, mode:
                 if not chunk:
                     break
                 digest.update(chunk)
-                view = memoryview(chunk)
-                while view:
-                    view = view[os.write(dst, view):]
+                _write_all(dst, chunk)
                 offset += len(chunk)
             if sha256 is not None and digest.hexdigest() != sha256:
                 named, held = _lstat_at(dst_dir_fd, dst_name), os.fstat(dst)
@@ -615,19 +738,66 @@ def _copy_into(src_dir_fd: int, name: str, dst_dir_fd: int, dst_name: str, mode:
                 raise Failed(f"{name}: the internal copy does not match the SHA-256 recorded for it; "
                              "not copied, and nothing that matches was replaced")
             os.fchmod(dst, mode)
+            # Darwin can lower birth time when mtime is set earlier.
             os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
             rfs.fullsync(dst)
+            return _identity(os.fstat(dst))
         finally:
             os.close(dst)
     finally:
         os.close(src)
 
 
-def _place(src_dir_fd: int | None, name: str, dst_dir_fd: int, size: int, sha256: str, mode: int,
-           *, owner: Owner, relative: str) -> None:
-    """Make `name` in `dst_dir_fd` a copy of the source: an existing entry is
-    kept if it already holds the bytes `sha256` names, else replaced from a
-    source that must hash to `sha256` too (`_copy_into`)."""
+_libc = ctypes.CDLL(None, use_errno=True)
+if sys.platform == "darwin":
+    _rename_exclusive, _rename_flag = getattr(_libc, "renameatx_np", None), 0x4  # RENAME_EXCL
+else:
+    _rename_exclusive, _rename_flag = getattr(_libc, "renameat2", None), 0x1  # RENAME_NOREPLACE
+if _rename_exclusive is not None:
+    _rename_exclusive.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+
+
+@dataclass(frozen=True)
+class Staged:
+    name: str
+    relative: str
+    temporary: str
+    identity: list[int]
+    replaces: bool = False
+
+
+def _publish(owner: Owner, dest_fd: int, batch: list[Staged], *, copied: str | None = None) -> None:
+    if not batch:
+        return
+    if _rename_exclusive is None:
+        raise Failed("the platform does not support exclusive rename for offload")
+    for entry in batch:
+        previous = _lstat_at(dest_fd, entry.name) if entry.replaces else None
+        if previous is not None:
+            owner.check(entry.relative, previous)
+            os.unlink(entry.name, dir_fd=dest_fd)
+    if any(entry.relative in owner.data["entries"] for entry in batch):
+        # Make even an earlier unlink durable before changing the old claim.
+        rfs.fullsync(dest_fd)
+    owner._append([(entry.relative, entry.identity) for entry in batch])
+    for entry in batch:
+        staged = _lstat_at(owner.fd, entry.temporary)
+        if staged is None or _identity(staged) != entry.identity:
+            raise Failed(f"{entry.relative}: staged entry changed before publication")
+        if _rename_exclusive(owner.fd, os.fsencode(entry.temporary), dest_fd, os.fsencode(entry.name),
+                             _rename_flag) != 0:
+            error = ctypes.get_errno()
+            if error == errno.EEXIST:
+                raise Failed(f"{entry.relative}: refusing an external entry this offload did not create")
+            raise OSError(error, os.strerror(error), entry.relative)
+        _step("publish-entry")
+        if copied:
+            _step(copied)
+
+
+def _place(src_dir_fd: int | None, name: str, dst_dir_fd: int, size: int, sha256: str,
+           *, owner: Owner, relative: str) -> Staged | None:
+    """Keep a verified owned entry, or stage its replacement in the archive folder."""
     st = _lstat_at(dst_dir_fd, name)
     if st is not None:
         owner.check(relative, st)
@@ -635,17 +805,16 @@ def _place(src_dir_fd: int | None, name: str, dst_dir_fd: int, size: int, sha256
             fd = os.open(name, rfs.O_FILE, dir_fd=dst_dir_fd)
             try:
                 owner.check(relative, os.fstat(fd))
-                os.fchmod(fd, mode)
+                os.fchmod(fd, STORED_MODE)
                 rfs.fullsync(fd)
             finally:
                 os.close(fd)
-            return
+            return None
     if src_dir_fd is None or _lstat_at(src_dir_fd, name) is None:
         raise Failed(f"{name}: the external copy does not hold it and no internal copy is left to copy")
-    if st is not None:
-        _remove_at(dst_dir_fd, name)
-    _copy_into(src_dir_fd, name, dst_dir_fd, name, mode,
-               created=lambda fd: owner.claim(relative, fd), sha256=sha256)
+    temporary = _owner_temp("offload-file")
+    identity = _copy_into(src_dir_fd, name, owner.fd, temporary, STORED_MODE, staged=True, sha256=sha256)
+    return Staged(name, relative, temporary, identity, replaces=st is not None)
 
 
 def _heads_ok(folder_fd: int, name: str, expected: dict[str, str]) -> bool:
@@ -739,7 +908,7 @@ def contents(root: Path, name: str) -> Path:
     found, folder = _external(stub)
     folder_fd = _open_below(found.mount, stub["path"])
     try:
-        _ownership(folder_fd, stub, create=False)
+        _ownership(folder_fd, stub, plan(root, name), create=False)
     finally:
         os.close(folder_fd)
     return folder
@@ -1061,7 +1230,7 @@ def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
     if stub["state"] == "copying":
         folder_fd = _open_below(where.volume.mount, stub["path"], create=True, private=True)
         try:
-            owner = _ownership(folder_fd, stub, create=True)
+            owner = _ownership(folder_fd, stub, found, create=True)
             _copy_all(base, folder_fd, found, stub.get("bundle_sha256"), owner=owner)
             _step("copied")
             problems = _verify(folder, folder_fd, found, stub.get("bundle_sha256"))
@@ -1078,7 +1247,7 @@ def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
         # the internal files still whole, and read back once more.
         folder_fd = _open_below(where.volume.mount, stub["path"], private=True)
         try:
-            owner = _ownership(folder_fd, stub, create=True)
+            owner = _ownership(folder_fd, stub, found, create=True)
             problems = _verify(folder, folder_fd, found, stub.get("bundle_sha256"))
             if problems:
                 internal_fd = _archive_fd(root, name)
@@ -1141,20 +1310,22 @@ def _copy_all(base: Path, folder_fd: int, found: Plan, bundle_sha: str | None, *
     """Make the external folder hold the stored files and the bundle, copying
     what it lacks from the internal archive: stored files against the
     manifest's SHA-256, the bundle against the one the stub recorded."""
-    owner.preflight()
-    made_files = False
-    try:
-        os.mkdir("files", 0o700, dir_fd=folder_fd)
-        made_files = True
-        rfs.fullsync(folder_fd)
-    except FileExistsError:
-        pass
+    owner.preflight(found)
+    if _lstat_at(folder_fd, "files") is None:
+        temporary = _owner_temp("offload-dir")
+        os.mkdir(temporary, 0o700, dir_fd=folder_fd)
+        _step("stage-entry")
+        staged = rfs.open_dir(temporary, dir_fd=folder_fd)
+        try:
+            os.fchmod(staged, 0o700)
+            rfs.fullsync(staged)
+            entry = Staged("files", "files", temporary, _identity(os.fstat(staged)))
+        finally:
+            os.close(staged)
+        _publish(owner, folder_fd, [entry])
     files_fd = rfs.open_dir("files", dir_fd=folder_fd)
     try:
-        if made_files:
-            owner.claim("files", files_fd)
-        else:
-            owner.check("files", os.fstat(files_fd))
+        owner.check("files", os.fstat(files_fd))
         os.fchmod(files_fd, 0o700)
         if found.stores:
             archive_fd = _archive_fd(base.parent.parent, base.name)
@@ -1166,10 +1337,17 @@ def _copy_all(base: Path, folder_fd: int, found: Plan, bundle_sha: str | None, *
             finally:
                 os.close(archive_fd)
             try:
+                batch: list[Staged] = []
                 for store, (size, sha) in sorted(found.stores.items()):
-                    _place(source, store, files_fd, size, sha, STORED_MODE,
-                           owner=owner, relative=f"files/{store}")
-                    _step("copy-file")
+                    entry = _place(source, store, files_fd, size, sha, owner=owner, relative=f"files/{store}")
+                    if entry is None:
+                        _step("copy-file")
+                        continue
+                    batch.append(entry)
+                    if len(batch) == _CLAIM_BATCH:
+                        _publish(owner, files_fd, batch, copied="copy-file")
+                        batch.clear()
+                _publish(owner, files_fd, batch, copied="copy-file")
             finally:
                 if source is not None:
                     os.close(source)
@@ -1181,12 +1359,16 @@ def _copy_all(base: Path, folder_fd: int, found: Plan, bundle_sha: str | None, *
             raise Failed(f"{found.bundle}: {STUB} records no checksum; nothing copied")
         source = _archive_fd(base.parent.parent, base.name)
         try:
-            _place(source, found.bundle, folder_fd, found.bundle_bytes, bundle_sha, STORED_MODE,
-                   owner=owner, relative=found.bundle)
-            _step("copy-bundle")
+            entry = _place(source, found.bundle, folder_fd, found.bundle_bytes, bundle_sha,
+                           owner=owner, relative=found.bundle)
+            if entry is None:
+                _step("copy-bundle")
+            else:
+                _publish(owner, folder_fd, [entry], copied="copy-bundle")
         finally:
             os.close(source)
     rfs.fullsync(folder_fd)
+    owner.compact()
 
 
 def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path) -> list[str]:
@@ -1198,7 +1380,7 @@ def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path)
     external_files = None
     try:
         base_fd = _archive_fd(base.parent.parent, base.name)
-        owner = _ownership(folder_fd, stub, create=False)
+        owner = _ownership(folder_fd, stub, found, create=False)
         problems = _verify(mount / stub["path"], folder_fd, found, stub.get("bundle_sha256"))
         if problems:
             raise Failed("the external copy changed before internal removal: " + ", ".join(problems[:5]))
@@ -1365,17 +1547,17 @@ def _recall_one(root: Path, name: str, stub: dict[str, Any], drop_external: bool
     out: dict[str, Any] = {"files": len(found.stores), "bytes": found.total, "copied_back": 0}
     external: dict[str, Any] = {}
 
-    def folder() -> tuple[Path, int]:
+    def folder(*, dropping: bool = False) -> tuple[Path, Owner]:
         if "fd" not in external:
             volume, path = _external(stub)
             fd = _open_below(volume.mount, stub["path"])
             try:
-                _ownership(fd, stub, create=False)
+                owner = _ownership(fd, stub, found, create=False, drop=dropping)
             except BaseException:
                 os.close(fd)
                 raise
-            external["path"], external["fd"] = path, fd
-        return external["path"], external["fd"]
+            external.update(path=path, fd=fd, owner=owner)
+        return external["path"], external["owner"]
 
     base_fd = _archive_fd(root, name)
     try:
@@ -1401,7 +1583,7 @@ def _recall_one(root: Path, name: str, stub: dict[str, Any], drop_external: bool
                             continue
                         raise Failed(f"files/{store} is there and is not the archived file; left as it is")
                     _recall_copy(files_fd, store, size, sha, stored_modes.get(store, STORED_MODE),
-                                 lambda: rfs.open_dir("files", dir_fd=folder()[1]))
+                                 lambda: rfs.open_dir("files", dir_fd=folder()[1].fd))
                     out["copied_back"] += 1
                     _step("recall-file")
                 if modes.get("files") is not None:
@@ -1425,7 +1607,7 @@ def _recall_one(root: Path, name: str, stub: dict[str, Any], drop_external: bool
                 else:
                     _recall_copy(internal, found.bundle, found.bundle_bytes, expected,
                                  modes["bundle"] if modes.get("bundle") is not None else 0o644,
-                                 lambda: os.dup(folder()[1]), found.bundle_heads)
+                                 lambda: os.dup(folder()[1].fd), found.bundle_heads)
                     out["copied_back"] += 1
                     _step("recall-bundle")
             finally:
@@ -1439,7 +1621,7 @@ def _recall_one(root: Path, name: str, stub: dict[str, Any], drop_external: bool
             # to read again, before the external one may go.
             _save(root, name, stub, recalled=True, recalled_at=_now())
         _step("recalled")
-        out["external"] = _drop_external(found, stub, folder) if drop_external else "kept"
+        out["external"] = _drop_external(found, stub, lambda: folder(dropping=True)) if drop_external else "kept"
         os.unlink(STUB, dir_fd=base_fd)
         rfs.fullsync(base_fd)
         _step("stub-dropped")
@@ -1450,29 +1632,22 @@ def _recall_one(root: Path, name: str, stub: dict[str, Any], drop_external: bool
     return out
 
 
-def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple[Path, int]]) -> str:
+def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple[Path, Owner]]) -> str:
     """Remove the external copy's own entries (the internal copy is verified by now)."""
     if stub["path"].split("/")[-2] != _source(found.base.parent.parent):
         return "kept: the external copy belongs to another source"
     files_fd = None
     try:
-        path, folder_fd = folder()
-        owner = _ownership(folder_fd, stub, create=False)
+        path, owner = folder()
+        folder_fd = owner.fd
+        owner.preflight(found)
+        _sweep_owner_temps(folder_fd, entries=True)
         try:
             files_fd = rfs.open_dir("files", dir_fd=folder_fd)
         except FileNotFoundError:
             pass
-        # Check every planned path, including paths absent from the ledger,
-        # before deleting anything. Unknown entries are always kept.
         if files_fd is not None:
-            for store in sorted(found.stores):
-                st = _lstat_at(files_fd, store)
-                if st is not None:
-                    owner.check(f"files/{store}", st)
-        if found.bundle:
-            st = _lstat_at(folder_fd, found.bundle)
-            if st is not None:
-                owner.check(found.bundle, st)
+            owner.check("files", os.fstat(files_fd))
     except (VolumeMissing, OSError, Failed) as exc:
         if files_fd is not None:
             os.close(files_fd)
@@ -1482,8 +1657,9 @@ def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple
             for store in sorted(found.stores):
                 try:
                     st = _lstat_at(files_fd, store)
-                    if st is not None:
-                        owner.check(f"files/{store}", st)
+                    if st is None:
+                        continue
+                    owner.check(f"files/{store}", st)
                     os.unlink(store, dir_fd=files_fd)
                     _step("drop-file")
                 except FileNotFoundError:
@@ -1492,15 +1668,18 @@ def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple
         finally:
             os.close(files_fd)
         try:
-            os.rmdir("files", dir_fd=folder_fd)
-        except OSError:
+            named = _lstat_at(folder_fd, "files")
+            if named is not None:
+                owner.check("files", named)
+                os.rmdir("files", dir_fd=folder_fd)
+        except (OSError, Failed):
             return f"kept {path}/files: it holds files that are not the archive's"
     if found.bundle:
         try:
             st = _lstat_at(folder_fd, found.bundle)
             if st is not None:
                 owner.check(found.bundle, st)
-            os.unlink(found.bundle, dir_fd=folder_fd)
+                os.unlink(found.bundle, dir_fd=folder_fd)
         except FileNotFoundError:
             pass
     rfs.fullsync(folder_fd)

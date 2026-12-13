@@ -25,14 +25,10 @@ The brief's invariants, each with what holds it:
 5. A rerun after a crash at any step ends where an uninterrupted run ends:
    `test_a_crash_at_any_offload_step_then_a_rerun_ends_the_same`,
    `test_a_crash_at_any_recall_step_then_a_rerun_ends_the_same`. The steps are
-   `retention_offload.HOOK`'s, `ledger-first` (inside the first ledger write)
-   among them. Not covered, and not true: any interruption, an error or a
-   kill, between an external entry's exclusive creation and its ledger record
-   leaves an entry the ledger does not name, which every rerun refuses. That
-   window holds `_copy_into`'s `os.utime` (after the `O_EXCL` open, before
-   `created()`), `_copy_all`'s flush of the external folder and its opening of
-   `files/` (after `files/` is made, before `Owner.claim`), and every ledger
-   write after the first. It is review r3's second P2, left for the hub.
+   `retention_offload.HOOK`'s, including the steps within staging, journal
+   writes, publication and compaction. `test_retention_offload_r4.py` also
+   sends SIGKILL at each offload step so the interrupted process cannot run
+   its cleanup.
 6. `--dry-run` writes nothing: `test_dry_run_writes_nothing`.
 
 `OFFLOAD_PROP_EXAMPLES` raises the property example count.
@@ -536,12 +532,13 @@ def test_a_copy_that_does_not_read_back_stops_with_the_internal_copy_untouched(a
     original = rof._copy_into
 
     def spoiled(src_dir_fd, n, dst_dir_fd, dst_name, mode, **kwargs):
-        original(src_dir_fd, n, dst_dir_fd, dst_name, mode, **kwargs)
+        identity = original(src_dir_fd, n, dst_dir_fd, dst_name, mode, **kwargs)
         fd = os.open(dst_name, os.O_WRONLY | os.O_APPEND, dir_fd=dst_dir_fd)
         try:
             os.write(fd, b"!")        # a bad drive: one byte too many
         finally:
             os.close(fd)
+        return identity
     monkeypatch.setattr(rof, "_copy_into", spoiled)
     report = offload(env)
     assert outcomes(report) == {name: "failed"} and "did not read back" in report["results"][0]["error"]

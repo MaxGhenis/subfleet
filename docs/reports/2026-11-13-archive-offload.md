@@ -451,3 +451,25 @@ Started **2026-11-25 22:28:22 UTC** (`date -u` in the first command); deadline *
   - They are not mine, and I left them and the rest.
 - **`$TMPDIR/uv-cache`:** the shared cache, which already existed. Kept.
 - **Inside the worktree:** `.venv/` (10 MB, from `uv sync`) and pytest's `.hypothesis/`, both ignored, are left for the job's cleanup. Neither is committed.
+
+## Linear ownership ledger and interrupted publication (2026-12-12, #341)
+
+The old `Owner.claim` serialized and fully synced the entire ownership ledger for every entry. The job brief projected about 211 GB of ledger writes and more than 550 CPU seconds for a 66,640-file archive. A new file also appeared at its final path before the ledger knew its identity. An interruption in that interval left the internal copy intact and wedged the external path on retry.
+
+The ledger keeps the existing `.owner.json` snapshot as its first line and appends checksummed batches of up to 128 claims to the same file. Its inode and directory entry are already durable when appends start. Each claim is written once during the copy, followed by one compacted snapshot after publication. Putting the journal in the ledger keeps ownership in one file and lets the final atomic replacement discard the journal without a second metadata file to reconcile. The compacted snapshot uses the previous format, and existing ledgers read directly.
+
+Offload creates each entry under a reserved temporary name in its private archive folder. It publishes the new `files/` directory first, then stages and syncs the payloads. Before recording a successor to an existing claim, it verifies and removes the old name if present and syncs its parent. That sync is needed even when the old name is already absent, since an interruption could have left an earlier removal unflushed. Offload full-syncs each batch of claims before renaming the staged entries into place. Exclusive rename preserves a foreign entry that appears at the destination during publication. Once the published names are durable, offload writes and syncs the compacted snapshot, replaces the journal with it, and syncs the containing directory. It then reads back the complete external copy before permitting internal removal.
+
+A retry sweeps regular files at reserved ledger or staging names and empty directories at reserved staging names in the validated private folder. Read-only opens refuse a final record without a terminating newline. An offload retry can discard that tail after checking ownership against complete records. Recall can do the same before a requested external drop after the internal copy has verified. A malformed or checksum-invalid complete record stops ownership-dependent work. If the initial marker is absent and the archive folder holds only reserved ledger temporaries, the inherited bootstrap sweep clears those regular files before claiming the folder.
+
+The final synthetic run passed 19 tests in 135.83 seconds, with zero failures and zero pytest skips. It sent `SIGKILL` to a child at 74 observed offload step occurrences across 40 fresh-copy, 12 verified-resume and 22 repair cases. One good copy survived each interruption and retry finished. Separate cases cover a foreign file with the exact expected bytes, stored-file and bundle corruption with unchanged size, the previous ledger format, and a final journal record with valid JSON and checksum but a missing terminator. The replacement test observes parent sync, claim append and exclusive rename in that order for an already-missing owned file. The broader legacy suites were skipped because they include host-volume discovery and write-shaped commands. On the initial run, pytest passed all 18 tests then present, and the outer `/usr/bin/time -l` wrapper exited with status 1 after its `sysctl` read was denied. The final run exited 0. [`tests/unit/test_retention_offload_r4.py`](../../tests/unit/test_retention_offload_r4.py)
+
+The ledger cost test counts successful writes and sync calls on the ledger and its snapshot temporaries, using the archive builder's stored-name format. It measures writer CPU time in the append and snapshot routines. The suite uses `fsync` on scratch and synthetic volume identities.
+
+| Stored files | Ledger bytes written | Ledger file sync calls | Ledger writer CPU seconds |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 193,318 | 11 | 0.006630 |
+| 4,000 | 770,926 | 35 | 0.015731 |
+| 66,640 (projected without a bundle) | 12,831,381 | 524 | 0.2058 |
+
+Four times as many files wrote 3.99 times as many ledger bytes. The projection fits a line through the two measurements for bytes and writer CPU. The sync count follows from 521 batches of file claims, one directory claim batch and two snapshots. Writer CPU covers the ledger routines only. Copy and read-back costs and device wait time are outside that figure.
