@@ -46,6 +46,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
@@ -133,7 +134,32 @@ def emit(obj: Any) -> None:
     print(json.dumps(obj, sort_keys=True, default=str))
 
 
-def fail(code: Exit | int, message: str, fix: str | None = None) -> int:
+# A single invocation can reach fail() through local checks, the daemon or
+# an offline reader. Keep its output mode local even when main is called again.
+_json_errors = ContextVar("json_errors", default=False)
+
+
+def json_requested(argv: Sequence[str]) -> bool:
+    """For refusals before parsing finishes. Tokens after -- are positional."""
+    for token in argv:
+        if token == "--":
+            break
+        if token == "--json":
+            return True
+    return False
+
+
+def refusal(code: Exit | int, message: str, fix: str | None = None) -> dict[str, Any]:
+    return {"ok": False, "code": int(code), "message": message, "fix": fix}
+
+
+def fail(code: Exit | int, message: str, fix: str | None = None, **fields: Any) -> int:
+    if _json_errors.get():
+        emit({**fields, **refusal(code, message, fix)})
+    return _report_error(code, message, fix)
+
+
+def _report_error(code: Exit | int, message: str, fix: str | None) -> int:
     note(f"{PROG}: {message}")
     if fix:
         note(f"  fix: {fix}")
@@ -796,15 +822,11 @@ def _note_offline_reason(exc: Exception) -> None:
 
 
 def _daemon_error(exc: DaemonError) -> int:
-    if f"'{protocol.POLICY_SANDBOX}' is not a valid Sandbox" in str(exc):
+    if exc.code == Exit.INVALID_INPUT and f"'{protocol.POLICY_SANDBOX}' is not a valid Sandbox" in str(exc):
         # A daemon older than this CLI (d261): it reads no `policy` sandbox.
-        note(f"{PROG}: the daemon predates task-chosen sandboxes; it is older than this CLI")
-        note(f"  fix: restart the daemon ({PROG} daemon restart), or pass -s read-only or -s workspace-write")
-        return int(Exit.DAEMON_UNAVAILABLE)
-    note(f"{PROG}: {exc}")
-    if exc.fix:
-        note(f"  fix: {exc.fix}")
-    return int(exc.code)
+        return fail(Exit.DAEMON_UNAVAILABLE, "the daemon predates task-chosen sandboxes; it is older than this CLI",
+                    f"restart the daemon ({PROG} daemon restart), or pass -s read-only or -s workspace-write")
+    return fail(exc.code, str(exc), exc.fix)
 
 
 def _asdict(args_obj: Any) -> dict[str, Any]:
@@ -1533,6 +1555,8 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
     submitted = [row["job_id"] for row in rows if row["job_id"]]
     for row in rows:
         if args.json:
+            if row["outcome"] in ("refused", "not-sent"):
+                row.update(refusal(row["rc"], row["error"], row["fix"]))
             emit(row)
         elif row["job_id"]:
             out(row["job_id"])
@@ -1564,7 +1588,8 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
              f"not created twice, C-6.2)")
     if gone is not None:
         note(f"{PROG} run --batch: the daemon went away after {len(submitted)} of {len(prepared)} submissions")
-        return _daemon_down(gone)
+        # The per-entry rows above already carry this failure (C-17.7).
+        return _report_error(Exit.DAEMON_UNAVAILABLE, str(gone), gone.fix)
     mode, _reason = launch_mode(args)
     if submitted and not stopped and (bool(args.attach) or mode == "sync"):
         waited = wait_jobs(args, submitted, timeout=None, quiet=args.json)
@@ -2485,6 +2510,8 @@ def cmd_kill(args: argparse.Namespace) -> int:
                 worst = max(worst, fail(Exit.INVALID_INPUT, f"kill: {exc}"))
                 continue
             if args.json:
+                if result["action"] == "refused":
+                    result.update(refusal(Exit.OPERATIONAL, result["reason"], result.get("fix")))
                 emit(result)
             else:
                 out(f"{job_id} {result['action']}")
@@ -2831,32 +2858,27 @@ def cmd_tasks(args: argparse.Namespace) -> int:
             # refuses that way, writing nothing.
             capability = protocol.TASKS_SANDBOX_CAPABILITY
             if capability not in _daemon_capabilities(client):
-                if args.json:
-                    emit({"refused": "task-hold-capability", "capability": capability})
                 return fail(Exit.CLI_TOO_OLD,
                             f"task-hold-capability: tasks {action} --sandbox needs daemon capability "
                             f"`{capability}`; this daemon does not support sandbox holds",
-                            RESTART_DAEMON)
+                            RESTART_DAEMON, refused="task-hold-capability", capability=capability)
         try:
             result = client.call("tasks", payload)
         except DaemonError as exc:
             if prefix is not None and exc.code == Exit.INVALID_INPUT:
                 capability = protocol.TASKS_IF_NOTE_PREFIX_V2_CAPABILITY
                 if capability not in _daemon_capabilities(client):
-                    if args.json:
-                        emit({"refused": "task-hold-capability", "capability": capability})
                     return fail(Exit.CLI_TOO_OLD,
                                 "task-hold-capability: tasks --if-note-prefix needs daemon capability "
                                 f"`{capability}`; this daemon refused the conditional action",
-                                RESTART_DAEMON)
+                                RESTART_DAEMON, refused="task-hold-capability", capability=capability)
             raise
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
     except DaemonError as exc:
         if exc.reason == "task-hold-condition":
-            if args.json:
-                emit({"refused": exc.reason, "task_hold": exc.details["task_hold"] if exc.details else None})
-            return fail(exc.code, f"task-hold-condition: {exc}", exc.fix)
+            return fail(exc.code, f"task-hold-condition: {exc}", exc.fix, refused=exc.reason,
+                        task_hold=exc.details["task_hold"] if exc.details else None)
         if protocol.UNKNOWN_OP in str(exc):
             return fail(Exit.DAEMON_UNAVAILABLE, "the daemon does not hold tasks; it is older than this CLI",
                         RESTART_DAEMON)
@@ -3271,8 +3293,12 @@ def _daemon_start_check(args: argparse.Namespace, root: Path) -> int:
                     "repair lanes.json, or remove it")
     rows = [(daemon_log.scrubbed(str(lane_id)), daemon_log.scrubbed(name)) for lane_id, name in found]
     if getattr(args, "json", False):
-        emit({"lanes_json": str(path), "refused": [{"lane_id": lane_id, "variable": name}
-                                                    for lane_id, name in rows]})
+        result = {"lanes_json": str(path), "refused": [{"lane_id": lane_id, "variable": name}
+                                                       for lane_id, name in rows]}
+        if rows:
+            result.update(refusal(Exit.INVALID_INPUT, "daemon start --check: refused lane variables",
+                                  LANE_REFERENCE_FIX))
+        emit(result)
     else:
         for lane_id, name in rows:
             out(f"{lane_id} {name}")
@@ -3932,21 +3958,28 @@ def _add_json(parser: argparse.ArgumentParser, *, nested: bool = False) -> None:
     parser.add_argument("--json", **kwargs)
 
 
-
-class _SuggestionErrorParser(argparse.ArgumentParser):
-    """Suggestion errors at both parser levels use fixed text, including unknown options."""
+class ArgumentParser(argparse.ArgumentParser):
+    """Report parse failures in the requested format, keeping suggestion errors fixed."""
     def parse_args(self, args=None, namespace=None):
         values = list(sys.argv[1:] if args is None else args)
-        self._suggestion_context = "suggest" in values
-        return super().parse_args(values, namespace)
+        self._suggestion_context = self.prog == PROG and "suggest" in values
+        try:
+            return super().parse_args(values, namespace)
+        except SystemExit as exc:
+            if exc.code and json_requested(values):
+                # Keep rejected tokens out of the diagnostic, especially for suggest.
+                prog = f"{PROG} suggest" if self._suggestion_context else self.prog
+                emit(refusal(exc.code, f"{prog}: invalid arguments", f"see {prog} --help"))
+            raise
 
     def error(self, message):
         if getattr(self, "_suggestion_context", False) or self.prog.endswith(" suggest"):
             self.exit(int(Exit.INVALID_INPUT), "subfleet suggest: invalid arguments; see subfleet suggest --help\n")
         super().error(message)
 
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = _SuggestionErrorParser(
+    parser = ArgumentParser(
         prog=PROG, description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-V", "--version", action="store_true",
@@ -4372,6 +4405,19 @@ def rewrite_aliases(argv: Sequence[str]) -> list[str]:
     return argv
 
 
+def invoke(args: argparse.Namespace, handler: Callable[[argparse.Namespace], int]) -> int:
+    """Use the parsed output mode for all refusals of this command (C-17.4)."""
+    token = _json_errors.set(getattr(args, "json", False))
+    try:
+        return int(handler(args))
+    except BrokenPipeError:
+        raise
+    except OSError as exc:
+        return fail(Exit.OPERATIONAL, str(exc))
+    finally:
+        _json_errors.reset(token)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:]) if argv is None else list(argv)
     # Internal v1 workers must also refuse when this module is invoked directly.
@@ -4390,7 +4436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         out(f"{PROG} {__version__}")
         return int(Exit.OK)
     try:
-        return int(args.handler(args))
+        return invoke(args, args.handler)
     except KeyboardInterrupt:
         note(f"{PROG}: interrupted")
         return int(Exit.CANCELLED)
@@ -4401,8 +4447,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         except OSError:
             pass
         return int(Exit.OK)
-    except OSError as exc:
-        return fail(Exit.OPERATIONAL, str(exc))
 
 
 if __name__ == "__main__":                              # pragma: no cover

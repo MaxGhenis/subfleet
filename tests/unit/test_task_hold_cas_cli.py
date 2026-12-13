@@ -45,7 +45,10 @@ def test_refused_conditional_action_queries_capability_before_exit_6(daemon, cap
     server = daemon({"capabilities": lambda request: {"capabilities": advertised}, "tasks": invalid_action})
     assert cli.main([*argv, *CONDITION, "--json"]) == 6
     captured = capsys.readouterr()
-    assert json.loads(captured.out) == {"refused": "task-hold-capability", "capability": CAPABILITY}
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 6
+    assert result["message"] in captured.err and result["fix"] == cli.RESTART_DAEMON
+    assert result["refused"] == "task-hold-capability" and result["capability"] == CAPABILITY
     assert CAPABILITY in captured.err and "task-hold-capability" in captured.err
     assert "fix: subfleet daemon stop && subfleet daemon start" in captured.err
     assert server.ops() == ["tasks", "capabilities"]
@@ -81,7 +84,9 @@ def test_invalid_conditional_request_keeps_original_refusal_when_v2_is_advertise
     server = daemon({"capabilities": capabilities, "tasks": invalid_request})
     assert cli.main([*argv, *CONDITION, "--json"]) == 2
     captured = capsys.readouterr()
-    assert captured.out == "" and "task-hold-capability" not in captured.err
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 2
+    assert result["message"] in captured.err and "task-hold-capability" not in captured.err
     assert server.ops() == ["tasks", "capabilities"]
 
 
@@ -144,7 +149,9 @@ def test_condition_refusal_names_all_blocking_hold_fields_and_exit_7(daemon, cap
         assert value in captured.err
     if json_mode:
         result = json.loads(captured.out)
-        assert result == {"refused": "task-hold-condition", "task_hold": HOLD}
+        assert result["ok"] is False and result["code"] == 7
+        assert result["message"] in captured.err and result["fix"] is None
+        assert result["refused"] == "task-hold-condition" and result["task_hold"] == HOLD
         assert set(result["task_hold"]) == {"task", "until", "note", "since"}
         assert {key: type(value) for key, value in result["task_hold"].items()} == {
             key: type(value) for key, value in HOLD.items()}
@@ -162,7 +169,10 @@ def test_json_refusal_uses_structured_details_instead_of_message_parsing(daemon,
     daemon({"capabilities": capabilities, "tasks": opaque_message})
     assert cli.main([*RELEASE_ARGV, *CONDITION, "--json"]) == 7
     captured = capsys.readouterr()
-    assert json.loads(captured.out) == {"refused": "task-hold-condition", "task_hold": HOLD}
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 7
+    assert result["message"] in captured.err and result["fix"] is None
+    assert result["refused"] == "task-hold-condition" and result["task_hold"] == HOLD
     assert "diagnostic words" in captured.err
 
 
@@ -235,6 +245,9 @@ def test_json_condition_refusal_without_details_prints_null(daemon, capsys, argv
     server = daemon({"tasks": no_details})
     assert cli.main([*argv, *CONDITION, "--json"]) == 7
     captured = capsys.readouterr()
-    assert json.loads(captured.out) == {"refused": "task-hold-condition", "task_hold": None}
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 7
+    assert result["message"] in captured.err and result["fix"] is None
+    assert result["refused"] == "task-hold-condition" and result["task_hold"] is None
     assert "task-hold-condition" in captured.err and "private diagnostic" not in captured.err
     assert server.ops() == ["tasks"]

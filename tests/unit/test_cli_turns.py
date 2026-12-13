@@ -119,7 +119,9 @@ def test_c25_1_runs_kind_refuses_a_daemon_that_would_ignore_it(older_daemon, cap
     that kind; it exits 69 naming the capability and the restart, and never asks for the list."""
     assert cli.main(["runs", "--kind", kind, "--json"]) == 69
     captured = capsys.readouterr()
-    assert captured.out == ""
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 69
+    assert "jobs.kind.v1" in result["message"] and result["fix"] in captured.err
     assert "jobs.kind.v1" in captured.err and "fix: subfleet daemon stop && subfleet daemon start" in captured.err
     assert "list" not in older_daemon.ops()
 

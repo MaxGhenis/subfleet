@@ -82,7 +82,6 @@ is nothing to delete, no backup is written and no row changes.
 
 from __future__ import annotations
 
-import argparse
 import fcntl
 import gzip
 import hashlib
@@ -1224,7 +1223,7 @@ def _reverify(conn: sqlite3.Connection, report: PruneReport, *, planned: Plan,
 # --- module entry point --------------------------------------------------------
 
 def _fail(code: int, message: str, fix: str | None = None,
-          report: PruneReport | None = None) -> int:
+          report: PruneReport | None = None, *, as_json: bool = False) -> int:
     """The CLI's refusal shape (`cli.fail`): the message, then the fix (C-17.4).
 
     A pass that got as far as planning has a report, and it is the record of
@@ -1234,6 +1233,9 @@ def _fail(code: int, message: str, fix: str | None = None,
     message is kept to one line, since an error's own text can hold a line
     break; the fix is a recipe and keeps its lines.
     """
+    if as_json:
+        from .cli import emit, refusal
+        emit(refusal(code, message, fix))
     print(f"subfleet: {_one_line(message)}", file=sys.stderr)
     if fix:
         print(f"  fix: {fix}", file=sys.stderr)
@@ -1330,7 +1332,8 @@ def _show(report: PruneReport, as_json: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """`python -m subfleet.prune_decisions`; the CLI keeps its own verbs."""
-    parser = argparse.ArgumentParser(
+    from .cli import ArgumentParser
+    parser = ArgumentParser(
         prog="subfleet.prune_decisions",
         description="delete the redundant decisions rows a waiting job accumulated "
                     "(the daemon must be stopped)")
@@ -1356,7 +1359,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.apply and not args.confirm:
         return _fail(PruneRefused.code, "prune decisions: --apply deletes rows and was not "
                                         "confirmed",
-                     "re-run with --apply --i-understand-this-deletes-decisions")
+                     "re-run with --apply --i-understand-this-deletes-decisions", as_json=args.json)
     try:
         report = prune(args.state_root, apply=args.apply, confirm=args.confirm,
                        backup_dir=args.backup_dir, vacuum=args.vacuum, write_report=args.report)
@@ -1365,7 +1368,8 @@ def main(argv: list[str] | None = None) -> int:
         # arrives in one shape. A pass that finished still prints its report
         # where a finished pass does, after the record on stderr, so a stdout
         # that cannot be written loses nothing; only the file is missing.
-        code = _fail(stop.code, str(stop), stop.fix, stop.report)
+        code = _fail(stop.code, str(stop), stop.fix, stop.report,
+                     as_json=args.json and not isinstance(stop, PruneReportUnsaved))
         if isinstance(stop, PruneReportUnsaved):
             _show(stop.report, args.json)
         return code
@@ -1373,13 +1377,13 @@ def main(argv: list[str] | None = None) -> int:
         # C-3.5: the store is newer than this build knows, and the message
         # carries both versions; `Store` raises it before the pass has a report.
         return _fail(mismatch.code, f"prune decisions: {mismatch}",
-                     "run this pass from the build that wrote the store")
+                     "run this pass from the build that wrote the store", as_json=args.json)
     except (sqlite3.Error, OSError) as error:
         # Reading the schema or opening the store: everything after that comes
         # out of `prune` as a `PruneError` carrying its report.
         return _fail(PruneStopped.code, f"prune decisions: {type(error).__name__}: {error}",
                      "the pass stopped before it planned, so it deleted nothing and has "
-                     "no report; fix what the error names and run it again")
+                     "no report; fix what the error names and run it again", as_json=args.json)
     _show(report, args.json)
     return 0
 

@@ -133,23 +133,25 @@ def run(args, *, client=None, runner=subprocess.run, root: Path | None = None,
             result = _poll(client, result["gate_id"])
         _emit(result, args.json)
         return int(result["code"])
-    except (GateError, PolicyError) as exc:
+    except (GateError, PolicyError, DaemonUnavailable, DaemonError, ProtocolError, OSError, ValueError) as exc:
+        from ..cli import emit, refusal
+        code = (int(exc.code) if isinstance(exc, (GateError, PolicyError))
+                or isinstance(exc, ProtocolError) and exc.code == Exit.DAEMON_UNAVAILABLE else 1)
+        fix = getattr(exc, "fix", None)
+        if getattr(args, "json", False):
+            emit(refusal(code, str(exc), fix))
         print(f"subfleet gate: {exc}", file=sys.stderr)
-        return int(exc.code)
-    except (DaemonUnavailable, DaemonError, ProtocolError, OSError, ValueError) as exc:
-        print(f"subfleet gate: {exc}", file=sys.stderr)
-        if getattr(exc, "fix", None):
-            print(f"  fix: {exc.fix}", file=sys.stderr)
-        if isinstance(exc, ProtocolError) and exc.code == Exit.DAEMON_UNAVAILABLE:
-            return int(Exit.DAEMON_UNAVAILABLE)
-        return 1
+        if fix:
+            print(f"  fix: {fix}", file=sys.stderr)
+        return code
     except KeyboardInterrupt:
         print("subfleet gate: interrupted; the peer job remains in the daemon store", file=sys.stderr)
         return 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="subfleet-gate")
+    from ..cli import ArgumentParser
+    parser = ArgumentParser(prog="subfleet-gate")
     configure(parser)
     try:
         args = parser.parse_args(argv)

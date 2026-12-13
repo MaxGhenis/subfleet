@@ -321,12 +321,13 @@ def test_resume_is_refused_unknown_pinned_model_when_no_entry_holds_its_source_m
     refusal = raised.value
     assert type(refusal) is AdapterError
     assert (refusal.reason, refusal.code) == ("unknown-pinned-model", 7)
+    choices = {name: entry["id"] for name, entry in daemon.policy["models"].items() if not entry.get("resume_only")}
     assert str(refusal) == (f"unknown pinned model {old_id!r}; policy models: "
-                            + ", ".join(daemon.policy["models"]))
+                            + ", ".join(f"{name} ({mid})" for name, mid in choices.items()))
     assert "policy.json" not in str(refusal) and "pinned_model" not in str(refusal)
-    assert refusal.details == {"model": old_id, "resume_pin": True}
+    assert refusal.details == {"pin": old_id, "models": choices, "resume_pin": True}
     assert refusal.fix == RESUME_MODEL_FIX
-    assert protocol.refusal_text(refusal) == (f"unknown pinned model {old_id}", RESUME_MODEL_FIX)
+    assert protocol.refusal_text(refusal) == (str(refusal), RESUME_MODEL_FIX)
     assert [job["job_id"] for job in daemon.store.list_jobs()] == [source_id]
 
 

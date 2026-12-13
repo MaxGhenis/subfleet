@@ -38,6 +38,52 @@ def run_cli(argv: list[str]) -> int:
     return cli.main(argv)
 
 
+# --- JSON refusals (C-17.4) --------------------------------------------------
+
+@pytest.mark.parametrize("argv", [
+    ["run", "--json", "-d", "--task", "build", "--tier", "hard", "-m", " mock-orbit"],
+    ["why", "--task", "build", "--tier", "hard", "-m", " mock-orbit", "--json"],
+    ["runs", "--json", "show", "nonexistent-job"],
+    ["lanes", "list", "--json"],
+    ["sessions", "--json", "list"],
+    ["retention", "archives", "--json"],
+    ["errors", "--json"],
+])
+def test_json_refusal_is_one_object_and_does_not_change_the_next_call(argv, capsys):
+    """Exercise the parsed output mode and refusal renderer without executing a verb."""
+    args = cli.build_parser().parse_args(argv)
+    error = cli.DaemonError(7, "unknown pinned model ' mock-orbit'", "did you mean 'mock-orbit'?")
+    assert cli.invoke(args, lambda _: cli._daemon_error(error)) == 7
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"ok": False, "code": 7, "message": str(error), "fix": error.fix}
+    assert captured.out.count("\n") == 1
+    assert cli._daemon_error(error) == 7
+    plain = capsys.readouterr()
+    assert plain.out == "" and plain.err == captured.err
+
+
+def test_json_refusal_local_and_parser_errors(capsys):
+    assert run_cli(["why", "--task", "build", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False, "code": 2, "message": "why: --tier is required with --task", "fix": None}
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit) as error:
+        parser.parse_args(["why", "--json", "--tier", "nonexistent-tier"])
+    assert error.value.code == 2
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["ok"] is False and parsed["code"] == 2 and parsed["message"] and parsed["fix"]
+    assert not cli.json_requested(["why", "--", "--json"])
+
+
+def test_json_refusal_before_parser(capsys):
+    from subfleet import compat
+    assert compat.dispatch(["wait", "--cat", "--json", "nonexistent-job"], env={}) == 2
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 2 and result["fix"] is None
+    assert "--cat" in result["message"] and result["message"] in captured.err
+
+
 # --- verb table and aliases (C-17.1) -----------------------------------------
 
 def test_bare_subfleet_and_aliases_reach_the_v1_spellings():
@@ -1381,7 +1427,9 @@ def test_show_json_with_out_is_a_usage_error(daemon, capsys):
     daemon({"show": lambda request: {"job_id": JOB, "state": "succeeded"}})
     assert run_cli(["runs", "show", JOB, "--out", "--json"]) == 2
     captured = capsys.readouterr()
-    assert captured.out == "" and "cannot also stream" in captured.err
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 2 and result["fix"] is None
+    assert "cannot also stream" in result["message"] and result["message"] in captured.err
 
 
 def test_resume_without_a_job_id_is_an_operational_error(daemon, root, capsys):

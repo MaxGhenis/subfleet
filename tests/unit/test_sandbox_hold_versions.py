@@ -51,7 +51,13 @@ def test_p6_a_new_cli_sends_no_sandbox_target_to_an_older_daemon(daemon, capsys,
     argv = [*ARGV[action], *(["--if-note-prefix", prefix] if prefix else []), *(["--json"] if as_json else [])]
     assert cli.main(argv) == Exit.CLI_TOO_OLD == 6
     captured = capsys.readouterr()
-    assert (json.loads(captured.out) if as_json else captured.out) == (REFUSAL if as_json else "")
+    if as_json:
+        result = json.loads(captured.out)
+        assert result["ok"] is False and result["code"] == 6
+        assert result["message"] in captured.err and result["fix"] == cli.RESTART_DAEMON
+        assert REFUSAL.items() <= result.items()
+    else:
+        assert captured.out == ""
     assert ("task-hold-capability: tasks " + action + " --sandbox needs daemon capability "
             "`tasks.sandbox.v1`; this daemon does not support sandbox holds") in captured.err
     assert "fix: subfleet daemon stop && subfleet daemon start" in captured.err

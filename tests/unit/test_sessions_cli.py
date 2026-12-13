@@ -372,7 +372,9 @@ def test_a_refused_revive_reports_seven_under_json_too(monkeypatch):
     monkeypatch.setattr(revive_module, "revive", lambda *a, **k: held)
     code, out, err = run(["sessions", "revive", ALICE, "--json"], monkeypatch)
     assert code == int(Exit.REFUSED) == 7
-    assert json.loads(out)["admitted"] is False
+    result = json.loads(out)
+    assert result["admitted"] is result["ok"] is False
+    assert result["code"] == 7 and held.reason in result["message"] and result["fix"] == held.fix
 
 
 def test_the_cold_sweep_can_hand_off_instead_of_reviving(monkeypatch):
@@ -576,11 +578,11 @@ def test_the_refusal_compares_the_named_and_refused_sessions_in_either_case(name
     kit refused is refused (exit 7) whichever case the request and the refusal
     spell each UUID in; one that also names another session is not."""
     assert sessions_cli._fenced_refusal("v", [named_as(CONVERSATION)], conversations=[refused_as(CONVERSATION)],
-                                        lanes=[], quiet=True) == int(Exit.REFUSED)
+                                        lanes=[], result={}) == int(Exit.REFUSED)
     assert sessions_cli._fenced_refusal("v", [named_as(LANE)], conversations=[], lanes=[refused_as(LANE)],
-                                        quiet=True) == int(Exit.REFUSED)
+                                        result={}) == int(Exit.REFUSED)
     assert sessions_cli._fenced_refusal("v", [named_as(CONVERSATION), ALICE],
-                                        conversations=[refused_as(CONVERSATION)], lanes=[], quiet=True) is None
+                                        conversations=[refused_as(CONVERSATION)], lanes=[], result={}) is None
 
 
 @pytest.mark.parametrize("handoff", [False, True], ids=["revive", "handoff"])
@@ -592,7 +594,10 @@ def test_the_cold_scope_refusal_holds_under_json(handoff, cold_kit, monkeypatch)
     argv += ["--handoff", "--to", "opus"] if handoff else ["--revive"]
     code, out, err = run(argv, monkeypatch)
     assert code == int(Exit.REFUSED) == 7
-    rows = json.loads(out)["sessions"]
+    result = json.loads(out)
+    assert result["ok"] is False and result["code"] == 7
+    assert CONVERSATION[:8] in result["message"] and "Subfleet app" in result["fix"]
+    rows = result["sessions"]
     assert len(rows) == 1 and rows[0]["session_id"] == CONVERSATION
     assert rows[0]["reason"].startswith("bound to a Subfleet conversation")
     assert "Subfleet app" in rows[0]["fix"]

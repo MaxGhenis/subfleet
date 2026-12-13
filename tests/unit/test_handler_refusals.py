@@ -23,7 +23,8 @@ from pathlib import Path
 import pytest
 from hypothesis import HealthCheck, example, given, settings, strategies as st
 
-from subfleet import daemon as daemon_module, protocol, refusals
+from subfleet import cli, daemon as daemon_module, protocol, refusals
+from subfleet.client import DaemonError
 from subfleet.adapters.base import AdapterError
 from subfleet.lanes_transfer import TransferError
 from tests.unit.test_protocol_secrecy import wire_reply
@@ -37,6 +38,7 @@ VALID = {
     "job_id": ("20261013-014534-astra", "20260925-000000-none", "20261013-014534-gate-review-2"),
     "lane_id": ("codex-1", "claude-12", "codex-999999999"),
     "task": ("build", "review", "authored-prose"),
+    "pin": ("mock-orbit", " mock-orbit ", ""),
     "model": ("opus", "sol61", "gpt-6.1-sol"),
     "count": (0, 2, 999),
     "limit": (1, 20),
@@ -200,6 +202,8 @@ def test_a_refusal_reads_its_most_specific_checked_form_and_never_its_exception(
         subject = details["review_subject"]
         assert message.startswith(f"review: {subject} has had 4 rounds;")
         message = message[len("review: ") + len(subject):]
+    if reason == "unknown-pinned-model" and refusals.checked("pin", details.get("pin")):
+        message = message.removeprefix(f"unknown pinned model {details['pin']!r}")
     assert SENTINEL not in message and SENTINEL not in (fix or "")
     assert (shown == refusals.FALLBACK) == (not isinstance(reason, str) or reason not in refusals.HANDLER_MESSAGES)
 
@@ -210,6 +214,7 @@ SHAPES = {
     "job_id": r"[0-9]{8}-[0-9]{6}-[a-z0-9-]{1,40}",
     "lane_id": r"(codex|claude)-[1-9][0-9]{0,8}",
     "task": r"[a-z][a-z0-9-]{0,39}",
+    "pin": r"(?s).{0,200}",
     "model": r"[a-z][a-z0-9._-]{0,79}",
 }
 
@@ -257,6 +262,72 @@ def test_every_reason_reaches_the_wire_with_its_code(reason):
 
 # --- the seams that build refusals ----------------------------------------------
 
+def model_policy():
+    return {"chains": {"build": ["mock-orbit"], "review": ["mock-orbit"]}, "tiers": ["hard"],
+            "models": {"mock-orbit": {"id": "nonexistent-v1", "provider": "codex"},
+                       "mock-cloud": {"id": "nonexistent-v2", "provider": "claude"},
+                       "mock-old": {"id": "nonexistent-v0", "resume_only": True}}}
+
+
+@pytest.mark.parametrize("pin", [" mock-orbit", "mock-orbit  ", "\tmock-orbit\n", "mock-absent", "",
+                                 "'policy' is not a valid Sandbox"])
+def test_unknown_pin_and_why_give_the_same_checked_legacy_error(pin, capsys):
+    """C-17.2. A v1 client reads just the original error fields, without any policy."""
+    daemon = object.__new__(daemon_module.Daemon)
+    daemon.policy = model_policy()
+    with pytest.raises(AdapterError) as direct:
+        daemon_module._pinned_model(daemon.policy, pin)
+    with pytest.raises(AdapterError) as why:
+        daemon.dispatch("why", {"task": "build", "tier": "hard", "pinned_model": pin})
+    assert why.value.reason == direct.value.reason == "unknown-pinned-model"
+    message = (f"unknown pinned model {pin!r}; policy models: "
+               "mock-orbit (nonexistent-v1), mock-cloud (nonexistent-v2)")
+    fix = ("did you mean 'mock-orbit'?" if pin.strip() == "mock-orbit"
+           else "pin a model from the live policy")
+    for error in (direct.value, why.value):
+        reply = json.loads(protocol.encode(protocol.refuse("nonexistent-request", error)))
+        assert reply["ok"] is False
+        assert reply["error"] == {"code": 7, "message": message, "fix": fix}
+        assert cli._daemon_error(DaemonError(**reply["error"])) == 7
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err == f"subfleet: {message}\n  fix: {fix}\n"
+
+
+@pytest.mark.parametrize("fields, reason, code", [
+    ({"task": "missing-task"}, "why-task", 2),
+    ({"tier": "missing-tier"}, "why-tier", 2),
+    ({"task": "review", "caller_family": "codex", "pinned_model": "mock-orbit"},
+     "review-same-family", 7),
+])
+def test_why_refuses_invalid_routes_before_capacity_lookup(fields, reason, code):
+    daemon = object.__new__(daemon_module.Daemon)
+    daemon.policy = model_policy()
+    with pytest.raises((AdapterError, protocol.ProtocolError)) as refused:
+        daemon.dispatch("why", {"task": "build", "tier": "hard", **fields})
+    error = protocol.refuse("nonexistent-request", refused.value).error
+    assert refused.value.reason == reason
+    assert error.code == code and error.fix
+    assert error.message == refusals.HANDLER_MESSAGES[reason][0]
+
+
+def test_pin_choices_are_checked_and_resume_repair_is_preserved():
+    policy = model_policy()
+    policy["models"]["mock-invalid"] = {"id": "bad\nextra-line"}
+    policy["models"]["not a name"] = {"id": "not-shown"}
+    with pytest.raises(AdapterError) as error:
+        daemon_module._pinned_model(policy, " mock-old")
+    message, fix = protocol.refusal_text(error.value)
+    assert message == ("unknown pinned model ' mock-old'; policy models: "
+                       "mock-orbit (nonexistent-v1), mock-cloud (nonexistent-v2)")
+    assert fix == "pin a model from the live policy"
+    with pytest.raises(AdapterError) as resume:
+        daemon_module._pinned_model(policy, "mock-cloud", {"model_id": "nonexistent-v0"})
+    assert protocol.refusal_text(resume.value)[1] == refusals.RESUME_PIN_FIX
+    assert daemon_module._pinned_model(policy, "nonexistent-v1") == "mock-orbit"
+    assert refusals.render("unknown-pinned-model", {"pin": "x" * 201, "models": None}) == (
+        "unknown pinned model", "pin a model from the live policy")
+
+
 def test_an_argument_refusal_keeps_its_words_for_direct_callers_only():
     """A submit argument check keeps its words on the exception (tests and callers that
     dispatch directly read them), and the wire reads the argument template."""
@@ -272,7 +343,7 @@ def test_unknown_model_refusal_names_only_a_checked_model(model):
     error = AdapterError(SENTINEL, code=7, fix=SENTINEL,
                          reason="unknown-pinned-model", details={"model": model})
     response = wire_reply(op="submit", error=error)
-    named = " absent" if model == "absent" else ""
+    named = " 'absent'" if model == "absent" else ""
     assert response["error"] == {
         "code": 7, "message": f"unknown pinned model{named}",
         "fix": "pin a model from the live policy",
@@ -291,7 +362,7 @@ def test_a_resume_refused_for_its_source_model_asks_for_a_fresh_job(model, marke
                          details={"model": model, "resume_pin": marker})
     response = wire_reply(op="submit", error=error)
     assert response["error"] == {
-        "code": 7, "message": "unknown pinned model" + (f" {model}" if model != SENTINEL else ""),
+        "code": 7, "message": "unknown pinned model" + (f" {model!r}" if model != SENTINEL else ""),
         "fix": RESUME_MODEL_FIX if marker is True else "pin a model from the live policy",
     }
 

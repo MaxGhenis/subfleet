@@ -1171,7 +1171,12 @@ def test_a_report_that_cannot_be_saved_changes_nothing_but_where_it_is(template,
             if stopped or unsaved:
                 assert printed_report(s_err) == {**oracle, "errors": errors}
         # A finished pass prints what it prints with a working save, the report's line aside.
-        if stopped:
+        if stopped and as_json:
+            result = json.loads(s_out)
+            assert result == json.loads(c_out)
+            assert result["ok"] is False and result["code"] == s_code
+            assert prune_decisions._one_line(result["message"]) in head and "fix" in result
+        elif stopped:
             assert s_out == c_out == ""
         elif as_json:
             assert json.loads(s_out) == {**json.loads(c_out), "errors": errors}

@@ -178,6 +178,9 @@ def _offload(root: Path, args: argparse.Namespace, as_json: bool) -> int:
     failed = any(r.get("outcome") == "failed" for r in report["results"])
     code = Exit.REFUSED if report["refused"] else Exit.OPERATIONAL if failed else Exit.OK
     if as_json:
+        if report["refused"]:
+            from .cli import refusal
+            report.update(refusal(code, "; ".join(report["refused"])))
         emit(report)
         return int(code)
     t = report["target"]

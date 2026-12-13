@@ -619,6 +619,8 @@ def test_c17_7_a_daemon_gone_mid_batch_reports_every_entry(daemon, capsys, manif
     rows = [json.loads(line) for line in captured.out.splitlines()]
     assert [row["outcome"] for row in rows] == ["created", "not-sent", "not-sent"]
     assert rows[1]["rc"] == rows[2]["rc"] == 69
+    assert all(row["ok"] is False and row["code"] == 69 and row["message"] == row["error"]
+               for row in rows[1:])
     assert f"--request-id {rows[0]['batch']}" in captured.err
     assert "went away after 1 of 3" in captured.err and "subfleet daemon start" in captured.err
 

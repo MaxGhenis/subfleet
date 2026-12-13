@@ -66,10 +66,7 @@ def emit(value: Any) -> None:
 
 
 def fail(code: Exit | int, message: str, fix: str | None = None) -> int:
-    note(f"subfleet: {message}")
-    if fix:
-        note(f"  fix: {fix}")
-    return int(code)
+    return _cli().fail(code, message, fix)
 
 
 # --- shared plumbing ---------------------------------------------------------
@@ -250,15 +247,15 @@ def _named(args: argparse.Namespace) -> list[str]:
 
 
 def _fenced_refusal(verb: str, named: Sequence[str], *, conversations: Sequence[str],
-                    lanes: Sequence[str], quiet: bool = False) -> int | None:
+                    lanes: Sequence[str], result: dict | None = None) -> int | None:
     """C-23.31, C-26.13: exit 7 when every session a request named is one the
     kit never continues, else None.
 
     A sweep that merely passed over a lane run or a conversation's session
     reports 0 — its exit code says whether the sweep ran, not whether every
     session qualified — but a person who named only such sessions asked a
-    question whose answer is a refusal, and gets the reason and the fix on
-    stderr (none under `--json`, where stdout already carries the rows).
+    question whose answer is a refusal. Include the reason and fix in the
+    same JSON object as the rows, or print them to stderr in text mode.
     """
     wanted = registry.folded(named)                  # C-26.3: whichever case a UUID is spelled in
     if not wanted:
@@ -267,14 +264,14 @@ def _fenced_refusal(verb: str, named: Sequence[str], *, conversations: Sequence[
     lane_runs = [item for item in dict.fromkeys(lanes) if item.lower() in wanted and item not in bound]
     if not wanted <= registry.folded([*bound, *lane_runs]):
         return None
-    if quiet:
-        return int(Exit.REFUSED)
     fixes = ([registry.CONVERSATION_FIX] if bound else []) + ([LANE_FIX] if lane_runs else [])
-    return fail(Exit.REFUSED,
-                f"{verb}: " + ", ".join(
-                    [f"{item[:8]} is a headless lane run" for item in lane_runs]
-                    + [f"{item[:8]} is {registry.CONVERSATION_REASON}" for item in bound]),
-                "; ".join(fixes))
+    message = f"{verb}: " + ", ".join(
+        [f"{item[:8]} is a headless lane run" for item in lane_runs]
+        + [f"{item[:8]} is {registry.CONVERSATION_REASON}" for item in bound])
+    if result is not None:
+        result.update(_cli().refusal(Exit.REFUSED, message, "; ".join(fixes)))
+        return int(Exit.REFUSED)
+    return fail(Exit.REFUSED, message, "; ".join(fixes))
 
 
 def _fence_of(candidate: "revive_module.Candidate | None") -> str | None:
@@ -327,9 +324,10 @@ def cmd_continue(args: argparse.Namespace) -> int:
     bound = [item.session_id for item in report.outcomes
              if item.reason.startswith(registry.CONVERSATION_REASON)]
     if args.json:
-        emit(report.to_dict())
+        result = report.to_dict()
         refused = _fenced_refusal("sessions continue", named, conversations=bound,
-                                  lanes=lanes, quiet=True)
+                                  lanes=lanes, result=result)
+        emit(result)
         return int(Exit.OK) if refused is None else refused
     out(nudge_module.render(report))
     if survey:
@@ -388,10 +386,10 @@ def _continue_cold(args: argparse.Namespace) -> int:
     bound = [session for session, fence in held if fence == "conversation"]
     lanes = [session for session, fence in held if fence == "lane"]
     if args.json:
-        emit({"scope": "cold", "revive": opt_in,
-              "sessions": [item.to_dict() for item in attempts]})
+        result = {"scope": "cold", "revive": opt_in, "sessions": [item.to_dict() for item in attempts]}
         refused = _fenced_refusal("sessions continue --scope cold", named,
-                                  conversations=bound, lanes=lanes, quiet=True)
+                                  conversations=bound, lanes=lanes, result=result)
+        emit(result)
         return int(Exit.OK) if refused is None else refused
     out(revive_module.render(attempts))
     if not opt_in and any(not item.admitted and item.fix == revive_module.OPT_IN_FIX
@@ -475,10 +473,10 @@ def _continue_cold_by_handoff(args: argparse.Namespace, sessions, policy,
                      "transcript": result.brief.transcript})
     dropped = max(0, len(candidates) - batch)
     if args.json:
-        emit({"scope": "cold", "handoff": args.target, "sessions": rows,
-              "not_attempted": dropped})
+        result = {"scope": "cold", "handoff": args.target, "sessions": rows, "not_attempted": dropped}
         refused = _fenced_refusal("sessions continue --scope cold --handoff", named,
-                                  conversations=bound, lanes=lanes, quiet=True)
+                                  conversations=bound, lanes=lanes, result=result)
+        emit(result)
         return int(Exit.OK) if refused is None else refused
     for row in rows:
         out(f"  {row['job_id'] or '-':<24} {row['session_id'][:8]}  {row['reason']}")
@@ -511,11 +509,13 @@ def cmd_revive(args: argparse.Namespace) -> int:
     # under --dry-run, as `handoff --dry-run` refuses one; any other hold under
     # --dry-run is the answer the dry run was asked for.
     rehearsal = bool(getattr(args, "dry_run", False)) and not _fence_of(attempt.candidate)
+    message = f"sessions revive: {args.session[:8]}: {attempt.reason}"
     if args.json:
-        emit(attempt.to_dict())
-        if attempt.admitted or rehearsal:
-            return int(Exit.OK)
-        return int(Exit.REFUSED)        # C-17.3: --json does not change the verdict
+        result = attempt.to_dict()
+        if not attempt.admitted and not rehearsal:
+            result.update(_cli().refusal(Exit.REFUSED, message, attempt.fix))
+        emit(result)
+        return int(Exit.OK if attempt.admitted or rehearsal else Exit.REFUSED)
     if attempt.admitted:
         out(attempt.job_id or "")
         note(f"subfleet sessions revive: {attempt.job_id} continues "
@@ -525,8 +525,7 @@ def cmd_revive(args: argparse.Namespace) -> int:
     if rehearsal:
         out(attempt.reason)
         return int(Exit.OK)
-    return fail(Exit.REFUSED, f"sessions revive: {args.session[:8]}: {attempt.reason}",
-                attempt.fix)
+    return fail(Exit.REFUSED, message, attempt.fix)
 
 
 # --- sessions retire / unretire (C-23.35) ------------------------------------
@@ -751,7 +750,7 @@ def add_continue_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="subfleet-sessions", description=__doc__,
+    parser = _cli().ArgumentParser(prog="subfleet-sessions", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--all", action="store_true",
                         help="include lane runs and dead rows")
@@ -905,7 +904,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not getattr(args, "json", False):
         args.json = False
     try:
-        return int(dispatch(args))
+        return _cli().invoke(args, dispatch)
     except KeyboardInterrupt:
         note("subfleet sessions: interrupted")
         return int(Exit.CANCELLED)

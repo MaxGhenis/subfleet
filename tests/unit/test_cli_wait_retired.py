@@ -166,7 +166,9 @@ def test_c15_10_an_error_exit_still_says_what_it_skipped(scripted_cli, capsys, s
     scripted_cli["client"] = Scripted(SKIPS[skip](), make_error())
     assert run_cli(["wait", "--mine", "--json"]) == code
     captured = capsys.readouterr()
-    assert captured.out == ""
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == code
+    assert result["message"] in captured.err and "fix" in result
     err = captured.err.splitlines()
     (skipped,) = skipped_lines(captured.err)
     assert skipped.endswith(OLD)
@@ -191,7 +193,9 @@ def test_c15_10_a_socket_the_client_cannot_make_still_says_what_it_skipped(daemo
                                                            sleep=lambda seconds: None))
     assert run_cli(["wait", "--mine", "--json"]) == int(Exit.OPERATIONAL)
     captured = capsys.readouterr()
-    assert captured.out == ""
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == int(Exit.OPERATIONAL)
+    assert result["message"] in captured.err and "fix" in result
     err = captured.err.splitlines()
     (skipped,) = skipped_lines(captured.err)
     assert skipped.endswith(OLD)

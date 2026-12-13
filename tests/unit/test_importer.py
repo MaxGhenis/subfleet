@@ -2068,8 +2068,11 @@ def test_a_conversation_store_newer_than_this_build_refuses_the_import(v1, capsy
     connection.close()
     capsys.readouterr()
     assert importer.main(["--legacy-cockpit", "--state-root", str(v1["root"]), "--v1-state", str(v1["state"]),
-                          "--claude-dir", str(v1["claude"])]) == 1
-    err = capsys.readouterr().err
+                          "--claude-dir", str(v1["claude"]), "--json"]) == 1
+    out, err = capsys.readouterr()
+    result = json.loads(out)
+    assert result["ok"] is False and result["code"] == 1 and result["fix"] is None
+    assert result["message"] in err
     assert "subfleet import: schema:" in err and "schema 99" in err
     assert not conversations(v1["root"], "SELECT * FROM conversations")
 
