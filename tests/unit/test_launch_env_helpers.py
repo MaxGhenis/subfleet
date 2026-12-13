@@ -18,8 +18,10 @@ from subfleet.provider_env import ProviderEnvironment
 from tests.unit.test_launch_env_allowlist import ALLOWED, PARENTS, POLLUTION, assert_environment
 
 
-HELPERS = ("heal", "claude-version", "doctor-version", "codex-inspection", "guard-version",
+HELPERS = ("heal", "doctor-version", "codex-inspection", "guard-version",
            "guard-hooks", "salvage", "retention", "gate", "catalog", "nudge", "descriptors", "compat")
+#: The helpers that start a provider's CLI, whose deliberate pass-through is tested.
+PROVIDER_HELPERS = HELPERS[:5]
 
 
 def helper_environments(path, parent, monkeypatch, tmp_path, passed=()):
@@ -40,8 +42,6 @@ def helper_environments(path, parent, monkeypatch, tmp_path, passed=()):
         monkeypatch.setattr(claude_cards, "_kill_group", lambda *args, **kwargs: None)
         claude_cards.heal_turn(tmp_path, model="fake", prompt="OK", popen=popen, environment=environment)
         expected["CLAUDE_CONFIG_DIR"] = str(tmp_path)
-    elif path == "claude-version":
-        claude_cards.cli_version("fake-claude", runner=runner, environment=environment)
     elif path == "doctor-version":
         monkeypatch.setattr(doctor.subprocess, "run", runner)
         doctor._run_full(["fake-provider", "--version"], **({"env": environment.build("claude")} if passed else {}))
@@ -121,7 +121,7 @@ def test_bounded_property_all_helper_spawns(parent, tmp_path, monkeypatch):
                 assert_environment(env, expected)
 
 
-@pytest.mark.parametrize("path", HELPERS[:6])
+@pytest.mark.parametrize("path", PROVIDER_HELPERS)
 def test_provider_helper_pass_through_is_deliberate(path, tmp_path, monkeypatch):
     parent = {"PATH": "/usr/bin:/bin", **POLLUTION}
     seen, expected = helper_environments(path, parent, monkeypatch, tmp_path, passed=("FOO_API_KEY",))

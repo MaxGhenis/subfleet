@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
 from datetime import datetime, timedelta, timezone
@@ -38,8 +39,7 @@ def install_sensor(timer, logins, wire):
         def heal(self, home):
             return logins[home.name].heal(home)
     many = Many()
-    timer._cards_sensor = cc.Sensor(login_reader=many.read, heal=many.heal, version=lambda: "2.1.286",
-                                    opener=wire, now=timer.now)
+    timer._cards_sensor = cc.Sensor(login_reader=many.read, heal=many.heal, opener=wire, now=timer.now)
 
 
 def login_dirs(root, *names):
@@ -64,6 +64,26 @@ def test_cycle_writes_snapshot_records_event_and_spares_held_accounts(rig, tmp_p
     assert [row["login"] for row in snap["accounts"]] == ["max@ax.example", "max@pe.example"]
     assert events(store, "timer.claude-cards")[-1]["read_at"] == snap["read_at"]
     assert "tok-secret" not in (tmp_path / cc.SNAPSHOT_FILE).read_text()
+
+
+def test_the_daemons_sensor_sends_subfleets_own_agent(rig, monkeypatch):
+    """C-9.10 (D-CARDS-UA1): the sensor the timer builds sends Subfleet's own agent through the
+    adapter's network seam, and asks the installed CLI for nothing."""
+    from subfleet.adapters import claude as adapter
+    timer, store, clock, _adapter, enroll = rig
+    agent = cc.USER_AGENT                      # before any request: the agent is a constant
+    seen = []
+
+    def opener(request, timeout):
+        seen.append(request)
+        return 200, b"{}"
+    monkeypatch.setattr(adapter, "_urlopen", opener)
+    monkeypatch.setattr(cc.subprocess, "run", lambda *args, **kwargs: pytest.fail("the sensor ran a subprocess"))
+    sensor = timer._card_sensor()
+    # No version hook that could call the CLI, bound when the module loaded and so past the patch above.
+    assert "version" not in inspect.signature(cc.Sensor).parameters and not hasattr(sensor, "_version")
+    assert sensor._get(cc.PROFILE_URL, "tok-secret")[0] == 200
+    assert [request.get_header("User-agent") for request in seen] == [agent]
 
 
 def test_probe_cycle_publishes_cards_and_raises_expiry_alert(rig, tmp_path):

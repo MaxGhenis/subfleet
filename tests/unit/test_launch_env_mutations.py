@@ -94,7 +94,6 @@ def mutated(function, *, assignment=None, keyword_index=None, return_value=False
 
 HELPER_MUTANTS = [
     ("heal", claude_cards, "heal_turn", {"assignment": "env"}),
-    ("claude-version", claude_cards, "cli_version", {"keyword_index": 0}),
     ("doctor-version", doctor, "_run_full", {"keyword_index": 0}),
     ("codex-inspection", isolation, "inspect_codex", {"keyword_index": 0}),
     ("codex-inspection", isolation, "inspect_codex", {"keyword_index": 1}),
