@@ -162,6 +162,8 @@ def test_restart_counts_running_grants_without_reclassifying_them(service):
         restarted._admit()
         assert launch(restarted, other) == []
         restarted._begin_finalizing(attempt, {"rc": 0, "finished_at": stamp(5)})
+        assert restarted._normal_qos_in_use() == 1      # held while its writers are contained
+        restarted.store.update_attempt(attempt["attempt_id"], state="succeeded")
         assert restarted._normal_qos_in_use() == 0
     finally:
         restarted.close()
@@ -193,6 +195,31 @@ def test_a_quarantined_attempt_keeps_its_grant_until_it_is_settled(service):
     assert launch(service, third) == INHERIT
 
 
+def test_a_finalizing_attempt_keeps_its_grant(service):
+    """Its writers are being contained and may be quarantined, so no second grant goes out."""
+    first, second = (job(service, f"nonexistent-{n}") for n in ("finalizing", "second"))
+    service._admit()
+    assert launch(service, first) == INHERIT
+    attempt = service.store.list_attempts(first)[0]
+    service.store.update_attempt(attempt["attempt_id"], state="running")
+    service._begin_finalizing(service.store.get_attempt(attempt["attempt_id"]), {"rc": 0})
+    assert service.store.get_attempt(attempt["attempt_id"])["state"] == "finalizing"
+    assert service._normal_qos_in_use() == 1 and launch(service, second) == []
+
+
+def test_why_names_a_job_that_never_launched_or_is_not_decided_yet(service):
+    queued = job(service, "nonexistent-never")
+    service.store.update_job(queued, state="cancelled")
+    assert "it never launched" in service.dispatch("why", {"job_id": queued})["text"]
+    reserved = job(service, "nonexistent-reserved")
+    service.policy["admission"]["normal_qos"] = None
+    service._admit()
+    service.policy["admission"]["normal_qos"] = {"callers": "*", "max_running": 1}
+    service.store.update_job(reserved, state="running")
+    assert service.store.list_attempts(reserved)[0]["state"] == "reserved"
+    assert "its launch is not decided yet" in service.dispatch("why", {"job_id": reserved})["text"]
+
+
 def test_the_count_uses_the_partial_indexes(service):
     """It runs at launches inside a writer transaction, over a store that keeps every attempt."""
     plan = " ".join(row["detail"] for row in service.store.query("EXPLAIN QUERY PLAN " + daemon.NORMAL_QOS_IN_USE))
@@ -206,8 +233,10 @@ def test_why_claims_no_grant_for_a_launch_that_recorded_none(service):
     service._admit()
     assert launch(service, old) == []
     service.policy["admission"]["normal_qos"] = {"callers": "*", "max_running": 1}
+    attempt = service.store.list_attempts(old)[0]["attempt_id"]
     for state in ("running", "succeeded"):
         service.store.update_job(old, state=state)
+        service.store.update_attempt(attempt, state=state)
         why = service.dispatch("why", {"job_id": old})
         assert "latest attempt recorded no decision" in why["text"] and "granted" not in why["text"]
         assert why["job"]["qos"]["provider_qos"] is None

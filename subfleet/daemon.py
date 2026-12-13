@@ -199,13 +199,14 @@ STATUS_JOBS = (
     "UNION ALL SELECT job_id FROM attempts WHERE state='quarantined') ORDER BY +created_at,rowid")
 #: C-5.1: grants of `admission.normal_qos` in use. One is taken from its claim until its
 #: provider ends (`finished_at`), or, quarantined, until the attempt is settled: survivors
-#: may still run at the priority they were given. The live states are spelled as in
-#: `attempts_live`, `finalizing` too, and quarantine has its own branch, so that each
-#: branch uses its partial index (C-17.4).
+#: may still run at the priority they were given. A finalizing attempt has `finished_at`
+#: but still counts, since its writers are being contained and may be quarantined next.
+#: The live states are spelled as in `attempts_live` and quarantine has its own branch,
+#: so that each branch uses its partial index (C-17.4).
 NORMAL_QOS_IN_USE = (
     "SELECT count(*) AS n FROM ("
     "SELECT evidence_json FROM attempts WHERE state IN ('reserved','starting','running','finalizing') "
-    "AND finished_at IS NULL "
+    "AND (finished_at IS NULL OR state='finalizing') "
     "UNION ALL SELECT evidence_json FROM attempts WHERE state='quarantined') "
     "WHERE CASE WHEN json_valid(evidence_json) THEN "
     "json_extract(evidence_json,'$.launch_qos.rule')='admission.normal_qos' "
@@ -2882,7 +2883,10 @@ class Daemon:
               or not admission_settings(self.policy)["normal_qos"]):
             qos, reason = self._launch_qos(job)
         else:
-            qos, reason = started and given, "qos default requested; its latest attempt recorded no decision"
+            qos, reason = started and given, (
+                "qos default requested; it never launched" if last is None
+                else "qos default requested; its launch is not decided yet" if last.get("state") == "reserved"
+                else "qos default requested; its latest attempt recorded no decision")
         return {"requested": requested, "provider_qos": qos, "reason": reason, "started": started}
 
     def _liveness(self, jobs: list[dict]) -> scheduler.Liveness | None:
@@ -5153,7 +5157,7 @@ class Daemon:
         hold = self._holds.get(job["job_id"]) if pending else None
         wait = self._capacity_waits.get(job["job_id"]) if pending else None
         recheck = ({key: wait[key] for key in ("rechecks", "since", "checked_at", "label")} if wait else None)
-        last = self.store.one("SELECT seq,outcome_detail,evidence_json FROM attempts WHERE job_id=? "
+        last = self.store.one("SELECT seq,state,outcome_detail,evidence_json FROM attempts WHERE job_id=? "
                               "ORDER BY seq DESC LIMIT 1", (job["job_id"],))
         standing = {"job_id": job["job_id"], "kind": job["kind"], "state": job["state"], "tier": job["tier"],
                     "class": scheduler.priority_class(
