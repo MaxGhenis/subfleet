@@ -21,6 +21,18 @@ from .contracts import READING_TTL_S, IdentityStatus
 from .quota_projection import weekly_projections
 from .sessions.transcripts import read_regular
 
+# Keep the observation-only disk calculation independent of the routing readers.
+from .volume_capacity import (
+    Booking as Booking,
+    Commitment as Commitment,
+    Dropped as Dropped,
+    Observation as Observation,
+    Request as Request,
+    Reservation as Reservation,
+    Verdict as Verdict,
+    evaluate as evaluate,
+)
+
 ACTIVE_ATTEMPT_STATES = frozenset({"reserved", "starting", "running", "finalizing"})
 
 #: C-10.3: the store keeps the last desktop identity the profile endpoint
