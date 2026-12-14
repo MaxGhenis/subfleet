@@ -15,3 +15,7 @@ reports point there. To bring a folder back into a checkout:
 New evidence belongs in the pull request, or in a branch or tag that the
 report links to, not in this folder. `tests/unit/test_reports_markdown_only.py`
 checks that only markdown is tracked here.
+
+Some older one-off scripts under `tools/` still read or write evidence paths
+here (mutation runs, replays and the tree-thrash fixture patch). Restore the
+folder from the tag before running one, and don't commit what it writes here.

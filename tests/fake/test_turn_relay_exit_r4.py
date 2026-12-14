@@ -6,7 +6,7 @@ with at most two live at once. These characterize the helper at `c8904e4b2`: Pop
 `poll()` still reaps when its lock is free, a peek never meets EINTR, a failed libc
 call or a platform with neither binding proves nothing, a reused pid reads by whose
 child holds it, and a real guardian wait publishes the exit before any peek sees it.
-The exit-in-progress timing inputs are in `docs/reports/2026-10-29-relay-exit-r4/`.
+The exit-in-progress timing inputs are in `docs/reports/2026-10-29-relay-exit-r4/` at the tag `review-data-2026-12-14`.
 """
 
 from __future__ import annotations

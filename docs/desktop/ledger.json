@@ -612,7 +612,7 @@
       "evidence": [
         "tests/frontend/test_core_suggestions.py; tests/frontend/test_core_suggestions_r1b.py; tests/frontend/test_core_protocol.py; tests/frontend/test_visual_suggestions.py"
       ],
-      "notes": "Screenshots: docs/reports/2026-10-11-suggestions/."
+      "notes": "Screenshots: docs/reports/2026-10-11-suggestions/ at the tag review-data-2026-12-14."
     }
   ]
 }
