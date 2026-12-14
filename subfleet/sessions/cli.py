@@ -808,7 +808,8 @@ def add_verbs(sub, *, nested: bool = True) -> None:
     p_find = sub.add_parser(
         "find", help="search Claude sessions and Codex threads without the daemon",
         description="Search titles, folder prefixes and transcript text, in that order. "
-                    "Logpile text matches can be up to 30 minutes old. "
+                    "Logpile matches text per word (first 8 distinct words). "
+                    "Text matches can be up to 30 minutes old. "
                     "Includes active and archived sessions by default.")
     p_find.add_argument("words", nargs="+", metavar="WORD")
     p_find.add_argument("--tool", choices=("claude", "codex"),

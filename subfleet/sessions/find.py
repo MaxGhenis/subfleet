@@ -11,22 +11,24 @@ import subprocess
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
 from pathlib import Path
 from typing import Any
 
-from ..home_paths import codex_app_home, home_path
+from ..home_paths import PersonalPathRefused, codex_app_home, home_path
 from ..launch_env import build_environment
 from ..state_files import read_state
-from . import mirror, transcripts
-from .find_sqlite import read_only
+from . import mirror
+from .find_sqlite import DatabaseBusy, SnapshotChanged, read_only
 
 Note = Callable[[str], None]
 RECORD_LIMIT = 1024 * 1024
 LOGPILE_TIMEOUT = 20
-_ACTIVITY = re.compile(rb'"lastActivityAt"\s*:\s*([0-9]{1,15})(?=[,}\s.])')
+LOGPILE_WORDS = 8
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 @dataclass(frozen=True)
@@ -55,33 +57,62 @@ def _timestamp(value: Any) -> int:
     return int(value) if type(value) in (int, float) and 0 < value < 253402214400000 else 0
 
 
-def _versions(base: Path, note: Note) -> dict[str, dict[tuple[int, int], list[Path]]]:
-    """Keep directory references, not a Path per copy across the whole mirror."""
+def _note(note: Note, message: str) -> None:
+    note(_line(f"subfleet sessions find: {message}"))
+
+
+@dataclass(frozen=True)
+class _Directory:
+    name: str
+    device: int
+    inode: int
+
+    @contextmanager
+    def open(self, parent: int) -> Iterator[int]:
+        fd = os.open(self.name, _DIRECTORY_FLAGS, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != (self.device, self.inode):
+                raise OSError("directory replaced")
+            yield fd
+        finally:
+            os.close(fd)
+
+
+_Folder = tuple[_Directory, _Directory]
+
+
+def _versions(root: int, note: Note) -> dict[str, dict[tuple[int, int], list[_Folder]]]:
+    """Keep one pair of directory identities per folder across the mirror."""
     groups = defaultdict(dict)
     skipped = 0
 
-    def entries(folder: Path) -> Iterator[os.DirEntry]:
+    def entries(parent: int) -> Iterator[os.DirEntry]:
         nonlocal skipped
         try:
-            with os.scandir(folder) as listing:
+            with os.scandir(parent) as listing:
                 yield from listing
-        except FileNotFoundError:
-            pass
         except OSError:
+            if parent == root:
+                raise
             skipped += 1
 
-    def directories(folder: Path) -> Iterator[Path]:
+    def directories(parent: int) -> Iterator[tuple[_Directory, int]]:
         nonlocal skipped
-        for entry in entries(folder):
+        for entry in entries(parent):
             try:
-                if entry.is_dir(follow_symlinks=False):
-                    yield Path(entry.path)
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    folder = _Directory(entry.name, info.st_dev, info.st_ino)
+                    with folder.open(parent) as fd:
+                        yield folder, fd
             except OSError:
                 skipped += 1
 
-    for account in directories(base):
-        for org in directories(account):
-            for entry in entries(org):
+    for account, account_fd in directories(root):
+        for org, org_fd in directories(account_fd):
+            folder = (account, org)
+            for entry in entries(org_fd):
                 if not (entry.name.startswith("local_") and entry.name.endswith(".json")):
                     continue
                 try:
@@ -94,59 +125,55 @@ def _versions(base: Path, note: Note) -> dict[str, dict[tuple[int, int], list[Pa
                     continue
                 # mirror._copy_entry preserves both stamps and size.
                 key = info.st_mtime_ns, info.st_size
-                groups[entry.name].setdefault(key, []).append(org)
+                groups[entry.name].setdefault(key, []).append(folder)
     if skipped:
-        note(f"subfleet sessions find: skipped {skipped} unreadable or oversized Claude entries")
+        _note(note, f"skipped {skipped} unreadable or oversized Claude entries")
     return groups
 
 
-def _probe(path: Path) -> tuple[int, bytes | None]:
-    """Compare divergent saves, keeping a small record if we already read it."""
-    with transcripts.open_regular(path, follow_symlinks=False) as stream:
-        prefix = stream.read(4096)
-        stamp = _ACTIVITY.search(prefix)
-        if not stamp and len(prefix) == 4096:
-            stamp = _ACTIVITY.search(prefix + stream.read(RECORD_LIMIT - len(prefix)))
-    return (int(stamp[1]) if stamp else 0, prefix if len(prefix) < 4096 else None)
-
-
-def _claude(note: Note) -> Iterator[Session]:
+def _claude_records(root: int, note: Note) -> Iterator[Session]:
     skipped = 0
-    for name, versions in _versions(mirror.store_dir(), note).items():
-        ranked = []
+    for name, versions in _versions(root, note).items():
+        best = None
         for (mtime, _size), folders in versions.items():
-            # Most sessions have just one version. Only compare the embedded
-            # timestamp if the mirror and app disagree on file metadata.
-            for folder in folders:
-                path = folder / name
+            # Parse one valid record per distinct save. A malformed mirror
+            # cannot vouch for its siblings, even when the stamps agree.
+            for account, org in folders:
                 try:
-                    if len(versions) > 1:
-                        activity, raw = _probe(path)
-                    else:
-                        activity, raw = 0, read_state(path, limit=RECORD_LIMIT)
-                except OSError:
+                    with account.open(root) as account_fd, org.open(account_fd) as org_fd:
+                        raw = read_state(name, dir_fd=org_fd, limit=RECORD_LIMIT)
+                    data = json.loads(raw)
+                    if not isinstance(data, dict) or not data:
+                        raise ValueError("expected session object")
+                except (OSError, ValueError, RecursionError):
                     skipped += 1
                     continue
-                ranked.append((activity, mtime, path, raw))
+                activity = _timestamp(data.get("lastActivityAt")) or _timestamp(mtime // 1_000_000)
+                if best is None or (activity, mtime) > best[:2]:
+                    best = activity, mtime, data
                 break
-        for _, mtime, path, raw in sorted(ranked, key=lambda item: item[:2], reverse=True):
-            try:
-                data = json.loads(raw if raw is not None else read_state(path, limit=RECORD_LIMIT))
-                if not isinstance(data, dict) or not data:
-                    raise ValueError("expected session object")
-            except (OSError, ValueError, RecursionError):
-                skipped += 1
-                continue
+        if best is not None:
+            activity, _, data = best
             yield Session(
                 "claude", name[:-5], _text(data.get("title")),
                 _text(data.get("cwd")) or _text(data.get("originCwd")),
-                _text(data.get("model")),
-                _timestamp(data.get("lastActivityAt")) or _timestamp(data.get("createdAt"))
-                or _timestamp(mtime // 1_000_000),
-                bool(data.get("isArchived")), cli_session_id=_text(data.get("cliSessionId")))
-            break
+                _text(data.get("model")), activity, bool(data.get("isArchived")),
+                cli_session_id=_text(data.get("cliSessionId")))
     if skipped:
-        note(f"subfleet sessions find: skipped {skipped} unreadable or malformed Claude records")
+        _note(note, f"skipped {skipped} unreadable or malformed Claude records")
+
+
+def _claude(note: Note) -> Iterator[Session]:
+    try:
+        root = os.open(mirror.store_dir(), _DIRECTORY_FLAGS)
+        try:
+            yield from _claude_records(root, note)
+        finally:
+            os.close(root)
+    except PersonalPathRefused:
+        raise
+    except (OSError, RuntimeError, KeyError, ValueError):
+        _note(note, "Claude session store missing")
 
 
 _THREAD_FIELDS = ("id", "title", "name", "cwd", "model", "archived", "source",
@@ -183,30 +210,64 @@ def _codex(include_all: bool, note: Note) -> list[Session]:
                 result.append(Session("codex", row["id"], title or name, _text(row.get("cwd")),
                                       _text(row.get("model")), _timestamp(activity),
                                       bool(row.get("archived")), name=name))
+    except PersonalPathRefused:
+        raise
     except FileNotFoundError:
-        note("subfleet sessions find: Codex database missing")
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        detail = " ".join(str(exc).split())
-        note(f"subfleet sessions find: Codex database locked or unreadable ({detail})")
-        return []
-    return result
+        _note(note, "Codex database missing")
+    except DatabaseBusy:
+        _note(note, "Codex database busy")
+    except SnapshotChanged:
+        _note(note, "Codex database changed during capture")
+    except sqlite3.NotSupportedError:
+        _note(note, "Codex database unavailable, SQLite deserialize unsupported")
+    except MemoryError:
+        _note(note, "Codex database unavailable, insufficient memory")
+    except (OSError, sqlite3.Error, ValueError, RuntimeError, KeyError):
+        _note(note, "Codex database locked or unreadable")
+    else:
+        return result
+    return []
 
 
-def _logpile(words: list[str], limit: int, note: Note) -> dict[str, list[str]]:
-    binary = home_path("SUBFLEET_LOGPILE", lambda: Path.home() / "logpile/.venv/bin/logpile",
-                       expand_override=True)
-    command = [str(binary), "search", "--backend", "local", "--json", "--limit", str(limit),
-               " ".join(words)]
+# Session id -> case-folded query word -> one excerpt from that word's hits.
+_Hits = dict[str, dict[str, str]]
+
+
+def _logpile(words: list[str], limit: int, note: Note) -> _Hits:
     try:
-        done = subprocess.run(command, capture_output=True, timeout=LOGPILE_TIMEOUT, check=True,
-                              env=build_environment({"PYTHONDONTWRITEBYTECODE": "1"}))
-        data = json.loads(done.stdout)
-        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
-            raise ValueError("missing results")
-        hits = defaultdict(list)
-        for item in data["results"]:
-            if isinstance(item, dict) and (key := _text(item.get("session_id"))):
-                hits[key].append(_text(item.get("excerpt")))
+        binary = home_path("SUBFLEET_LOGPILE", lambda: Path.home() / "logpile/.venv/bin/logpile",
+                           expand_override=True)
+    except PersonalPathRefused:
+        raise
+    except (RuntimeError, KeyError, OSError, ValueError):
+        _note(note, "Logpile missing, text tier skipped")
+        return {}
+
+    # Logpile searches a phrase. Query each word separately so a clipped
+    # excerpt never determines whether a session matched that word.
+    queries = {}
+    for word in words:
+        queries.setdefault(word.casefold(), word)
+        if len(queries) == LOGPILE_WORDS:
+            break
+    command = [str(binary), "search", "--backend", "local", "--json",
+               "--limit", str(max(200, 10 * limit)), "--"]
+    env = build_environment({"PYTHONDONTWRITEBYTECODE": "1"})
+    deadline = time.monotonic() + LOGPILE_TIMEOUT
+    hits: _Hits = defaultdict(dict)
+    try:
+        for folded, word in queries.items():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, LOGPILE_TIMEOUT)
+            done = subprocess.run([*command, word], capture_output=True, timeout=remaining,
+                                  check=True, env=env)
+            data = json.loads(done.stdout)
+            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                raise ValueError("missing results")
+            for item in data["results"]:
+                if isinstance(item, dict) and (key := _text(item.get("session_id"))):
+                    hits[key].setdefault(folded, _text(item.get("excerpt")))
         return hits
     except subprocess.TimeoutExpired:
         reason = "timed out"
@@ -214,11 +275,11 @@ def _logpile(words: list[str], limit: int, note: Note) -> dict[str, list[str]]:
         reason = "missing"
     except (OSError, subprocess.CalledProcessError, ValueError, RecursionError):
         reason = "failed"
-    note(f"subfleet sessions find: Logpile {reason}, text tier skipped")
+    _note(note, f"Logpile {reason}, text tier skipped")
     return {}
 
 
-def _match(session: Session, words: set[str], hits: dict[str, list[str]]) -> tuple[dict[str, bool], str | None]:
+def _match(session: Session, words: set[str], hits: _Hits) -> tuple[dict[str, bool], str | None]:
     """In best-first order, which tiers matched, and did each cover all words?"""
     tiers = {}
     titles = session.titles
@@ -232,18 +293,8 @@ def _match(session: Session, words: set[str], hits: dict[str, list[str]]) -> tup
     key = session.cli_session_id if session.tool == "claude" else session.id
     excerpt = None
     if key in hits:
-        # Logpile may clip a word out of a snippet. Its session id still
-        # establishes a hit. Prefer a snippet showing the entire query.
-        covered = set()
-        most = -1
-        for text in hits[key]:
-            folded = text.casefold()
-            present = {word for word in words if word in folded}
-            covered.update(present)
-            if len(present) > most:
-                excerpt = text
-                most = len(present)
-        tiers["text"] = len(words) == 1 or covered == words
+        tiers["text"] = len(hits[key]) == min(len(words), LOGPILE_WORDS)
+        excerpt = next(iter(hits[key].values()))
     return tiers, excerpt
 
 
