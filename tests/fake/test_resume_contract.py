@@ -192,10 +192,13 @@ def launch_resume(daemon, monkeypatch, job_id):
     return calls
 
 
-def claude_lane(daemon):
+def claude_lane(daemon, *, turn=False):
     lane = daemon.store.get_lane("codex-1")
+    # C-26.2 excludes private config directories from conversation turns.
+    credential = (Credential("claude", "NONEXISTENT_TURN_TOKEN", "env") if turn
+                  else Credential("claude", lane.home, "home"))
     daemon.store.put_lane(replace(lane, lane_id="claude-1", provider="claude",
-        account_key="claude:fixture", credential=Credential("claude", lane.home, "home")))
+        account_key="claude:fixture", credential=credential, home=None if turn else lane.home))
     daemon.desktop_prober = lambda: None
     register("claude", FakeAdapter)
 
@@ -532,7 +535,7 @@ def test_revive_reports_unreadable_model_and_actual_route(state_daemon, monkeypa
 def test_turn_launch_matches_accounted_model(state_daemon, suffix, case):
     """C-11.11, C-26.8: reserve the same ID that Claude receives, even across retirement."""
     daemon, harness = state_daemon
-    claude_lane(daemon)
+    claude_lane(daemon, turn=True)
     measured_lane(daemon, "claude-1")
     service = daemon.conversations
     old, current = "nonexistent-old-id", "nonexistent-current-id"
@@ -563,6 +566,7 @@ def test_turn_launch_matches_accounted_model(state_daemon, suffix, case):
             daemon.policy["models"]["nonexistent-old"] = {"provider": "claude", "id": old, "resume_only": True}
         reload_policy(daemon)
     daemon._admit()
+    assert daemon.store.get_job(job["job_id"])["state"] == "running", daemon._holds
     attempt, = daemon.store.list_attempts(job["job_id"])
     short = "nonexistent-current" if case in ("alias-only", "new", "queued-retired") else "nonexistent-old"
     assert json.loads(attempt["evidence_json"])["model_short"] == short
