@@ -1,11 +1,12 @@
 # Reports
 
 This folder keeps review and investigation reports as markdown only. On
-2026-12-14 the evidence that sat beside them moved out of the tree: JSON,
-logs, images, test output, scripts and the non-markdown contents of the
-`*-data` folders, 7,890 files and 183 MB. Every checkout carried them,
-including each Subfleet job worktree, which drops from about 0.25 GB to
-about 0.04 GB.
+2026-12-14 the evidence that sat beside them left this folder: JSON, logs,
+images, test output, scripts and the non-markdown contents of the `*-data`
+folders, 7,890 files and 183 MB. Two of them, retention fixtures that tests
+read, moved to `tests/fixtures/retention`; the other 7,888 left the tree.
+Every checkout carried them, including each Subfleet job worktree, which
+drops from about 0.25 GB to about 0.04 GB.
 
 The evidence is unchanged at the tag `review-data-2026-12-14`, and the links
 in these reports point there. The tag names release/217 commit
