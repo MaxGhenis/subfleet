@@ -295,13 +295,51 @@ def test_a_copy_the_app_has_rewritten_is_one_it_holds(world):
     openable(home, store, ONE, ACCOUNT_A, ORG_A)
     openable(home, store, TWO, ACCOUNT_A, ORG_A)
     say(log, *loads(store, ACCOUNT_B, ORG_B, BEFORE))
-    running = engine(world)
+    running = engine(world, mirror_ultracode_default="off")
     running.run_once()
     assert running.load_gap()["pending"] == 2
     copy = store / ACCOUNT_B / ORG_B / f"local_{ONE}.json"
-    rewrite(copy, {**json.loads(copy.read_text()), "lastFocusedAt": 5})
+    rewrite(copy, {**json.loads(copy.read_text()), "lastFocusedAt": 5,
+                   "sessionSettings": {"ultracode": True}})
     gap = running.load_gap()
     assert gap["pending"] == 1 and gap["sessions"][0]["name"] == f"local_{TWO}.json"
+    assert running.run_hot().flag_synced == 1
+    assert json.loads(copy.read_text())["sessionSettings"]["ultracode"] is False
+    gap = engine(world).load_gap()
+    assert gap["pending"] == 1 and gap["sessions"][0]["name"] == f"local_{TWO}.json"
+    assert gap["stale"] == 1
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_ultracode_journal_trimming_keeps_pending_copies(world, monkeypatch, count):
+    """C-23.28: corrections cannot push pending additions out of the journal."""
+    home, store, _root, log = world
+    monkeypatch.setattr(mirror, "JOURNAL_LIMIT", 1)
+    say(log, *loads(store, ACCOUNT_B, ORG_B, BEFORE))
+    for identity in (ONE, TWO)[:count]:
+        openable(home, store, identity, ACCOUNT_A, ORG_A, settings={"ultracode": True})
+    # This addition to A must yield its slot to the loaded folder.
+    openable(home, store, THREE, ACCOUNT_B, ORG_B, settings={"ultracode": False})
+    running = engine(world, mirror_ultracode_default="off")
+    result = running.run_once()
+    assert result.added == count + 1 and result.flag_synced == count
+    # Check persistence and the ctime of each addition after its correction.
+    reader = engine(world)
+    gap = reader.load_gap()
+    assert gap["status"] == "relaunch" and gap["pending"] == count
+    assert len(reader.journal.rows()) == count
+    assert ("incomplete" in gap["detail"]) is (count > mirror.JOURNAL_LIMIT)
+    for identity in (ONE, TWO)[:count]:
+        path = store / ACCOUNT_B / ORG_B / f"local_{identity}.json"
+        rewrite(path, {**json.loads(path.read_text()), "lastFocusedAt": 42})
+    gap = reader.load_gap()
+    assert gap["pending"] == 0
+    assert gap["status"] == ("unknown" if count > mirror.JOURNAL_LIMIT else "ok")
+    if count > mirror.JOURNAL_LIMIT:
+        assert gap["incomplete"] and "incomplete" in gap["detail"]
+    say(log, *loads(store, ACCOUNT_B, ORG_B, AFTER))
+    running.run_once()
+    assert engine(world).load_gap()["status"] == "ok"
 
 
 def test_copies_into_folders_the_app_has_not_loaded_are_not_pending(world):

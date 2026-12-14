@@ -479,11 +479,11 @@ def test_ultracode_false_leaves_records_byte_for_byte_unchanged(world):
              fx.index_entry(store, ACCOUNT_A, ORG_B, ONE, settings={"keep": 1}),
              fx.index_entry(store, ACCOUNT_B, ORG_A, ONE, settings={"ultracode": True}),
              fx.index_entry(store, ACCOUNT_B, ORG_B, ONE, settings={"ultracode": False})]
-    before = {path: path.read_bytes() for path in paths}
+    before = {path: (path.stat().st_ino, path.read_bytes()) for path in paths}
     running = engine(world, mirror_ultracode_default=False)
     result = running.run_once(mirror.options_from(running.policy))
     assert result.state == "ok" and not result.changed
-    assert {path: path.read_bytes() for path in paths} == before
+    assert {path: (path.stat().st_ino, path.read_bytes()) for path in paths} == before
     assert mirror.Options().ultracode_default is False
     assert mirror.options_from({}).ultracode_default is False
 
@@ -521,6 +521,131 @@ def test_ultracode_off_enforces_false_on_every_copy_only_when_needed(world):
     rewrite(missing, {**expected[missing], "sessionSettings": {"ultracode": True}})
     assert running.run_hot().flag_synced == 1
     assert copies(store, ONE) == expected
+
+
+@pytest.mark.parametrize("mode", [True, "off"])
+def test_ultracode_initializes_null_settings_and_estimates_dry_runs(world, mode):
+    """C-23.28: null settings can be initialized in either write mode."""
+    _home, store, _root = world
+    path = fx.index_entry(store, ACCOUNT_A, ORG_A, ONE, sessionSettings=None)
+    before = path.stat().st_ino, path.read_bytes()
+    running = engine(world, mirror_ultracode_default=mode)
+    estimate = running.run_once(mirror.options_from(running.policy, dry_run=True))
+    assert estimate.dry_run and estimate.flag_synced == 1
+    assert (path.stat().st_ino, path.read_bytes()) == before
+    result = running.run_once()
+    assert result.flag_synced == 1 and not result.flags_held
+    assert json.loads(path.read_text())["sessionSettings"]["ultracode"] is (mode is True)
+
+
+@pytest.mark.parametrize("mode", [True, "off"])
+@pytest.mark.parametrize("bad", [["keep"], "keep", 0])
+def test_ultracode_holds_malformed_settings_once_per_session(world, mode, bad):
+    """C-23.28: one bad copy holds the session, without exposing its contents."""
+    _home, store, _root = world
+    paths = [fx.index_entry(store, ACCOUNT_A, ORG_A, ONE),
+             fx.index_entry(store, ACCOUNT_B, ORG_B, ONE, sessionSettings=bad),
+             fx.index_entry(store, ACCOUNT_B, ORG_A, ONE, sessionSettings=bad)]
+    other = fx.index_entry(store, ACCOUNT_A, ORG_A, TWO)
+    before = {path: (path.stat().st_ino, path.read_bytes()) for path in paths}
+    result = engine(world, mirror_ultracode_default=mode).run_once()
+    assert result.flags_held == 1 and result.flag_synced == 1
+    assert result.held_by == [{"path": ONE, "reason": "non-object sessionSettings"}]
+    assert {path: (path.stat().st_ino, path.read_bytes()) for path in paths} == before
+    assert json.loads(other.read_text())["sessionSettings"]["ultracode"] is (mode is True)
+
+
+@pytest.mark.parametrize("hot", [False, True])
+def test_ultracode_off_corrects_unpaired_records_independently(world, monkeypatch, hot):
+    """C-23.28: before CLI ids arrive, each file has its own guarded write."""
+    _home, store, _root = world
+    running = engine(world, mirror_ultracode_default="off")
+    if hot:
+        running.run_once()
+    first = fx.index_entry(store, ACCOUNT_A, ORG_A, ONE, cliSessionId="",
+                           settings={"ultracode": True}, starred=True)
+    second = fx.index_entry(store, ACCOUNT_B, ORG_B, ONE, settings={"keep": 2})
+    body = json.loads(second.read_text())
+    del body["cliSessionId"]
+    rewrite(second, body)
+    invalid = fx.index_entry(store, ACCOUNT_B, ORG_B, TWO, cliSessionId="", sessionId="")
+    original = invalid.stat().st_ino
+    write = mirror._write_json
+
+    def reject_one(path, value, **kwargs):
+        if path == first:
+            assert kwargs["expect"] and kwargs["sync"]
+            return None
+        return write(path, value, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mirror, "_write_json", reject_one)
+        result = running.run_hot() if hot else running.run_once()
+    assert result.flag_synced == result.flags_held == 1
+    assert json.loads(first.read_text())["sessionSettings"]["ultracode"] is True
+    body["sessionSettings"]["ultracode"] = False
+    assert json.loads(second.read_text()) == body
+    assert running.run_hot().flag_synced == 1
+    assert json.loads(first.read_text())["sessionSettings"]["ultracode"] is False
+    assert invalid.stat().st_ino == original
+    assert not mirror._load(running.flags_path)
+
+
+@pytest.mark.parametrize("mode", [False, "off"])
+@pytest.mark.parametrize("saved", [False, 0.0])
+def test_ultracode_publication_holds_a_settings_type_change(world, monkeypatch, mode, saved):
+    """C-23.28: a concurrent JSON type change survives even a star-only write."""
+    _home, store, _root = world
+    path = fx.index_entry(store, ACCOUNT_A, ORG_A, ONE, settings={"keep": 0})
+    if mode is False:
+        fx.index_entry(store, ACCOUNT_B, ORG_B, ONE, starred=True)
+    running = engine(world, mirror_ultracode_default=mode)
+    sync = running.sync_flags
+
+    def save_after_inventory(*args, **kwargs):
+        rewrite(path, {**json.loads(path.read_text()), "sessionSettings": {"keep": saved}})
+        return sync(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(running, "sync_flags", save_after_inventory)
+        result = running.run_once()
+    assert result.flags_held == 1
+    record = json.loads(path.read_text())
+    assert not record["isStarred"] and "ultracode" not in record["sessionSettings"]
+    assert type(record["sessionSettings"]["keep"]) is type(saved)
+    assert running.run_hot().flag_synced == 1
+    record = json.loads(path.read_text())
+    assert type(record["sessionSettings"]["keep"]) is type(saved)
+    if mode is False:
+        assert record["isStarred"] and "ultracode" not in record["sessionSettings"]
+    else:
+        assert record["sessionSettings"]["ultracode"] is False
+
+
+@pytest.mark.parametrize("mode", [False, "off"])
+def test_ultracode_publication_uses_the_fresh_settings_object(world, monkeypatch, mode):
+    """C-23.28: reordered keys compare equal, but reveal a stale dict replacement."""
+    _home, store, _root = world
+    path = fx.index_entry(store, ACCOUNT_A, ORG_A, ONE, settings={"a": 1, "b": 2})
+    if mode is False:
+        fx.index_entry(store, ACCOUNT_B, ORG_B, ONE, starred=True)
+    running = engine(world, mirror_ultracode_default=mode)
+    sync = running.sync_flags
+
+    def save_after_inventory(*args, **kwargs):
+        rewrite(path, {**json.loads(path.read_text()), "sessionSettings": {"b": 2, "a": 1},
+                       "lastFocusedAt": 42})
+        return sync(*args, **kwargs)
+
+    monkeypatch.setattr(running, "sync_flags", save_after_inventory)
+    result = running.run_once()
+    assert result.flag_synced == 1 and result.flags_held == 0
+    record = json.loads(path.read_text())
+    assert record["lastFocusedAt"] == 42
+    expected = {"b": 2, "a": 1}
+    if mode == "off":
+        expected["ultracode"] = False
+    assert list(record["sessionSettings"].items()) == list(expected.items())
 
 
 def test_flag_sync_can_be_switched_off(world):

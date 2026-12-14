@@ -110,13 +110,13 @@ import stat
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal
 
 from . import transcripts
-from .desktop import AppState, DesktopLog
+from .desktop import AppState, DesktopLog, Load
 
 #: Where the desktop app keeps its per-account Code session index.
 STORE_ENV = "SUBFLEET_SESSION_STORE"
@@ -185,9 +185,9 @@ PROJECTED = ("sessionId", "cliSessionId", "isArchived", "isStarred", "title",
              "originCwd", "sessionSettings", "priorCliSessionIds")
 #: What flag sync decides on. A copy whose on-disk values of these moved since
 #: the pass read it is left for the next pass instead of being overwritten.
-FLAG_FIELDS = ("cliSessionId", "isArchived", "isStarred", "title", "titleSource",
-               "sessionSettings")
-FLAG_WRITES = ("isArchived", "isStarred", "title", "titleSource", "sessionSettings")
+FLAG_WRITES = ("isArchived", "isStarred", "title", "titleSource")
+FLAG_FIELDS = ("cliSessionId", *FLAG_WRITES)  # settings need a JSON-type-sensitive check
+_BatchKey = str | tuple[Path, str]  # CLI id, or (folder, name) while waiting for one
 
 class _Cancelled(Exception):
     pass
@@ -195,6 +195,7 @@ class _Cancelled(Exception):
 
 #: How many causes of held flag sync a pass records.
 HELD_BY_LIMIT = 5
+MALFORMED_SETTINGS = "non-object sessionSettings"
 
 
 class _Unlisted(Exception):
@@ -599,6 +600,13 @@ class Options:
     ultracode_default: bool | Literal["off"] = False
 
 
+def _unpaired(data: dict, options: Options) -> bool:
+    """Only enforcement can act on a record before the CLI id arrives."""
+    session = data.get("sessionId")
+    return (options.ultracode_default == "off" and not data.get("cliSessionId")
+            and isinstance(session, str) and bool(session.strip()))
+
+
 def _policy_options(policy: dict[str, Any], **values: Any) -> Options:
     settings = policy.get("sessions", {})
     if "mirror_ultracode_default" in settings:
@@ -679,9 +687,12 @@ class _Journal:
 
     def __init__(self, path: Path):
         self.path = path
-        self._rows: list[_Write] | None = None
-        self._added: list[_Write] = []
+        self._copies: dict[tuple[str, str], _Write] = {}
+        self._updates: dict[tuple[str, str], _Write] = {}
+        self._added: list[tuple[_Write, int | None]] = []
         self._seen: tuple[int, ...] | None = None
+        self._loaded = False
+        self.incomplete = False
 
     def _stat(self) -> tuple[int, ...] | None:
         try:
@@ -690,39 +701,91 @@ class _Journal:
             return None
         return (info.st_ino, info.st_mtime_ns, info.st_size)
 
-    def _read(self) -> list[_Write]:
-        self._seen = self._stat()
-        raw = _load(self.path).get("writes")
-        rows = [_Write.from_row(item) for item in raw] if isinstance(raw, list) else []
-        return [row for row in rows if row is not None]
+    def _record(self, row: _Write, previous_ctime: int | None = None) -> None:
+        # load_gap needs the last copy and the last write per name. Index
+        # both so enforcing a setting doesn't scan the journal per record.
+        key = row.folder, row.name
+        if row.kind != "updated":
+            self._copies[key] = row
+            self._updates.pop(key, None)
+            return
+        copy = self._copies.get(key)
+        if copy is not None:
+            if (copy.kind == "added" and previous_ctime is not None
+                    and previous_ctime != copy.ctime_ns):
+                # An intervening app save proves the app holds this addition.
+                del self._copies[key]
+            else:
+                # Preserve the addition's time even if the update is trimmed.
+                self._copies[key] = replace(copy, ctime_ns=row.ctime_ns)
+        self._updates[key] = row
 
     def rows(self) -> list[_Write]:
-        if self._rows is None:
-            self._rows = self._read() + self._added
-        return self._rows
+        if not self._loaded:
+            self.refresh()
+        return [*self._copies.values(), *self._updates.values()]
 
     def refresh(self) -> None:
         """Re-read the file if another process saved it since this one looked."""
-        if self._rows is not None and self._stat() != self._seen:
-            on_disk = self._read()
-            known = {json.dumps(row.to_row(), sort_keys=True, default=str) for row in on_disk}
-            self._rows = on_disk + [row for row in self._added
-                                    if json.dumps(row.to_row(), sort_keys=True,
-                                                  default=str) not in known]
+        seen = self._stat()
+        if self._loaded and seen == self._seen:
+            return
+        data = _load(self.path)
+        raw = data.get("writes")
+        rows = [_Write.from_row(item) for item in raw] if isinstance(raw, list) else []
+        self._copies.clear()
+        self._updates.clear()
+        for row in sorted((r for r in rows if r is not None), key=lambda r: r.at):
+            self._record(row)
+        if self._added:
+            known = {tuple(row.to_row()) for row in rows if row is not None}
+            for row, previous_ctime in self._added:
+                if tuple(row.to_row()) not in known:
+                    self._record(row, previous_ctime)
+        self.incomplete = bool(data.get("incomplete"))
+        self._seen, self._loaded = seen, True
 
-    def add(self, row: _Write) -> None:
-        self.rows().append(row)
-        self._added.append(row)
+    def add(self, row: _Write, *, previous_ctime: int | None = None) -> None:
+        if not self._loaded:
+            self.refresh()
+        self._record(row, previous_ctime)
+        self._added.append((row, previous_ctime))
 
-    def save(self, keep: Callable[[_Write], bool]) -> None:
+    def save(self, keep: Callable[[_Write], bool], *, load: Load | None = None) -> None:
         self.refresh()
-        rows = self.rows()
-        kept = [row for row in rows if keep(row)][-JOURNAL_LIMIT:]
-        if not self._added and len(kept) == len(rows):
+        # Additions and repairs can remain pending through an arbitrary
+        # number of updates. Spend only the remaining space on stale flags.
+        copies = {key: row for key, row in self._copies.items() if keep(row)}
+        updates = {key: row for key, row in self._updates.items() if keep(row)}
+        if len(copies) > JOURNAL_LIMIT and load is not None:
+            # Prefer the known loaded folder over copies retained only for
+            # delayed log lines. Without a load, any folder may need them.
+            pending = {key: row for key, row in copies.items()
+                       if row.folder == load.folder and row.at >= (
+                           load.started_at if row.kind == "added" else load.fresh_started_at
+                       ).timestamp()}
+            room = JOURNAL_LIMIT - len(pending)
+            if room > 0:
+                recent = sorted((key for key in copies if key not in pending),
+                                key=lambda key: copies[key].at)
+                pending.update((key, copies[key]) for key in recent[-room:])
+            copies = pending
+        room = JOURNAL_LIMIT - len(copies)
+        incomplete = room < 0
+        if room <= 0:
+            updates.clear()
+        elif len(updates) > room:
+            newest = sorted(updates, key=lambda key: updates[key].at)[-room:]
+            updates = {key: updates[key] for key in newest}
+        if (not self._added and len(copies) == len(self._copies)
+                and len(updates) == len(self._updates) and incomplete == self.incomplete):
             return
         self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        _write_json(self.path, {"version": 1, "writes": [row.to_row() for row in kept]})
-        self._rows, self._added = kept, []
+        kept = [*copies.values(), *updates.values()]
+        _write_json(self.path, {"version": 1, "incomplete": incomplete,
+                                "writes": [row.to_row() for row in kept]})
+        self._copies, self._updates, self.incomplete = copies, updates, incomplete
+        self._added.clear()
         self._seen = self._stat()
 
 
@@ -1315,7 +1378,7 @@ class Mirror:
     # --- writes into the store -----------------------------------------------
 
     def _journal_write(self, destination: Path, inode: int | None, identity: str,
-                       data: dict, kind: str) -> None:
+                       data: dict, kind: str, *, was: tuple[int, ...] | None = None) -> None:
         """Journal a write, unless the app replaced the file before we looked."""
         try:
             info = os.stat(destination)
@@ -1333,7 +1396,8 @@ class Mirror:
         folder = f"{destination.parent.parent.name}/{destination.parent.name}"
         self.journal.add(_Write(folder, destination.name, identity,
                                 str(data.get("title") or ""), kind,
-                                self.now().timestamp(), info.st_ctime_ns))
+                                self.now().timestamp(), info.st_ctime_ns),
+                         previous_ctime=was[4] if was is not None else None)
 
     def _journal_restamp(self, destination: Path, was: tuple[int, ...], inode: int) -> None:
         """The mirror put back the file it had found as `was`: carry its journal row over.
@@ -1623,12 +1687,16 @@ class Mirror:
         reads that re-save as a user's change. See the 2026-09-24 report.
         """
         base_all = _load(self.flags_path)
-        groups: dict[str, list[tuple[Path, str, dict]]] = {}
+        # A record awaiting its CLI id is a transaction of one, even if
+        # another account has the same filename or local session id.
+        groups: dict[_BatchKey, list[tuple[Path, str, dict]]] = {}
         for path, files in folder_files.items():
             for name, data in files.items():
                 identity = data.get("cliSessionId") or ""
                 if identity:
                     groups.setdefault(identity, []).append((path, name, data))
+                elif _unpaired(data, options):
+                    groups[path, name] = [(path, name, data)]
         waiting: set[str] = set()
         for _failed, known in (unread or {}).items():
             # Never guessed from a same-named file elsewhere: names are not
@@ -1637,20 +1705,19 @@ class Mirror:
                 waiting.add(known)
             else:
                 blind = True                    # whose copy it is, nobody can say
-        if blind:
-            waiting = set(groups)
-        elif retry is not None:
+        if not blind and retry is not None:
             retry.update(waiting.intersection(groups))
         # Unseen sessions keep their base unless every copy was read.
         fresh: dict[str, dict] = {} if complete else dict(base_all)
         dirty: set[tuple[Path, str]] = set()
         originals: dict[tuple[Path, str], dict] = {}
-        owners: dict[tuple[Path, str], str] = {}
+        corrections: set[tuple[Path, str]] = set()
+        malformed: set[_BatchKey] = set()
+        mode = options.ultracode_default
 
         def writable(path: Path, name: str) -> dict:
             # Cached/interned snapshots are shared across accounts and passes.
-            # Copy only the entry being changed. Nested settings are copied
-            # separately below.
+            # Copy only the entry being changed. Patch settings at publication.
             if (path, name) not in dirty:
                 originals[(path, name)] = folder_files[path][name]
                 folder_files[path][name] = dict(folder_files[path][name])
@@ -1666,15 +1733,38 @@ class Mirror:
         def active_of(data: dict) -> Any:
             return data.get("lastActivityAt") or data.get("createdAt") or 0
 
-        for identity, copies in groups.items():
+        for owner, copies in groups.items():
             self._checkpoint(current)
-            if identity in waiting:
+            identity = owner if isinstance(owner, str) else copies[0][2]["sessionId"]
+            if blind or owner in waiting:
                 current.flags_held += 1
-                if identity in base_all:
+                if isinstance(owner, str) and identity in base_all:
                     fresh[identity] = base_all[identity]
                 continue
-            for path, name, _data in copies:
-                owners[(path, name)] = identity
+            # Validate every copy before staging Ultracode. An unexpected
+            # settings value need not block independent stars or titles.
+            if mode is not False and any(
+                data.get("sessionSettings") is not None and not isinstance(data["sessionSettings"], dict)
+                for _path, _name, data in copies
+            ):
+                malformed.add(owner)
+                current.flags_held += 1
+                self._why[identity] = MALFORMED_SETTINGS
+                if retry is not None and isinstance(owner, str):
+                    retry.add(owner)
+            elif mode is not False:
+                changed = False
+                for path, name, data in copies:
+                    settings = data.get("sessionSettings") or {}
+                    if ((mode is True and "ultracode" not in settings)
+                            or (mode == "off" and settings.get("ultracode") is not False)):
+                        writable(path, name)
+                        corrections.add((path, name))
+                        changed = True
+                if changed and options.dry_run:
+                    current.flag_synced += 1
+            if not isinstance(owner, str):
+                continue  # no merge base, transcript or siblings yet
             base = base_all.get(identity) or {}
             base = dict(base)
             for flag, bootstrap in (("isArchived", True), ("isStarred", True)):
@@ -1690,22 +1780,6 @@ class Mirror:
                             writable(path, name)[flag] = resolved
                     current.flag_synced += 1
                 base[flag] = resolved
-
-            mode = options.ultracode_default
-            if mode is not False:
-                # True fills gaps. "off" also corrects later saves by the app.
-                changed = False
-                for path, name, data in copies:
-                    settings = data.get("sessionSettings")
-                    if not isinstance(settings, dict):
-                        settings = {}
-                    if ((mode is True and "ultracode" not in settings)
-                            or (mode == "off" and settings.get("ultracode") is not False)):
-                        writable(path, name)["sessionSettings"] = {
-                            **settings, "ultracode": mode is True}
-                        changed = True
-                if changed:
-                    current.flag_synced += 1
 
             title: str | None = None
             voices = copies
@@ -1775,24 +1849,29 @@ class Mirror:
             # Once writes start, finish the matching merge base. Cancellation
             # inside this batch could mistake our partial writes for user edits.
             self._checkpoint(current, "publishing flags")
-            held: set[str] = set()
-            batches: dict[str, list[tuple[Path, str]]] = {}
-            for path, name in sorted(dirty, key=lambda item: (str(item[0]), item[1])):
-                batches.setdefault(owners.get((path, name), ""), []).append((path, name))
-            for identity, batch in batches.items():
+            held: set[_BatchKey] = set()
+            batches: dict[_BatchKey, list[tuple[Path, str]]] = {}
+            for entry in sorted(dirty, key=lambda item: (str(item[0]), item[1])):
+                owner = originals[entry].get("cliSessionId") or entry
+                batches.setdefault(owner, []).append(entry)
+            for owner, batch in batches.items():
+                identity = owner if isinstance(owner, str) else originals[owner]["sessionId"]
                 # Check every copy first: a session is written whole or not at all.
-                ready: list[tuple[Path, dict, dict, dict, tuple[int, ...]]] = []
+                ready: list[tuple[Path, dict, dict, tuple[int, ...]]] = []
                 for path, name in batch:
                     resolved = folder_files[path].get(name)
-                    original = originals.get((path, name))
-                    if resolved is None or original is None:
-                        continue
+                    original = originals[path, name]
+                    if resolved is None:
+                        break
                     target = path / name
                     self._invalidate_folder(path)
                     try:
                         expect = _signature_of(target)
                         body = _load(target, strict=True)
                         if (_signature_of(target) != expect
+                                or (not isinstance(owner, str) and body.get("sessionId") != identity)
+                                or json.dumps(body.get("sessionSettings"), sort_keys=True)
+                                != json.dumps(original.get("sessionSettings"), sort_keys=True)
                                 or any(body.get(key) != original.get(key) for key in FLAG_FIELDS)):
                             break                   # moved under us; decide next pass
                     except (OSError, ValueError):
@@ -1801,10 +1880,14 @@ class Mirror:
                     for key in FLAG_WRITES:
                         if key in resolved:
                             body[key] = resolved[key]
-                    ready.append((target, body, before, resolved, expect))
+                    if (path, name) in corrections:
+                        # Keep the reread settings and leave the rollback snapshot intact.
+                        body["sessionSettings"] = {**(body.get("sessionSettings") or {}),
+                                                   "ultracode": mode is True}
+                    ready.append((target, body, before, expect))
                 else:
                     written: list[tuple[Path, dict, int, tuple[int, ...], tuple[int, ...]]] = []
-                    for target, body, before, resolved, expect in ready:
+                    for target, body, before, expect in ready:
                         try:
                             self._forget(target)
                             inode = _write_json(target, body, keep_mtime=True, expect=expect,
@@ -1825,11 +1908,11 @@ class Mirror:
                                     # The mirror's write stands: journal it.
                                     self._journal_write(done, done_inode, identity,
                                                         folder_files[done.parent][done.name],
-                                                        "updated")
+                                                        "updated", was=was)
                                     continue
                                 if back is not None:
                                     self._journal_restamp(done, was, back)
-                            held.add(identity)
+                            held.add(owner)
                             break
                         try:
                             now_signature = _signature_of(target)
@@ -1842,20 +1925,30 @@ class Mirror:
                         if now_signature is not None and now_signature[1] == inode:
                             written.append((target, before, inode, now_signature, expect))
                     else:
-                        for target, _before, inode, _signature, _was in written:
+                        if not corrections.isdisjoint(batch):
+                            current.flag_synced += 1
+                        for target, _before, inode, _signature, was in written:
                             self._journal_write(target, inode, identity,
-                                                folder_files[target.parent][target.name], "updated")
+                                                folder_files[target.parent][target.name],
+                                                "updated", was=was)
                     continue
-                held.add(identity)
-            for identity in held:
-                current.flags_held += 1
-                self._why.setdefault(f"session {identity}", "a copy changed while the pass published")
+                held.add(owner)
+            for owner in held:
+                if owner not in malformed:
+                    current.flags_held += 1
+                    identity = owner if isinstance(owner, str) else originals[owner]["sessionId"]
+                    self._why.setdefault(f"session {identity}", "a copy changed while the pass published")
+                if not isinstance(owner, str):
+                    # No CLI retry key. Make the next scan see the file as fresh.
+                    self._forget(owner[0] / owner[1])
+                    continue
+                identity = owner
+                if retry is not None:
+                    retry.add(identity)
                 if identity in base_all:
                     fresh[identity] = base_all[identity]
                 else:
                     fresh.pop(identity, None)
-            if retry is not None:
-                retry.update(held)
             if fresh != base_all:
                 self.dir.mkdir(parents=True, mode=0o700, exist_ok=True)
                 # Synced like the records it describes: a base lost to a crash
@@ -2215,7 +2308,7 @@ class Mirror:
             flag_files[path] = files
         if candidates is not None:
             flag_files = {path: {name: data for name, data in files.items()
-                                 if data.get("cliSessionId") in candidates}
+                                 if data.get("cliSessionId") in candidates or _unpaired(data, options)}
                           for path, files in flag_files.items()}
         identities = {data["cliSessionId"] for files in flag_files.values()
                       for data in files.values() if data.get("cliSessionId")}
@@ -2226,7 +2319,8 @@ class Mirror:
         self._update_flag_retry(identities if candidates is None else candidates, retry)
         if current.flags_held:
             current.held_by = [{"path": where, "reason": reason}
-                               for where, reason in list(self._why.items())[:HELD_BY_LIMIT]]
+                               for index, (where, reason) in enumerate(self._why.items())
+                               if index < HELD_BY_LIMIT or reason == MALFORMED_SETTINGS]
 
     def _update_flag_retry(self, considered: set[str], held: set[str]) -> None:
         """Keep both serial inventories' retries limited to identified holds."""
@@ -2261,10 +2355,14 @@ class Mirror:
 
         instant = time.monotonic()
         identities: dict[str, float] = {}
+        unpaired: dict[Path, dict[str, dict]] = {}
         for path, name in fresh:
-            identity = self._file(path, name).get("cliSessionId") or ""
+            data = self._file(path, name)
+            identity = data.get("cliSessionId") or ""
             if identity:
                 identities.setdefault(identity, instant)
+            elif options.flag_sync and _unpaired(data, options):
+                unpaired.setdefault(path, {})[name] = data
         # Deleted sessions must not live forever in either hot retry queue.
         gone = {identity for identity in self._flag_retry | self._retry.keys()
                 if not any(identity in state.ids for state in self._folders.values())}
@@ -2279,8 +2377,8 @@ class Mirror:
         if options.flag_sync:
             for identity in self._flag_retry:
                 identities.setdefault(identity, instant)
-        current.sessions = len(identities)
-        if not identities:
+        current.sessions = len(identities) + sum(map(len, unpaired.values()))
+        if not current.sessions:
             return
 
         written: dict[Path, dict[str, dict]] = {}
@@ -2332,6 +2430,7 @@ class Mirror:
                 names = (name for identity in identities for name in
                          (state.ids.get(identity, ()) if state is not None else ()))
                 flag_files[path] = {name: self._file(path, name) for name in names}
+                flag_files[path].update(unpaired.get(path, {}))
                 # Include copies just placed by this hot pass as well.
                 flag_files[path].update(written.get(path, {}))
             self._checkpoint(current, "resolving flags")
@@ -2367,7 +2466,7 @@ class Mirror:
                     return row.at >= unsure
                 return row.folder == load.folder and since is not None and row.at >= since
 
-            self.journal.save(keep)
+            self.journal.save(keep, load=load)
             return self.load_gap(state)
         except OSError:
             return None
@@ -2462,12 +2561,18 @@ class Mirror:
             base["detail"] = (f"{count} session{'s' if count != 1 else ''} copied into "
                               f"{short} after the app loaded it at {when}; the running "
                               "app lists a folder only when it loads it")
+        elif self.journal.incomplete:
+            base["status"] = "unknown"
+            base["detail"] = f"the app loaded {short} at {when}"
         else:
             base["status"] = "ok"
             base["detail"] = (f"the app loaded {short} at {when}"
                               + ("; nothing copied into it since is missing"
                                  if not load.missing else
                                  "; the folder did not exist then"))
+        if self.journal.incomplete:
+            base["incomplete"] = True
+            base["detail"] += ". Journal coverage is incomplete because copies exceeded the row limit"
         return base
 
     # --- health (C-23.28) ----------------------------------------------------
