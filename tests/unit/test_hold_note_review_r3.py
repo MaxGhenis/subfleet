@@ -58,8 +58,8 @@ def test_exact_review_input_is_byte_identical_at_both_conversation_entries(tmp_p
             assert ordinary == waits.lanes_reason(summary, scheduler.dominant_rejection(decision))
             for text in (ordinary, pinned):
                 assert f"held (operator-hold) until at most {END} - {NOTE}" in text
-            assert "closed until 2026-10-26 23:55 UTC at the earliest" in ordinary
-            assert f"provider-limit, window unknown), resets {RESET}" in pinned
+            assert "1 provider-limited (reset unknown)" in ordinary
+            assert f"provider-limit, window unknown), reset unknown, closure until {RESET} (reported clock)" in pinned
             answers.append((ordinary.encode(), pinned.encode()))
             print(json.dumps({"hold_first": hold_first, "ordinary": ordinary, "pinned": pinned}))
     assert answers[0] == answers[1]

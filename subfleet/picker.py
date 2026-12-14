@@ -13,9 +13,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import render
 from .capacity import fresh_provider
 from .policy import admission_settings, resolve_model
-from .scheduler import _earliest_reset, evaluate, prepare, rank_key, ranking_usage, ranking_reading_age
+from .scheduler import evaluate, prepare, rank_key, ranking_usage, ranking_reading_age
+from .status_json import closure_row
 
 
 def _email(lane: dict) -> str | None:
@@ -67,7 +69,11 @@ def rank(policy: dict, view: dict, *, family: str = "codex", model: str | None =
     in_flight = view.get("in_flight", {})
     reasons: dict[str, list[str]] = {identity: [] for identity in roster}
     details: dict[str, list[dict]] = {identity: [] for identity in roster}
+    closures = {identity: [] for identity in roster}
     for evaluation in evaluations:
+        if selected:
+            for item in evaluation["closures"]:
+                closures[item["lane_id"]].append(closure_row(item))
         rejected = {row["lane_id"]: row for row in evaluation["rejections"]}
         for identity in roster:
             if identity in rejected:
@@ -95,6 +101,7 @@ def rank(policy: dict, view: dict, *, family: str = "codex", model: str | None =
                     until = datetime.fromisoformat(closure["until_at"].replace("Z", "+00:00"))
                     if until > now:
                         reasons[identity].append("closed:" + closure["scope"])
+                        closures[identity].append(closure_row(closure))
         if family == "codex":
             home = lane.get("home")
             if not isinstance(home, str) or not Path(home).is_absolute() or "\n" in home or "\r" in home:
@@ -117,7 +124,12 @@ def rank(policy: dict, view: dict, *, family: str = "codex", model: str | None =
                "account_id": str(account or "").partition(":")[2] or None}
         if reasons[identity]:
             why = list(dict.fromkeys(reasons[identity]))
-            excluded.append({**row, "verdict": why[0], "reasons": why})
+            # The unknown-model walk can also reject retired scopes absent
+            # from every evaluation. Explain them once alongside exact labels.
+            words = [reason for reason in why if not reason.startswith("closed:")]
+            words.extend(render.closure_description(item, view.get("readings", ())) for item in closures[identity])
+            excluded.append({**row, "verdict": why[0], "reasons": why,
+                             "reason_text": "; ".join(words), "closures": closures[identity]})
             continue
         accounts.add(account)
         readings = [reading for reading in view.get("readings", [])
@@ -159,8 +171,10 @@ def rank(policy: dict, view: dict, *, family: str = "codex", model: str | None =
     if ranked:
         setup = prepare(rules, view, {"pinned_model": models[0], "sandbox": "read-only"})
         ranked.sort(key=lambda row: rank_key(setup, models[0], row["lane_id"], ranking_details[row["lane_id"]]))
+    reset, source = render.earliest_usage_reset(
+        (row for evaluation in evaluations for row in evaluation["readings"]), now=now)
     return {"generated_at": timestamp, "best": (ranked[0]["home" if family == "codex" else "email"]
             if ranked else None), "ranked": ranked, "excluded": excluded,
             "family": family, "model": policy["models"][selected]["id"] if selected else None,
-            "enrolled": len(roster), "earliest_reset": _earliest_reset(evaluations, now),
+            "enrolled": len(roster), "earliest_reset": reset, "earliest_reset_clock_source": source,
             "advisory": True, "scope": "exact-model" if selected else "unknown-model"}

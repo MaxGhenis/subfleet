@@ -95,10 +95,11 @@ def test_i3_closed_lanes_name_their_reset_and_a_turn_cap_is_capacity(tmp_path):
         _checkout(harness)
         patch.setattr(service, "_workspace", lambda job: (job["workdir"], None, None, []))
         commit(service, "close", CODEX[0], 1)             # the conversation's lane (a Codex thread's home)
+        measure(service, CODEX[0], utilization=1)
         _, mid, _ = message_in(service, harness, "Closed")
         service._admit_turns()
         text = reason(service, mid)
-        assert text.startswith("closed: every Codex lane that could take it is closed until ") and "UTC" in text
+        assert text.startswith("closed:") and "1 provider-limited (earliest reset " in text and "UTC" in text
     with fleet_daemon(tmp_path / "capped") as (service, harness, patch):
         _checkout(harness)
         for lane_id in CODEX:

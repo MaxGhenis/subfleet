@@ -1177,6 +1177,7 @@ def pin_unadmittable(policy: Mapping[str, Any], view: Mapping[str, Any], job: An
     # Explanations retain the stored hold source, through #263's strict reader;
     # neither the source nor the lane's display name participates in judgment.
     held = [{"scope": row["scope"], "until_at": row["until_at"], "reason": row.get("reason"),
+             **({"clock_source": row["clock_source"]} if "clock_source" in row else {}),
              **({"source_event": hold_source_shown(row.get("source_event"))}
                 if row.get("reason") == "operator-hold" else {})}
             for row in closures if f"closed:{row['scope']}:{row['until_at']}" in found]

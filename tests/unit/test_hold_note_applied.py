@@ -93,7 +93,8 @@ def test_why_keeps_the_limit_that_shares_a_holds_end(fleet):
                                         "rejections": [{"lane_id": "codex-1", "reasons": [label, label]}]}]})
     [line] = [line for line in text.splitlines() if line.startswith("  rejected ")]
     assert line == (f"  rejected codex-1: held (operator-hold) until at most {UNTIL} - ramp bound, "
-                    f"account reached its limit (provider-limit, window unknown), resets {UNTIL} (reported clock)")
+                    f"account reached its limit (provider-limit, window unknown), reset unknown, "
+                    f"closure until {UNTIL} (reported clock)")
 
 
 def wait_evaluation(*lanes):
@@ -110,26 +111,31 @@ def closure(lane_id, reason, until, note=None):
 
 def test_a_lane_held_and_limited_at_one_end_waits_as_closed():
     """`held` is the kind only when every closure behind the lane's reason is a hold;
-    a limit sharing the end keeps the lane `closed`, with its reset."""
+    a limit sharing the end keeps the lane `closed`, with no usage clock here."""
     decision = wait_evaluation(("codex-1", [closure("codex-1", "operator-hold", UNTIL, "bound"),
                                             closure("codex-1", "provider-limit", UNTIL)]))
     summary = waits.lane_summary(decision)
-    assert summary["lanes"] == {"closed:account": ["codex-1"]} and summary["reset"] == UNTIL
+    assert summary["lanes"] == {"closed:account": ["codex-1"]} and summary["reset"] is None
     text = waits.lanes_reason(summary, f"closed:account:{UNTIL}")
-    assert text.startswith("closed: every Codex lane that could take it is closed until 2026-10-26 22:55 UTC")
+    assert text.startswith("closed:") and "1 provider-limited" in text and "reset unknown" in text
     assert f"codex-1: held (operator-hold) until at most {UNTIL} - bound" in text
 
 
 def test_a_holds_end_is_never_a_closed_lanes_reset():
     """A hold's end is a latest bound, not a reset: with one lane held to 20:00 and
     another limited to 23:00, the closed lanes' earliest reset is 23:00."""
-    decision = wait_evaluation(("codex-1", [closure("codex-1", "operator-hold", "2026-10-26T20:00:00Z", "bound")]),
-                               ("codex-2", [closure("codex-2", "provider-limit", "2026-10-26T23:00:00Z")]))
+    first, second = "nonexistent-held", "nonexistent-limited"
+    decision = wait_evaluation((first, [closure(first, "operator-hold", "2026-10-26T20:00:00Z", "bound")]),
+                               (second, [closure(second, "provider-limit", "2026-10-26T23:00:00Z")]))
+    decision["evaluations"][0]["readings"] = [{"lane_id": second, "scope": "account", "label": "provider",
+                                               "utilization": 1, "window": "five_hour",
+                                               "resets_at": "2026-10-26T23:00:00Z"}]
     summary = waits.lane_summary(decision)
-    assert summary["lanes"] == {"operator-hold": ["codex-1"], "closed:account": ["codex-2"]}
+    assert summary["lanes"] == {"operator-hold": [first], "closed:account": [second]}
     assert summary["reset"] == "2026-10-26T23:00:00Z"
     text = waits.lanes_reason(summary, "closed:account")
-    assert "closed until 2026-10-26 23:00 UTC at the earliest" in text and "20:00 UTC" not in text
+    assert "every Codex lane" not in text and "20:00 UTC" not in text
+    assert "1 provider-limited (earliest reset 2026-10-26 23:00 UTC" in text
     assert "1 held by the operator" in text
 
 

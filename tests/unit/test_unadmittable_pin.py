@@ -411,14 +411,16 @@ def test_c11_8_the_notice_and_the_failure_say_what_and_what_to_do():
     assert failure.startswith("no lane: its pinned lane claude-9 could never admit it from 2026-09-30T12:00:00Z on")
     assert "resubmit it unpinned" in failure
     # C-9.6: a hold and a limit keep separate rows; a shared end names each kind separately.
-    limit = {**closure(10 ** 9, reason="provider-limit"), "closure_id": 2}
+    limit = {**closure(10 ** 9, reason="provider-limit"), "closure_id": 2, "clock_source": "guessed"}
     both = scheduler.pin_unadmittable(BASE_POLICY, one_lane(lane_row("claude-9"), closures=[held, limit]), pinned())
     assert both["reasons"] == [f"closed:account:{held['until_at']}"] * 2
     assert [row["reason"] for row in both["closures"]] == ["operator-hold", "provider-limit"]
+    assert both["closures"][1]["clock_source"] == "guessed"
     assert render.pin_refusals(both) == (
         f"/c/claude-9: held (operator-hold) until at most {held['until_at']} "
         "- [note withheld: it would carry a credential]; "
-        f"claude-9: account reached its limit (provider-limit, window unknown), resets {held['until_at']}")
+        f"claude-9: account reached its limit (provider-limit, window unknown), reset unknown, "
+        f"closure until {held['until_at']} (guessed clock)")
     spent = render.pin_refusals({"lane_id": "codex-1", "reasons": ["credential-latched"], "probe_status": "expired-token"})
     assert "one heal the timers allow a Codex login ran" in spent and "only a new login" in spent
     for reason in (*scheduler.STANDING_REFUSALS, "credential-latched", "unknown", "no-lanes"):

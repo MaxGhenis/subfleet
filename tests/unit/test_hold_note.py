@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import example, given, settings, strategies as st
 
-from subfleet import cli, daemon, protocol, render, scheduler
+from subfleet import cli, daemon, picker, protocol, render, scheduler
 from subfleet.alerts import Alerts, evaluate_conditions
 from subfleet.capacity import build_view, from_store
 from subfleet.contracts import ClockSource, Closure, ClosureReason, Credential, Lane, LaneOwner, Reading, ReadingLabel
@@ -165,7 +165,7 @@ def test_other_closures_never_show_a_note_and_keep_their_reason(operator, reason
     closure = held("DO NOT DISPLAY", reason=reason, source_event="provider-event")
     without = {**closure, "note": None}
     assert render.closure_text(closure) == render.closure_text(without)
-    description = (f"account reached its limit (provider-limit, window unknown), resets {UNTIL}"
+    description = (f"account reached its limit (provider-limit, window unknown), reset unknown, closure until {UNTIL}"
                    if reason == "provider-limit" else f"{reason} until {UNTIL}")
     assert render.closure_text(closure) == f"{description} (reported clock) (event=provider-event)"
     lane = {**lane_row(), "closures": [closure]}
@@ -224,33 +224,63 @@ def test_recorded_closure_explanations(tmp_path, monkeypatch, capsys, limited):
                                       ReadingLabel.PROVIDER, "probe", iso(NOW)))
             expected.append(("limit", "provider-limit", UNTIL, None))
         view = from_store(store, now=NOW)
-        store.add_job(job_id=job, request_id=job, payload_digest="synthetic", kind="dispatch", state="waiting",
+        store.add_job(job_id=job, request_id=job, payload_digest="synthetic", kind="turn", state="waiting",
                       workdir=str(tmp_path), prompt_path=str(tmp_path / "absent"), sandbox="read-only")
-        store.add_decision(job, evaluate(POLICY, view, {**JOB, "job_id": job}))
+        decision = evaluate(POLICY, view, {**JOB, "job_id": job, "kind": "turn"})
+        store.add_decision(job, decision)
+        stored = store.one("SELECT decision_json FROM decisions WHERE job_id=?", (job,))["decision_json"]
+        assert f"earliest reset: {UNTIL}" in json.loads(stored)["reason"]
         # Exercise only the two readers. No daemon startup, registry lookup or notices.
         reader = daemon.Daemon.__new__(daemon.Daemon)
         reader.root, reader.store, reader.policy = tmp_path, store, POLICY
         reader._disk = SimpleNamespace(snapshot={"enabled": False})
         reader._liveness = lambda _: None
         reader._why_qos = lambda _: {}
-        reader._capacity_waits = {}
-        reader._holds = {job: {"reason": "closed:account", "for_good": [f"closed:account:{UNTIL}"]}}
-        why = reader.dispatch("why", {"job_id": job})
+        reader._capacity_waits = {job: {"label": "closed:account", "since": iso(NOW),
+                                        "checked_at": iso(NOW), "rechecks": 1}}
+        reader._holds = {job: {"reason": "closed:account", "for_good": [f"closed:account:{UNTIL}"],
+                               "lanes": waits.lane_summary(decision)}}
+        monkeypatch.setattr(cli, "_client", lambda _: SimpleNamespace(call=reader.dispatch))
+        monkeypatch.setattr(cli, "session_id", lambda: None)
+        assert cli.cmd_why(SimpleNamespace(id=job, json=True, task=None, tier=None, m=None,
+                                          exclude=[], allow_desktop=False)) == 0
+        why = json.loads(capsys.readouterr().out)
+        assert "note" not in reader._holds[job]["lanes"]["holds"][0]
         reader._holds[job] = scheduler.pin_unadmittable(
             POLICY, view, {**JOB, "job_id": job, "pinned_lane": lane}, far_s=0)
         reader._holds[job]["reason"] = "pin-unadmittable"
         pin = reader.dispatch("why", {"job_id": job})["job"]["hold"]
-        shown = reader.dispatch("show", {"job_id": job})
+        assert cli.cmd_runs_show(SimpleNamespace(id=job, json=True, out=False, err=False)) == 0
+        shown = json.loads(capsys.readouterr().out)
         offline = Offline(tmp_path).show_job(job)
         status = closure_rows(view)
-        status["admission"] = {"pending": 1, "idle_for_s": 1, "reasons": {"closed:account": 1}}
+        reader._admission = {"pending": 1, "idle_since": 0, "placed_at": None, "idle_since_at": iso(NOW),
+                             "reasons": {"closed:account": 1}}
+        reader._route_evaluations = {}
+        status["admission"] = reader._admission_status(view)
+        for result in (why, shown, offline):
+            public = result["decision"]
+            assert (f"earliest reset: {UNTIL}" in public["reason"]) is limited
+            for key in ("rejections", "rejected"):
+                [rejected] = public["evaluations"][0][key]
+                assert rejected["reason"] == rejected["reasons"][0] == f"closed:account:{UNTIL}"
+                assert "held (operator-hold)" in rejected["reason_text"] and "running cap" in rejected["reason_text"]
+        assert store.one("SELECT decision_json FROM decisions WHERE job_id=?", (job,))["decision_json"] == stored
+        assert why["job"]["hold"]["reason"] == why["job"]["recheck"]["label"] == "closed:account"
+        assert why["job"]["hold"]["for_good"] == [f"closed:account:{UNTIL}"]
+        assert "operator-hold" in why["job"]["hold"]["reason_text"]
+        assert "operator-hold" in why["job"]["hold"]["for_good_text"][0]
+        assert "operator-hold" in why["job"]["recheck"]["label_text"]
+        assert status["admission"]["reasons"] == {"closed:account": 1}
+        assert status["admission"]["reasons_text"] == {"lane unavailable": 1}
+        [turn_hold] = why["job"]["hold"]["lanes"]["holds"]
+        assert (turn_hold["kind"], turn_hold["note"]) == ("hold", "running cap")
+        assert why["job"]["hold"]["lanes"]["reset"] == (UNTIL if limited else None)
         for rows in (status["closures"], status["lanes"][0]["closures"], pin["closures"],
                      *(result["decision"]["evaluations"][0]["closures"] for result in (why, shown, offline))):
             assert [(row["kind"], row["reason"], row["until_at"], row["note"]) for row in rows] == expected
         assert "note" not in reader._holds[job]["closures"][0]
 
-        monkeypatch.setattr(cli, "_client", lambda _: SimpleNamespace(call=reader.dispatch))
-        monkeypatch.setattr(cli, "session_id", lambda: None)
         assert cli.cmd_runs_show(SimpleNamespace(id=job, json=False, out=False, err=False)) == 0
         metadata, separator, _ = capsys.readouterr().out.partition("\n--- out.md ---")
         assert separator and json.loads(metadata)["decision"]
@@ -266,20 +296,128 @@ def test_recorded_closure_explanations(tmp_path, monkeypatch, capsys, limited):
 def test_stranding_closure_facts_do_not_trust_a_stored_note():
     """C-9.6: the JSON fields use the same strict source reader as the text."""
     row = held("untrusted", lane_id="nonexistent-lane", source_event="not a valid hold source")
-    decision = decision_rows({"evaluations": [{"stranding_closures": [row]}]})
+    original = {"evaluations": [{"stranding_closures": [row]}]}
+    decision = decision_rows(original)
+    assert original["evaluations"][0]["stranding_closures"] == [row]
+    assert row["note"] == "untrusted" and "kind" not in row
     [shown] = decision["evaluations"][0]["stranding_closures"]
     assert shown["kind"] == "hold" and shown["note"].startswith("[note withheld")
     assert "untrusted" not in json.dumps(shown)
+
+
+LANE = "nonexistent-lane"
+RESET = "2026-10-26T17:55:00Z"
+
+
+def usage(**changes):
+    return {"lane_id": LANE, "scope": "account", "window": "five_hour", "label": "provider",
+            "observed_at": iso(NOW), "source": "synthetic", "utilization": 1.0, "resets_at": RESET, **changes}
+
+
+@pytest.mark.parametrize("conflict", [{"scope": "nonexistent-model"}, {"label": "local-backoff"},
+                                      {"label": "admission-observed"}, {"lane_id": "nonexistent-other"},
+                                      {"utilization": .2}, {"utilization": None}, {"utilization": True}])
+def test_only_exhausted_provider_usage_for_this_lane_and_scope_identifies_the_window(conflict):
+    limit = held(lane_id=LANE, reason="provider-limit", source_event="synthetic")
+    readings = [usage(), usage(window="seven_day", resets_at=UNTIL, **conflict)]
+    text = render.closure_description(limit, readings)
+    assert f"window five_hour), resets {RESET} (reported clock)" in text
+    assert f"closure until {UNTIL}" in text and f"resets {UNTIL}" not in text
+    unsupported = render.closure_description(limit, readings[1:])
+    assert "window unknown" in unsupported and f"resets {UNTIL}" not in unsupported
+
+
+def test_brief_and_alert_use_exhausted_window_not_latest_deadline():
+    limit = held(lane_id=LANE, reason="provider-limit", source_event="synthetic")
+    readings = [usage(), usage(window="seven_day", utilization=.2, resets_at=UNTIL)]
+    lane = {**lane_row(), "lane_id": LANE, "closures": [limit], "readings": readings}
+    view = {"now": iso(NOW), "lanes": [lane]}
+    assert f"window five_hour), resets {RESET}" in brief(view)
+    alerts = evaluate_conditions(view, now=NOW)
+    body = next(row["body"] for row in alerts if row["key"] == "codex-fleet-empty")
+    assert f"earliest reset {RESET}" in body and UNTIL not in body
+
+
+@pytest.mark.parametrize(("readings", "known"), [
+    ([], False), ([usage()], True), ([usage(label="local-backoff")], False),
+    ([usage(resets_at=iso(NOW))], False)])
+def test_public_decision_is_a_copy_and_hold_still_clips_rechecks(readings, known):
+    end = iso(NOW + timedelta(seconds=15))
+    view = build_view([{**lane_row(), "lane_id": LANE}], readings,
+                      [held("pace", lane_id=LANE, until_at=end)], now=NOW)
+    decision = evaluate(POLICY, view, {**JOB, "job_id": "nonexistent-job"})
+    raw = asdict(decision)
+    before = json.dumps(raw)
+    public = decision_rows(raw)  # same projection as the run --why dry-run response
+    assert f"earliest reset: {end}" not in public["reason"]
+    assert (RESET in public["reason"]) is known
+    assert json.dumps(raw) == before and f"earliest reset: {end}" in raw["reason"]
+    assert scheduler.waiting_metadata(decision, NOW, rechecks=10)["next_check_at"] == end
+
+
+@pytest.mark.parametrize("model", [None, "astra"])
+@pytest.mark.parametrize("readings", [[], [usage(clock_source="guessed")], [usage(label="local-backoff")]])
+def test_picker_explains_exclusions_and_only_displays_usage_clocks(monkeypatch, capsys, model, readings):
+    end = iso(NOW + timedelta(seconds=15))
+    closures = [held("pace", lane_id=LANE, until_at=end)]
+    if readings:
+        closures.append(held(lane_id=LANE, reason="provider-limit", source_event="synthetic"))
+    view = build_view([{**lane_row(), "lane_id": LANE}], readings, closures, now=NOW)
+    result = picker.rank(POLICY, view, model=model)
+    [row] = result["excluded"]
+    assert result["best"] is None and f"closed:account:{end}" in row["reasons"]
+    assert row["closures"][0]["note"] == "pace"
+    assert [item["reason"] for item in row["closures"]] == [item["reason"] for item in closures]
+    assert f"held (operator-hold) until at most {end} - pace" in row["reason_text"]
+    known = bool(readings and readings[0]["label"] == "provider")
+    assert result["earliest_reset"] == (RESET if known else None)
+    assert result["earliest_reset_clock_source"] == ("guessed" if known else None)
+    monkeypatch.setattr(cli, "_client", lambda _: SimpleNamespace(call=lambda *_: result))
+    args = SimpleNamespace(family="codex", model=model, all=True, exclude=[], min_headroom=None,
+                           no_handicap=False, handicap=10, json=False)
+    assert cli.cmd_pick(args) == 1
+    output = capsys.readouterr()
+    assert not output.out and row["reason_text"] in output.err and "closed:account" not in output.err
+    assert (f"earliest reset {RESET} (guessed clock)" if known else "no reset is known") in output.err
+    args.json = True
+    assert cli.cmd_pick(args) == 1
+    assert json.loads(capsys.readouterr().out)["excluded"] == result["excluded"]
+
+
+@pytest.mark.parametrize("missing", ["until_at", "scope", "reason"])
+def test_bare_show_keeps_accepted_result_with_incomplete_closure(tmp_path, monkeypatch, capsys, missing):
+    out = tmp_path / "nonexistent-result.md"
+    out.write_text("synthetic accepted result")
+    evidence = held(lane_id=LANE)
+    del evidence[missing]
+    evaluation = {"closures": [evidence],
+                  "rejected": [{"lane_id": LANE, "reason": f"closed:account:{UNTIL}"}]}
+    job = {"state": "succeeded", "accepted_attempt_id": "nonexistent-job/a1", "out_path": str(out),
+           "decision": {"evaluations": [evaluation]}}
+    monkeypatch.setattr(cli, "_client", lambda _: SimpleNamespace(call=lambda *_: job))
+    monkeypatch.setattr(cli, "session_id", lambda: None)
+    assert cli.cmd_runs_show(SimpleNamespace(id="nonexistent-job", json=False, out=False, err=False)) == 0
+    metadata, separator, result = capsys.readouterr().out.partition("\n--- out.md ---")
+    assert separator and result.strip() == out.read_text()
+    assert "reason unknown" in json.loads(metadata)["decision"]["evaluations"][0]["rejected"][0]["reason"]
+
+
+def test_conversation_missing_summary_cannot_identify_a_provider_limit():
+    for label in ("closed:account", f"closed:account:{UNTIL}"):
+        text = waits.lanes_reason(None, label)
+        assert "lane" in text and "account" not in text and "closed" not in text and "UTC" not in text
 
 
 def test_rejection_uses_only_its_lane_and_matching_window():
     """C-9.6: a shared end alone cannot identify a lane, cause or quota window."""
     lane, other = "nonexistent-first", "nonexistent-second"
     limit = held(lane_id=lane, reason="provider-limit", source_event="synthetic")
-    reading = {"lane_id": lane, "scope": "account", "window": "seven_day", "label": "provider", "resets_at": UNTIL}
+    reading = {"lane_id": lane, "scope": "account", "window": "seven_day", "label": "provider",
+               "utilization": 1, "resets_at": UNTIL}
     evaluation = {"model": "synthetic", "closures": [limit, held("running cap", lane_id=other)],
                   "readings": [reading, {**reading, "lane_id": other, "window": "five_hour"},
-                               {**reading, "window": "five_hour", "resets_at": iso(NOW)}],
+                               {**reading, "window": "five_hour", "scope": "nonexistent-model"},
+                               {**reading, "window": "five_hour", "label": "local-backoff"}],
                   "rejections": [{"lane_id": identity, "reason": f"closed:account:{UNTIL}"} for identity in (lane, other)]}
     decision = {"evaluations": [evaluation]}
     text = cli._format_decision(decision)
@@ -290,14 +428,15 @@ def test_rejection_uses_only_its_lane_and_matching_window():
 
 
 @pytest.mark.parametrize("note", [None, NOTE])
-def test_pin_hold_and_limit_are_separate_and_name_the_reset(note):
+def test_pin_hold_and_limit_are_separate_and_name_the_deadline(note):
     """C-11.8: a shared end must not merge the operator's hold with a provider's limit."""
     stuck = {"lane_id": "codex-1", "home": "/homes/codex-1",
              "reasons": [f"closed:account:{UNTIL}", f"closed:account:{UNTIL}"],
              "closures": [held(note), held(reason="provider-limit", source_event="provider-event")]}
     expected = f"/homes/codex-1: held (operator-hold) until at most {UNTIL}" + (f" - {note}" if note else "")
     assert render.pin_refusals(stuck) == (
-        expected + f"; codex-1: account reached its limit (provider-limit, window unknown), resets {UNTIL} (reported clock)")
+        expected + f"; codex-1: account reached its limit (provider-limit, window unknown), reset unknown, "
+        f"closure until {UNTIL} (reported clock)")
 
 
 @pytest.mark.parametrize("until", ["2020-01-01T00:00:00Z", iso(NOW)])

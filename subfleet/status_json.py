@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import render
 from .capacity import desktop_excluded, identity_blocked
 from .contracts import hold_note_of, hold_source_shown
 from .guardian import atomic_publish
@@ -172,13 +174,23 @@ def closure_rows(view: dict[str, Any]) -> dict[str, Any]:
 
 
 def decision_rows(decision: Any) -> Any:
-    """C-9.6, C-11.5: give the recorded walk the same closure fields and
-    strict note handling as status, without re-evaluating any lane."""
-    for evaluation in (decision.get("evaluations") or ()) if isinstance(decision, dict) else ():
+    """C-9.6, C-11.5: explain a copy, leaving the recorded walk and its codes intact."""
+    if not isinstance(decision, dict):
+        return decision
+    decision = deepcopy(decision)
+    for evaluation in decision.get("evaluations") or ():
+        if not isinstance(evaluation, dict):
+            continue
         for key in ("closures", "stranding_closures"):
-            if isinstance(evaluation, dict) and isinstance(evaluation.get(key), list):
+            if isinstance(evaluation.get(key), list):
                 evaluation[key] = [closure_row(row) if isinstance(row, Mapping) else row
                                    for row in evaluation[key]]
+        for key in ("rejections", "rejected"):
+            for rejected in evaluation.get(key) or ():
+                if isinstance(rejected, dict):
+                    rejected["reason_text"] = "; ".join(render.rejection_reasons(rejected, evaluation))
+    if decision.get("reason"):
+        decision["reason"] = render.decision_summary(decision)
     return decision
 
 

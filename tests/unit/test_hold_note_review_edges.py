@@ -46,7 +46,7 @@ def test_conversation_retains_both_closures_when_their_ends_differ(operator, hol
     summary = waits.lane_summary(decision)
     text = waits.lanes_reason(summary, scheduler.dominant_rejection(decision))
     assert summary["lanes"] == {"closed:account": ["codex-1"]}, text
-    assert summary["reset"] == LIMIT_UNTIL, text
+    assert summary["reset"] is None and "reset unknown" in text, text
     assert f"held (operator-hold) until at most {HELD_UNTIL} - ramp safety bound" in text
 
 

@@ -715,7 +715,8 @@ def format_status(data: dict[str, Any]) -> str:
     admission = data.get("admission")
     if isinstance(admission, dict) and admission.get("idle_for_s") is not None:
         # C-6.11: jobs are pending and admission has placed none of them.
-        reasons = admission.get("reasons") if isinstance(admission.get("reasons"), dict) else {}
+        reasons = admission.get("reasons_text", admission.get("reasons"))
+        reasons = reasons if isinstance(reasons, dict) else {}
         named = ", ".join(f"{render.admission_reason(reason)} x{count}" for reason, count in
                           sorted(reasons.items(), key=lambda item: (-int(as_number(item[1]) or 0), item[0])))
         open_lanes = admission.get("open_lanes")
@@ -877,9 +878,15 @@ def cmd_pick(args: argparse.Namespace) -> int:
             for lane in data["ranked"][1:]:
                 note(f"  next: {lane[key]}")
     else:
-        note(f"{PROG} pick: no dispatchable {args.family} lane"
-             + (f" (earliest reset {data['earliest_reset']})" if data.get("earliest_reset") else ""))
+        # Older daemons supplied a scheduling deadline with no usage source.
+        reset, source = data.get("earliest_reset"), data.get("earliest_reset_clock_source")
+        clock = f"earliest reset {reset} ({source} clock)" if reset and source else "no reset is known"
+        note(f"{PROG} pick: no dispatchable {args.family} lane ({clock})")
         note("  use --model MODEL for exact scope, or subfleet run for supervised admission")
+    if not args.json:
+        for lane in data.get("excluded", ()):
+            if lane.get("closures"):
+                note(f"  {lane['lane_id']}: {lane['reason_text']}")
     if not args.json and (args.no_handicap or args.handicap != 10):
         note(f"{PROG} pick: legacy handicap flags do not override desktop protection")
     # V1's picker has its own permanent boolean shell contract (unlike run).

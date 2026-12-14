@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
-from .render import _held_text, closure_description, lane_home as _home
+from .render import _held_text, closure_description, earliest_usage_reset, exhausted_readings, lane_home as _home
 from .status_json import CREDENTIAL_VERDICTS, dispatchable, instant, lane_verdict, timestamp
 
 
@@ -141,24 +141,6 @@ def fleet_causes(members: Iterable[Mapping[str, Any]]) -> dict[str, list[Mapping
     return causes
 
 
-def _last_end(lane: Mapping[str, Any], held: bool) -> datetime | None:
-    """When the lane's holds (or its account limits) end: the latest end of them, unparseable ones left out."""
-    ends = []
-    for row in lane.get("closures", ()):
-        if (row.get("reason") == "operator-hold" if held
-                else row.get("scope") == "account" and row.get("reason") not in ("operator-hold", "auth-dead")):
-            try:
-                ends.append(instant(row["until_at"]))
-            except (AttributeError, KeyError, TypeError, ValueError):
-                continue
-    return max(ends, default=None)
-
-
-def _earliest(lanes: Iterable[Mapping[str, Any]], held: bool) -> str | None:
-    ends = [end for lane in lanes if (end := _last_end(lane, held)) is not None]
-    return timestamp(min(ends)) if ends else None
-
-
 def fleet_empty_body(provider: str, causes: Mapping[str, list[Mapping[str, Any]]]) -> str:
     """D-STATUS-SRC1: the fleet-empty alert's body, naming each cause with its count.
 
@@ -172,8 +154,11 @@ def fleet_empty_body(provider: str, causes: Mapping[str, list[Mapping[str, Any]]
         parts.append(f"{len(held)} held (" + "; ".join(details) + ")")
     limited = causes.get("limited") or []
     if limited:
-        reset = _earliest(limited, held=False)
-        parts.append(f"{len(limited)} provider-limited" + (f" (earliest reset {reset})" if reset else ""))
+        reset, source = earliest_usage_reset(
+            reading for lane in limited for row in lane.get("closures", ()) if row.get("scope") == "account"
+            for reading in exhausted_readings(row, lane.get("readings", ())))
+        detail = f"earliest reset {reset}, {source} clock" if reset else "reset unknown"
+        parts.append(f"{len(limited)} provider-limited ({detail})")
     for cause, words in (("credential", "credential-blocked"), ("disabled", "disabled"),
                          ("other", "otherwise unavailable")):
         if causes.get(cause):

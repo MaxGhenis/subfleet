@@ -4978,8 +4978,14 @@ class Daemon:
             hold = {**hold, "closures": [closure_row(row) for row in hold["closures"]]}
         if hold and (summary := hold.get("lanes")) and summary.get("holds"):
             hold = {**hold, "lanes": {**summary, "holds": [closure_row(row) for row in summary["holds"]]}}
+        if hold and hold.get("reason", "").startswith("closed:"):
+            hold = {**hold, "reason_text": render.admission_reason(hold["reason"], decision)}
+        if hold and hold.get("for_good"):
+            hold = {**hold, "for_good_text": [render.admission_reason(code, decision) for code in hold["for_good"]]}
         wait = self._capacity_waits.get(job["job_id"]) if pending else None
         recheck = ({key: wait[key] for key in ("rechecks", "since", "checked_at", "label")} if wait else None)
+        if recheck and recheck["label"].startswith("closed:"):
+            recheck["label_text"] = render.admission_reason(recheck["label"], decision)
         standing = {"job_id": job["job_id"], "kind": job["kind"], "state": job["state"], "tier": job["tier"],
                     "class": scheduler.priority_class(
                         job, None if job["kind"] == "turn" else self._liveness([job]), policy=self.policy,
@@ -5023,8 +5029,13 @@ class Daemon:
         state = self._admission                       # one read: admission replaces it whole
         since = state["idle_since"]
         idle = None if since is None else round(time.monotonic() - since)
+        reasons_text = {}
+        for code, count in state["reasons"].items():
+            label = render.admission_reason(code)
+            reasons_text[label] = reasons_text.get(label, 0) + count
         return {"pending": state["pending"], "placed_at": state["placed_at"], "idle_for_s": idle,
                 "idle_since": state["idle_since_at"], "reasons": dict(state["reasons"]),
+                "reasons_text": reasons_text,
                 "open_lanes": capacity.open_lanes(view, self.policy["caps"]),
                 # C-6.3, since the daemon started: reservation checks that kept the
                 # early decision's lane (`reused`) or chose again from the lanes

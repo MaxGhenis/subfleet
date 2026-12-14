@@ -55,8 +55,7 @@ def closure_rows(specs):
 def test_every_closure_permutation_keeps_the_same_conversation_explanation(specs):
     """Enumerate every order of each generated set, including rejection/lane order.
 
-    Every hold survives, only provider clocks supply the earliest reset, and
-    the pinned entry retains each provider clock as well as every hold.
+    Every hold survives. Without readings, only the closure deadlines are known.
     """
     rows = closure_rows(specs)
     answers = set()
@@ -73,9 +72,9 @@ def test_every_closure_permutation_keeps_the_same_conversation_explanation(specs
         text = waits.hold_reason({"reason": "closed:account", "lanes": summary}, describe=str, who=str)
         answers.add(text)
         limits = [row["until_at"] for row in rows if row["reason"] != "operator-hold"]
-        assert summary["reset"] == (min(limits) if limits else None)
+        assert summary["reset"] is None
         if limits:
-            assert text.startswith("closed:") and waits.when(min(limits)) in text
+            assert text.startswith("closed:") and "reset unknown" in text
         else:
             assert text.startswith("held:")
         for lane, closures in by_lane.items():

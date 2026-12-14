@@ -392,7 +392,7 @@ def test_a_mix_of_holds_and_provider_limits_names_each_with_counts():
     found = conditions(*lanes)
     empty = found["codex-fleet-empty"]
     assert empty["body"] == ("No codex lane is dispatchable: 4 held (" + held_details(lanes[:4]) + "), "
-                             "2 provider-limited (earliest reset 2026-10-26T04:00:00Z). Run: subfleet status")
+                             "2 provider-limited (reset unknown). Run: subfleet status")
     assert empty["severity"] == "critical"
     assert empty["causes"] == {"held": 4, "limited": 2, "credential": 0, "disabled": 0, "other": 0}
     # Provider limits keep their alert key and severity. Holds raise none.
@@ -403,7 +403,7 @@ def test_a_mix_of_holds_and_provider_limits_names_each_with_counts():
     assert (five["severity"], five["subject"], five["body"]) == (
         "warn", "codex: /homes/codex-5 account limited",
         "/homes/codex-5: account reached its limit (provider-limit, window unknown), "
-        "resets 2026-10-27T04:00:00Z (reported clock).")
+        "reset unknown, closure until 2026-10-27T04:00:00Z (reported clock).")
     verdicts = [row["verdict"] for row in status_json.build_status({"lanes": lanes}, now=NOW)["codex"]["homes"]]
     assert verdicts == ["held"] * 4 + ["limited"] * 2
 
@@ -414,7 +414,7 @@ def test_all_lanes_provider_limited_keep_todays_alerts():
     empty = found["codex-fleet-empty"]
     assert empty["severity"] == "critical"
     assert empty["body"] == ("No codex lane is dispatchable: 4 provider-limited "
-                             "(earliest reset 2026-10-25T04:00:00Z). Run: subfleet status")
+                             "(reset unknown). Run: subfleet status")
     assert len([key for key in found if key.startswith("codex-scoped-limit:")]) == 4
 
 
@@ -425,7 +425,7 @@ def test_a_hold_and_a_limit_on_one_lane_reads_limited_and_shows_both():
     text = status_text([row])
     assert closure_lines(text) == ["  " + hold_words("/homes/claude-10", "2026-10-25T03:51:22Z"),
                                    "  claude-10: account reached its limit (provider-limit, window unknown), "
-                                   "resets 2026-10-27T04:00:00Z (reported clock)"]
+                                   "reset unknown, closure until 2026-10-27T04:00:00Z (reported clock)"]
     assert lane_row(text, "claude-10").endswith("[limited]")
     shown = [status_json.closure_row(item) for item in row["closures"]]
     assert [(item["kind"], item["note"]) for item in shown] == [("hold", NOTE), ("limit", None)]
@@ -433,7 +433,7 @@ def test_a_hold_and_a_limit_on_one_lane_reads_limited_and_shows_both():
     found = conditions(row)
     assert list(found) == ["claude-limit:2026-10-27T04:00:00Z", "claude-lanes-empty"]
     assert found["claude-lanes-empty"]["body"] == ("No claude lane is dispatchable: 1 provider-limited "
-                                                   "(earliest reset 2026-10-27T04:00:00Z). Run: subfleet status")
+                                                   "(reset unknown). Run: subfleet status")
 
 
 def test_auth_dead_outranks_a_hold_and_keeps_its_credential_alert():
@@ -591,7 +591,7 @@ def check_fleet_empty(rows: list[dict]) -> None:
     if not limited:
         assert "limited" not in words and "exhausted" not in words
     else:
-        assert f"{limited} provider-limited (earliest reset " in body
+        assert f"{limited} provider-limited (reset unknown)" in body
     if held:
         assert f"{held} held (" in body
     assert not re.search(r"\b0 ", words)                     # a cause with no lane is not named

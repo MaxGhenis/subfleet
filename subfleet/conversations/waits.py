@@ -10,8 +10,8 @@ that text. The kinds:
 - `capacity`: a lane would take it once room frees (its slots are busy, the
   turn pool is at a policy cap, the account's usage is at the floor or kept for
   the reserved model). The only kind the app words as waiting for capacity.
-- `closed`: every lane that could take it is closed by its provider until a
-  reset; the detail names the earliest.
+- `closed`: at least one lane is provider-limited and none waits for room.
+  Only readings from the limited lanes can supply a reset.
 - `held`: every lane that could take it is held by the operator; the detail
   keeps each hold's note and its latest possible release.
 - `usage-unknown`: no fresh usage reading says whether a lane may take it.
@@ -67,8 +67,12 @@ def lane_kind(label: str) -> tuple[str, str]:
     """`(words, kind)` for one lane's reason."""
     if label == "operator-hold":
         return "held by the operator", "held"
+    if label == "cause-unknown":
+        return "unavailable for an unknown reason", "no-lane"
+    if label == "auth-dead":
+        return "in need of sign-in", "no-lane"
     if label.startswith("closed:"):
-        return "closed", "closed"
+        return "provider-limited", "closed"
     if label.startswith("reserve:"):
         _, model, state = (label.split(":", 2) + ["", ""])[:3]
         if state == "reserved":
@@ -89,7 +93,7 @@ def lane_summary(decision: Any) -> dict:
     evaluations = (decision.get("evaluations") if isinstance(decision, Mapping)
                    else getattr(decision, "evaluations", None)) or ()
     lanes: dict[str, list[str]] = {}
-    resets: list[str] = []
+    exhausted = []
     provider = None
     blocks: set[str] = set()
     holds: dict[tuple[str, str, str, str], dict] = {}
@@ -99,33 +103,35 @@ def lane_summary(decision: Any) -> dict:
         for row in evaluation.get("rejections") or ():
             reasons = [str(reason) for reason in (row.get("reasons") or [row.get("reason") or "unknown"])]
             label = lane_label(reasons)
-            key = ":".join(label.split(":")[:2]) if label.startswith("closed:") else label
+            key = label
             lane = str(row.get("lane_id"))
             closed_labels = {reason for reason in reasons if reason.startswith("closed:")}
             matching = [closure for closure in evaluation.get("closures", ())
-                        if closure.get("lane_id") == lane
-                        and f"closed:{closure['scope']}:{closure['until_at']}" in closed_labels]
+                        if closure.get("lane_id") == lane and closure.get("reason")
+                        and f"closed:{closure.get('scope')}:{closure.get('until_at')}" in closed_labels]
             for closure in matching:
                 if closure.get("reason") == "operator-hold":
                     holds[(lane, closure["scope"], closure["until_at"], str(closure.get("source_event")))] = closure
             if label.startswith("closed:"):
-                if matching:
-                    if all(closure.get("reason") == "operator-hold" for closure in matching):
-                        key = "operator-hold"
-                    else:
-                        key = "closed:" + min(closure["scope"] for closure in matching
-                                              if closure.get("reason") != "operator-hold")
-                    # A hold's safety bound is independent of every provider reset.
-                    for closure in matching:
-                        if closure.get("reason") != "operator-hold":
-                            resets.append(closure["until_at"])
-                elif label.count(":") >= 2:
-                    resets.append(label.split(":", 2)[2])
+                limits = [row for row in matching if row["reason"] in ("provider-limit", "credits", "cooldown")]
+                if limits:
+                    key = "closed:" + min(row["scope"] for row in limits)
+                    for limit in limits:
+                        exhausted.extend(render.exhausted_readings(limit, evaluation.get("readings", ())))
+                elif any(row["reason"] == "auth-dead" for row in matching):
+                    key = "auth-dead"
+                elif matching and all(row["reason"] == "operator-hold" for row in matching):
+                    key = "operator-hold"
+                else:
+                    key = "cause-unknown"
             if lane not in lanes.setdefault(key, []):
                 lanes[key].append(lane)
+    reset, source = render.earliest_usage_reset(exhausted, now=next(
+        (row["evaluated_at"] for row in evaluations if row.get("evaluated_at")), None))
     result = {"provider": provider, "lanes": {key: sorted(ids) for key, ids in sorted(lanes.items())},
-              "reset": min(resets) if resets else None,
-              "blocks": sorted(blocks)}
+              "reset": reset, "blocks": sorted(blocks)}
+    if source:
+        result["reset_clock_source"] = source
     if holds:
         result["holds"] = [holds[key] for key in sorted(holds)]
     return result
@@ -157,8 +163,7 @@ def lanes_reason(summary: Mapping[str, Any] | None, label: str) -> str:
             return "no-lane: no enrolled lane can take this conversation's model"
         words, kind = lane_kind(label)
         if kind == "closed":
-            until = label.split(":", 2)[2] if label.count(":") >= 2 else None
-            return "closed: every account that can take it is closed" + (f" until {when(until)}" if until else "")
+            return "no-lane: no lane can take it (reason unknown)"
         return f"{kind}: every lane that can take it is {words}"
     counts: dict[str, dict[str, int]] = {}
     for key, ids in lanes.items():
@@ -166,14 +171,15 @@ def lanes_reason(summary: Mapping[str, Any] | None, label: str) -> str:
         group = counts.setdefault(kind, {})
         group[words] = group.get(words, 0) + len(ids)
     kind = next((each for each in _ORDER if each in counts), "no-lane")
-    reset = when(summary.get("reset"))
     parts = []
     for each in _ORDER:
         for words, n in sorted(counts.get(each, {}).items(), key=lambda item: (-item[1], item[0])):
-            if words != "closed" or kind == "closed":
-                parts.append(f"{n} {words}")
-            else:
-                parts.append(f"{n} closed until {reset}" if n == 1 else f"{n} closed, the first until {reset}")
+            if each == "closed":
+                clock = summary.get("reset_clock_source")
+                reset = (f"earliest reset {when(summary['reset'])}, {clock} clock"
+                         if summary.get("reset") and clock else "reset unknown")
+                words += f" ({reset})"
+            parts.append(f"{n} {words}")
     provider = _PROVIDERS.get(summary.get("provider") or "", "")
     noun = f"{provider} lane" if provider else "lane"
     if pool_cap and "no-slot" in lanes:
@@ -181,7 +187,7 @@ def lanes_reason(summary: Mapping[str, Any] | None, label: str) -> str:
         head = "the conversations' turn pool is at its policy cap (conversations.max_active_turns)"
     else:
         head = {"capacity": f"no {noun} has room for it yet",
-                "closed": f"every {noun} that could take it is closed until {reset} at the earliest",
+                "closed": f"no {noun} can take it",
                 "held": f"every {noun} that could take it is held by the operator",
                 "usage-unknown": f"no {noun} can take it until its usage is read again",
                 "no-lane": f"no {noun} can take it"}[kind]
