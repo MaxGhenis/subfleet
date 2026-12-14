@@ -63,6 +63,9 @@ REVIEW_SUBJECT_CAPABILITY = "review.subject.v1"
 
 #: C-6.23/24: family-aware review routing, consent, session identity and gate starts.
 REVIEW_FAMILY_CAPABILITY = "review.family.v1"
+#: This daemon resolves unpinned handoffs and native revives, including
+#: handoff previews without a staged prompt.
+SESSION_SANDBOX_CAPABILITY = "sessions.sandbox.v1"
 
 OPS = (
     "submit", "list", "show", "wait", "kill", "lanes", "readings", "why",
@@ -163,6 +166,9 @@ class Response:
 #: A submit's `sandbox` when the caller named none: the daemon takes the
 #: policy's `permissions` entry for the task, else its `*` entry (C-11.1).
 POLICY_SANDBOX = "policy"
+#: Unlike direct policy submissions and gate rounds, run -I needs an explicit
+#: read-only pin when the daemon has no full-access default for the task.
+ISOLATED_DEFAULT = "isolated-default"
 
 
 #: C-5.1, D-QOS-BOOKED1: what `run --qos` may request. `utility` is the clamp every provider
@@ -658,8 +664,6 @@ def refuse(req_id: str, error: BaseException, *, reason: str = "invalid-args") -
     condition = error_reason == "task-hold-condition"
     hold_details = task_hold_condition_details(getattr(error, "details", None)) if condition else None
     public_reason = "task-hold-condition" if condition else None
-    if type(error_reason) is str and (error_reason in PUBLIC_REVIEW_REFUSALS or error_reason in (
-            "full-access-kind", "full-access-isolated", "full-access-review",
-            "full-access-policy", "full-access-resume")):
+    if type(error_reason) is str and (error_reason in PUBLIC_REVIEW_REFUSALS or error_reason == "full-access-policy"):
         public_reason = error_reason
     return fail(req_id, code, message, fix, reason=public_reason, details=hold_details)

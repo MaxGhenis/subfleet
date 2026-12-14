@@ -19,7 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from subfleet.contracts import Exit, Sandbox
+from subfleet.contracts import Sandbox
+from subfleet.protocol import POLICY_SANDBOX
 from subfleet.sessions import handoff
 from tests import sessions_fixtures as fx
 from tests.cpu_scaling import GROWTH_RATIO_MAX
@@ -434,28 +435,23 @@ def test_handoff_resolves_conditional_permissions(policy, permission, committed,
     assert handoff.sandbox_for(policy, "review", override, git=committed) == expected
 
 
-@pytest.mark.parametrize("mode", ["committed", "unborn", "non-git"])
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_review_handoff_uses_its_actual_repository(home, repo, policy, tmp_path, mode, dry_run):
+def test_unpinned_handoff_requires_a_daemon_that_resolves_access(home, repo, policy, monkeypatch, dry_run):
+    from subfleet import cli, protocol
+    from subfleet.sessions.client import Sessions
+
+    class Older:
+        def call(self, op, args):
+            assert op == "capabilities"
+            return {"capabilities": []}
+
     fx.transcript(home, SESSION, conversation())
-    target = repo
-    if mode != "committed":
-        target = tmp_path / mode
-        target.mkdir()
-        if mode == "unborn":
-            subprocess.run(["git", "-C", str(target), "init", "-q"], check=True, capture_output=True)
-    staged = tmp_path / "prompt.md"
-    daemon = fx.FakeSessions()
-    result = handoff.handoff(
-        daemon, policy, session_id=SESSION, last=False, model="opus", task="review",
-        stage_prompt=lambda text: (staged.write_text(text), staged)[1],
-        workdir=target, dry_run=dry_run)
-    expected = "workspace-write" if mode == "committed" else "read-only"
-    assert result.sandbox == expected
-    if dry_run:
-        assert daemon.submits == []
-    else:
-        assert daemon.submits[0].sandbox == expected
+    monkeypatch.setattr(cli, "_review_caller_family", lambda *a: None)
+    with pytest.raises(protocol.ProtocolError) as caught:
+        handoff.handoff(Sessions(Older()), policy, session_id=SESSION, last=False, model="opus",
+                        task="review", stage_prompt=lambda _: pytest.fail("staged on mismatch"),
+                        workdir=repo, dry_run=dry_run)
+    assert (caught.value.reason, caught.value.code) == ("daemon-predates-policy-sandbox", 7)
 
 
 def test_a_dry_run_prints_the_brief_and_dispatches_nothing(home, repo, policy):
@@ -951,30 +947,76 @@ def test_a_bounded_read_is_bounded_by_the_file_it_reads(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("dry_run", [False, True])
 @pytest.mark.parametrize("override", [None, "read-only", "workspace-write"])
-def test_handoff_git_probe_failure_is_actionable_and_explicit_sandboxes_need_no_probe(
+def test_handoff_reports_the_daemons_sandbox_without_consulting_local_permissions(
         home, repo, policy, tmp_path, monkeypatch, dry_run, override):
-    from subfleet.salvage import SalvageError
+    fx.transcript(home, SESSION, conversation())
+    from subfleet.protocol import SESSION_SANDBOX_CAPABILITY
+    from subfleet.sessions.client import Sessions
+
+    staged = tmp_path / "prompt.md"
+    policy["permissions"] = {"*": "read-only"}
+    submitted = []
+
+    class Client:
+        def call(self, op, args):
+            if op == "capabilities":
+                return {"capabilities": [SESSION_SANDBOX_CAPABILITY]}
+            assert op == "submit" and dry_run and args["dry_run"] and not args["prompt_path"]
+            assert args["sandbox"] == POLICY_SANDBOX and args["workdir"] == str(repo)
+            return {"sandbox": "danger-full-access"}
+
+        def call_settled(self, op, args, **kwargs):
+            assert op == "submit" and not dry_run
+            submitted.append(args["sandbox"])
+            return {"job_id": "no-such-job", "sandbox": override or "danger-full-access"}
+
+    monkeypatch.setattr("subfleet.cli._review_caller_family", lambda *a: None)
+    daemon = Sessions(Client())
+    result = handoff.handoff(daemon, policy, session_id=SESSION, last=False, model="opus",
+        sandbox=override, workdir=repo, dry_run=dry_run, stage_prompt=lambda text: (staged.write_text(text), staged)[1])
+    assert result.to_dict()["sandbox"] == (override or "danger-full-access")
+    assert staged.exists() is not dry_run
+    assert submitted == ([] if dry_run else [override or POLICY_SANDBOX])
+
+
+def test_handoff_cannot_preview_after_the_daemon_disappears(home, repo, policy, monkeypatch):
+    from subfleet.client import DaemonUnavailable
+    from subfleet.sessions.client import Sessions
+
+    class Disconnected:
+        def call(self, op, args):
+            raise DaemonUnavailable("no such daemon")
 
     fx.transcript(home, SESSION, conversation())
-    daemon = fx.FakeSessions()
-    staged = tmp_path / "prompt.md"
+    monkeypatch.setattr(handoff, "build_brief", lambda *a: pytest.fail("built a brief offline"))
+    with pytest.raises(handoff.HandoffError) as caught:
+        handoff.handoff(Sessions(Disconnected()), policy, session_id=SESSION, last=False, model="opus",
+                        workdir=repo, dry_run=True, stage_prompt=lambda _: pytest.fail("staged a preview"))
+    assert caught.value.code == 7
 
-    def unavailable(*args, **kwargs):
-        raise SalvageError("private fixture Git output", transient=True)
 
-    monkeypatch.setattr(handoff, "git_head", unavailable)
-    args = dict(session_id=SESSION, last=False, model="opus", task="review",
-                sandbox=override, workdir=repo, dry_run=dry_run,
-                stage_prompt=lambda text: (staged.write_text(text), staged)[1])
-    if override is None:
-        with pytest.raises(handoff.HandoffError) as caught:
-            handoff.handoff(daemon, policy, **args)
-        assert caught.value.code == Exit.OPERATIONAL
-        assert str(caught.value) == "could not check the handoff workdir's Git commit"
-        assert caught.value.fix == "retry the handoff, or pass -s read-only"
-        assert daemon.submits == [] and not staged.exists()
-    else:
-        result = handoff.handoff(daemon, policy, **args)
-        assert result.sandbox == override
-        assert staged.exists() is not dry_run
-        assert len(daemon.submits) == (0 if dry_run else 1)
+@pytest.mark.parametrize("extra", [[], ["--json", "-s", "read-only"]])
+def test_handoff_dry_run_offline_cannot_preview_a_bound_session(home, repo, policy, monkeypatch, capsys, extra):
+    from subfleet import cli
+    from subfleet.client import DaemonUnavailable
+    from subfleet.sessions import cli as sessions_cli
+
+    fx.transcript(home, SESSION, conversation())
+
+    # An interactive transcript can subsequently be bound to a conversation.
+    daemon = fx.FakeSessions(conversation_sessions=[SESSION])
+
+    def offline(ids):
+        raise DaemonUnavailable("no such daemon")
+
+    monkeypatch.setattr(daemon, "state", offline)
+    monkeypatch.setattr(handoff, "build_brief", lambda *a: pytest.fail("built an unchecked brief"))
+    monkeypatch.setattr(sessions_cli, "_sessions", lambda args: daemon)
+    monkeypatch.setattr(sessions_cli, "_policy", lambda args: policy)
+    monkeypatch.setattr(cli, "session_source", lambda: (None, None))
+    monkeypatch.setattr(cli, "caller_pid", lambda: None)
+    args = cli.build_parser().parse_args(["handoff", SESSION, "--to", "astra", "-C", str(repo),
+                                          "--task", "review", "--tier", "standard", "--dry-run", *extra])
+    assert args.handler(args) == 7
+    captured = capsys.readouterr()
+    assert not captured.out and "daemon must answer to check the session's conversation" in captured.err

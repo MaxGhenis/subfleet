@@ -1,0 +1,508 @@
+{
+  "build": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "build-outside": {
+    "copied": [],
+    "exit": 7,
+    "fix": "commit a baseline or run it from a repository, or pass -s read-only to run it here without writing",
+    "json_sandbox": null,
+    "message": "build jobs write by policy, and this directory is not a git repository",
+    "reason": "policy-workdir",
+    "sandbox": null
+  },
+  "cli-isolated-mcp": {
+    "copied": [],
+    "exit": 7,
+    "fix": "pass -s workspace-write for a job that needs them, or drop --mcp",
+    "json_sandbox": null,
+    "message": "subfleet: run --mcp: a read-only job starts no MCP servers (C-12.9)",
+    "reason": null,
+    "sandbox": null
+  },
+  "cli-isolated-writer": {
+    "copied": [],
+    "exit": 7,
+    "fix": null,
+    "json_sandbox": null,
+    "message": "subfleet: run -I requires -s read-only and -D REVIEW_ROOT (C-23.2)",
+    "reason": null,
+    "sandbox": null
+  },
+  "cli-unpinned-mcp": {
+    "copied": [],
+    "exit": 7,
+    "fix": null,
+    "json_sandbox": null,
+    "message": "subfleet: run -I requires -s read-only and -D REVIEW_ROOT (C-23.2)",
+    "reason": null,
+    "sandbox": null
+  },
+  "cli-unpinned-missing-prompt": {
+    "copied": [],
+    "exit": 7,
+    "fix": null,
+    "json_sandbox": null,
+    "message": "subfleet: run -I requires -s read-only and -D REVIEW_ROOT (C-23.2)",
+    "reason": null,
+    "sandbox": null
+  },
+  "cli-unpinned-valid-prompt": {
+    "copied": [],
+    "exit": 7,
+    "fix": null,
+    "json_sandbox": null,
+    "message": "subfleet: run -I requires -s read-only and -D REVIEW_ROOT (C-23.2)",
+    "reason": null,
+    "sandbox": null
+  },
+  "dry-build": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": null,
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "dry-refusal": {
+    "copied": [],
+    "exit": 7,
+    "fix": "add the task to full_access.tasks in policy.json (\"*\" allows every job), or pass -s workspace-write",
+    "json_sandbox": null,
+    "message": "the policy does not allow full access for this job",
+    "reason": "full-access-policy",
+    "sandbox": null
+  },
+  "dry-review-outside": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": null,
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "full": {
+    "copied": [],
+    "exit": 7,
+    "fix": "add the task to full_access.tasks in policy.json (\"*\" allows every job), or pass -s workspace-write",
+    "json_sandbox": null,
+    "message": "the policy does not allow full access for this job",
+    "reason": "full-access-policy",
+    "sandbox": null
+  },
+  "handoff-build-clean": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "handoff-build-clean-dry": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "handoff-build-outside": {
+    "copied": [],
+    "exit": 7,
+    "fix": "initialize a feature branch and commit a baseline, or pass -s read-only",
+    "json_sandbox": null,
+    "message": "writable jobs require a committed git repository",
+    "reason": "writable-repository",
+    "sandbox": null
+  },
+  "handoff-build-outside-dry": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "handoff-review-clean": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "handoff-review-clean-dry": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "handoff-review-dirty": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "handoff-review-dirty-dry": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "handoff-review-large": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "handoff-review-large-dry": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "handoff-review-outside": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "handoff-review-outside-dry": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "handoff-taskless-clean": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "handoff-taskless-clean-dry": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "isolated": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "isolated-full": {
+    "copied": [],
+    "exit": 7,
+    "fix": "use read-only access for an isolated review or gate round",
+    "json_sandbox": null,
+    "message": "the policy does not allow full access for this job",
+    "reason": "full-access-policy",
+    "sandbox": null
+  },
+  "isolated-mcp": {
+    "copied": [],
+    "exit": 7,
+    "fix": "pass -s workspace-write for a job that needs them, or drop --mcp",
+    "json_sandbox": null,
+    "message": "a read-only job starts no MCP servers (C-12.9)",
+    "reason": "mcp-read-only",
+    "sandbox": null
+  },
+  "isolated-publish": {
+    "copied": [],
+    "exit": 7,
+    "fix": "pass -s workspace-write, or omit --push-branch",
+    "json_sandbox": null,
+    "message": "host push needs a writable job: it writes its bundle in its workspace",
+    "reason": "push-read-only",
+    "sandbox": null
+  },
+  "isolated-review": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "isolated-shell": {
+    "copied": [],
+    "exit": 7,
+    "fix": "pass -s workspace-write, or pin a Codex model",
+    "json_sandbox": null,
+    "message": "needs a shell: opus runs read-only jobs without one",
+    "reason": "needs-shell",
+    "sandbox": null
+  },
+  "isolated-writer": {
+    "copied": [],
+    "exit": 7,
+    "fix": "pass -I -s read-only -D REVIEW_ROOT",
+    "json_sandbox": null,
+    "message": "isolated review requires -s read-only and -D REVIEW_ROOT",
+    "reason": "isolation-sandbox",
+    "sandbox": null
+  },
+  "no-route": {
+    "copied": [],
+    "exit": 2,
+    "fix": null,
+    "json_sandbox": null,
+    "message": "args: required fields are missing or invalid",
+    "reason": "invalid-args",
+    "sandbox": null
+  },
+  "pinned-reader": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "pinned-writer": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "reader-mcp": {
+    "copied": [],
+    "exit": 7,
+    "fix": "pass -s workspace-write for a job that needs them, or drop --mcp",
+    "json_sandbox": null,
+    "message": "a read-only job starts no MCP servers (C-12.9)",
+    "reason": "mcp-read-only",
+    "sandbox": null
+  },
+  "reader-shell": {
+    "copied": [],
+    "exit": 7,
+    "fix": "pass -s workspace-write, or pin a Codex model",
+    "json_sandbox": null,
+    "message": "needs a shell: opus runs read-only jobs without one",
+    "reason": "needs-shell",
+    "sandbox": null
+  },
+  "resume-full": {
+    "copied": [],
+    "exit": 7,
+    "fix": "add the task to full_access.tasks in policy.json (\"*\" allows every job), or submit the work as a new dispatch with -s workspace-write",
+    "json_sandbox": null,
+    "message": "the policy does not allow full access for build jobs",
+    "reason": "full-access-policy",
+    "sandbox": null
+  },
+  "resume-isolated": {
+    "copied": [],
+    "exit": 7,
+    "fix": "submit a fresh isolated review job",
+    "json_sandbox": null,
+    "message": "isolated review cannot resume a contextual session",
+    "reason": "isolation-resume",
+    "sandbox": null
+  },
+  "resume-no-source": {
+    "copied": [],
+    "exit": 2,
+    "fix": null,
+    "json_sandbox": null,
+    "message": "resume requires its source parent_job_id",
+    "reason": "resume-parent",
+    "sandbox": null
+  },
+  "resume-reader": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "resume-review": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "resume-writer": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "review": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "review-dirty": {
+    "copied": [
+      "no-such-file"
+    ],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "review-large": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "review-publish": {
+    "copied": [],
+    "exit": 7,
+    "fix": "omit --push-branch",
+    "json_sandbox": null,
+    "message": "reviews cannot publish",
+    "reason": "review-publish",
+    "sandbox": null
+  },
+  "revive-client": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "revive-client-missing": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "revive-client-outside": {
+    "copied": [],
+    "exit": 7,
+    "fix": "initialize a feature branch and commit a baseline, or pass -s read-only",
+    "json_sandbox": null,
+    "message": "writable jobs require a committed git repository",
+    "reason": "writable-repository",
+    "sandbox": null
+  },
+  "revive-direct": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "revive-direct-legacy": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "revive-direct-missing": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "taskless": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "read-only",
+    "message": null,
+    "reason": null,
+    "sandbox": "read-only"
+  },
+  "unpinned-model": {
+    "copied": [],
+    "exit": 0,
+    "fix": null,
+    "json_sandbox": "workspace-write",
+    "message": null,
+    "reason": null,
+    "sandbox": "workspace-write"
+  },
+  "writer-outside": {
+    "copied": [],
+    "exit": 7,
+    "fix": "initialize a feature branch and commit a baseline, or pass -s read-only",
+    "json_sandbox": null,
+    "message": "writable jobs require a committed git repository",
+    "reason": "writable-repository",
+    "sandbox": null
+  }
+}

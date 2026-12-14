@@ -170,7 +170,7 @@ def expected(reason, details) -> tuple[str, str | None]:
         fix = RESUME_MODEL_FIX
     if reason == "full-access-policy" and details.get("full_access_resume") is True:
         fix = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
-               'or submit the work as a new dispatch with -s workspace-write')
+               'or submit a fresh dispatch under the current policy')
     if details.get(refusals.BY_POLICY) is True:
         task = details.get("task") if refusals.checked("task", details.get("task")) else "these"
         message, fix = f"{message} ({task} jobs write by policy)", (fix + "; or " if fix else "") + "pass -s read-only"

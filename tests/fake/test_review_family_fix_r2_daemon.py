@@ -69,8 +69,8 @@ def test_native_codex_handoffs_keep_writer_fanout(state_daemon, monkeypatch, cap
     class InProcessClient:
         def call(self, op, payload, **kwargs):
             if op == "capabilities":
-                capability_calls.append(op)
-                return {"capabilities": ["review.subject.v1", "review.family.v1"]}
+                capability_calls.append(len(service.store.list_jobs()))
+                return service.conversations.handle(op, payload, None)
             assert op == "sessions" and payload["action"] == "state"
             return {"conversation_sessions": [], "lane_sessions": []}
 
@@ -90,7 +90,9 @@ def test_native_codex_handoffs_keep_writer_fanout(state_daemon, monkeypatch, cap
             assert cli.main(["handoff", candidate.session_id, "-C", candidate.cwd, *flags]) == 0
     jobs = service.store.list_jobs()
     assert len(jobs) == 2, capsys.readouterr().err
-    assert len(capability_calls) == (1 if cold else 2)
+    # Even one cold batch reconnects for the second handoff. Its policy
+    # choice needs fresh support from the daemon answering that submission.
+    assert set(capability_calls) == {0, 1}
     assert {row["workdir"] for row in jobs} == {item.cwd for item in candidates}
     for job in jobs:
         assert job["sandbox"] == "workspace-write"

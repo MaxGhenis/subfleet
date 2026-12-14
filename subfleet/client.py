@@ -48,7 +48,7 @@ from typing import Any, Callable, Iterable
 from . import boot_identity, ids
 
 from .contracts import Exit
-from .protocol import (PROTOCOL_VERSION, REFUSAL_MESSAGES, ListArgs, ProtocolError,
+from .protocol import (POLICY_SANDBOX, PROTOCOL_VERSION, REFUSAL_MESSAGES, ListArgs, ProtocolError,
                         Request, Response,
                         correlation_id, decode_response, encode)
 
@@ -731,6 +731,13 @@ class Client:
 
     # --- the wire ------------------------------------------------------------
 
+    def _check_session_retry(self, op: str, args: dict[str, Any] | None) -> None:
+        # A replacement daemon might give the same payload different access.
+        if (op == "submit" and args and args.get("kind") in ("handoff", "revive")
+                and args.get("sandbox") == POLICY_SANDBOX):
+            from .sessions.client import Sessions
+            Sessions(self).require_session_sandbox()
+
     def call(self, op: str, args: dict[str, Any] | None = None, *,
              request_id: str = "", timeout: float | None = None,
              retry_busy: bool | None = None) -> dict[str, Any]:
@@ -762,6 +769,11 @@ class Client:
                 # pause: a slow machine can overrun the sleep or the last try.
                 raise busy
             try:
+                if busy is not None and op == "submit":
+                    self._check_session_retry(op, args)
+                    elapsed = _clock() - started
+                    if elapsed > deadline / 2:
+                        raise busy
                 result = self._call_once(op, args, request_id=request_id,
                                          timeout=deadline - elapsed, stated=deadline)
                 if _clock() > started + deadline:
@@ -921,6 +933,7 @@ class Client:
         deadline = (max(REQUERY_TIMEOUT_S, self.timeout) if requery_timeout is None
                     else requery_timeout)
         try:
+            self._check_session_retry(op, args)
             result = self.call(op, args, request_id=request_id, timeout=deadline)
         except (ResponseLost, RequestTimeout) as exc:
             raise OutcomeUnknown(op, request_id, (str(first), str(exc))) from exc
@@ -929,6 +942,11 @@ class Client:
                 raise
             raise OutcomeUnknown(op, request_id, (
                 str(first), f"the daemon went away before the re-sent request: {exc}")) from exc
+        except ProtocolError as exc:
+            if exc.reason != "daemon-predates-policy-sandbox" or not request_id:
+                raise
+            # The first attempt might already have committed (C-16.3).
+            return self._settle_refused_submit(exc, request_id, minted=minted, first=first)
         except DaemonError as exc:
             if exc.busy:
                 return self._settle_busy_resend(op, exc, request_id, minted=minted, first=first)
@@ -955,12 +973,13 @@ class Client:
                     *reasons, f"its request id could not be looked up: {exc}")) from exc
             if job is not None and minted:
                 return {"job_id": job.get("job_id"), "request_id": request_id, "created": False,
-                        "state": job.get("state"), "requeried": True, "busy": str(busy)}
+                        "state": job.get("state"), "sandbox": job.get("sandbox"),
+                        "requeried": True, "busy": str(busy)}
             if job is not None:
                 reasons.append(f"job {job.get('job_id')} carries request id {request_id}")
         raise OutcomeUnknown(op, request_id, reasons) from busy
 
-    def _settle_refused_submit(self, refusal: DaemonError, request_id: str, *,
+    def _settle_refused_submit(self, refusal: DaemonError | ProtocolError, request_id: str, *,
                                minted: bool, first: ResponseLost) -> dict[str, Any]:
         """The re-sent submit was refused: does a job carry its request id? (C-16.3)"""
         try:
@@ -974,10 +993,13 @@ class Client:
         job_id = job.get("job_id")
         if minted:
             return {"job_id": job_id, "request_id": request_id, "created": False,
-                    "state": job.get("state"), "requeried": True, "refused": str(refusal)}
+                    "state": job.get("state"), "sandbox": job.get("sandbox"),
+                    "requeried": True, "refused": str(refusal)}
         message = str(refusal)
         if not job_id or str(job_id) not in message:
             message = f"{message}; job {job_id} carries request id {request_id}"
+        if isinstance(refusal, ProtocolError):
+            raise ProtocolError(message, refusal.code, refusal.fix, reason=refusal.reason) from refusal
         raise DaemonError(refusal.code, message,
                           refusal.fix or f"subfleet runs show {job_id}", reason=refusal.reason) from refusal
 

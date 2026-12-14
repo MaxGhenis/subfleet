@@ -40,6 +40,27 @@ from typing import Any
 from .contracts import FULL_ACCESS, Closure, Credential, Decision, IdentityStatus, Lane, LaneOwner, Reading
 from .lockwatch import WatchedLock, thread_name
 
+# C-23.31. Only a resume inherits its parent's native identity. Other parent
+# links describe delegation. Imported source attempts may have no stored ID,
+# so follow the resume chain even then. UNION stops at a corrupt cycle.
+LANE_ORIGIN = """
+    (j.kind IN ('dispatch','handoff','gate-review') OR
+     (j.kind='resume' AND EXISTS (
+        WITH RECURSIVE parents(job_id, kind, parent_job_id) AS (
+            SELECT job_id, kind, parent_job_id FROM jobs WHERE job_id=j.parent_job_id
+            UNION
+            SELECT p.job_id, p.kind, p.parent_job_id
+            FROM jobs p JOIN parents child ON p.job_id=child.parent_job_id
+            WHERE child.kind='resume'
+        )
+        SELECT 1 FROM parents WHERE kind IN ('dispatch','handoff','gate-review')
+     )))
+"""
+LANE_SESSIONS = f"""
+    SELECT DISTINCT a.native_session_id FROM attempts a JOIN jobs j USING(job_id)
+    WHERE a.native_session_id IS NOT NULL AND {LANE_ORIGIN}
+"""
+
 SHELL_REQUIREMENT_MIGRATION = 8
 LAUNCH_CAPABILITY_MIGRATION = 9
 PROVIDER_QOS_MIGRATION = 10

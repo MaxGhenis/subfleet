@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ..contracts import FULL_ACCESS, Exit, Sandbox
-from ..ids import request_id_arg as validate_request_id
+from ..ids import canonical_native, request_id_arg as validate_request_id
 from ..protocol import ProtocolError
 from . import handoff as handoff_module
 from . import mirror as mirror_module
@@ -102,14 +102,8 @@ def _policy(args: argparse.Namespace) -> dict[str, Any]:
     `policy.json` has a typo is a worse outcome than a nudge sent on the
     defaults.
     """
-    from ..policy import DEFAULT_POLICY_PATH, PolicyError, load_policy
-    root = _cli()._root(args)
-    for path in (root / "policy.json", DEFAULT_POLICY_PATH):
-        try:
-            return load_policy(path)
-        except (PolicyError, OSError):
-            continue
-    return {}
+    from .client import local_policy
+    return local_policy(_cli()._root(args))
 
 
 def _stage(args: argparse.Namespace, request_id: str):
@@ -263,8 +257,9 @@ def _fenced_refusal(verb: str, named: Sequence[str], *, conversations: Sequence[
     wanted = registry.folded(named)                  # C-26.3: whichever case a UUID is spelled in
     if not wanted:
         return None
-    bound = [item for item in dict.fromkeys(conversations) if item.lower() in wanted]
-    lane_runs = [item for item in dict.fromkeys(lanes) if item.lower() in wanted and item not in bound]
+    bound = [item for item in dict.fromkeys(conversations) if canonical_native(item) in wanted]
+    remaining = wanted - registry.folded(bound)
+    lane_runs = [item for item in dict.fromkeys(lanes) if canonical_native(item) in remaining]
     if not wanted <= registry.folded([*bound, *lane_runs]):
         return None
     if quiet:
@@ -663,12 +658,18 @@ def _mirror_list(args: argparse.Namespace, engine: "mirror_module.Mirror") -> in
 
 @_guard
 def cmd_handoff(args: argparse.Namespace) -> int:
+    from ..client import DaemonUnavailable
     cli = _cli()
     sessions = _sessions(args)
     caller_session, caller_session_kind = _handoff_source(args, sessions)
     policy = _policy(args)
     request_id = getattr(args, "request_id", None) or str(uuid.uuid4())
-    facts = sessions.state([])
+    try:
+        facts = sessions.state([])
+    except DaemonUnavailable:
+        if not args.dry_run:
+            raise
+        return fail(Exit.REFUSED, handoff_module.OFFLINE_PREVIEW)
     result = handoff_module.handoff(
         sessions, policy,
         session_id=getattr(args, "session_id", None),

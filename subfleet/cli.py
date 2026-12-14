@@ -76,7 +76,8 @@ from .offline import (KNOWN_SCHEMA_VERSION, Offline, OfflineUnavailable,
 from .protocol import ProtocolError
 from .credentials import refused_rows, startup_lanes
 from .launch_env import build_environment, refused_reference
-from .policy import LANE_REFERENCE_FIX, PolicyError, check_lane_credentials, load_policy, startup_notes
+from .policy import (LANE_REFERENCE_FIX, PolicyError, check_lane_credentials, full_access_permitted,
+                     load_policy, startup_notes, task_permission)
 from .status_json import lane_verdict, timestamp
 from .store import notice_fingerprint
 from .home_paths import home_path
@@ -992,23 +993,38 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
         return None, fail(Exit.INVALID_INPUT,
                           "run: name the work or pin the lane",
                           "--task <task> --tier <tier>, or -m <model>, or -a/-H")
-    if getattr(args, "isolated_review", False):
+    isolated = getattr(args, "isolated_review", False)
+    mcp = getattr(args, "mcp", None) or []
+    if isolated:
         from .gate.cli import MANAGED
-        # C-12.12: the daemon checks explicit full-access requests against
-        # policy before applying the isolation restriction.
-        if args.s not in ("read-only", FULL_ACCESS) or not args.review_root:
+        # Preserve the local refusal before reading/staging the prompt. The
+        # daemon still checks its own policy before accepting an unpinned -I.
+        policy = {}
+        if args.s is None or mcp:
+            try:
+                policy = load_policy(_root(args) / "policy.json")
+            except PolicyError:
+                pass
+        full_default = args.s is None and task_permission(policy, args.task) == FULL_ACCESS
+        if (args.s not in ("read-only", FULL_ACCESS) and not full_default) or not args.review_root:
             return None, fail(Exit.REFUSED, "run -I requires -s read-only and -D REVIEW_ROOT (C-23.2)")
         for key in MANAGED:
             if key in os.environ:
                 return None, fail(Exit.REFUSED, f"isolated review inherits {key} (C-23.3)", "review the managed policy before retrying")
-    mcp = getattr(args, "mcp", None) or []
     if mcp:
         from .adapters.claude_mcp import validate_names
         try:
             validate_names(mcp)
         except ValueError as exc:
             return None, fail(Exit.INVALID_INPUT, f"run --mcp: {exc}")
-        if args.s == "read-only" or getattr(args, "isolated_review", False):
+        if isolated and args.s == FULL_ACCESS and not full_access_permitted(policy, args.task):
+            message, fix = refusals.render("full-access-policy", {"task": args.task,
+                                                                  refusals.FULL_ACCESS_ISOLATED: True})
+            return None, fail(Exit.REFUSED, message, fix)
+        if isolated and full_access_permitted(policy, args.task):
+            return None, fail(Exit.REFUSED, "run --mcp: an isolated review starts no MCP servers (C-12.9)",
+                              "drop --mcp for an isolated review")
+        if args.s == "read-only" or isolated:
             return None, fail(Exit.REFUSED, "run --mcp: a read-only job starts no MCP servers (C-12.9)",
                               "pass -s workspace-write for a job that needs them, or drop --mcp")
         if args.H:
@@ -1095,7 +1111,8 @@ def _prepare_submit(args: argparse.Namespace,
         return None, error
     # No -s: the daemon applies the policy's permissions for the task (d261),
     # so a build job writes and a review reads without the caller remembering.
-    sandbox = args.s or protocol.POLICY_SANDBOX
+    sandbox = args.s or (protocol.ISOLATED_DEFAULT if getattr(args, "isolated_review", False)
+                         else protocol.POLICY_SANDBOX)
     return protocol.SubmitArgs(
         request_id=request_id,
         kind="dispatch",
@@ -2591,7 +2608,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         kind="resume",
         workdir=source.get("worktree") or source.get("workdir") or os.getcwd(),
         prompt_path=str(prompt_path),
-        sandbox=source.get("sandbox") or Sandbox.READ_ONLY.value,
+        sandbox=protocol.POLICY_SANDBOX,
         task=source.get("task"),
         tier=source.get("tier"),
         pinned_model=source.get("pinned_model"),
@@ -4031,7 +4048,7 @@ def build_parser() -> argparse.ArgumentParser:
                             "isolated review (-I) may not start in /, the account's home or a folder "
                             "that holds it")
     p_run.add_argument("-I", "--independent-review", dest="isolated_review", action="store_true",
-                       help="isolated review: inherits no context; needs -s read-only and -D")
+                       help="isolated review: needs -D and an explicit -s read-only unless policy grants full access")
     p_run.add_argument("-D", "--review-root", dest="review_root", metavar="DIR",
                        help="the folder an isolated review (-I) reviews; not /, the account's home "
                             "or a folder that holds it")
@@ -4043,7 +4060,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("-s", dest="s", choices=SANDBOX_CHOICES,
                        help="sandbox (default: policy permissions for --task; reviews write in their own git worktree); "
                             "danger-full-access lets Codex use the OS user's filesystem and network access for tasks "
-                            "named by full_access.tasks, with the guard and review publication controls still required")
+                            "allowed by permissions or full_access.tasks, with guard and review controls still required")
     shell = p_run.add_mutually_exclusive_group()
     shell.add_argument("--needs-shell", dest="needs_shell", action="store_true", default=None,
                        help="commands only, no writes; for tests use -s workspace-write (default: policy requires for --task)")

@@ -50,11 +50,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from ..contracts import DEFAULT_CAPS, SCRUB_MAX_CHARS, Exit
+from ..client import DaemonUnavailable
+from ..contracts import SCRUB_MAX_CHARS, Exit
 from ..launch_env import build_environment
 from ..policy import resolve_sandbox
 from ..protocol import POLICY_SANDBOX, SubmitArgs
-from ..salvage import SalvageError, git_head
 from . import registry, scrub_release, transcripts
 
 REDACTED = "[REDACTED]"
@@ -3797,12 +3797,13 @@ def sandbox_for(policy: dict[str, Any], task: str | None,
     """The handoff's sandbox: the operator's `-s`, else the task's permission.
 
     v1 derived the task class from the original instruction text and let the
-    dispatcher's `permissions` map decide. v2 keeps the map and drops the guess:
-    a handoff with no `--task` is read-only, because a writable job carries
-    consequences a text classifier should not choose (C-6.5 refuses one on
-    `main`, and requires a committed repository).
+    dispatcher's `permissions` map decide. A handoff with no `--task` uses
+    the wildcard permission, read-only in the shipped policy.
     """
     return resolve_sandbox(policy, override or POLICY_SANDBOX, task=task, git=git)
+
+
+OFFLINE_PREVIEW = "the daemon must answer to check the session's conversation"
 
 
 def handoff(sessions, policy: dict[str, Any], *, session_id: str | None, last: bool,
@@ -3821,6 +3822,8 @@ def handoff(sessions, policy: dict[str, Any], *, session_id: str | None, last: b
     lane picking, guard, salvage, ledger and notices as any other job. The
     caller's session is recorded so the completion notice comes back to it.
     """
+    if sessions is None:
+        raise HandoffError(OFFLINE_PREVIEW, code=Exit.REFUSED)
     caps = {**policy.get("sessions", {}).get("handoff_caps", {})}
     canonical, transcript = resolve_source(session_id, last, current=current_session)
     if registry.is_conversation_session(canonical, conversation_ids or ()):
@@ -3838,21 +3841,19 @@ def handoff(sessions, policy: dict[str, Any], *, session_id: str | None, last: b
             f"{canonical} is a headless lane run (claude -p), not a session", 7,
             "`subfleet runs show <job>` for what that lane produced")
     target, source_cwd = resolve_workdir(transcript, workdir)
-    brief = build_brief(canonical, transcript, target, source_cwd, caps)
     identity = request_id or str(uuid.uuid4())
-    chosen = sandbox_for(policy, task, sandbox)
-    committed_choice = sandbox_for(policy, task, sandbox, git=True)
-    # Only conditional worktree authority needs a committed-repository probe.
-    if chosen != committed_choice:
-        try:
-            committed = git_head(target, timeout_s=policy.get("caps", {}).get(
-                "workspace_git_timeout_s", DEFAULT_CAPS["workspace_git_timeout_s"])) is not None
-        except SalvageError as exc:
-            raise HandoffError("could not check the handoff workdir's Git commit",
-                               code=Exit.OPERATIONAL,
-                               fix="retry the handoff, or pass -s read-only") from exc
-        if committed:
-            chosen = committed_choice
+    chosen = sandbox or POLICY_SANDBOX
+    if chosen == POLICY_SANDBOX:
+        if dry_run:
+            try:
+                chosen = sessions.preview_handoff(SubmitArgs(
+                    identity, "handoff", str(target), "", POLICY_SANDBOX, task=task))
+            except DaemonUnavailable as exc:
+                raise HandoffError(OFFLINE_PREVIEW, code=Exit.REFUSED) from exc
+        else:
+            # Refuse before staging. Sessions.submit checks its own connection.
+            sessions.require_session_sandbox()
+    brief = build_brief(canonical, transcript, target, source_cwd, caps)
     if dry_run:
         return Dispatched(brief=brief, request_id=identity, model=model,
                           task=task, tier=tier, sandbox=chosen,
@@ -3876,8 +3877,9 @@ def handoff(sessions, policy: dict[str, Any], *, session_id: str | None, last: b
     # C-16.3: whose request id this is. The CLI mints one before calling (the
     # staged prompt is named after it), so it says so; None infers from `request_id`.
     result = sessions.submit(args, minted=not request_id if minted is None else minted)
+    effective = result.get("sandbox") or chosen
     return Dispatched(brief=brief, job_id=result.get("job_id"), request_id=identity,
-                      model=model, task=task, tier=tier, sandbox=chosen,
+                      model=model, task=task, tier=tier, sandbox=None if effective == POLICY_SANDBOX else effective,
                       caller_session=caller_session, prompt_path=prompt_path)
 
 

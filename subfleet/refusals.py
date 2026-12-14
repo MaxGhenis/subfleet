@@ -76,18 +76,27 @@ CLAUDE_REFUSAL_CAUSES = (
 #: C-12.12: the fix for a full-access request the policy does not name.
 FULL_ACCESS_FIX = 'add the task to full_access.tasks in policy.json ("*" allows every job), or pass -s workspace-write'
 FULL_ACCESS_RESUME_FIX = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
-                          'or submit the work as a new dispatch with -s workspace-write')
+                          'or submit a fresh dispatch under the current policy')
+RESUME_ACCESS_FIXES = {
+    **dict.fromkeys(("worktree-writer", "path-lease", "worktree-lease", "conversation-writer",
+                     "revive-writer", "unidentified-writer", "other-writer", "writer-cap", "writer-changed"),
+                    "wait for the current writer to finish, then retry the resume"),
+    "parent-child-cap": "submit a fresh dispatch",
+    "writable-branch": "restore the source's feature branch or submit a fresh dispatch",
+    "writable-repository": "restore a committed repository in the source folder or submit a fresh read-only dispatch",
+    "needs-shell": "submit a fresh dispatch with a shell-capable model and sandbox",
+    "mcp-read-only": "submit a fresh writable Claude dispatch naming the required MCP servers",
+    "mcp-provider": "submit a fresh writable Claude dispatch naming the required MCP servers",
+    "mcp-chain": "submit a fresh writable Claude dispatch naming the required MCP servers",
+    "claude-mcp-config": "restore the job's saved MCP configuration for the named servers or submit a fresh dispatch",
+}
 FULL_ACCESS_RESUME = "full_access_resume"
 FULL_ACCESS_ISOLATED = "full_access_isolated"
-FULL_ACCESS_UNSUPPORTED = "full_access_unsupported"
-FULL_ACCESS_KIND_FIX = "use the sandbox supported by this job"
 
 
 def full_access_policy_fix(details: dict) -> str:
     if details.get(FULL_ACCESS_ISOLATED) is True:
         return "use read-only access for an isolated review or gate round"
-    if details.get(FULL_ACCESS_UNSUPPORTED) is True:
-        return FULL_ACCESS_KIND_FIX
     return FULL_ACCESS_RESUME_FIX if details.get(FULL_ACCESS_RESUME) is True else FULL_ACCESS_FIX
 
 
@@ -143,6 +152,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
                         "Check out a task branch before submitting a writable job."),
     "inspect-workdir": ("could not inspect the workdir",
                         "submit again; raise caps.workspace_git_timeout_s if this repository is slow"),
+    "handoff-git": ("handoff: could not check the handoff workdir's Git commit",
+                    "retry the handoff, or pass -s read-only"),
     "inspect-writer": ("could not inspect the worktree of {job_id}", "submit again"),
     "output-path": ("cannot resolve output path", "remove the symlink loop or choose a different -o path"),
     "out-path-held": ("output path is held by another job", "use a different -o path or resolve quarantine"),
@@ -171,6 +182,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "uncommitted-apply": ("the caller's uncommitted changes could not be copied into the worktree",
                           "submit again, or pass -s read-only to review the checkout in place"),
     # One session's writers (C-6.4, C-6.5, C-23.54).
+    "revive-no-session": ("revive requires a native session", "name the session to revive"),
+    "revive-lane-session": ("revive refused: a headless lane run cannot be revived", "submit a fresh dispatch"),
     "revive-writer": ("session has a live writable job ({job_id}) and a revive is a second instance of it",
                       "wait for {job_id}, or kill it before reviving or dispatching"),
     "unidentified-writer": ("session has a live writable job ({job_id}) and the submitting instance "
@@ -204,9 +217,9 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "resume-no-session": ("source attempt has no recorded native session", "submit a fresh job"),
     "resume-retention": ("resume refused: {job_id} is being archived by retention", "retry in a minute"),
     "resume-mcp-mismatch": ("a resume starts its source's MCP servers (C-12.9)",
-                            "resume without --mcp, or submit a fresh job naming the servers it needs"),
+                            "submit a fresh dispatch to use different MCP servers"),
     "resume-mcp-unreadable": ("the source job's MCP servers cannot be read",
-                              "submit a fresh job naming them with --mcp"),
+                              "restore the source's MCP configuration or submit a fresh dispatch naming the servers"),
     "continuation-manifest-unreadable": ("the resume or revive manifest could not be read",
                                          "check access to the job's manifest.json and resubmit"),
     "resume-identity-missing": ("resume source identity is missing", "resubmit the resume from the original job"),
@@ -220,6 +233,7 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "isolation-resume-codex": ("isolated review cannot resume a contextual Codex thread",
                                "submit a fresh isolated review job"),
     # MCP servers (C-12.9).
+    "mcp-isolated": ("an isolated review starts no MCP servers (C-12.9)", "drop --mcp for an isolated review"),
     "mcp-read-only": ("a read-only job starts no MCP servers (C-12.9)",
                       "pass -s workspace-write for a job that needs them, or drop --mcp"),
     "mcp-provider": ("only a Claude launch starts MCP servers, and this job runs on {provider} (C-12.9)",
@@ -231,6 +245,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "claude-mcp-config": ("the job's MCP config cannot give the servers it names",
                           "submit the job again with --mcp naming servers its workdir offers"),
     # Isolated review (C-6.5, C-23.3).
+    "isolation-pin": ("isolated review requires explicit read-only access under this policy",
+                      "pass -I -s read-only -D REVIEW_ROOT"),
     "isolation-sandbox": ("isolated review requires -s read-only and -D REVIEW_ROOT",
                           "pass -I -s read-only -D REVIEW_ROOT"),
     "isolation-env": ("isolated review inherits {variable}",
@@ -282,17 +298,11 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "codex-guard-required": ("Writable Codex jobs require the never-rules guard",
                              "Run the guard trust preflight and supply its hooks override."),
     # C-12.12, D-FULL-ACCESS1: a full-access request the daemon or the Codex launch refuses.
-    "codex-full-access-refused": ("full access requires a writable, non-isolated job of a supported kind",
+    "codex-full-access-refused": ("full access requires a writable job",
                                   "use the sandbox supported by this job"),
-    "full-access-kind": ("this job kind does not support full access", FULL_ACCESS_KIND_FIX),
-    "full-access-isolated": ("an isolated review reads only, never with full access",
-                             "pass -s read-only for an isolated review"),
-    # Legacy reason retained in the handler vocabulary (C-16.2).
-    "full-access-review": ("a review never runs with full access: its launch must not publish",
-                           "pass -s workspace-write, or drop -s for the review's own worktree"),
+    "daemon-predates-policy-sandbox": ("the daemon predates policy access defaults",
+                                        "finish the install (restart the daemon), or pass -s explicitly"),
     "full-access-policy": ("the policy does not allow full access for {task} jobs", FULL_ACCESS_FIX),
-    "full-access-resume": ("a resume keeps its source's access; its source is not a full-access job",
-                           "submit a new dispatch with -s danger-full-access"),
     "codex-publish-hook-required": ("Writable Codex reviews require the review publish hook",
                                     "Run the guard trust preflight with the publish hook and supply its hooks override."),
     # C-12.4, #221 review r2 P3-7: the installed hook is run once before launch.
@@ -685,6 +695,19 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
         fix = RESUME_PIN_FIX
     if reason == "full-access-policy":
         fix = full_access_policy_fix(details)
+    if reason == "mcp-read-only" and details.get("isolated_review") is True:
+        fix = HANDLER_MESSAGES["mcp-isolated"][1]
+    if reason == "needs-shell" and details.get("isolated_review") is True:
+        fix = "pin a shell-capable provider or drop the shell requirement"
+    permission = details.get("resume_permission")
+    if (type(permission) is str
+            and permission in ("read-only", "workspace-write", "worktree-write", "danger-full-access")):
+        message += f" (current policy permission: {permission})"
+        fix = RESUME_ACCESS_FIXES.get(reason, fix)
+        if reason in ("worktree-lease", "conversation-writer") and details.get("quarantined") is True:
+            owner = details.get("job_id")
+            who = f"job {owner}" if checked("job_id", owner) else "the lease owner"
+            fix = f"resolve the quarantine of {who}, then retry the resume"
     if details.get(BY_POLICY) is True:
         # d261: a writer's refusal of a job its caller did not ask to write.
         task = details.get("task") if checked("task", details.get("task")) else "these"

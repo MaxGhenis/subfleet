@@ -938,7 +938,7 @@ def test_c12_a_resume_never_launches_on_an_unrelated_lane(state_daemon, monkeypa
 def test_c13_resume_reuses_cancelled_source_allocated_worktree(state_daemon):
     """C-7.3, C-13.3 a cancelled job continues in its preserved execution workspace."""
     daemon, harness = state_daemon
-    source_id, source_attempt = finished_source(daemon, harness, writable=True, cancelled=True)
+    source_id, source_attempt = finished_source(daemon, harness, writable=True, cancelled=True, task="build")
     source = daemon.store.get_job(source_id)
     assert source["worktree"] != source["workdir"]
     resumed_id = daemon.submit(protocol.SubmitArgs(**harness.submit_args(kind="resume",
@@ -956,12 +956,12 @@ def test_c13_resume_reuses_cancelled_source_allocated_worktree(state_daemon):
                          ids=["read-only-source", "workspace-write-source"])
 def test_c12_resume_keeps_its_sources_sandbox_whatever_the_request_asks(
         state_daemon, monkeypatch, writable, requested_sandbox):
-    """C-12.3: a Codex resume launches with the sandbox of its source job."""
+    """C-12.12: the shipped wildcard preserves the native session's access."""
     daemon, harness = state_daemon
     source_id, _ = finished_source(daemon, harness, writable=writable, pinned_model="astra", pinned_lane="codex-1")
-    source = daemon.store.get_job(source_id)
     resumed_id = daemon.submit(protocol.SubmitArgs(**harness.submit_args(kind="resume",
         parent_job_id=source_id, sandbox=requested_sandbox)))["job_id"]
+    source = daemon.store.get_job(source_id)
     assert daemon.store.get_job(resumed_id)["sandbox"] == source["sandbox"]
 
     daemon._admit()
@@ -1151,10 +1151,14 @@ def test_c12_resume_and_revive_share_native_session_lease(state_daemon, monkeypa
         daemon.desktop_prober = lambda: None
         register("claude", FakeAdapter)
     measured_lane(daemon, lane_id)
-    source_id, _ = finished_source(daemon, harness, pinned_model=model, pinned_lane=lane_id)
+    # A native session continued by revive belongs to the operator. A fresh
+    # lane attempt, even one on this same lane, cannot be revived (C-23.31).
+    monkeypatch.setattr("subfleet.sessions.revive.recorded_model", lambda _: None)
+    monkeypatch.setattr(daemon, "_prepare_route", lambda *_: ({(lane_id, model)}, daemon._desktop_identity()))
+    source_id, _ = finished_source(daemon, harness, pinned_model=model, pinned_lane=lane_id,
+                                   kind="revive", caller_session="native-source-session")
     # Model successful same-pass probe preparation without spawning a guardian;
     # admission still evaluates the real scheduler and acquires real SQL leases.
-    monkeypatch.setattr(daemon, "_prepare_route", lambda *_: ({(lane_id, model)}, daemon._desktop_identity()))
     jobs = []
     for kind in (first_kind, "revive" if first_kind == "resume" else "resume"):
         if kind == "resume":

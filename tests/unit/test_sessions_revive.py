@@ -13,7 +13,8 @@ from pathlib import Path
 import hypothesis
 import pytest
 
-from subfleet.contracts import OutcomeClass, Sandbox
+from subfleet.contracts import OutcomeClass
+from subfleet.protocol import POLICY_SANDBOX
 from subfleet.sessions import revive, transcripts
 from tests import sessions_fixtures as fx
 from tests import spellings
@@ -388,8 +389,9 @@ def test_the_substitution_is_recorded_durably(world, policy, tmp_path):
 
 # --- the job it submits (C-23.54, C-6.5) --------------------------------------
 
+@pytest.mark.parametrize("full", [False, True])
 def test_the_revive_job_is_writable_in_place_and_owned_by_its_own_session(
-        world, policy, tmp_path):
+        world, policy, tmp_path, full):
     """C-23.54 and C-6.5: a revive is an ordinary submission with the session as
     its caller, so the one-writable-job-per-session rule refuses the twin.
 
@@ -397,11 +399,13 @@ def test_the_revive_job_is_writable_in_place_and_owned_by_its_own_session(
     `no_preamble` because the prompt IS the continuation instruction.
     """
     cold_session(world)
+    if full:
+        policy["permissions"] = {"*": "danger-full-access"}
     daemon = fx.FakeSessions()
     attempt(daemon, policy, COLD, tmp_path, opt_in=True)
     args = daemon.submits[0]
     assert args.kind == "revive"
-    assert args.sandbox == Sandbox.WORKSPACE_WRITE.value
+    assert args.sandbox == POLICY_SANDBOX
     assert args.in_place is True
     assert args.no_preamble is True
     assert args.caller_session == COLD, "the job belongs to the session it continues"

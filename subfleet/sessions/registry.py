@@ -49,6 +49,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from ..ids import canonical_native
 from . import transcripts
 from .client import SessionsUnsupported
 
@@ -92,12 +93,12 @@ def conversation_ids_of(facts: dict[str, Any]) -> set[str]:
     # upper case; the registry and transcripts name it in lower case. A reader
     # compares its own ids through `is_conversation_session` (or `folded`), so a
     # registry row or transcript named in upper case is found too.
-    return ids | {item.lower() for item in ids}
+    return ids | folded(ids)
 
 
 def folded(ids: Iterable[str]) -> frozenset[str]:
     """Session ids as C-26.3 compares them, whichever case a UUID is spelled in."""
-    return frozenset(item.lower() for item in ids if isinstance(item, str) and item)
+    return frozenset(canonical_native(item) for item in ids if isinstance(item, str) and item)
 
 
 def is_conversation_session(session_id: str, conversation_ids: Iterable[str]) -> bool:
@@ -105,7 +106,7 @@ def is_conversation_session(session_id: str, conversation_ids: Iterable[str]) ->
     `conversation_sessions`, whichever case either side spells a UUID in: the
     daemon lists what a store recorded, and a registry row, a transcript or a
     person may spell it the other way (review of 3c1a34e, finding 5)."""
-    return isinstance(session_id, str) and session_id.lower() in folded(conversation_ids)
+    return isinstance(session_id, str) and canonical_native(session_id) in folded(conversation_ids)
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -394,10 +395,17 @@ def is_lane_run(session_id: str, *, lane_ids: Iterable[str] = (),
     a `claude -p` run subfleet did not launch, or one whose attempt row the
     ledger has already reaped.
     """
-    if session_id and session_id in set(lane_ids):
+    if session_id and canonical_native(session_id) in folded(lane_ids):
         return True
     if transcript is None:
-        transcript = transcripts.transcript_path(session_id)
+        native = canonical_native(session_id)
+        # The daemon also calls this for a raw submission. A native ID is a
+        # filename stem, never a path or a pattern for other transcripts.
+        if not native or any(c in native for c in ("/", "\0", "*", "?", "[")):
+            return False
+        transcript = transcripts.transcript_path(native)
+        if transcript is None and native != session_id:
+            transcript = transcripts.transcript_path(session_id)
     return transcripts.headless_transcript(transcript)
 
 
@@ -412,18 +420,19 @@ def sessions(*, lane_ids: Iterable[str] = (),
     when they are included they are marked rather than silently mixed in. A
     conversation's session is excluded always: it is not the kit's to list.
     """
-    marker = set(lane_ids)
+    marker = folded(lane_ids)
     bound = folded(conversation_ids)
     listing: list[Session] = []
     for session_id, candidates in grouped().items():
-        if session_id.lower() in bound:             # C-26.3: in either spelling
+        native = canonical_native(session_id)
+        if native in bound:
             continue
         best = speaker(candidates)
         if best is None:
             continue
         if live_only and not any(row.alive for row in candidates):
             continue
-        lane = is_lane_run(session_id, lane_ids=marker)
+        lane = native in marker or is_lane_run(session_id)
         if lane and not include_lanes:
             continue
         others = tuple(row for row in candidates if row is not best)

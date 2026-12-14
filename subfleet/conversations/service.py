@@ -35,10 +35,10 @@ from .. import descriptors, protocol, refusals
 from ..home_paths import checked_override, codex_app_home, production_state_root, protected_provider_homes
 from ..adapters.base import AdapterError
 from ..adapters.claude import resolve_scoped_model_ids
-from ..contracts import Exit
+from ..contracts import FULL_ACCESS, Exit
 from ..ids import holds_credential
 from ..policy import (CONVERSATION_DEFAULT_EFFORT, CONVERSATION_DEFAULTS, PolicyError,
-                      continuation_model, default_model, fresh_models, resolve_model)
+                      continuation_model, default_model, fresh_models, resolve_model, task_permission)
 from ..relay import FRAME_MAX as RELAY_FRAME_MAX
 from ..retention_git import discard_registration
 from ..salvage import SalvageError
@@ -108,7 +108,7 @@ CAPABILITIES = ("conversations.v1", "events.v1", "approvals.v1", "attachments.v1
                 "handoff.v1", "workspace.check.v1", "wake.v1", protocol.PUSH_CAPABILITY, suggestions.CAPABILITY,
                 protocol.TASKS_IF_NOTE_PREFIX_CAPABILITY, protocol.TASKS_IF_NOTE_PREFIX_V2_CAPABILITY,
                 protocol.TASKS_SANDBOX_CAPABILITY, protocol.REVIEW_SUBJECT_CAPABILITY,
-                protocol.REVIEW_FAMILY_CAPABILITY)
+                protocol.REVIEW_FAMILY_CAPABILITY, protocol.SESSION_SANDBOX_CAPABILITY)
 # `relay_frame_bytes` is the relay's own cap (review IR-27), one definition in `relay.py`.
 LIMITS = {"message_bytes": 1_048_576, "attachment_bytes": 20 * 1024 * 1024, "attachments_per_message": 8,
           "events_page_bytes": 262_144, "events_wait_s": 50, "relay_frame_bytes": RELAY_FRAME_MAX,
@@ -3046,10 +3046,16 @@ class ConversationService:
             original = self.store.message(message["continues"])
             if original.get("served") and original["served"].get("lane_id"):
                 exclusions.append(original["served"]["lane_id"])
+        # C-12.12: a bypass turn may use the taskless policy default. Keep
+        # attended approval modes and explicit read-only sessions intact.
+        sandbox = "read-only" if settings["permission"] == "read-only" else "workspace-write"
+        if settings["permission"] == "bypass" and task_permission(daemon.policy, None) == FULL_ACCESS:
+            sandbox = FULL_ACCESS
+            turn["full_access"] = True
         args = protocol.SubmitArgs(
             request_id=f"turn:{message['message_id']}:{message['turn_seq']}", kind="turn",
             workdir=conversation["workspace"], prompt_path=message["text_path"],
-            sandbox="read-only" if settings["permission"] == "read-only" else "workspace-write",
+            sandbox=sandbox,
             pinned_model=short, pinned_lane=conversation["lane_id"] if provider == "codex" else None,
             name=f"turn-{conversation['conversation_id']}", exclusions=exclusions, in_place=True,
             independent=True, no_preamble=True, max_attempts=1, allow_tmp=True)
@@ -3476,8 +3482,8 @@ class ConversationService:
         launch = codex_launch(turn, attempt_id=attempt["attempt_id"], attempt_dir=adir, lane=lane,
                               credential_env=credential_env, model_id=model_id,
                               executable=guard_result.executable or "codex", override=guard_result.override,
-                              unified_exec_off=codex_turn.unified_exec_off(turn["settings"]["permission"],
-                                                                           bool(turn.get("network"))))
+                              unified_exec_off=bool(turn.get("full_access")) or codex_turn.unified_exec_off(
+                                  turn["settings"]["permission"], bool(turn.get("network"))))
         launch.notes["guard_hash"] = guard_result.hooks_hash
         return launch
 

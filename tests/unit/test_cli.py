@@ -1468,7 +1468,7 @@ def test_resume_carries_the_source_routing_and_its_lane(daemon, root, capsys):
     assert args["pinned_lane"] == "codex-9"          # the accepted attempt's lane
     assert args["task"] == "build" and args["tier"] == "hard"
     assert args["pinned_model"] == "astra" and args["exclusions"] == ["a@b.c"]
-    assert args["sandbox"] == "workspace-write"
+    assert args["sandbox"] == "policy"
     capsys.readouterr()
 
 
@@ -1488,7 +1488,7 @@ def test_resume_unwraps_daemon_show_and_keeps_actual_workspace(daemon, root, cap
     args = server.args("submit")
     assert args["workdir"] == str(root / "allocated")
     assert args["pinned_lane"] == "codex-9"
-    assert args["sandbox"] == "workspace-write"
+    assert args["sandbox"] == "policy"
     assert args["exclusions"] == ["excluded@example.com"]
     assert args["parent_job_id"] == JOB and args["independent"] is True
     capsys.readouterr()

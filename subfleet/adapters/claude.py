@@ -52,7 +52,7 @@ from zoneinfo import ZoneInfo
 from ..launch_env import build_environment
 from ..provider_env import ProviderEnvironment
 from ..contracts import (
-    GUESSED_CLOSURE_S, HEADLESS_MARKER, IDENTITY_EVIDENCE, READING_TTL_S, Attestation,
+    FULL_ACCESS, GUESSED_CLOSURE_S, HEADLESS_MARKER, IDENTITY_EVIDENCE, READING_TTL_S, Attestation,
     AttestationResult, ClockSource, Closure, ClosureReason, Credential, ExitInfo,
     IdentityStatus, JobSpec, Lane, LaneInfo, Launch, Outcome, OutcomeClass, Reading,
     ReadingLabel, Sandbox,
@@ -1426,8 +1426,9 @@ class ClaudeAdapter(Adapter):
         there. An isolated review drops web access and gains the review root.
         """
         value = sandbox.value if isinstance(sandbox, Sandbox) else str(sandbox)
-        if value == Sandbox.WORKSPACE_WRITE.value:
+        if value in (Sandbox.WORKSPACE_WRITE.value, FULL_ACCESS):
             return ("--dangerously-skip-permissions", "--strict-mcp-config", "--mcp-config", mcp_config,
+                    *(("--add-dir", review_root) if isolated and review_root else ()),
                     *(("--add-dir", tmpdir) if tmpdir else ()))
         tools = READ_ONLY_TOOLS_BASE if isolated else READ_ONLY_TOOLS_WEB
         args = [
@@ -1574,15 +1575,16 @@ class ClaudeAdapter(Adapter):
             argv += ["--effort", effort]
         if job.isolated_review:
             from .isolation import validate_isolated_review
-            validate_isolated_review(sandbox, job.review_root, os.environ.keys() | credential_env.keys(),
-                                     workdir=job.workdir)
+            validate_isolated_review(FULL_ACCESS if job.full_access else sandbox, job.review_root,
+                                     os.environ.keys() | credential_env.keys(), workdir=job.workdir)
         argv += list(self.permission_args(sandbox, isolated=job.isolated_review,
                                          review_root=job.review_root,
                                          mcp_config=self.mcp_config_arg(job, sandbox, attempt_dir),
                                          tmpdir=credential_env.get("TMPDIR")))
         argv += claude_settings_args(job, sandbox, attempt_dir, settings=lane_settings(effort=effort))  # C-12.4, D-EFFORT-ENV1
         from .isolation import claude_env_remove
-        env_remove = (*ENV_REMOVE, *claude_env_remove(os.environ.keys() | credential_env.keys())) if sandbox == "read-only" else ENV_REMOVE
+        env_remove = ((*ENV_REMOVE, *claude_env_remove(os.environ.keys() | credential_env.keys()))
+                      if sandbox == "read-only" or job.isolated_review else ENV_REMOVE)
 
         stdin_path = self._write_prompt_sent(attempt_dir, Path(prompt_path))
         transcript = self.expected_transcript_path(job.workdir, session_id, credential_env)

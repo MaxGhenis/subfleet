@@ -14,10 +14,13 @@ against a recording double instead of a live daemon.
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 from typing import Any, Callable
 
 from ..client import Client, DaemonError, DaemonUnavailable, OutcomeUnknown, ResponseLost
-from ..protocol import UNKNOWN_OP, PingArgs, ProtocolError, SessionsArgs, SubmitArgs
+from ..contracts import Exit
+from ..protocol import (POLICY_SANDBOX, SESSION_SANDBOX_CAPABILITY, UNKNOWN_OP,
+                        PingArgs, ProtocolError, SessionsArgs, SubmitArgs)
 
 # UNKNOWN_OP is what a daemon older than this verb answers. `protocol.decode_request`
 # raises it before any handler runs, so it is a version signal, not a failure of
@@ -34,6 +37,17 @@ def _asdict(value: Any) -> dict[str, Any]:
     return dataclasses.asdict(value)
 
 
+def local_policy(root: Path) -> dict[str, Any]:
+    """Local session settings, including batch and brief limits."""
+    from ..policy import DEFAULT_POLICY_PATH, PolicyError, load_policy
+    for path in (root / "policy.json", DEFAULT_POLICY_PATH):
+        try:
+            return load_policy(path)
+        except (PolicyError, OSError):
+            continue
+    return {}
+
+
 class Sessions:
     """`subfleet sessions`' view of the daemon."""
 
@@ -41,7 +55,6 @@ class Sessions:
                  on_lost: Callable[[ResponseLost], None] | None = None):
         self.client = client
         self.on_lost = on_lost          # C-16.3: told before a lost submit is re-sent
-        self._submit_capabilities: frozenset[str] | None = None
 
     # --- durable facts (C-23.33, C-23.35, C-23.55) ---------------------------
 
@@ -94,10 +107,24 @@ class Sessions:
 
     def require_handoff_capabilities(self, *, attributed: bool) -> None:
         """C-25.1: discover family support before a family-aware handoff's state reads."""
-        from ..cli import _daemon_capabilities, _require_review_capabilities
-        self._submit_capabilities = _daemon_capabilities(self.client)
-        _require_review_capabilities(self.client, subject=attributed, family=True,
-                                     known=self._submit_capabilities)
+        from ..cli import _require_review_capabilities
+        _require_review_capabilities(self.client, subject=attributed, family=True)
+
+    def require_session_sandbox(self) -> frozenset[str]:
+        """Each request reconnects. Never reuse a previous daemon's answer."""
+        from ..cli import _daemon_capabilities
+        from ..refusals import HANDLER_MESSAGES
+        capabilities = _daemon_capabilities(self.client)
+        if SESSION_SANDBOX_CAPABILITY not in capabilities:
+            message, fix = HANDLER_MESSAGES["daemon-predates-policy-sandbox"]
+            raise ProtocolError(message, Exit.REFUSED, fix, reason="daemon-predates-policy-sandbox")
+        return capabilities
+
+    def preview_handoff(self, args: SubmitArgs) -> str:
+        """Resolve just the sandbox, without staging the brief or creating a job."""
+        if args.sandbox == POLICY_SANDBOX:
+            self.require_session_sandbox()
+        return self._call("submit", _asdict(dataclasses.replace(args, dry_run=True)))["sandbox"]
 
     def submit(self, args: SubmitArgs, *, minted: bool = False) -> dict[str, Any]:
         """One job through the ordinary path, settled if its answer is lost (C-16.3).
@@ -116,7 +143,10 @@ class Sessions:
             args = dataclasses.replace(args, caller_family=_review_caller_family(args.task, args.caller_family))
         except ValueError as exc:
             raise ProtocolError(str(exc), reason="caller-family") from exc
-        _require_review_capability(self.client, args, known=self._submit_capabilities)
+        known = None
+        if args.kind in ("revive", "handoff") and args.sandbox == POLICY_SANDBOX:
+            known = self.require_session_sandbox()
+        _require_review_capability(self.client, args, known=known)
         return self.client.call_settled("submit", _asdict(args), request_id=args.request_id,
                                         minted=minted, on_lost=self.on_lost)
 

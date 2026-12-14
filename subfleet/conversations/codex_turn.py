@@ -445,7 +445,9 @@ class CodexTurn(SteerTracking):
             return self._end(FAILED, "attachment-missing", source=source.next(),
                              detail="an image is missing, changed, or not private; add it again")
         approval, sandbox_policy = POLICY[self.spec.permission]
-        if network_granted(self.spec.permission, self.spec.network) and sandbox_policy["type"] == "workspaceWrite":
+        if self.spec.full_access and self.spec.permission == "bypass":
+            sandbox_policy = {"type": "dangerFullAccess"}
+        elif network_granted(self.spec.permission, self.spec.network) and sandbox_policy["type"] == "workspaceWrite":
             # d260: a writable turn's shell reaches the network, as a writable Claude
             # turn's Bash does; decided when the turn was submitted (its manifest).
             sandbox_policy = {**sandbox_policy, "networkAccess": True}

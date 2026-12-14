@@ -55,7 +55,7 @@ class World:
         patch.setattr(procs, "worktree_cwd_pids", lambda worktree: self.observers)
         self.daemon = self._start()
         repository(self.daemon, self.harness)
-        self.source, attempt, self.adir = reserve(self.daemon, self.harness, sandbox="workspace-write")
+        self.source, attempt, self.adir = reserve(self.daemon, self.harness, sandbox="workspace-write", task="build")
         self.daemon.store.update_attempt(attempt["attempt_id"], native_session_id="native-source-session")
         self.attempt_id = attempt["attempt_id"]
         self.worktree = self.daemon.store.get_job(self.source)["worktree"]
