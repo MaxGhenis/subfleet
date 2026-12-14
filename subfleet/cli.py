@@ -708,6 +708,8 @@ def format_status(data: dict[str, Any]) -> str:
         lines.append(render.disk_line(data["disk"]))
     if isinstance(data.get("ramp"), dict):
         lines.append(render.ramp_line(data["ramp"]))
+    if isinstance(data.get("normal_qos"), dict):
+        lines.append(render.normal_qos_line(data["normal_qos"]))
     if callers:
         lines.append("priority callers: " + ", ".join(
             f"{row['name']} ({row['session_id']})" if row.get("name") else str(row.get("session_id"))
@@ -4050,9 +4052,9 @@ def build_parser() -> argparse.ArgumentParser:
     shell.add_argument("--no-needs-shell", dest="needs_shell", action="store_false",
                        help="allow launches without command execution")
     p_run.add_argument("--qos", choices=protocol.PROVIDER_QOS_REQUESTS,
-                       help="the provider's QoS (default: utility, C-5.1); default starts it unclamped, "
-                            "but only at a launch where this job's caller, or an ancestor's, is in "
-                            "admission.priority_callers (C-6.16); `why` says which")
+                       help="the provider's QoS (normally utility, C-5.1). Request default to start "
+                            "unclamped for admission.priority_callers. When admission.normal_qos is set, "
+                            "priority and other eligible callers share its limit. See `why` for the decision")
     p_run.add_argument("-x", "--exclude", action="append", default=[], metavar="EMAIL",
                        help="never pick this account (repeatable)")
     p_run.add_argument("--allow-desktop", action="store_true",

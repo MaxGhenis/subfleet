@@ -26,6 +26,7 @@ from . import task_holds
 from .protocol import CALLER_ATTRIBUTION_KEYS
 from .quota_projection import weekly_projections
 from .review_record import stored_review_result
+from .scheduler import show_attempt_qos
 from .status_json import closure_row, decision_rows
 from .store import SCHEMA_VERSION as KNOWN_SCHEMA_VERSION
 from .store import WEEKLY_HISTORY_SQL, cancel_info, job_flags, notice_rows, public_job, shell_flags, weekly_history_params
@@ -264,7 +265,7 @@ class Offline:
                                   "FROM events WHERE job_id=? AND kind='job.wall_cancel_superseded'),0) "
                                   "ORDER BY event_id DESC LIMIT 1", (job_id, job_id)).fetchone()
             job["cancel"] = cancel_info(cancel["ts"], cancel["data_json"]) if cancel and job["cancel_requested_at"] else None
-            job["attempts"] = [shell_flags(item) for item in conn.execute(
+            job["attempts"] = [show_attempt_qos(shell_flags(item)) for item in conn.execute(
                 "SELECT * FROM attempts WHERE job_id = ? ORDER BY seq", (job_id,))]
             ids = [attempt["attempt_id"] for attempt in job["attempts"]]
             job["artifacts"] = []

@@ -220,6 +220,22 @@ class Liveness:
     jobs: frozenset[str] = frozenset()
 
 
+def _caller_matches(job: dict, callers: Iterable[str] | None, jobs: Mapping[str, Any] | None) -> bool:
+    """Match a caller or any recorded ancestor, including finished parents."""
+    selected = {item.strip().lower() for item in callers or ()}
+    seen: set[str] = set()
+    while selected and job:
+        session = str(job.get("caller_session") or "").strip().lower()
+        if session and session in selected:
+            return True
+        parent = job.get("parent_job_id")
+        if not parent or parent in seen:
+            break
+        seen.add(parent)
+        job = _row((jobs or {}).get(parent, {}))
+    return False
+
+
 def priority_class(job: Any, live: Liveness | None = None, *,
                    policy: Mapping[str, Any] | None = None,
                    jobs: Mapping[str, Any] | None = None) -> str:
@@ -241,19 +257,8 @@ def priority_class(job: Any, live: Liveness | None = None, *,
     kind = job.get("kind")
     if kind == "turn":
         return "attended"
-    callers = {item.strip().lower() for item in admission_settings(policy or {})["priority_callers"] or ()}
-    if callers:
-        current = job
-        seen: set[str] = set()
-        while current:
-            session = str(current.get("caller_session") or "").strip().lower()
-            if session and session in callers:
-                return "priority"
-            parent = current.get("parent_job_id")
-            if not parent or parent in seen:
-                break
-            seen.add(parent)
-            current = _row((jobs or {}).get(parent, {}))
+    if _caller_matches(job, admission_settings(policy or {})["priority_callers"], jobs):
+        return "priority"
     if kind == "gate-review" or live is None:
         return "session"
     session = str(job.get("caller_session") or "").strip().lower()
@@ -276,27 +281,97 @@ def requested_qos(job: Any) -> str:
 
 
 def launch_qos(job: Any, *, policy: Mapping[str, Any],
-               jobs: Mapping[str, Any] | None = None) -> tuple[str, str]:
-    """C-5.1, D-QOS-BOOKED1: what this launch of the job's provider asks the guardian
-    for, `inherit` or `utility`, and why, in the words `why` shows.
+               jobs: Mapping[str, Any] | None = None, normal_in_use: int = 0) -> tuple[str, str]:
+    """C-5.1: the guardian's QoS and the explanation for a launch now."""
+    decision = launch_qos_decision(job, policy=policy, jobs=jobs, normal_in_use=normal_in_use)
+    return explain_launch_qos(decision)
 
-    Only a job that requested `default` and is `priority` now asks for `inherit`
-    (C-6.16: its caller or an ancestor's is in `admission.priority_callers`; `jobs`
-    supplies the ancestors, as for `priority_class`). It is decided at each launch,
-    from the policy then, so a caller taken off the list between attempts is clamped
-    on the next. A request that is not honoured is no error: the provider starts
-    clamped, as every other provider does."""
+
+def launch_qos_decision(job: Any, *, policy: Mapping[str, Any],
+                        jobs: Mapping[str, Any] | None, normal_in_use: int, ahead: int = 0) -> dict[str, Any]:
+    """C-5.1: priority bypasses the clamp only when there is no grant policy."""
     job = _row(job)
     if requested_qos(job) != "default":
-        return "utility", "qos utility requested; provider clamped to utility"
+        return {"provider_qos": "utility", "rule": "utility"}
     if job.get("kind") == "turn":
-        return "utility", ("qos default requested; a conversation turn is never priority (C-6.16); "
-                           "provider clamped to utility")
-    if priority_class(job, None, policy=policy, jobs=jobs) == "priority":
-        return "inherit", ("qos default requested; class priority (admission.priority_callers); "
-                           "provider starts unclamped")
-    return "utility", ("qos default requested; caller is not in admission.priority_callers; "
-                       "provider clamped to utility")
+        return {"provider_qos": "utility", "rule": "turn"}
+    settings = admission_settings(policy)
+    priority = _caller_matches(job, settings["priority_callers"], jobs)
+    normal = settings["normal_qos"]
+    if normal is None:
+        if priority:
+            return {"provider_qos": "inherit", "rule": "admission.priority_callers"}
+        return {"provider_qos": "utility", "rule": "no-priority"}
+    if not priority and normal["callers"] != "*" and not _caller_matches(job, normal["callers"], jobs):
+        return {"provider_qos": "utility", "rule": "unlisted"}
+    decision: dict[str, Any] = {"rule": "admission.normal_qos", "provider_qos": "inherit"}
+    if priority:
+        decision["class"] = "priority"
+    if normal_in_use + ahead >= normal["max_running"]:
+        decision.update(provider_qos="utility", in_use=normal_in_use, max_running=normal["max_running"])
+        if ahead:
+            decision["ahead"] = ahead
+    return decision
+
+
+def explain_launch_qos(decision: Mapping[str, Any]) -> tuple[str, str]:
+    """Explain a preview or a durable choice without consulting today's policy or usage."""
+    qos, rule = decision["provider_qos"], decision["rule"]
+    if rule == "utility":
+        return qos, "qos utility requested; provider clamped to utility"
+    if rule == "turn":
+        why = "a conversation turn is never priority (C-6.16)"
+    elif rule == "admission.priority_callers":
+        why = "class priority (admission.priority_callers)"
+    elif rule == "no-priority":
+        why = "caller is not in admission.priority_callers"
+    elif rule == "unlisted":
+        why = "caller is not in admission.priority_callers or admission.normal_qos.callers"
+    elif qos == "inherit":
+        why = "admission.normal_qos granted"
+    else:
+        earlier = f", {decision['ahead']} ahead in admission order" if decision.get("ahead") else ""
+        why = (f"no normal-priority grant free ({decision['in_use']} of {decision['max_running']} "
+               f"in use{earlier})")
+    if decision.get("class") == "priority":
+        why = f"class priority; {why}"
+    outcome = "starts unclamped" if qos == "inherit" else "clamped to utility"
+    return qos, f"qos default requested; {why}; provider {outcome}"
+
+
+def recorded_launch_qos(raw: str | None) -> dict[str, Any] | None:
+    """Only explain a decision a launch could have recorded, including the old priority rule."""
+    if not isinstance(raw, str) or '"launch_qos"' not in raw:
+        return None
+    try:
+        evidence = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    decision = evidence.get("launch_qos") if isinstance(evidence, dict) else None
+    if not isinstance(decision, dict):
+        return None
+    qos, rule = decision.get("provider_qos"), decision.get("rule")
+    if qos == "inherit":
+        return decision if rule in ("admission.priority_callers", "admission.normal_qos") else None
+    if qos != "utility":
+        return None
+    if rule in ("utility", "turn", "no-priority", "unlisted"):
+        return decision
+    if rule == "admission.normal_qos":
+        used, limit, ahead = decision.get("in_use"), decision.get("max_running"), decision.get("ahead", 0)
+        if (type(used) is int and used >= 0 and type(limit) is int and limit > 0
+                and type(ahead) is int and ahead >= 0 and used + ahead >= limit):
+            return decision
+    return None
+
+
+def show_attempt_qos(attempt: dict[str, Any]) -> dict[str, Any]:
+    """Expose the recorded decision in online and offline `runs show` metadata."""
+    decision = recorded_launch_qos(attempt.get("evidence_json"))
+    if decision:
+        _, reason = explain_launch_qos(decision)
+        attempt["qos"] = {**decision, "reason": reason}
+    return attempt
 
 
 def ordered_jobs(policy: Mapping[str, Any], jobs: Iterable[Any], live: Liveness | None = None, *,
