@@ -1274,12 +1274,31 @@ def _marker(parent_fd: int, directory: str, st: os.stat_result, name: str, limit
 
 # --- durability ------------------------------------------------------------------
 
-def fullsync(fd: int) -> None:
-    """fsync that reaches the medium on macOS (``F_FULLFSYNC``; review finding 6)."""
+def _retry_interrupted(sync: Callable[[], Any]) -> None:
     try:
-        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-    except (AttributeError, OSError):
-        os.fsync(fd)
+        sync()
+    except OSError as exc:
+        if exc.errno != errno.EINTR:
+            raise
+        sync()
+
+
+def flush_drive(fd: int) -> None:
+    """Request a drive cache flush. Callers that require it must see unsupported targets."""
+    command = getattr(fcntl, "F_FULLFSYNC", None)
+    if command is None:
+        raise OSError(errno.ENOTSUP, "F_FULLFSYNC is unavailable")
+    _retry_interrupted(lambda: fcntl.fcntl(fd, command))
+
+
+def fullsync(fd: int) -> None:
+    """Fall back to fsync only where F_FULLFSYNC is unavailable or unsupported."""
+    try:
+        flush_drive(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.ENOTTY, errno.EINVAL):
+            raise
+        _retry_interrupted(lambda: os.fsync(fd))
 
 
 def sync_path(path: Path) -> None:

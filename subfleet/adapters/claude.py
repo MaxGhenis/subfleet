@@ -58,7 +58,7 @@ from ..contracts import (
     ReadingLabel, Sandbox,
 )
 from ..sessions.transcripts import NotRegularFile, open_regular, read_regular
-from .base import Adapter, AdapterError, open_stream, stream_path
+from .base import RAW_STREAM_NAME, STDOUT_NAME, Adapter, AdapterError, open_stream, stream_path
 from .claude_stream import (
     AUTH_ERROR_KINDS, TRANSIENT_ERROR_KINDS, RateLimitInfo, StreamSummary, cli_placeholder,
     message_text, is_synthetic_api_error, model_answered, parse_lines, parse_stream,
@@ -1331,7 +1331,7 @@ class ClaudeAdapter(Adapter):
         rc, stdout, stderr = self._run_turn(credential_env, model_id)
         with tempfile.TemporaryDirectory(prefix="subfleet-claude-probe-out-") as tmp:
             attempt_dir = Path(tmp)
-            (attempt_dir / "stream.jsonl").write_text(stdout, encoding="utf-8")
+            (attempt_dir / RAW_STREAM_NAME).write_text(stdout, encoding="utf-8")
             (attempt_dir / "stderr").write_text(stderr, encoding="utf-8")
             summary = parse_stream(stdout)
             session_id = summary.session_id
@@ -1341,9 +1341,9 @@ class ClaudeAdapter(Adapter):
                 env_remove=ENV_REMOVE,
                 cwd=tmp,
                 stdin_path=None,
-                stdout_path=str(attempt_dir / "stdout"),
+                stdout_path=str(attempt_dir / STDOUT_NAME),
                 stderr_path=str(attempt_dir / "stderr"),
-                raw_stream_path=str(attempt_dir / "stream.jsonl"),
+                raw_stream_path=str(attempt_dir / RAW_STREAM_NAME),
                 native_session_id=session_id,
                 notes={
                     "lane_id": lane.lane_id,
@@ -1546,9 +1546,9 @@ class ClaudeAdapter(Adapter):
             env_remove=env_remove,
             cwd=str(job.workdir),
             stdin_path=str(stdin_path),
-            stdout_path=str(attempt_dir / "stdout"),
+            stdout_path=str(attempt_dir / STDOUT_NAME),
             stderr_path=str(attempt_dir / "stderr"),
-            raw_stream_path=str(attempt_dir / "stream.jsonl"),
+            raw_stream_path=str(attempt_dir / RAW_STREAM_NAME),
             native_session_id=session_id,
             notes=self._launch_notes(
                 lane=lane, attempt_id=attempt_id, model_id=model_id,
@@ -1605,9 +1605,9 @@ class ClaudeAdapter(Adapter):
             env_remove=env_remove,
             cwd=str(job.workdir),
             stdin_path=str(stdin_path),
-            stdout_path=str(attempt_dir / "stdout"),
+            stdout_path=str(attempt_dir / STDOUT_NAME),
             stderr_path=str(attempt_dir / "stderr"),
-            raw_stream_path=str(attempt_dir / "stream.jsonl"),
+            raw_stream_path=str(attempt_dir / RAW_STREAM_NAME),
             native_session_id=native_session_id,
             notes=self._launch_notes(
                 lane=lane, attempt_id=attempt_id, model_id=model or "",
@@ -2332,7 +2332,7 @@ def link_raw_stream(attempt_dir: Path, launch: Launch) -> Path | None:
     if launch is None or not launch.raw_stream_path:
         return None
     stream = Path(launch.raw_stream_path)
-    stdout = Path(launch.stdout_path) if launch.stdout_path else Path(attempt_dir) / "stdout"
+    stdout = Path(launch.stdout_path) if launch.stdout_path else Path(attempt_dir) / STDOUT_NAME
     if stream.exists() or not stdout.exists():
         return stream if stream.exists() else None
     try:

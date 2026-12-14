@@ -9,33 +9,51 @@ and its records stay here. Recall brings the bulky part back.
 
 Offload, for one archive, under an exclusive lock (``<state>/archive/.lock.<name>``):
 
-1. the stub is written as ``copying`` (format, target volume UUID and name,
+1. recheck the batch's manifest, job rows, bundle and clearance under lock. The stub is
+   written as ``copying`` (screen result and policy digest, format, target volume UUID and name,
    the path under the volume, the manifest's SHA-256, file count and bytes,
    the bundle's SHA-256 read before any byte is copied, the original modes,
    time, Subfleet version);
-2. ``files/`` and the bundle are copied to ``DIR/subfleet-archive/<source>/<name>/``:
-   each path created exclusively, directories 0700, files 0600, each file and
-   directory `F_FULLFSYNC`ed; an ownership marker binds the source, archive,
-   manifest and volume UUID and records each exclusive file creation (inode
-   and birth time) before its bytes; a file is copied only from internal
-   bytes that hash to the manifest's SHA-256, or the stub's for the bundle;
+2. ``files/`` and the bundle are copied to ``DIR/subfleet-archive/<source>/<name>/``.
+   The synced ownership marker binds the directory, source, archive, manifest
+   and volume UUID. Before staging, check each bounded buffer against the
+   screened size and digest. Write only those bytes under an exclusive
+   temporary name, rechecking clearance before each write. Set final modes
+   and timestamps, then fsync each payload, including matches
+   on resume. Group at most 128 files and 64 MiB together (one larger file
+   alone, the bundle separately). On macOS we rely on F_FULLFSYNC on the
+   last file flushing the drive's entire write cache, including other files'
+   bytes already handed to it by fsync. Only after this flush and a sync of
+   any unlink of a damaged owned entry, append and full-sync the group's
+   checksummed claims (inode and birth time) in the marker. Only then rename
+   the staged entries into place without replacement.
+   Full-sync the final directories, then compact the journal through a
+   full-synced snapshot, atomic replacement, and another directory sync;
 3. the copy is read back: each stored file's SHA-256 against the manifest,
    the bundle's against the stub and its heads against the manifest;
-   a mismatch stops the archive with the internal copy untouched;
-4. the stub reads ``verified``; unless ``--keep-internal`` it is marked
+   a mismatch stops the archive with the internal copy untouched. Reads can
+   hit cached pages or the drive cache. Durability depends on the fsyncs,
+   the group's F_FULLFSYNC and the drive honouring the flush;
+4. the stub reads ``verified``; unless ``--keep-internal`` or the job has
+   become unsettled since the copy began, it is marked
    ``removing``, and only internal entries whose size and SHA-256 still match
-   are removed; then it reads ``offloaded``;
-5. one line per archive goes to ``<state>/archive/.offload.jsonl``.
+   are removed. If the job revives during removal, offload stops within one
+   file. No data is lost because offload has already verified the external
+   copy. Once removal finishes, the stub reads ``offloaded``.
+5. Offload makes a best-effort attempt to write one line per archive to
+   ``<state>/archive/.offload.jsonl``. If the write fails, the result includes
+   ``log_error`` and the outcome and exit code stay the same.
 
 Each step is safe to run again after a crash between steps: ``copying``
 keeps each owned external entry that matches the recorded SHA-256 and
 replaces only owned ones that do not, ``verified`` reads the external copy
 back again before it removes anything, and a half-removed internal copy
-continues once the external copy verifies again. Not yet an interruption, an
-error or a kill, between an external entry's exclusive creation and its
-ledger record: that entry is left unrecorded, and every rerun refuses it as
-one this offload did not create until it is removed by hand (review r3's
-second P2, left for the hub). `contents` is the one resolver that says where
+continues once the external copy verifies again. The original one-object
+ledger is also the journal's first line. A rerun sweeps reserved temporaries
+and can discard a final record missing its terminator after checking all
+published entries; a read-only open refuses such a tail. Each final name
+that survived an interruption already has a durable claim. `contents` is the
+one resolver that says where
 an archive's ``files/`` and bundle are: the internal folder, or the external
 folder once removal may have begun (on the mounted volume with the recorded
 UUID; its ledger is matched by inode and birth time, not the device number a
@@ -50,14 +68,18 @@ and flushes them and ``DIR``. All of it runs offline, without the daemon.
 """
 from __future__ import annotations
 
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -66,6 +88,7 @@ from . import __version__
 from . import retention_archive as rarch
 from . import retention_fs as rfs
 from . import retention_git as rgit
+from . import retention_screen as screen
 from . import retention_volume as rvol
 
 FORMAT = 1
@@ -73,14 +96,18 @@ STUB = "offload.json"
 LOG = ".offload.jsonl"
 FOLDER = "subfleet-archive"
 STATES = ("copying", "verified", "offloaded")
-#: The target volume must have the batch's bytes plus this share free.
+#: The target must have the estimated allocation plus this share free.
 HEADROOM = 0.10
 STORED_MODE = 0o600
 OWNER = ".owner.json"
 _OWNER_TEMP = re.compile(r"^\.owner\.[0-9]+\.[0-9]+\.tmp$")
+_ENTRY_TEMP = re.compile(r"^\.offload-(file|dir)\.[0-9]+\.[0-9]+\.tmp$")
+_CLAIM_BATCH = 128
+_GROUP_BYTES = 64 << 20
 _RECALL = ".recall."
 _STUB_TEMP = re.compile(r"^\.offload\.json\.[0-9]+\.tmp$")
 _SUFFIX = re.compile(r"^(.+)\.([0-9]+)$")
+_MANIFEST_MISMATCH = "manifest.json is not the one summary.json recorded"
 _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 
 #: Crash injection: tests set a function that raises at a named step.
@@ -282,6 +309,8 @@ class Plan:
     bundle: str | None
     bundle_heads: dict[str, str]
     bundle_bytes: int
+    manifest: dict[str, Any]
+    summary: dict[str, Any]
 
     @property
     def files_bytes(self) -> int:
@@ -301,7 +330,10 @@ def _valid_relative(path: Any) -> bool:
 def read_summary(root: Path, name: str) -> dict[str, Any]:
     folder_fd = _archive_fd(root, name)
     try:
-        summary = json.loads(_read_at(folder_fd, "summary.json", 1 << 20))
+        try:
+            summary = screen.decode(_read_at(folder_fd, "summary.json", 1 << 20))
+        except screen.Hold:
+            raise ValueError("invalid summary.json") from None
     finally:
         os.close(folder_fd)
     if not isinstance(summary, dict):
@@ -309,20 +341,20 @@ def read_summary(root: Path, name: str) -> dict[str, Any]:
     return summary
 
 
-def plan(root: Path, name: str) -> Plan:
+def plan(root: Path, name: str, *, for_offload: bool = False) -> Plan:
     """What the archive's manifest says it stores; ValueError if it won't parse."""
     base = root.resolve() / "archive" / name
     summary = read_summary(root, name)
     folder_fd = _archive_fd(root, name)
     try:
-        raw = _read_at(folder_fd, "manifest.json", 4 << 30)
+        raw = _read_at(folder_fd, "manifest.json", screen.MANIFEST_LIMIT if for_offload else 4 << 30)
     finally:
         os.close(folder_fd)
     digest = hashlib.sha256(raw).hexdigest()
     if summary.get("manifest_sha256") and summary["manifest_sha256"] != digest:
-        raise ValueError("manifest.json is not the one summary.json recorded")
+        raise ValueError(_MANIFEST_MISMATCH)
     try:
-        manifest = json.loads(raw)
+        manifest = screen.decode(raw) if for_offload else json.loads(raw)
         stores: dict[str, tuple[int, str]] = {}
         for _, entry in rarch.iter_entries(manifest):
             store = entry.get("store")
@@ -340,7 +372,8 @@ def plan(root: Path, name: str) -> Plan:
         heads = dict(git.get("bundle_heads") or {}) if bundle else {}
         return Plan(name=name, base=base, job_id=str(manifest.get("job_id") or job_of(name)),
                     manifest_sha256=digest, stores=stores, bundle=bundle, bundle_heads=heads,
-                    bundle_bytes=int(git.get("bundle_bytes") or 0) if bundle else 0)
+                    bundle_bytes=int(git.get("bundle_bytes") or 0) if bundle else 0,
+                    manifest=manifest, summary=summary)
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"manifest.json: {exc!r}") from exc
 
@@ -348,7 +381,7 @@ def plan(root: Path, name: str) -> Plan:
 # --- reading, copying, checking ---------------------------------------------------------------
 
 def _nocache(fd: int) -> None:
-    """Keep these bytes out of the page cache, so a read-back reads the medium."""
+    """Discourage caching. F_NOCACHE neither evicts existing pages nor bypasses the drive cache."""
     try:
         fcntl.fcntl(fd, _F_NOCACHE, 1)
     except OSError:
@@ -422,39 +455,92 @@ def _identity(st: os.stat_result) -> list[int]:
 
 @dataclass
 class Owner:
-    """The external folder's identity and the inodes this offload created.
-
-    An exclusive file creation is recorded durably before any bytes are
-    written, so a torn copy is repairable without claiming unrelated files.
-    """
+    """The external directory's identity and the inodes this offload created."""
 
     fd: int
     data: dict[str, Any]
     marker: list[int]
+    journal: bool = False
+    needs_newline: bool = False
+    torn: int | None = None
 
     def check(self, relative: str, st: os.stat_result) -> None:
         if self.data["entries"].get(relative) != _identity(st):
             raise Failed(f"{relative}: refusing an external entry this offload did not create")
 
-    def save(self) -> None:
+    def _check_marker(self) -> None:
         marker = _lstat_at(self.fd, OWNER)
         if marker is None or _identity(marker) != self.marker:
             raise Failed("the external ownership marker changed")
-        self.marker = _write_owner(self.fd, self.data, replace=True)
 
-    def claim(self, relative: str, fd: int) -> None:
-        self.data["entries"][relative] = _identity(os.fstat(fd))
-        self.save()
+    def _open_marker(self, flags: int) -> int:
+        fd = os.open(OWNER, flags | rfs.O_FILE, dir_fd=self.fd)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or _identity(opened) != self.marker:
+                raise Failed("the external ownership marker changed")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
 
-    def preflight(self) -> None:
-        """Refuse replaced entries before modifying any part of this copy."""
+    def _append(self, claims: list[tuple[str, list[int]]]) -> None:
+        payload = json.dumps(claims, separators=(",", ":")).encode()
+        line = hashlib.sha256(payload).hexdigest().encode() + b" " + payload + b"\n"
+        if self.needs_newline:
+            line = b"\n" + line
+        fd = self._open_marker(os.O_WRONLY | os.O_APPEND)
+        try:
+            start = os.fstat(fd).st_size
+            _step("ledger-before-append")
+            _write_all(fd, line)
+            _step("ledger-appended")
+            try:
+                rfs.fullsync(fd)
+            except OSError:
+                # No name in this batch has been published. Undo just this
+                # append while holding the lock, preserving all earlier claims.
+                if os.fstat(fd).st_size == start + len(line):
+                    os.ftruncate(fd, start)
+                raise
+            self._check_marker()
+            _step("ledger-synced")
+        finally:
+            os.close(fd)
+        self.data["entries"].update(claims)
+        self.journal = True
+        self.needs_newline = False
+
+    def compact(self) -> None:
+        if self.journal:
+            self._check_marker()
+            self.marker = _write_owner(self.fd, self.data, previous=self.marker)
+            self.journal = False
+            _step("ledger-compacted")
+
+    def recover_tail(self) -> None:
+        if self.torn is not None:
+            fd = self._open_marker(os.O_WRONLY)
+            try:
+                os.ftruncate(fd, self.torn)
+                rfs.fullsync(fd)
+            finally:
+                os.close(fd)
+            self.torn = None
+
+    def preflight(self, planned: Plan) -> None:
+        """Refuse unclaimed or replaced entries before using this copy."""
+        entries = set(self.data["entries"])
+        entries.update(f"files/{store}" for store in planned.stores)
+        if planned.bundle:
+            entries.add(planned.bundle)
         files = _lstat_at(self.fd, "files")
         files_fd = None
         if files is not None:
             self.check("files", files)
             files_fd = rfs.open_dir("files", dir_fd=self.fd, expect=files)
         try:
-            for relative in self.data["entries"]:
+            for relative in entries:
                 if relative == "files":
                     continue
                 if relative.startswith("files/"):
@@ -477,50 +563,144 @@ def _unlink_quietly(folder_fd: int, name: str) -> None:
         pass
 
 
-def _write_owner(folder_fd: int, data: dict[str, Any], *, replace: bool) -> list[int]:
-    """Write the ledger through a synced temporary file, linked (the first
-    write) or renamed over the ledger. An error at any point removes the
-    temporary; one a crash leaves is swept by the next `_ownership(create=True)`."""
-    temporary = f".owner.{os.getpid()}.{time.time_ns()}.tmp"
+def _write_all(fd: int, data: bytes, *, policy: screen.Policy | None = None) -> None:
+    pending = memoryview(data)
+    while True:
+        if policy is not None:
+            policy.confirm()
+        if not pending:
+            return
+        written = os.write(fd, pending)
+        if written == 0:
+            raise OSError(errno.EIO, "writing the offload file made no progress")
+        if written == len(pending):
+            return
+        pending = pending[written:]
+
+
+def _owner_temp(kind: str) -> str:
+    return f".{kind}.{os.getpid()}.{time.time_ns()}.tmp"
+
+
+def _write_owner(folder_fd: int, data: dict[str, Any], *, previous: list[int] | None = None) -> list[int]:
+    """Publish a synced snapshot through an exclusive link or atomic replace."""
+    temporary = _owner_temp("owner")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                  0o600, dir_fd=folder_fd)
+    identity = None
     try:
         try:
-            pending = memoryview(json.dumps(data, sort_keys=True).encode() + b"\n")
-            while pending:
-                pending = pending[os.write(fd, pending):]
+            identity = _identity(os.fstat(fd))
+            _step("ledger-temp")
+            _write_all(fd, json.dumps(data, separators=(",", ":")).encode() + b"\n")
             os.fchmod(fd, 0o600)
             rfs.fullsync(fd)
-            identity = _identity(os.fstat(fd))
         finally:
             os.close(fd)
-        if replace:
+        _step("ledger-first" if previous is None else "ledger-compact")
+        staged = _lstat_at(folder_fd, temporary)
+        if staged is None or _identity(staged) != identity:
+            raise Failed("the staged ownership marker changed")
+        if previous is not None:
+            marker = _lstat_at(folder_fd, OWNER)
+            if marker is None or _identity(marker) != previous:
+                raise Failed("the external ownership marker changed")
             os.replace(temporary, OWNER, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+            _step("ledger-replaced")
         else:
-            _step("ledger-first")
             os.link(temporary, OWNER, src_dir_fd=folder_fd, dst_dir_fd=folder_fd, follow_symlinks=False)
+            _step("ledger-linked")
             os.unlink(temporary, dir_fd=folder_fd)
     except Exception:
-        _unlink_quietly(folder_fd, temporary)
+        staged = _lstat_at(folder_fd, temporary)
+        if identity is not None and staged is not None and _identity(staged) == identity:
+            _unlink_quietly(folder_fd, temporary)
         raise
     rfs.fullsync(folder_fd)
     return identity
 
 
-def _sweep_owner_temps(folder_fd: int) -> None:
-    """Under the archive's lock: remove the ledger temporaries a crash left."""
+def _sweep_owner_temps(folder_fd: int, *, entries: bool = False) -> None:
+    """Sweep reserved ledger and staging names while holding the archive lock."""
     swept = False
     for name in os.listdir(folder_fd):
-        if _OWNER_TEMP.match(name):
-            found = _lstat_at(folder_fd, name)
-            if found is not None and stat.S_ISREG(found.st_mode):
-                _unlink_quietly(folder_fd, name)
-                swept = True
+        staged = _ENTRY_TEMP.fullmatch(name) if entries else None
+        if not staged and not _OWNER_TEMP.fullmatch(name):
+            continue
+        found = _lstat_at(folder_fd, name)
+        if found is None:
+            continue
+        if staged and staged[1] == "dir":
+            if not stat.S_ISDIR(found.st_mode):
+                continue
+            try:
+                os.rmdir(name, dir_fd=folder_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                    continue
+                raise
+        elif stat.S_ISREG(found.st_mode):
+            _unlink_quietly(folder_fd, name)
+        else:
+            continue
+        swept = True
     if swept:
         rfs.fullsync(folder_fd)
 
 
-def _ownership(folder_fd: int, stub: dict[str, Any], *, create: bool) -> Owner:
+def _valid_claim(relative: Any, identity: Any) -> bool:
+    return (_valid_relative(relative) and relative.count("/") <= 1
+            and ("/" not in relative or relative.startswith("files/"))
+            and isinstance(identity, list) and len(identity) == 2
+            and all(type(value) is int for value in identity))
+
+
+def _read_owner(fd: int, folder_fd: int, expected: dict[str, Any], archive: str) -> Owner:
+    """Read the original snapshot followed by complete, checksummed batches."""
+    def damaged(detail: str) -> Failed:
+        return Failed(f"the external ownership marker {OWNER} of {archive} is damaged "
+                      f"({detail}); left as it is")
+
+    opened = os.fstat(fd)
+    if not stat.S_ISREG(opened.st_mode) or opened.st_size > 128 << 20:
+        raise damaged("not a regular metadata file of a supported size")
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+        first = stream.readline()
+        try:
+            data = json.loads(first)
+        except (ValueError, RecursionError):
+            raise damaged("invalid snapshot") from None
+        if not isinstance(data, dict) or any(data.get(key) != value for key, value in expected.items()) \
+                or not isinstance(data.get("entries"), dict):
+            raise Failed("the external folder belongs to another archive or source")
+        entries = data["entries"]
+        if not all(_valid_claim(relative, identity) for relative, identity in entries.items()):
+            raise damaged("malformed ownership ledger")
+        owner = Owner(folder_fd, data, _identity(opened), needs_newline=not first.endswith(b"\n"))
+        offset = len(first)
+        for line in stream:
+            if not line.endswith(b"\n"):
+                owner.torn = offset
+                break
+            checksum, _, payload = line[:-1].partition(b" ")
+            if hashlib.sha256(payload).hexdigest().encode() != checksum:
+                raise damaged(f"invalid journal checksum at byte {offset}")
+            try:
+                claims = json.loads(payload)
+            except (ValueError, RecursionError):
+                raise damaged("invalid journal batch") from None
+            if not isinstance(claims, list) or not 1 <= len(claims) <= _CLAIM_BATCH or not all(
+                isinstance(claim, list) and len(claim) == 2 and _valid_claim(*claim) for claim in claims
+            ):
+                raise damaged(f"malformed journal batch at byte {offset}")
+            entries.update(claims)
+            owner.journal = True
+            offset += len(line)
+        return owner
+
+
+def _ownership(folder_fd: int, stub: dict[str, Any], planned: Plan, *,
+               create: bool, drop: bool = False) -> Owner:
     parts = stub["path"].split("/")
     source = parts[-2] if len(parts) >= 3 else ""
     if re.fullmatch(r"[0-9a-f]{64}", source) is None:
@@ -532,102 +712,143 @@ def _ownership(folder_fd: int, stub: dict[str, Any], *, create: bool) -> Owner:
     st = _lstat_at(folder_fd, OWNER)
     if st is None:
         # Only ledger temporaries (a crash in the first ledger write): unclaimed.
-        if not create or [n for n in os.listdir(folder_fd) if not _OWNER_TEMP.match(n)]:
+        if not create or any(not _OWNER_TEMP.fullmatch(n) for n in os.listdir(folder_fd)):
             raise Failed("the external folder is not owned by this archive; left as it is")
         _sweep_owner_temps(folder_fd)
         if os.listdir(folder_fd):
             raise Failed("the external folder is not owned by this archive; left as it is")
         data = {**expected, "entries": {}}
-        marker = _write_owner(folder_fd, data, replace=False)
+        owner = Owner(folder_fd, data, _write_owner(folder_fd, data))
     else:
         fd = os.open(OWNER, rfs.O_FILE, dir_fd=folder_fd)
         try:
-            opened = os.fstat(fd)
-            if not stat.S_ISREG(opened.st_mode) or opened.st_size > 64 << 20:
-                raise Failed("the external ownership marker is not a regular metadata file")
-            chunks = []
-            while chunk := os.read(fd, rfs.CHUNK):
-                chunks.append(chunk)
-            try:
-                data = json.loads(b"".join(chunks))
-            except ValueError as exc:
-                raise Failed(f"the external ownership marker {OWNER} of {stub['archive']} is damaged "
-                             f"({exc}); left as it is") from None
-            marker = _identity(opened)
-            if not isinstance(data, dict) or any(data.get(key) != value for key, value in expected.items()) \
-                    or not isinstance(data.get("entries"), dict):
-                raise Failed("the external folder belongs to another archive or source")
-            for relative, identity in data["entries"].items():
-                if not _valid_relative(relative) or len(relative.split("/")) > 2 \
-                        or ("/" in relative and not relative.startswith("files/")) \
-                        or not isinstance(identity, list) or len(identity) != 2 \
-                        or any(not isinstance(value, int) for value in identity):
-                    raise Failed("the external ownership ledger is malformed")
+            owner = _read_owner(fd, folder_fd, expected, stub["archive"])
+            owner._check_marker()
+            if _identity(st) != owner.marker:
+                raise Failed("the external ownership marker changed")
+            if owner.torn is not None and not (create or drop):
+                raise Failed(f"the external ownership marker {OWNER} has a torn final journal record")
+            owner.preflight(planned)
             if create:
                 os.fchmod(fd, 0o600)
                 rfs.fullsync(fd)
         finally:
             os.close(fd)
         if create:
-            _sweep_owner_temps(folder_fd)
-    owner = Owner(folder_fd, data, marker)
-    owner.preflight()
+            owner.recover_tail()
+            _sweep_owner_temps(folder_fd, entries=True)
     if create:
         os.fchmod(folder_fd, 0o700)
         rfs.fullsync(folder_fd)
     return owner
 
 
+def _sync_payload(fd: int, last: bool) -> None:
+    """Hand this file to the drive and request a cache flush on the group's last file.
+
+    The claims that follow rest on that flush, so on macOS one the drive refuses fails
+    the archive: a target folder that took the probe proves nothing about its files."""
+    os.fsync(fd)
+    if last:
+        (rfs.flush_drive if sys.platform == "darwin" else rfs.fullsync)(fd)
+        _step("group-flushed")
+
+
 def _copy_into(src_dir_fd: int, name: str, dst_dir_fd: int, dst_name: str, mode: int,
-               *, created: Callable[[int], None] | None = None, sha256: str | None = None) -> None:
+               *, staged: tuple[int, str, screen.Policy] | None = None, last: bool = True) -> list[int]:
     """Copy one regular file into a new path (created exclusively), with its
-    mtime, `mode`, and a full sync. With `sha256`, the bytes read must hash to
-    it: else the new copy is removed again and `Failed` names the file."""
+    mtime and `mode`. Return its final inode and birth time."""
     src = os.open(name, rfs.O_FILE, dir_fd=src_dir_fd)
     try:
         st = os.fstat(src)
         if not stat.S_ISREG(st.st_mode):
             raise Failed(f"{name} is not a regular file")
+        if staged:
+            size, sha256, policy = staged
+            if not 0 <= size <= screen._FILE_LIMIT or st.st_size != size:
+                raise Failed(f"{name}: the internal size changed before copying")
+            data = os.pread(src, size + 1, 0)
+            if len(data) != size or hashlib.sha256(data).hexdigest() != sha256:
+                raise Failed(f"{name}: the internal copy does not match the SHA-256 recorded for it; "
+                             "not copied, and nothing that matches was replaced")
         dst = os.open(dst_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                       dir_fd=dst_dir_fd)
         try:
-            # Darwin can lower birthtime when mtime is set earlier. Establish
-            # the final timestamps before persisting the inode's identity.
-            os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
-            if created is not None:
-                created(dst)
+            if staged:
+                _step("stage-entry")
             _nocache(dst)
-            digest = hashlib.sha256()
-            offset = 0
-            while True:
-                chunk = os.pread(src, rfs.CHUNK, offset)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                view = memoryview(chunk)
-                while view:
-                    view = view[os.write(dst, view):]
-                offset += len(chunk)
-            if sha256 is not None and digest.hexdigest() != sha256:
-                named, held = _lstat_at(dst_dir_fd, dst_name), os.fstat(dst)
-                if named is not None and (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino):
-                    os.unlink(dst_name, dir_fd=dst_dir_fd)
-                raise Failed(f"{name}: the internal copy does not match the SHA-256 recorded for it; "
-                             "not copied, and nothing that matches was replaced")
+            if staged:
+                _write_all(dst, data, policy=policy)
+            else:
+                # Recall writes internally and can stream older, larger files.
+                offset = 0
+                while chunk := os.pread(src, rfs.CHUNK, offset):
+                    _write_all(dst, chunk)
+                    offset += len(chunk)
             os.fchmod(dst, mode)
+            # Darwin can lower birth time when mtime is set earlier.
             os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
-            rfs.fullsync(dst)
+            if staged:
+                _sync_payload(dst, last)
+            else:
+                rfs.fullsync(dst)  # Recall promotes each file independently.
+            return _identity(os.fstat(dst))
         finally:
             os.close(dst)
     finally:
         os.close(src)
 
 
-def _place(src_dir_fd: int | None, name: str, dst_dir_fd: int, size: int, sha256: str, mode: int,
-           *, owner: Owner, relative: str) -> None:
-    """Make `name` in `dst_dir_fd` a copy of the source: an existing entry is
-    kept if it already holds the bytes `sha256` names, else replaced from a
-    source that must hash to `sha256` too (`_copy_into`)."""
+_libc = ctypes.CDLL(None, use_errno=True)
+if sys.platform == "darwin":
+    _rename_exclusive, _rename_flag = getattr(_libc, "renameatx_np", None), 0x4  # RENAME_EXCL
+else:
+    _rename_exclusive, _rename_flag = getattr(_libc, "renameat2", None), 0x1  # RENAME_NOREPLACE
+if _rename_exclusive is not None:
+    _rename_exclusive.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+
+
+@dataclass(frozen=True)
+class Staged:
+    name: str
+    relative: str
+    temporary: str
+    identity: list[int]
+    replaces: bool = False
+
+
+def _publish(owner: Owner, dest_fd: int, batch: list[Staged], *, copied: str | None = None) -> None:
+    if not batch:
+        return
+    if _rename_exclusive is None:
+        raise Failed("the platform does not support exclusive rename for offload")
+    for entry in batch:
+        previous = _lstat_at(dest_fd, entry.name) if entry.replaces else None
+        if previous is not None:
+            owner.check(entry.relative, previous)
+            os.unlink(entry.name, dir_fd=dest_fd)
+    if any(entry.relative in owner.data["entries"] for entry in batch):
+        # Make even an earlier unlink durable before changing the old claim.
+        rfs.fullsync(dest_fd)
+    owner._append([(entry.relative, entry.identity) for entry in batch])
+    for entry in batch:
+        staged = _lstat_at(owner.fd, entry.temporary)
+        if staged is None or _identity(staged) != entry.identity:
+            raise Failed(f"{entry.relative}: staged entry changed before publication")
+        if _rename_exclusive(owner.fd, os.fsencode(entry.temporary), dest_fd, os.fsencode(entry.name),
+                             _rename_flag) != 0:
+            error = ctypes.get_errno()
+            if error == errno.EEXIST:
+                raise Failed(f"{entry.relative}: refusing an external entry this offload did not create")
+            raise OSError(error, os.strerror(error), entry.relative)
+        _step("publish-entry")
+        if copied:
+            _step(copied)
+
+
+def _place(src_dir_fd: int | None, name: str, dst_dir_fd: int, size: int, sha256: str,
+           *, owner: Owner, relative: str, last: bool, policy: screen.Policy) -> Staged | None:
+    """Keep a verified owned entry, or stage its replacement in the archive folder."""
     st = _lstat_at(dst_dir_fd, name)
     if st is not None:
         owner.check(relative, st)
@@ -635,17 +856,16 @@ def _place(src_dir_fd: int | None, name: str, dst_dir_fd: int, size: int, sha256
             fd = os.open(name, rfs.O_FILE, dir_fd=dst_dir_fd)
             try:
                 owner.check(relative, os.fstat(fd))
-                os.fchmod(fd, mode)
-                rfs.fullsync(fd)
+                os.fchmod(fd, STORED_MODE)
+                _sync_payload(fd, last)
             finally:
                 os.close(fd)
-            return
+            return None
     if src_dir_fd is None or _lstat_at(src_dir_fd, name) is None:
         raise Failed(f"{name}: the external copy does not hold it and no internal copy is left to copy")
-    if st is not None:
-        _remove_at(dst_dir_fd, name)
-    _copy_into(src_dir_fd, name, dst_dir_fd, name, mode,
-               created=lambda fd: owner.claim(relative, fd), sha256=sha256)
+    temporary = _owner_temp("offload-file")
+    identity = _copy_into(src_dir_fd, name, owner.fd, temporary, STORED_MODE, staged=(size, sha256, policy), last=last)
+    return Staged(name, relative, temporary, identity, replaces=st is not None)
 
 
 def _heads_ok(folder_fd: int, name: str, expected: dict[str, str]) -> bool:
@@ -739,7 +959,7 @@ def contents(root: Path, name: str) -> Path:
     found, folder = _external(stub)
     folder_fd = _open_below(found.mount, stub["path"])
     try:
-        _ownership(folder_fd, stub, create=False)
+        _ownership(folder_fd, stub, plan(root, name), create=False)
     finally:
         os.close(folder_fd)
     return folder
@@ -892,10 +1112,23 @@ def target(root: Path, to: Path, *, allow_unencrypted: bool) -> tuple[Target | N
             why.append(f"{to} is on the state root's own volume {volume.name!r}; offloading there frees nothing")
     except (OSError, ValueError) as exc:
         why.append(f"the state root's volume could not be read ({exc})")
+    if volume.block_size <= 0:
+        return None, [*why, f"{to}: its volume reported an invalid block size"]
     try:
         under = _under(volume.mount, directory)
     except ValueError as exc:
         return Target(directory, volume, "", _source(root)), [*why, str(exc)]
+    if sys.platform == "darwin" and not why:
+        # The grouped writes require a drive flush. Probe even on a dry run,
+        # before creating a lock, stub or target entry, without fsync fallback.
+        try:
+            fd = rfs.open_dir(directory)
+            try:
+                rfs.flush_drive(fd)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            why.append(f"{to}: grouped offload requires F_FULLFSYNC on the target folder ({exc})")
     return Target(directory, volume, under, _source(root)), why
 
 
@@ -908,11 +1141,13 @@ def _offload_skip(root: Path, name: str, where: Target | None, keep_internal: bo
         return f"its job has a retention folder ({folder}): not settled", None
     try:
         stub = read_stub(root, name)
-    except (OSError, ValueError) as exc:
-        return f"{STUB} unreadable: {exc}", None
+    except (OSError, ValueError, RecursionError):
+        return f"{STUB} unreadable", None
     if stub is None:
         return None, None
     volume = stub["volume"]
+    if not isinstance(volume.get("uuid"), str) or not isinstance(volume.get("name"), str):
+        return f"{STUB} unreadable", None
     there = f"{volume.get('name')!r} ({volume.get('uuid')})"
     if stub.get("recalled"):
         return f"a recall from {there} is unfinished; run `subfleet retention recall {name}`", stub
@@ -947,122 +1182,304 @@ def sweep_stale_locks(root: Path) -> None:
             continue
 
 
-def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 0, keep_internal: bool = False,
-            dry_run: bool = False, allow_unencrypted: bool = False) -> dict[str, Any]:
-    """Move settled archives' stored files and bundles to `to`, largest first."""
-    report: dict[str, Any] = {"dry_run": dry_run, "keep_internal": keep_internal, "target": None, "refused": [],
-                              "batch": [], "batch_bytes": 0, "skipped": [], "results": [], "not_examined": 0}
-    where, refused = target(root, to, allow_unencrypted=allow_unencrypted)
-    report["target"] = where.describe() if where is not None else {"dir": str(to)}
-    if where is None:
-        report["refused"] = refused
-        return report
+@dataclass(frozen=True, slots=True)
+class _BatchItem:
+    """Only the totals and the identity to recheck under the archive lock."""
+
+    name: str
+    files: int
+    total: int
+    allocated: int
+    manifest_sha256: str
+    bundle_sha256: str | None
+    rows_sha256: str
+
+    @classmethod
+    def from_plan(cls, found: Plan, block: int, bundle_sha256: str | None, rows_sha256: str) -> _BatchItem:
+        def allocation(size: int) -> int:
+            # At least one data block, plus one block for the file record.
+            return (max(1, (size + block - 1) // block) + 1) * block
+
+        allocated = sum(allocation(size) for size, _ in found.stores.values())
+        if found.bundle:
+            allocated += allocation(found.bundle_bytes)
+        return cls(found.name, len(found.stores), found.total, allocated, found.manifest_sha256,
+                   bundle_sha256, rows_sha256)
+
+
+def _held(report: dict, name: str, rule: str, reason: str | None = None) -> None:
+    entry = report["screen"][rule]
+    entry["count"] += 1
+    if entry["count"] <= 100:
+        report["skipped"].append({"archive": name, "rule": rule, "reason": reason or entry["reason"]})
+    else:
+        report["screen_omitted"] += 1
+
+
+def _offload_candidates(root: Path, where: Target, keep_internal: bool, policy: screen.Policy,
+                        report: dict) -> list[tuple[int, str, str | None, int | None]]:
+    """Sort by summary size without retaining stubs and their per-file modes."""
     base = root / "archive"
     try:
         names = sorted(n for n in os.listdir(base) if not n.startswith("."))
     except FileNotFoundError:
         names = []
-    sized: list[tuple[int, str, dict | None]] = []
+    sized: list[tuple[int, str, str | None, int | None]] = []
     for name in names:
         if not valid_name(name) or not os.path.isdir(base / name) or os.path.islink(base / name):
             continue
-        reason, stub = _offload_skip(root, name, where, keep_internal)
+        if policy.names.search(name):
+            _held(report, "[withheld]", "name")
+            continue
+        try:
+            reason, stub = _offload_skip(root, name, where, keep_internal)
+        except Exception:
+            _held(report, name, "unreadable")
+            continue
         if reason is None:
             try:
                 summary = read_summary(root, name)
                 size = int(summary.get("archived_bytes") or 0) + int(summary.get("bundle_bytes") or 0)
-            except (OSError, ValueError, TypeError) as exc:
-                reason = f"summary.json unreadable: {exc}"
+                count = summary.get("stored_files")
+                if type(count) is not int or count < 0:
+                    count = None
+            except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+                reason = "summary.json unreadable"
         if reason is not None:
-            report["skipped"].append({"archive": name, "reason": reason})
+            if reason.startswith(("summary.json unreadable", "offload.json unreadable")):
+                _held(report, name, "unreadable", reason)
+            elif policy.names.search(reason):
+                _held(report, name, "name")
+            else:
+                report["skipped"].append({"archive": name, "reason": reason})
             continue
-        sized.append((size, name, stub))
+        sized.append((size, name, stub["state"] if stub else None, count))
     sized.sort(key=lambda item: (-item[0], item[1]))
-    batch: list[tuple[Plan, dict | None]] = []
-    for size, name, stub in sized:
+    return sized
+
+
+def _screen(root: Path, found: Plan, where: Target, stub: dict | None, policy: screen.Policy) -> tuple[str | None, str]:
+    """Pin the internal records and whichever copy is authoritative for the payload."""
+    with ExitStack() as stack:
+        archive = _archive_fd(root, found.name)
+        stack.callback(os.close, archive)
+
+        def external() -> int:
+            folder = _open_below(where.volume.mount, where.path_of(found.name))
+            stack.callback(os.close, folder)
+            _ownership(folder, stub, found, create=False)
+            return folder
+
+        if stub and (stub["path"] != where.path_of(found.name)
+                     or stub.get("manifest_sha256") != found.manifest_sha256):
+            raise screen.Hold("unreadable")
+        if stub and found.bundle and not stub.get("bundle_sha256"):
+            raise screen.Hold("checksum")
+        payload = external() if stub and external_authoritative(stub) else archive
+        return screen.check(policy, found, archive, payload, stub and stub.get("bundle_sha256"),
+                            external if stub and stub["state"] == "copying" else None)
+
+
+def _select(root: Path, name: str, where: Target, policy: screen.Policy) -> _BatchItem | None:
+    """Drop this archive's parsed manifest before opening another."""
+    found = plan(root, name, for_offload=True)
+    if not found.stores and not found.bundle:
+        return None
+    digests = _screen(root, found, where, read_stub(root, name), policy)
+    return _BatchItem.from_plan(found, where.volume.block_size, *digests)
+
+
+def offload(root: Path, to: Path, *, cleared: Path | None = None,
+            limit: int | None = None, min_bytes: int = 0, max_files: int | None = None,
+            keep_internal: bool = False, dry_run: bool = False, allow_unencrypted: bool = False) -> dict[str, Any]:
+    """Move settled archives' stored files and bundles to `to`, largest first."""
+    report: dict[str, Any] = {"dry_run": dry_run, "keep_internal": keep_internal, "target": None, "refused": [],
+                              "batch": [], "batch_archives": 0, "batch_files": 0, "batch_bytes": 0,
+                              "skipped": [], "results": [], "not_examined": 0}
+    report["screen_omitted"] = 0
+    report["screen"] = {rule: {"reason": reason, "count": 0} for rule, reason in screen.REASONS.items()}
+    try:
+        policy = screen.load(cleared)
+    except screen.Hold as hold:
+        report["refused"] = [str(hold)]
+        report["screen"][hold.rule]["count"] += 1
+        return report
+    report["cleared_sha256"] = policy.sha256
+
+    def clearance_current() -> bool:
+        try:
+            policy.confirm()
+            return True
+        except screen.Hold as hold:
+            report["refused"] = [str(hold)]
+            report["screen"][hold.rule]["count"] = 1
+            return False
+
+    where, refused = target(root, to, allow_unencrypted=allow_unencrypted)
+    report["target"] = where.describe() if where is not None else {"dir": str(to)}
+    report["refused"] = refused
+    if not clearance_current() or where is None:
+        return report
+    batch: list[_BatchItem] = []
+    for size, name, resume, count in _offload_candidates(root, where, keep_internal, policy, report):
         if limit is not None and len(batch) >= limit:
             report["not_examined"] += 1
             continue
         if size < min_bytes:
             report["skipped"].append({"archive": name, "reason": f"{size} bytes, under --min-bytes {min_bytes}"})
             continue
-        try:
-            found = plan(root, name)
-        except (OSError, ValueError) as exc:
-            report["skipped"].append({"archive": name, "reason": f"manifest.json unreadable: {exc}"})
+        if max_files is not None and (count is None or count > max_files):
+            reason = (f"summary.json has missing or invalid stored_files for --max-files {max_files}"
+                      if count is None else f"{count} files, over --max-files {max_files}")
+            report["skipped"].append({"archive": name, "reason": reason})
             continue
-        if not found.stores and not found.bundle:
+        if not clearance_current():
+            return report
+        try:
+            item = _select(root, name, where, policy)
+        except screen.Hold as hold:
+            if resume and not dry_run and hold.rule in ("integrity", "checksum"):
+                # Damage to a previously selected copy remains a failure,
+                # even when caught earlier by screening on a retry.
+                report["screen"][hold.rule]["count"] += 1
+                report["results"].append({"archive": name, "outcome": "failed",
+                                          "rule": hold.rule, "error": str(hold)})
+            else:
+                _held(report, name, hold.rule)
+            continue
+        except Exception as exc:
+            # Parser errors can contain the excluded path or record itself.
+            reason = "manifest.json unreadable"
+            if str(exc) == _MANIFEST_MISMATCH:
+                reason += f": {_MANIFEST_MISMATCH}"
+            _held(report, name, "unreadable", reason)
+            continue
+        if item is None:
             report["skipped"].append({"archive": name, "reason": "no stored files and no bundle: nothing to move"})
             continue
-        batch.append((found, stub))
-        report["batch"].append({"archive": name, "files": len(found.stores), "bytes": found.total,
-                                "resume": stub["state"] if stub else None})
-    report["batch_bytes"] = sum(p.total for p, _ in batch)
-    need = report["batch_bytes"] + int(report["batch_bytes"] * HEADROOM)
+        batch.append(item)
+        report["batch"].append({"archive": name, "files": item.files, "bytes": item.total, "resume": resume})
+        report["batch_files"] += item.files
+        report["batch_bytes"] += item.total
+    report["batch_archives"] = len(batch)
+    allocated = sum(item.allocated for item in batch)
+    need = allocated + int(allocated * HEADROOM)
     if batch and where.volume.free < need:
         refused.append(f"volume {where.volume.name!r} has {where.volume.free} bytes free; the batch needs "
-                       f"{report['batch_bytes']} plus 10% ({need})")
-    report["refused"] = refused
-    if refused or dry_run:
+                       f"{allocated} bytes for data blocks and file records plus 10% ({need})")
+    if not clearance_current() or refused or dry_run:
         return report
+    # A crash after the final stub write leaves a lock but no work to select.
     sweep_stale_locks(root)
-    for found, _ in batch:
-        report["results"].append(_offload_locked(root, found, where, keep_internal))
+    for item in batch:
+        if not clearance_current():
+            return report
+        result = _offload_locked(root, item, where, keep_internal, max_files, policy)
+        if "rule" in result:
+            entry = report["screen"][result["rule"]]
+            entry["count"] += 1
+            if result["rule"] == "changed":
+                report["refused"] = [entry["reason"]]
+                report["results"].append(result)
+                return report
+            if result["outcome"] == "skipped" and entry["count"] > 100:
+                report["screen_omitted"] += 1
+                continue
+        report["results"].append(result)
+    clearance_current()
     return report
 
 
-def _offload_locked(root: Path, found: Plan, where: Target, keep_internal: bool) -> dict[str, Any]:
-    name = found.name
-    result: dict[str, Any] = {"archive": name, "files": len(found.stores), "bytes": found.total}
+def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: bool,
+                    max_files: int | None, policy: screen.Policy) -> dict[str, Any]:
+    name = item.name
+    result: dict[str, Any] = {"archive": name, "files": item.files, "bytes": item.total}
+
+    def detail(exc: Exception) -> str:
+        message = str(exc)
+        return screen.REASONS["unreadable"] if policy.names.search(message) else message
+
     try:
         with ArchiveLock(root, name):
             try:
                 # Planning precedes the lock; the archive may have changed meanwhile.
-                fresh = plan(root, name)
-                if fresh.manifest_sha256 != found.manifest_sha256:
+                try:
+                    found = plan(root, name, for_offload=True)
+                except Exception:
+                    # Losing a selected archive under lock is a failed recheck.
+                    # Keep the path and any parser details out of the report.
+                    return {**result, "outcome": "failed", "rule": "unreadable",
+                            "error": screen.REASONS["unreadable"]}
+                if found.manifest_sha256 != item.manifest_sha256:
                     raise Failed("manifest.json changed after planning")
-                found = fresh
+                if max_files is not None and len(found.stores) > max_files:
+                    return {**result, "outcome": "skipped",
+                            "reason": f"{len(found.stores)} files in manifest, over --max-files {max_files}"}
                 reason, stub = _offload_skip(root, name, where, keep_internal)
                 if reason is not None:
+                    if reason == f"{STUB} unreadable":
+                        raise screen.Hold("unreadable")
+                    policy.check(reason, "name")
                     return {**result, "outcome": "skipped", "reason": reason}
-                result["outcome"], result["left_internal"] = _offload_one(root, found, where, keep_internal, stub)
+                try:
+                    policy.confirm()
+                    digest, rows_digest = _screen(root, found, where, stub, policy)
+                    policy.confirm()
+                except screen.Hold:
+                    raise
+                except Exception:
+                    raise screen.Hold("unreadable") from None
+                if digest != item.bundle_sha256 or rows_digest != item.rows_sha256:
+                    raise Failed("bundle or rows.json changed after planning")
+                result.update(_offload_one(root, found, where, keep_internal, stub, digest, policy))
+            except screen.Hold as hold:
+                if hold.rule in ("unreadable", "integrity", "checksum", "git", "opaque", "limit"):
+                    return {**result, "outcome": "failed", "rule": hold.rule,
+                            "error": screen.REASONS["unreadable"]}
+                return {**result, "outcome": "skipped", "rule": hold.rule, "reason": str(hold)}
             except (Failed, OSError, ValueError, rgit.GitError, rfs.TreeError) as exc:
-                result.update(outcome="failed", error=str(exc))
-            _log(root, {"op": "offload", **result, "volume": where.volume.uuid, "path": where.path_of(name)})
+                result.update(outcome="failed", error=detail(exc))
+            try:
+                _log(root, {"op": "offload", **result, "volume": where.volume.uuid, "path": where.path_of(name)})
+            except (OSError, ValueError, rfs.TreeError) as exc:
+                result["log_error"] = detail(exc)   # The stub holds the outcome; the log line does not change it.
     except Busy as exc:
-        return {**result, "outcome": "skipped", "reason": str(exc)}
+        return {**result, "outcome": "skipped", "reason": detail(exc)}
     except (OSError, ValueError, rfs.TreeError) as exc:
-        return {**result, "outcome": "failed", "error": str(exc)}
+        return {**result, "outcome": "failed", "error": detail(exc)}
     return result
 
 
 def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
-                 stub: dict[str, Any] | None) -> tuple[str, list[str]]:
+                 stub: dict[str, Any] | None, digest: str | None, policy: screen.Policy) -> dict[str, Any]:
     name, base = found.name, found.base
     _clean_stub_temps(base)
+    proof = {"result": "cleared", "cleared_sha256": policy.sha256, "manifest_sha256": found.manifest_sha256}
     if stub is None:
-        # The bundle's SHA-256 is read once, before any byte is copied; every
-        # later step, resume and recall compares against this value.
+        # Bind all later verification to the bytes screened under this lock.
         stub = {"format": FORMAT, "archive": name, "job_id": found.job_id, "state": "copying",
                 "volume": {"uuid": where.volume.uuid, "name": where.volume.name, "fstype": where.volume.fstype,
                            "encrypted": where.volume.encrypted},
                 "path": where.path_of(name), "manifest_sha256": found.manifest_sha256,
                 "files": len(found.stores), "bytes": found.files_bytes, "bundle": found.bundle,
-                "bundle_bytes": found.bundle_bytes, "bundle_sha256": _bundle_sha(root, found),
+                "bundle_bytes": found.bundle_bytes, "bundle_sha256": digest, "screen": proof,
                 "modes": _modes(base, found), "keep_internal": keep_internal, "removing": False,
                 "started_at": _now(), "subfleet_version": __version__}
         _save(root, name, stub)
         _step("stub-copying")
     elif stub.get("manifest_sha256") != found.manifest_sha256:
         raise Failed(f"{STUB} names another manifest than the archive holds")
+    elif stub.get("screen") != proof:
+        _save(root, name, stub, screen=proof)
     if found.bundle and not stub.get("bundle_sha256"):
         raise Failed(f"{found.bundle}: {STUB} records no checksum; nothing copied or removed")
+    policy.confirm()
     folder = where.volume.mount / stub["path"]
     if stub["state"] == "copying":
         folder_fd = _open_below(where.volume.mount, stub["path"], create=True, private=True)
         try:
-            owner = _ownership(folder_fd, stub, create=True)
-            _copy_all(base, folder_fd, found, stub.get("bundle_sha256"), owner=owner)
+            owner = _ownership(folder_fd, stub, found, create=True)
+            _copy_all(base, folder_fd, found, stub.get("bundle_sha256"), owner=owner, policy=policy)
             _step("copied")
             problems = _verify(folder, folder_fd, found, stub.get("bundle_sha256"))
         finally:
@@ -1078,7 +1495,7 @@ def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
         # the internal files still whole, and read back once more.
         folder_fd = _open_below(where.volume.mount, stub["path"], private=True)
         try:
-            owner = _ownership(folder_fd, stub, create=True)
+            owner = _ownership(folder_fd, stub, found, create=True)
             problems = _verify(folder, folder_fd, found, stub.get("bundle_sha256"))
             if problems:
                 internal_fd = _archive_fd(root, name)
@@ -1092,7 +1509,7 @@ def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
                 # Persist the verified internal authority before changing the selected copy.
                 _save(root, name, stub, state="copying", removing=False)
                 _step("repairing")
-                _copy_all(base, folder_fd, found, stub.get("bundle_sha256"), owner=owner)
+                _copy_all(base, folder_fd, found, stub.get("bundle_sha256"), owner=owner, policy=policy)
                 problems = _verify(folder, folder_fd, found, stub.get("bundle_sha256"))
                 if problems:
                     raise Failed("the external copy no longer reads back: " + ", ".join(problems[:5]))
@@ -1100,61 +1517,74 @@ def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
                 _step("repaired")
             else:
                 # Matching resumed entries need the same modes and durability as new copies.
-                _copy_all(base, folder_fd, found, stub.get("bundle_sha256"), owner=owner)
+                _copy_all(base, folder_fd, found, stub.get("bundle_sha256"), owner=owner, policy=policy)
                 problems = _verify(folder, folder_fd, found, stub.get("bundle_sha256"))
                 if problems:
                     raise Failed("the external copy changed: " + ", ".join(problems[:5]))
                 _step("reverified")
         finally:
             os.close(folder_fd)
+    policy.confirm()
     if keep_internal:
-        return "verified", []
-    if not stub.get("removing"):
-        _save(root, name, stub, removing=True, keep_internal=False)
+        return {"outcome": "verified", "left_internal": []}
+    reason, current = _offload_skip(root, name, where, keep_internal)
+    if reason is not None:
+        if reason == f"{STUB} unreadable":
+            raise screen.Hold("unreadable")
+        policy.check(reason, "name")
+        return {"outcome": "skipped", "reason": reason}
+    if current != stub:
+        raise Failed(f"{STUB} changed during offload")
+    # A previous rename of the stub may be visible despite a failed folder
+    # flush. Persist the selection again before resuming a partial removal.
+    resuming = stub.get("removing")
+    _save(root, name, stub, removing=True, keep_internal=False)
+    if not resuming:
         _step("removing")
-    left = _remove_internal(base, found, stub, where.volume.mount)
+    left = _remove_internal(base, found, stub, where.volume.mount, policy)
     _step("removed")
     _save(root, name, stub, state="offloaded", offloaded_at=_now(), left_internal=left)
     _step("offloaded")
-    return "offloaded", left
+    return {"outcome": "offloaded", "left_internal": left}
 
 
-def _bundle_sha(root: Path, found: Plan) -> str | None:
-    """The internal bundle's SHA-256 (None without one), read before offload
-    copies anything; `Failed` if it is not the bundle the manifest records."""
-    if not found.bundle:
-        return None
-    folder_fd = _archive_fd(root, found.name)
-    try:
-        digest = _digest_at(folder_fd, found.bundle, found.bundle_bytes)
-        if digest is None:
-            raise Failed(f"{found.bundle} is missing or not the {found.bundle_bytes} bytes the manifest records")
-        if not _heads_ok(folder_fd, found.bundle, found.bundle_heads) \
-                or _digest_at(folder_fd, found.bundle, found.bundle_bytes) != digest:
-            raise Failed(f"{found.bundle} does not hold the heads the manifest records")
-    finally:
-        os.close(folder_fd)
-    return digest
+def _file_groups(found: Plan) -> Iterator[list[str]]:
+    """Limit work since the last flush, including already-matching files."""
+    group: list[str] = []
+    total = 0
+    for store in sorted(found.stores):
+        size, _ = found.stores[store]
+        if group and (len(group) == _CLAIM_BATCH or total + size > _GROUP_BYTES):
+            yield group
+            group = []
+            total = 0
+        group.append(store)
+        total += size
+    if group:
+        yield group
 
 
-def _copy_all(base: Path, folder_fd: int, found: Plan, bundle_sha: str | None, *, owner: Owner) -> None:
+def _copy_all(base: Path, folder_fd: int, found: Plan, bundle_sha: str | None, *,
+              owner: Owner, policy: screen.Policy) -> None:
     """Make the external folder hold the stored files and the bundle, copying
     what it lacks from the internal archive: stored files against the
     manifest's SHA-256, the bundle against the one the stub recorded."""
-    owner.preflight()
-    made_files = False
-    try:
-        os.mkdir("files", 0o700, dir_fd=folder_fd)
-        made_files = True
-        rfs.fullsync(folder_fd)
-    except FileExistsError:
-        pass
+    owner.preflight(found)
+    if _lstat_at(folder_fd, "files") is None:
+        temporary = _owner_temp("offload-dir")
+        os.mkdir(temporary, 0o700, dir_fd=folder_fd)
+        _step("stage-entry")
+        staged = rfs.open_dir(temporary, dir_fd=folder_fd)
+        try:
+            os.fchmod(staged, 0o700)
+            rfs.fullsync(staged)
+            entry = Staged("files", "files", temporary, _identity(os.fstat(staged)))
+        finally:
+            os.close(staged)
+        _publish(owner, folder_fd, [entry])
     files_fd = rfs.open_dir("files", dir_fd=folder_fd)
     try:
-        if made_files:
-            owner.claim("files", files_fd)
-        else:
-            owner.check("files", os.fstat(files_fd))
+        owner.check("files", os.fstat(files_fd))
         os.fchmod(files_fd, 0o700)
         if found.stores:
             archive_fd = _archive_fd(base.parent.parent, base.name)
@@ -1166,10 +1596,17 @@ def _copy_all(base: Path, folder_fd: int, found: Plan, bundle_sha: str | None, *
             finally:
                 os.close(archive_fd)
             try:
-                for store, (size, sha) in sorted(found.stores.items()):
-                    _place(source, store, files_fd, size, sha, STORED_MODE,
-                           owner=owner, relative=f"files/{store}")
-                    _step("copy-file")
+                for group in _file_groups(found):
+                    batch: list[Staged] = []
+                    for store in group:
+                        size, sha = found.stores[store]
+                        entry = _place(source, store, files_fd, size, sha, owner=owner, policy=policy,
+                                       relative=f"files/{store}", last=store == group[-1])
+                        if entry is None:
+                            _step("copy-file")
+                        else:
+                            batch.append(entry)
+                    _publish(owner, files_fd, batch, copied="copy-file")
             finally:
                 if source is not None:
                     os.close(source)
@@ -1181,24 +1618,34 @@ def _copy_all(base: Path, folder_fd: int, found: Plan, bundle_sha: str | None, *
             raise Failed(f"{found.bundle}: {STUB} records no checksum; nothing copied")
         source = _archive_fd(base.parent.parent, base.name)
         try:
-            _place(source, found.bundle, folder_fd, found.bundle_bytes, bundle_sha, STORED_MODE,
-                   owner=owner, relative=found.bundle)
-            _step("copy-bundle")
+            entry = _place(source, found.bundle, folder_fd, found.bundle_bytes, bundle_sha,
+                           owner=owner, relative=found.bundle, last=True, policy=policy)
+            if entry is None:
+                _step("copy-bundle")
+            else:
+                _publish(owner, folder_fd, [entry], copied="copy-bundle")
         finally:
             os.close(source)
     rfs.fullsync(folder_fd)
+    owner.compact()
 
 
-def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path) -> list[str]:
+def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path, policy: screen.Policy) -> list[str]:
     """Remove the internal stored files and bundle that still match; the
     names left (changed since, or not the archive's)."""
     left: list[str] = []
     folder_fd = _open_below(mount, stub["path"])
-    base_fd = None
-    external_files = None
+    root, base_fd, external_files, finished = base.parent.parent, None, None, False
+
+    def settled() -> None:
+        policy.confirm()
+        folder = retention_folder(root, base.name)
+        if folder is not None:
+            raise Failed(f"its job has a retention folder again ({folder}); the rest of its internal copy stays")
+
     try:
-        base_fd = _archive_fd(base.parent.parent, base.name)
-        owner = _ownership(folder_fd, stub, create=False)
+        base_fd = _archive_fd(root, base.name)
+        owner = _ownership(folder_fd, stub, found, create=False)
         problems = _verify(mount / stub["path"], folder_fd, found, stub.get("bundle_sha256"))
         if problems:
             raise Failed("the external copy changed before internal removal: " + ", ".join(problems[:5]))
@@ -1219,6 +1666,7 @@ def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path)
                         raise Failed(f"the external copy of {store} went while the internal one was removed")
                     owner.check(f"files/{store}", there)
                     if stat.S_ISREG(st.st_mode) and st.st_size == size and _digest_at(files_fd, store, size) == sha:
+                        settled()
                         os.unlink(store, dir_fd=files_fd)
                         _step("remove-file")
                     else:
@@ -1228,7 +1676,7 @@ def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path)
             finally:
                 os.close(files_fd)
             if remaining:
-                left.extend(f"files/{n}" for n in remaining if f"files/{n}" not in left)
+                left.extend(f"files/{n}" if n in found.stores else "[withheld]" for n in remaining)
             else:
                 os.rmdir("files", dir_fd=base_fd)
         os.close(external_files)
@@ -1244,12 +1692,14 @@ def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path)
                         raise Failed(f"the external {found.bundle} went while the internal one was removed")
                     owner.check(found.bundle, there)
                     if _digest_at(internal, found.bundle, found.bundle_bytes) == stub.get("bundle_sha256"):
+                        settled()
                         os.unlink(found.bundle, dir_fd=internal)
                         _step("remove-bundle")
                     else:
                         left.append(found.bundle)
             finally:
                 os.close(internal)
+        finished = True
     finally:
         if external_files is not None:
             os.close(external_files)
@@ -1257,6 +1707,9 @@ def _remove_internal(base: Path, found: Plan, stub: dict[str, Any], mount: Path)
         if base_fd is not None:
             try:
                 rfs.fullsync(base_fd)
+            except OSError:
+                if finished:
+                    raise       # Otherwise what stopped the removal is the error to report.
             finally:
                 os.close(base_fd)
     return sorted(set(left))
@@ -1365,17 +1818,17 @@ def _recall_one(root: Path, name: str, stub: dict[str, Any], drop_external: bool
     out: dict[str, Any] = {"files": len(found.stores), "bytes": found.total, "copied_back": 0}
     external: dict[str, Any] = {}
 
-    def folder() -> tuple[Path, int]:
+    def folder(*, dropping: bool = False) -> tuple[Path, Owner]:
         if "fd" not in external:
             volume, path = _external(stub)
             fd = _open_below(volume.mount, stub["path"])
             try:
-                _ownership(fd, stub, create=False)
+                owner = _ownership(fd, stub, found, create=False, drop=dropping)
             except BaseException:
                 os.close(fd)
                 raise
-            external["path"], external["fd"] = path, fd
-        return external["path"], external["fd"]
+            external.update(path=path, fd=fd, owner=owner)
+        return external["path"], external["owner"]
 
     base_fd = _archive_fd(root, name)
     try:
@@ -1401,7 +1854,7 @@ def _recall_one(root: Path, name: str, stub: dict[str, Any], drop_external: bool
                             continue
                         raise Failed(f"files/{store} is there and is not the archived file; left as it is")
                     _recall_copy(files_fd, store, size, sha, stored_modes.get(store, STORED_MODE),
-                                 lambda: rfs.open_dir("files", dir_fd=folder()[1]))
+                                 lambda: rfs.open_dir("files", dir_fd=folder()[1].fd))
                     out["copied_back"] += 1
                     _step("recall-file")
                 if modes.get("files") is not None:
@@ -1425,7 +1878,7 @@ def _recall_one(root: Path, name: str, stub: dict[str, Any], drop_external: bool
                 else:
                     _recall_copy(internal, found.bundle, found.bundle_bytes, expected,
                                  modes["bundle"] if modes.get("bundle") is not None else 0o644,
-                                 lambda: os.dup(folder()[1]), found.bundle_heads)
+                                 lambda: os.dup(folder()[1].fd), found.bundle_heads)
                     out["copied_back"] += 1
                     _step("recall-bundle")
             finally:
@@ -1439,7 +1892,7 @@ def _recall_one(root: Path, name: str, stub: dict[str, Any], drop_external: bool
             # to read again, before the external one may go.
             _save(root, name, stub, recalled=True, recalled_at=_now())
         _step("recalled")
-        out["external"] = _drop_external(found, stub, folder) if drop_external else "kept"
+        out["external"] = _drop_external(found, stub, lambda: folder(dropping=True)) if drop_external else "kept"
         os.unlink(STUB, dir_fd=base_fd)
         rfs.fullsync(base_fd)
         _step("stub-dropped")
@@ -1450,30 +1903,29 @@ def _recall_one(root: Path, name: str, stub: dict[str, Any], drop_external: bool
     return out
 
 
-def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple[Path, int]]) -> str:
+def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple[Path, Owner]]) -> str:
     """Remove the external copy's own entries (the internal copy is verified by now)."""
     if stub["path"].split("/")[-2] != _source(found.base.parent.parent):
         return "kept: the external copy belongs to another source"
     files_fd = None
     try:
-        path, folder_fd = folder()
-        owner = _ownership(folder_fd, stub, create=False)
+        path, owner = folder()
+        folder_fd = owner.fd
+        owner.preflight(found)
+    except (VolumeMissing, OSError, Failed) as exc:
+        return f"kept: {exc}"
+    # Read-only refusals can keep an inaccessible external copy. Once we
+    # modify it, flush failures must leave the recalled stub for a retry.
+    owner.recover_tail()
+    _sweep_owner_temps(folder_fd, entries=True)
+    try:
         try:
             files_fd = rfs.open_dir("files", dir_fd=folder_fd)
         except FileNotFoundError:
             pass
-        # Check every planned path, including paths absent from the ledger,
-        # before deleting anything. Unknown entries are always kept.
         if files_fd is not None:
-            for store in sorted(found.stores):
-                st = _lstat_at(files_fd, store)
-                if st is not None:
-                    owner.check(f"files/{store}", st)
-        if found.bundle:
-            st = _lstat_at(folder_fd, found.bundle)
-            if st is not None:
-                owner.check(found.bundle, st)
-    except (VolumeMissing, OSError, Failed) as exc:
+            owner.check("files", os.fstat(files_fd))
+    except (OSError, Failed) as exc:
         if files_fd is not None:
             os.close(files_fd)
         return f"kept: {exc}"
@@ -1482,8 +1934,9 @@ def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple
             for store in sorted(found.stores):
                 try:
                     st = _lstat_at(files_fd, store)
-                    if st is not None:
-                        owner.check(f"files/{store}", st)
+                    if st is None:
+                        continue
+                    owner.check(f"files/{store}", st)
                     os.unlink(store, dir_fd=files_fd)
                     _step("drop-file")
                 except FileNotFoundError:
@@ -1492,15 +1945,18 @@ def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple
         finally:
             os.close(files_fd)
         try:
-            os.rmdir("files", dir_fd=folder_fd)
-        except OSError:
+            named = _lstat_at(folder_fd, "files")
+            if named is not None:
+                owner.check("files", named)
+                os.rmdir("files", dir_fd=folder_fd)
+        except (OSError, Failed):
             return f"kept {path}/files: it holds files that are not the archive's"
     if found.bundle:
         try:
             st = _lstat_at(folder_fd, found.bundle)
             if st is not None:
                 owner.check(found.bundle, st)
-            os.unlink(found.bundle, dir_fd=folder_fd)
+                os.unlink(found.bundle, dir_fd=folder_fd)
         except FileNotFoundError:
             pass
     rfs.fullsync(folder_fd)
@@ -1511,19 +1967,21 @@ def _drop_external(found: Plan, stub: dict[str, Any], folder: Callable[[], tuple
         return f"kept {path}: its ownership marker changed"
     os.unlink(OWNER, dir_fd=folder_fd)
     rfs.fullsync(folder_fd)
+    volume, _ = _external(stub)
+    parent_fd = _open_below(volume.mount, str(Path(stub["path"]).parent))
     try:
-        volume, _ = _external(stub)
-        parent_fd = _open_below(volume.mount, str(Path(stub["path"]).parent))
+        named = _lstat_at(parent_fd, path.name)
+        if named is None or _identity(named) != owner.data["directory"]:
+            return f"kept {path}: its directory changed"
         try:
-            named = _lstat_at(parent_fd, path.name)
-            if named is None or _identity(named) != owner.data["directory"]:
-                return f"kept {path}: its directory changed"
             os.rmdir(path.name, dir_fd=parent_fd)
-            rfs.fullsync(parent_fd)
-        finally:
-            os.close(parent_fd)
-    except OSError:
-        return f"kept {path}: it holds entries that are not the archive's"
+        except OSError as exc:
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                return f"kept {path}: it holds entries that are not the archive's"
+            raise
+        rfs.fullsync(parent_fd)
+    finally:
+        os.close(parent_fd)
     return "dropped"
 
 
