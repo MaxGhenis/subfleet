@@ -19,6 +19,7 @@ import json
 import pytest
 
 from subfleet import cli, scheduler
+from subfleet.adapters.base import AdapterError
 from subfleet.conversations.service import policy_model
 from subfleet.daemon import _resume_pin
 from subfleet.gate import cli as gate_cli
@@ -141,5 +142,8 @@ def test_conversations_and_resumes_keep_the_alias_or_the_source_id(policy):
     assert _resume_pin(policy, "astra63", "gpt-6.3-astra") == "astra63"
     assert _resume_pin(policy, "astra", "gpt-6.3-astra") == "astra"
     # C-12.4: an attempt that ran on gpt-6-astra before the install is not resumed
-    # on 6.3; the pin names the source id, which the policy no longer holds.
-    assert _resume_pin(policy, "astra", "gpt-6-astra") == "gpt-6-astra"
+    # on 6.3. No entry holds its source ID, so the strict resume is refused.
+    with pytest.raises(AdapterError) as refusal:
+        _resume_pin(policy, "astra", "gpt-6-astra")
+    assert (refusal.value.reason, refusal.value.code) == ("resume-identity-mismatch", 7)
+    assert "gpt-6-astra" in refusal.value.fix

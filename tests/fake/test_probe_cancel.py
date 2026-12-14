@@ -343,7 +343,8 @@ def test_shared_attempt_reservation_rechecks_cancel(history, kind):
     if kind == "resume":
         path = history.root / "jobs" / history.job_id / "manifest.json"
         manifest = json.loads(path.read_text())
-        manifest["resume"] = {"native_session_id": "cancel-test-session"}
+        manifest["resume"] = {"native_session_id": "cancel-test-session",
+                              "model_id": history.service.policy["models"]["astra"]["id"]}
         path.write_text(json.dumps(manifest))
     history.reserve_attempt(ADMISSION_EVENT)
     # C-3.8: the boundary was crossed under admission's opening name, and the cancelled

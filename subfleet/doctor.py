@@ -375,7 +375,7 @@ def check_continuation_models(root: Path) -> dict[str, Any]:
                     continue
                 if not isinstance(model_id, str) or not model_id:
                     unreadable.append(job_id)
-                elif model_by_id(policy, model_id) is None and model_id not in policy["retired"]:
+                elif model_by_id(policy, model_id) is None:
                     missing.add(f"resume {job_id} ({model_id!r})")
         conversations = root / "conversations.sqlite3"
         if conversations.is_file():
@@ -392,7 +392,7 @@ def check_continuation_models(root: Path) -> dict[str, Any]:
     except (OfflineUnavailable, SchemaTooNew, OSError, sqlite3.Error) as exc:
         unreadable.append(type(exc).__name__)
     if missing:
-        return row(check, WARN, "no model entry or retired alias for " + ", ".join(sorted(missing)),
+        return row(check, WARN, "no route for recorded model in " + ", ".join(sorted(missing)),
                    "add a resume_only entry with the recorded ID and provider in policy.json, "
                    "or route a retired conversation model with a retired alias")
     if unreadable:

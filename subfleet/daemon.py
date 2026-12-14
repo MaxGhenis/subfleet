@@ -51,7 +51,7 @@ from . import daemon_log, refusals, resource_leases, review_subject, task_holds
 from .actions import demand_verdict
 from . import attempt_tmp, worktree_add
 from .attempt_tmp import AttemptTemp, env_value, probe_tmpdir_rows
-from .conversations.store import canonical_native, native_any_case
+from .conversations.store import ConversationError, canonical_native, native_any_case
 from .conversations.peers import peer_token
 from .adapters import claude_mcp
 from .descriptors import busy_answer, send_reply  # noqa: F401 - busy_answer: the tests' busy line
@@ -3111,30 +3111,36 @@ class Daemon:
             "SELECT evidence_json FROM attempts WHERE job_id=? AND outcome_class='auth-dead'", (job_id,))
             if _lane_fault_of(row["evidence_json"]))
 
+    def _continuation_manifest(self, job: dict) -> dict:
+        """Read the recorded identity without submitting, settling or changing a job."""
+        try:
+            manifest = self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json")
+            if isinstance(manifest, dict):
+                return manifest
+        except (OSError, ValueError):
+            pass
+        message, fix = refusals.render("continuation-manifest-unreadable")
+        raise AdapterError(message, fix=fix, reason="continuation-manifest-unreadable")
+
     def _admission_model(self, job: dict) -> dict:
         """C-11.11: rebind a continuation before checking its lane, demand or retry."""
         pin = job["pinned_model"]
         if job["kind"] == "turn":
-            if job.get("turn_model"):
-                provider, value = job["turn_model"]
-                try:
-                    short = continuation_model(self.policy, value, provider=provider)
-                except PolicyError:
-                    details = {"model": value}
-                    message, fix = refusals.render("resume-identity-mismatch", details)
-                    raise AdapterError(message, fix=fix, reason="resume-identity-mismatch", details=details) from None
-                return {**job, "pinned_model": short}
-            return job
-        if job["kind"] in ("resume", "revive"):
+            # Admission already checked the manifest. Demand and why read
+            # plain job rows and must not run admission_hold's side effects.
+            identity = job.get("turn_model")
+            if identity is None:
+                turn = self._continuation_manifest(job).get("turn")
+                settings = turn.get("settings") if isinstance(turn, dict) else None
+                if not isinstance(settings, dict) or not isinstance(settings.get("model"), str):
+                    return job  # Older turn manifests may only have a job pin.
+                identity = (turn.get("provider"), settings["model"])
             try:
-                manifest = self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json")
-            except OSError as exc:
-                message, fix = refusals.render("continuation-manifest-unreadable")
-                raise AdapterError(message, fix=fix, reason="continuation-manifest-unreadable") from exc
-            except ValueError:
-                manifest = None
-            if not isinstance(manifest, dict):
-                manifest = {}
+                return {**job, "pinned_model": self.conversations.turn_model(*identity)}
+            except ConversationError as exc:
+                raise Unroutable(exc) from exc
+        if job["kind"] in ("resume", "revive"):
+            manifest = self._continuation_manifest(job)
             if job["kind"] == "resume":
                 source = manifest.get("resume")
                 if not isinstance(source, dict) or not source.get("model_id") or not source.get("native_session_id"):
@@ -3536,17 +3542,30 @@ class Daemon:
                 model = None
                 revive_id = None
                 revive_route = {}
-                if pin is not None:
-                    recorded = None
-                    if args.kind == "revive" and args.caller_session:
+                existing = self.store.one("SELECT * FROM jobs WHERE request_id=?", (args.request_id,))
+                recorded = None
+                revive_replay = False
+                if args.kind == "revive" and args.caller_session:
+                    if existing and existing["kind"] == "revive":
+                        # A retry must not rediscover a different session model.
+                        saved = self._continuation_manifest(existing)
+                        if "revive_pin" in saved and saved["revive_pin"] == pin:
+                            revive_replay = True
+                            model = existing["pinned_model"]
+                            if saved.get("revive_reason"):
+                                revive_route = {"revive_model": model, "revive_reason": saved["revive_reason"]}
+                    if not revive_replay:
                         from .sessions.revive import recorded_model
                         try:
                             recorded = recorded_model(args.caller_session)
                         except OSError:
                             recorded = None
-                        pin = pin.removesuffix("[1m]")
-                        if recorded:
-                            recorded = recorded.removesuffix("[1m]")
+                        recorded = recorded.removesuffix("[1m]") if isinstance(recorded, str) and recorded else None
+                        if pin is None:
+                            pin = recorded
+                        elif isinstance(pin, str):
+                            pin = pin.removesuffix("[1m]")
+                if pin is not None and not revive_replay:
                     try:
                         model = (continuation_model(self.policy, pin) if pin == recorded
                                  else resolve_model(self.policy, pin))
@@ -3566,7 +3585,14 @@ class Daemon:
                             if recorded in self.policy["retired"] and recorded != routed_id:
                                 revive_route = {"revive_model": model, "revive_reason":
                                                 f"the recorded model is retired, routed to {model}"}
+                            elif args.pinned_model is None:
+                                revive_route = {"revive_model": model, "revive_reason":
+                                                f"the session's recorded model, routed to {model}"}
                         # A different explicit pin follows the fresh-work rules.
+                        if pin != recorded and pin in self.policy["retired"] and pin != routed_id:
+                            why = (f"operator substituted {args.pinned_model} for {recorded}" if recorded else
+                                   f"the session model could not be read, requested {args.pinned_model}")
+                            revive_route = {"revive_model": model, "revive_reason": f"{why}, routed to {model}"}
                 if args.needs_shell is not None and type(args.needs_shell) is not bool:
                     raise ValueError("needs_shell must be true or false")
                 if args.provider_qos is not None and (type(args.provider_qos) is not str
@@ -3598,9 +3624,8 @@ class Daemon:
                 # is bound to an enrolled lane id and always includes a model.
                 lane = self._resolve_pin(args, model, reason) if reason is not None else None
                 digest_pin = lane.lane_id if lane else args.pinned_lane
-                existing = self.store.one("SELECT * FROM jobs WHERE request_id=?", (args.request_id,))
                 # C-6.2: a change to resume-only cannot invalidate an accepted payload.
-                replay = existing and model and self.policy["models"][model].get("resume_only")
+                replay = revive_replay or (existing and model and self.policy["models"][model].get("resume_only"))
                 digest = ids.payload_digest(prompt, workdir=str(workdir), workdir_head=head,
                     task=args.task, tier=args.tier, pinned_model=digest_model, pinned_lane=digest_pin,
                     sandbox=FULL_ACCESS if full_access else sandbox.value, exclusions=args.exclusions, out_path=out,
@@ -3774,6 +3799,10 @@ class Daemon:
                 manifest["resume"] = resume
             if revive_id:
                 manifest["revive_model_id"] = revive_id
+            if args.kind == "revive":
+                manifest["revive_pin"] = args.pinned_model
+                if revive_route:
+                    manifest["revive_reason"] = revive_route["revive_reason"]
             if turn is not None:
                 manifest["turn"] = turn
             note = b""
@@ -5130,8 +5159,9 @@ class Daemon:
                            else f"{record.get('error_type')}: {record.get('error')}")
         if decision is None and pending:
             try:
-                decision, source = dataclasses.asdict(self._pick(job, desktop=self._desktop_identity())), "evaluated-now"
-            except ROUTE_ERRORS as exc:
+                route = self._admission_model(job)
+                decision, source = dataclasses.asdict(self._pick(route, desktop=self._desktop_identity())), "evaluated-now"
+            except (*ROUTE_ERRORS, Unroutable, AdapterError) as exc:
                 # C-6.12: on 2026-09-22 this was swallowed and the answer read
                 # "No decision recorded." for five jobs that stopped admission.
                 route_error = f"{type(exc).__name__}: {exc}"
@@ -8969,6 +8999,9 @@ class Daemon:
                 continue
             try:
                 job = self._admission_model(job)
+            except Unroutable as exc:
+                self._unroutable(job, exc, holds)
+                continue
             except AdapterError as exc:
                 self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
                 continue

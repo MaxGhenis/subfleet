@@ -936,28 +936,32 @@ class ConversationService:
         if conversation["workspace_kind"] == "worktree" and not conversation.get("worktree"):
             raise ConversationError("worktree-missing", "the conversation's worktree was not created",
                                     fix="repeat conversation.create with the same request_id")
-        settings = validate_settings(conversation["provider"], args.get("settings") or conversation["settings"])
-        if settings["model"].removesuffix("[1m]") != conversation["settings"]["model"].removesuffix("[1m]"):
-            settings["model"] = self._new_model(conversation["provider"], settings["model"])
-        if widens(conversation["settings"], settings):
-            raise ConversationError("settings-mismatch", "a message cannot widen the conversation's permissions",
-                                    fix="change it with conversation.settings and confirm_widen: true")
-        self._check_codex_policy(conversation["provider"], settings)
+        message_id = canonical_uuid(args["message_id"])
+        existing = self.store.find_message(message_id)
+        if existing and existing["state"] == CANCELLED and existing["state_reason"] == "withdrawn-before-receipt":
+            return self._receipt(existing, created=False)
+        # C-24.2: retries compare the accepted settings, even when the
+        # conversation default or the route for an explicit pin has moved.
+        settings = validate_settings(conversation["provider"], args.get("settings") or
+                                     (existing or conversation)["settings"])
+        routed_model = None
+        if existing is None:
+            if settings["model"].removesuffix("[1m]") != conversation["settings"]["model"].removesuffix("[1m]"):
+                routed_model = self._new_model(conversation["provider"], settings["model"])
+            if widens(conversation["settings"], settings):
+                raise ConversationError("settings-mismatch", "a message cannot widen the conversation's permissions",
+                                        fix="change it with conversation.settings and confirm_widen: true")
+            self._check_codex_policy(conversation["provider"], settings)
         attachments = list(args.get("attachments") or [])
         if conversation["provider"] == "claude":
             size = len(str(args.get("text") or "").encode()) + sum(
                 (self.store.attachment(a) or {}).get("bytes", 0) * 4 // 3 + 64 for a in attachments)
             if size > LIMITS["relay_frame_bytes"] - 65_536:
                 raise ConversationError("message-too-large", "text and images together are too large for one message")
-        message_id = canonical_uuid(args["message_id"])
-        tomb = self.store.one("SELECT * FROM messages WHERE message_id=? AND state='cancelled' "
-                              "AND state_reason='withdrawn-before-receipt'", (message_id,))
-        if tomb:
-            return self._receipt(self.store.message(message_id), created=False)
         message, created = self.store.submit_message(
             conversation_id=conversation["conversation_id"], message_id=message_id,
             after_message_id=args.get("after_message_id"), text=str(args.get("text") or ""),
-            attachments=attachments, settings=settings)
+            attachments=attachments, settings=settings, routed_model=routed_model)
         if created:
             self._yield_wakes(conversation["conversation_id"])
             self.daemon._notify()
@@ -1051,7 +1055,17 @@ class ConversationService:
         refusals.check_fresh_model(policy, short)
         if value.removesuffix("[1m]") in policy.get("retired", {}):
             return self._listed_model(provider, short)
-        return value
+        return self._stored_model(provider, short, value)
+
+    def _stored_model(self, provider: str, short: str, value: str) -> str:
+        """Keep a spelling only if the next turn will resolve it to the selected ID."""
+        policy = self.daemon.policy
+        model_id = policy["models"][short]["id"]
+        try:
+            stored = continuation_model(policy, value, provider=provider)
+        except PolicyError:
+            return model_id
+        return value if policy["models"][stored]["id"] == model_id else model_id
 
     def _suggestion_model(self, provider: str, value: Any) -> str | None:
         """A model hint checked as a turn's model is (C-26.1, C-26.8): one this fleet
@@ -1061,11 +1075,12 @@ class ConversationService:
             return None
         if not isinstance(value, str) or len(value) > 80:
             raise ConversationError("bad-model", "model must name a model in at most 80 characters")
+        if value.removesuffix("[1m]") in self.daemon.policy.get("retired", {}):
+            raise ConversationError("unknown-model", "model must name an active model this fleet routes",
+                                    fix="pick a model from models.list")
         short = policy_model(self.daemon.policy, provider, value)
         listed = self._listed_model(provider, short)
-        if value.removesuffix("[1m]") in self.daemon.policy.get("retired", {}) or value == short:
-            return listed
-        return value
+        return listed if value == short else value
 
     def _listed_model(self, provider: str, short: str) -> str:
         entry = next((m for m in self.op_models_list({"provider": provider}, None)["models"] if m["short"] == short),
@@ -1073,7 +1088,7 @@ class ConversationService:
         if entry is None or entry["retired"]:
             raise ConversationError("unknown-model", "model must name an active model this fleet routes",
                                     fix="pick a model from models.list")
-        return entry["value"]
+        return self._stored_model(provider, short, entry["value"])
 
     def _default_model(self, provider: str) -> str:
         listed = self.op_models_list({"provider": provider}, None)
@@ -1124,7 +1139,10 @@ class ConversationService:
         if provider not in PROVIDERS:
             raise ConversationError("bad-provider", "provider is claude or codex")
         words, scrubbed = suggestions.normalize(args.get("title"), args.get("tldr"), args.get("brief"))
-        model = self._suggestion_model(provider, args.get("model"))
+        hint = args.get("model")
+        # C-25.7: compare an accepted request before looking up today's route.
+        existing = self.store.one("SELECT 1 FROM suggestions WHERE request_id=?", (request_id,))
+        model = None if existing else self._suggestion_model(provider, hint)
         worktree = args.get("worktree", False)
         if not isinstance(worktree, bool):
             raise ConversationError("bad-worktree", "worktree must be true or false")
@@ -1132,7 +1150,8 @@ class ConversationService:
         row, created = self.suggestions.add(
             request_id=request_id, words=words, origin=origin["conversation_id"] if origin else None,
             origin_message=message, creator_session=session, creator_job=job, workspace=workspace,
-            worktree=worktree, provider=provider, model=model, workspace_kind=kind, repository=repository,
+            worktree=worktree, provider=provider, model=hint or None, routed_model=model,
+            workspace_kind=kind, repository=repository,
             per_origin=suggestions.PER_ORIGIN_OPEN, open_max=suggestions.OPEN_MAX)
         return {"suggestion": suggestions.view(row, full_brief=True), "created": created, "scrubbed": scrubbed}
 
@@ -2974,22 +2993,29 @@ class ConversationService:
             return False
         return True
 
+    def turn_model(self, provider: str, value: str) -> str:
+        """C-11.11: only a stored provider ID can authorize a resume-only turn."""
+        policy = self.daemon.policy
+        short = policy_model(policy, provider, value, continuation=True)
+        if policy["models"][short]["id"] != value.removesuffix("[1m]"):
+            refusals.check_fresh_model(policy, short)
+        return short
+
     def _submit_turn(self, conversation: dict, message: dict) -> dict:
         daemon = self.daemon
         provider = conversation["provider"]
         settings = message["settings"]
+        if message.get("routed_model"):
+            settings = {**settings, "model": message["routed_model"]}
         # Recheck persisted/native conversations and paths that changed since creation.
         self._check_workspace(provider, conversation["workspace"], settings)
         value = settings["model"]
-        short = policy_model(daemon.policy, provider, value, continuation=True)
-        if daemon.policy["models"][short]["id"] != value.removesuffix("[1m]"):
-            # Only an ID match authorizes a resume-only entry. A retired
-            # spelling with no such match moves to the current catalog value.
-            refusals.check_fresh_model(daemon.policy, short)
-            if value.removesuffix("[1m]") in daemon.policy.get("retired", {}):
-                routed = self._listed_model(provider, short)
-                self.store.move_retired_model(conversation["conversation_id"], message["message_id"], value, routed)
-                settings = {**settings, "model": routed}
+        short = self.turn_model(provider, value)
+        base = value.removesuffix("[1m]")
+        if daemon.policy["models"][short]["id"] != base and base in daemon.policy.get("retired", {}):
+            routed = self._listed_model(provider, short)
+            self.store.move_retired_model(conversation["conversation_id"], message["message_id"], value, routed)
+            settings = {**settings, "model": routed}
         effort_default = None
         if not settings.get("effort"):
             effort_default = self._default_effort(provider, daemon.policy["models"][short]["id"])
@@ -3324,7 +3350,7 @@ class ConversationService:
             # C-26.7: the continuation is written first, so no reader sees the
             # limited message failed without it; it cannot dispatch while the
             # original is live.
-            self._continue_elsewhere(conversation, message)
+            self._continue_elsewhere(conversation, message, model=runner.spec.model_id)
         block = "delivery-unknown" if steer_unknown else settlement.block
         if block and self.store.conversation(conversation["conversation_id"])["blocked_by"] != block:
             # Before the message settles, so a settlement cut short (close() refusing
@@ -3402,7 +3428,7 @@ class ConversationService:
             "SELECT 1 FROM messages WHERE conversation_id=? AND state='delivery-unknown'",
             (runner.conversation_id,)))
 
-    def _continue_elsewhere(self, conversation: dict, message: dict) -> None:
+    def _continue_elsewhere(self, conversation: dict, message: dict, *, model: str | None = None) -> None:
         """D-6, C-26.7: a Claude conversation continues on another account with a
         labelled continuation; the original is never sent again."""
         if conversation["provider"] != "claude" or not conversation["settings"].get("auto_continue", True):
@@ -3417,7 +3443,9 @@ class ConversationService:
                               "ORDER BY seq DESC LIMIT 1", (conversation["conversation_id"],))
         self.store.submit_message(conversation_id=conversation["conversation_id"], message_id=str(uuid.uuid4()),
                                   after_message_id=last["message_id"] if last else None, text=CONTINUATION_TEXT,
-                                  attachments=[], settings=message["settings"], origin="failover",
+                                  attachments=[], settings={**message["settings"],
+                                                            "model": model or message["settings"]["model"]},
+                                  origin="failover",
                                   continues=message["message_id"])
 
     # --- the daemon's launch and finalize seams --------------------------------
@@ -3429,22 +3457,22 @@ class ConversationService:
         if not turn:
             raise AdapterError("turn job has no turn manifest", fix="the dispatcher creates turn jobs",
                                reason="turn-manifest")
+        if lane.provider == "codex" and (guard_result is None or not guard_result.override):
+            raise AdapterError("a Codex turn needs the verified never-rules guard", code=7, reason="turn-guard")
+        # Either provider's turn may have been queued before retirement.
+        # Keep the manifest immutable and migrate only the old default.
+        value = turn["settings"]["model"]
+        base = value.removesuffix("[1m]")
+        if base != model_id and base in self.daemon.policy.get("retired", {}):
+            routed = self._new_model(lane.provider, value)
+            self.store.move_retired_model(turn["conversation_id"], turn["message_id"], value, routed)
+            turn["settings"]["model"] = routed
         if lane.provider == "claude":
-            # An older daemon could queue a turn before its ID was retired.
-            # Keep its immutable manifest and replay the actual launch value.
-            value = turn["settings"]["model"]
-            base = value.removesuffix("[1m]")
-            if base != model_id and base in self.daemon.policy.get("retired", {}):
-                routed = self._new_model(lane.provider, value)
-                self.store.move_retired_model(turn["conversation_id"], turn["message_id"], value, routed)
-                turn["settings"]["model"] = routed
             launch = claude_launch(turn, attempt_id=attempt["attempt_id"], attempt_dir=adir, lane=lane,
                                    credential_env=credential_env, model_id=model_id)
             if value != turn["settings"]["model"]:
                 launch.notes["routed_model"] = turn["settings"]["model"]
             return launch
-        if guard_result is None or not guard_result.override:
-            raise AdapterError("a Codex turn needs the verified never-rules guard", code=7, reason="turn-guard")
         launch = codex_launch(turn, attempt_id=attempt["attempt_id"], attempt_dir=adir, lane=lane,
                               credential_env=credential_env, model_id=model_id,
                               executable=guard_result.executable or "codex", override=guard_result.override,

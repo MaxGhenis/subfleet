@@ -261,7 +261,7 @@ def test_c25_6_only_a_person_starts_or_dismisses(people):
     assert conversation_ids(svc) == made and svc.suggestions.get(sid)["started_conversation_id"] is None
 
 
-@pytest.mark.parametrize("when", ["before-suggestion", "before-start"])
+@pytest.mark.parametrize("when", ["before-suggestion", "before-start", "before-replay"])
 def test_suggestion_resolves_retired_model_for_new_conversation(people, when):
     """C-11.11: a suggestion may predate the retirement of its model."""
     svc = people
@@ -275,11 +275,16 @@ def test_suggestion_resolves_retired_model_for_new_conversation(people, when):
 
     if when == "before-suggestion":
         retire()
-    row = suggest(svc, model=old, workspace=svc.test_workspace)["suggestion"]
-    if when == "before-start":
-        retire()
-    else:
-        assert row["model"] == policy["models"]["opus"]["id"]
+        for value in (old, old + "[1m]"):
+            refused("unknown-model", 2, suggest, svc, model=value)
+        return
+    args = {"request_id": str(uuid.uuid4()), "model": old, "workspace": svc.test_workspace}
+    row = suggest(svc, **args)["suggestion"]
+    retire()
+    if when == "before-replay":
+        replay = suggest(svc, **args)
+        assert not replay["created"] and replay["suggestion"] == row
+        refused("suggestion-id-conflict", 2, suggest, svc, **args, title="Something else")
     view = svc.handle("suggestion.start", {"suggestion_id": row["suggestion_id"]}, PERSON)["conversation"]
     assert view["settings"]["model"] == policy["models"]["opus"]["id"]
 
