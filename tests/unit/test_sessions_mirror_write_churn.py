@@ -37,6 +37,58 @@ def rewrite(path, **changes):
     temporary.replace(path)
 
 
+@pytest.mark.parametrize("reject", [0, 1], ids=["first-write", "rollback"])
+def test_ultracode_hot_retry_only_counts_publication(world, monkeypatch, reject):
+    """C-23.28: record the hold transition once and only a successful sync as work."""
+    from subfleet.store import Store
+    from subfleet.timers import Timers
+
+    running, paths, _clock = world
+    running.policy["sessions"]["mirror_ultracode_default"] = "off"
+    rewrite(paths[0], lastFocusedAt=42)
+    write = mirror._write_json
+    sidecars = []
+    blocked = True
+
+    def publish(path, value, **kwargs):
+        if path == running.sidecar_path:
+            sidecars.append(value["hot"])
+        if blocked and path == paths[reject]:
+            return None
+        return write(path, value, **kwargs)
+
+    monkeypatch.setattr(mirror, "_write_json", publish)
+    store = Store(running.root / "state.sqlite3")
+    timers = Timers(store, running.root, running.policy)
+    timers._session_mirror = running
+
+    def events():
+        return [row["kind"] for row in store.query(
+            "SELECT kind, data_json FROM events WHERE kind IN ('timer.run', 'timer.error')")
+            if json.loads(row["data_json"]).get("timer") == "mirror_hot"]
+
+    try:
+        timers._run("mirror_hot")
+        assert not events()
+        assert len(sidecars) == 1 and sidecars[0]["flags_held"] == 1
+        assert sidecars[0]["flag_synced"] == 0
+        sidecars.clear()
+        timers._run("mirror_hot")
+        assert not events() and not sidecars
+        assert all(json.loads(path.read_text())["sessionSettings"]["ultracode"] is True
+                   for path in paths)
+        blocked = False
+        timers._run("mirror_hot")
+        assert events() == ["timer.run"]
+        assert len(sidecars) == 1 and sidecars[0]["flag_synced"] == 1
+        assert not sidecars[0]["flags_held"]
+        assert all(json.loads(path.read_text())["sessionSettings"]["ultracode"] is False
+                   for path in paths)
+    finally:
+        timers.stop()
+        store.close()
+
+
 @pytest.mark.parametrize("pass_kind", ["full", "hot"])
 def test_focus_saves_do_not_rewrite_an_unchanged_base(world, monkeypatch, pass_kind):
     """C-23.28: a non-flag app save can require inventory work without a new

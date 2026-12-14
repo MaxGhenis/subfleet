@@ -65,12 +65,12 @@ def unreadable(monkeypatch, bad):
     monkeypatch.setattr(mirror, "_read_entry", failing)
 
 
-def service(world):
+def service(world, *, ultracode_default=False):
     """Run the same synchronous worker used by a full pass's lock holder."""
     running = world[2]
     if running._hot_worker is None:
         running._hot_worker = running._fork_hot()
-        running._hot_options = mirror.Options()
+        running._hot_options = mirror.Options(ultracode_default=ultracode_default)
     before = running._hot_epoch
     running._service_hot()
     return running._hot_epoch - before
@@ -287,7 +287,7 @@ def test_service_settings_only_copy_write_increments_epoch(world):
     running = world[2]
     before = read(running.flags_path)
     rewrite(entry(world), sessionSettings={})
-    assert service(world) == 1
+    assert service(world, ultracode_default=True) == 1
     assert read(entry(world))["sessionSettings"]["ultracode"]
     assert read(running.flags_path) == before
 

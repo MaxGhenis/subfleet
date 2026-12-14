@@ -19,8 +19,9 @@ def test_shipped_policy_preserves_raw_hash_and_disabled_ramp_defaults():
     # admission decision even when the ramp is absent or disabled (C-6.18 R6).
     # D-PROBE-DEADLINE1 adds the admission deadline to the shipped bytes,
     # D-WAKE-CALLER1 adds three session keys and D-REVIEW-FAMILY1 updates the
-    # shipped reviewer choices; loading ramp defaults still changes no bytes.
-    before = "299189fa51b5dfc4bfbf2f1e435cc642bb55671db51ca1df0e1ffee9c748d042"
+    # shipped reviewer choices, and #432 turns the mirror's Ultracode default
+    # off; loading ramp defaults still changes no bytes.
+    before = "493cd7660a4de9fd74731c77f5925078cef9ff90aab23a6910c6b993a65af067"
     assert "ramp" not in json.loads(DEFAULT_POLICY_PATH.read_bytes())["admission"]
     assert policy_hash(DEFAULT_POLICY_PATH) == before
     loaded = load_policy(DEFAULT_POLICY_PATH)
