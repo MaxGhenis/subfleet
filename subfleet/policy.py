@@ -1131,6 +1131,13 @@ def model_by_id(policy: Mapping[str, Any], model_id: str, *, hint: str | None = 
                default=None)
 
 
+def continuation_model(policy: Mapping[str, Any], value: str, *, provider: str | None = None) -> str:
+    """C-11.11, C-23.39: stored conversation and session IDs outrank retired aliases."""
+    base = value.removesuffix("[1m]")
+    return (model_by_id(policy, base, provider=provider)
+            or resolve_model(policy, base, provider=provider, note=False))
+
+
 def resolve_model(policy: Mapping[str, Any], name: str, *, key: str = "pinned_model",
                   note: bool = True, provider: str | None = None) -> str:
     """C-11.1: resolve a short name, then a retired alias, then an ID."""

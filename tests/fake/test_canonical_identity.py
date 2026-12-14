@@ -251,7 +251,8 @@ def test_binding_during_preparation_is_refused_inside_reservation(tmp_path, kind
         if kind == "resume":
             service.store.update_job(job, kind="resume")
             manifest = service._read_json(service.root / "jobs" / job / "manifest.json")
-            manifest["resume"] = {"native_session_id": MINIMAL}
+            manifest["resume"] = {"native_session_id": MINIMAL,
+                                  "model_id": service.policy["models"]["haiku"]["id"]}
             service._publish("manifest", service.root / "jobs" / job / "manifest.json", daemon_module.json_bytes(manifest))
         patch.setattr(catalog, "native_session", lambda *_args, **_kw: {
             "continuable": True, "model_value": "haiku", "permission": "read-only",
@@ -276,6 +277,8 @@ def test_binding_during_preparation_is_refused_inside_reservation(tmp_path, kind
         assert bound
         assert service.store.get_job(job)["state"] == "failed"
         assert service.store.get_job(job)["rc"] == 7
+        notice = service.store.one("SELECT text FROM notices WHERE job_id=?", (job,))
+        assert "continues only in its conversation" in notice["text"]
         assert not service.store.list_attempts(job)
         assert not any(row["holder"] == job for row in service.store.list_leases())
 

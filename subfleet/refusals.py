@@ -220,6 +220,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
                             "submit a fresh dispatch to use different MCP servers"),
     "resume-mcp-unreadable": ("the source job's MCP servers cannot be read",
                               "restore the source's MCP configuration or submit a fresh dispatch naming the servers"),
+    "continuation-manifest-unreadable": ("the resume or revive manifest could not be read",
+                                         "check access to the job's manifest.json and resubmit"),
     "resume-identity-missing": ("resume source identity is missing", "resubmit the resume from the original job"),
     "resume-identity-mismatch": ("no policy entry serves the recorded model {model}",
                                  "add a resume_only entry with id {model} to the policy"),
@@ -715,7 +717,7 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
 
 
 def check_fresh_model(policy: dict, short: str) -> None:
-    """C-11.11: a new job or turn must use a model available for fresh work."""
+    """C-11.11: a new job or conversation must use a model available for fresh work."""
     from .adapters.base import AdapterError
     from .policy import default_model
 

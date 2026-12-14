@@ -181,6 +181,15 @@ def test_retention_error_is_type_only_and_deferred_keeps_count():
     assert not service._worker_failures
 
 
+def _paced_keys(clause):
+    listed = clause.split("The paced keys are ", 1)[1].split("`. ", 1)[0]
+    return set(listed.split("`")[1::2])
+
+
+def test_c5_10_parses_dotted_keys():
+    assert _paced_keys("The paced keys are `nonexistent.key` and `other`. See `next`.") == {"nonexistent.key", "other"}
+
+
 def test_c5_10_names_every_paced_worker_key():
     source = Path(daemon_module.__file__)
     contract = (source.parents[1] / "docs/acceptance-contract.md").read_text()
@@ -198,8 +207,7 @@ def test_c5_10_names_every_paced_worker_key():
             keys.add("<attempt_id>")
         else:
             keys.add(ast.literal_eval(key))
-    listed = clause.split("The paced keys are ", 1)[1].split(".", 1)[0]
-    assert keys and keys == set(listed.split("`")[1::2])
+    assert keys and keys == _paced_keys(clause)
 
 
 def test_caller_wake_scan_gate_preserves_failure_streak(monkeypatch):
