@@ -57,6 +57,10 @@ TASKS_IF_NOTE_PREFIX_V2_CAPABILITY = "tasks.if_note_prefix.v2"
 #: sends a sandbox target only to a daemon that lists this.
 TASKS_SANDBOX_CAPABILITY = "tasks.sandbox.v1"
 
+#: C-11.10 (D-SANDBOX-HOLD-ALL1): sandbox holds include writable conversation
+#: turns and detached jobs with no task, including full-access jobs.
+TASKS_SANDBOX_V2_CAPABILITY = "tasks.sandbox.v2"
+
 #: C-6.21/22: `submit` retains caller family, review subject and review round.
 #: Older daemons ignore these fields, so callers discover support before sending them.
 REVIEW_SUBJECT_CAPABILITY = "review.subject.v1"

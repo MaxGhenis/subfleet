@@ -4,7 +4,7 @@ Review r1's probes p6 and p7 failed first on `AF_UNIX path too long`. These use 
 short `/tmp` state root of `tests/unit/conftest.py`.
 
 - p6, a new CLI and an older daemon: the CLI asks `capabilities` before it sends a
-  sandbox target. Without `tasks.sandbox.v1` it refuses `task-hold-capability`
+  sandbox target. Without `tasks.sandbox.v2` it refuses `task-hold-capability`
   (exit 6) naming that capability, and the daemon hears no `tasks` request.
 - A task target is unchanged: no capabilities preflight, the old wire shape.
 - A new CLI and a new daemon: the real advertisement lets the request through.
@@ -24,10 +24,11 @@ from tests.task_hold_support import fresh_daemon
 UNTIL = "2099-06-01T00:00:00Z"
 ARGV = {"hold": ["tasks", "hold", "--sandbox", "workspace-write", "--until", UNTIL, "--note", "disk: brake"],
         "release": ["tasks", "release", "--sandbox", "workspace-write"]}
-REFUSAL = {"refused": "task-hold-capability", "capability": "tasks.sandbox.v1"}
+REFUSAL = {"refused": "task-hold-capability", "capability": "tasks.sandbox.v2"}
 #: What an older daemon answers `capabilities` with: release/217 before #309 (both
 #: condition capabilities), one that lists no tasks capability, and one older than the op.
 OLDER = {
+    "sandbox-v1": {"capabilities": lambda request: {"protocol": 1, "capabilities": ["tasks.sandbox.v1"]}},
     "release-217-before-309": {"capabilities": lambda request: {"protocol": 1, "capabilities": [
         protocol.TASKS_IF_NOTE_PREFIX_CAPABILITY, protocol.TASKS_IF_NOTE_PREFIX_V2_CAPABILITY]}},
     "no-tasks-capability": {"capabilities": lambda request: {"protocol": 1, "capabilities": ["conversations.v1"]}},
@@ -39,6 +40,8 @@ def test_the_daemon_advertises_sandbox_holds():
     from subfleet.conversations import service
     assert protocol.TASKS_SANDBOX_CAPABILITY == "tasks.sandbox.v1"
     assert protocol.TASKS_SANDBOX_CAPABILITY in service.CAPABILITIES
+    assert "tasks.sandbox.v2" in service.CAPABILITIES
+    assert protocol.TASKS_SANDBOX_V2_CAPABILITY == "tasks.sandbox.v2"
 
 
 @pytest.mark.parametrize("older", OLDER)
@@ -53,7 +56,7 @@ def test_p6_a_new_cli_sends_no_sandbox_target_to_an_older_daemon(daemon, capsys,
     captured = capsys.readouterr()
     assert (json.loads(captured.out) if as_json else captured.out) == (REFUSAL if as_json else "")
     assert ("task-hold-capability: tasks " + action + " --sandbox needs daemon capability "
-            "`tasks.sandbox.v1`; this daemon does not support sandbox holds") in captured.err
+            "`tasks.sandbox.v2`; this daemon cannot hold all writable jobs and turns") in captured.err
     assert "fix: subfleet daemon stop && subfleet daemon start" in captured.err
     assert "unknown task" not in captured.err
     assert server.ops() == ["capabilities"] and sent == []

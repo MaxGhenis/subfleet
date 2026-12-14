@@ -14,7 +14,9 @@ from contextlib import contextmanager
 import pytest
 from hypothesis import example, given, settings, strategies as st
 
-from subfleet import protocol, task_holds
+from subfleet import daemon as daemon_module, protocol, task_holds
+from subfleet.contracts import FULL_ACCESS
+from subfleet.conversations import waits
 from tests.disk_floor_model import stamp
 from tests.fake.test_admission_latency import measure
 from tests.task_hold_support import attempts, finish, fresh_daemon, hold, job, submit, turn
@@ -51,19 +53,17 @@ def listing(service) -> list[dict]:
 
 
 def model_end(spec, task_ends, sandbox_end, now):
-    """Latest active end, with the turn/no-task exception and conservative empty sandbox."""
+    """Only a task hold exempts turns and jobs with no task."""
     task, sandbox, kind = spec
-    if kind == "turn" or not task:
-        return None
-    ends = [task_ends.get(task, 0)]
+    ends = [task_ends.get(task, 0)] if task and kind != "turn" else []
     if (sandbox or "workspace-write") == "workspace-write":
         ends.append(sandbox_end or 0)
     return max((end for end in ends if end > now), default=None)
 
 
 def sandbox_covers(spec, sandbox_end, now):
-    task, sandbox, kind = spec
-    return bool(task and kind != "turn" and (sandbox or "workspace-write") == "workspace-write"
+    _, sandbox, _ = spec
+    return bool((sandbox or "workspace-write") == "workspace-write"
                 and sandbox_end is not None and sandbox_end > now)
 
 
@@ -270,15 +270,71 @@ def test_empty_sandbox_is_conservatively_held():
         assert attempts(service, jobs["generated-0"]) == [], "empty sandbox: job escaped the hold"
 
 
-def test_s5_turns_and_jobs_without_a_task_are_never_held():
-    """Invariant 5 / mutant 3: neither hold can stop turns or jobs without tasks."""
+def test_s5_only_the_sandbox_hold_covers_writable_turns_and_jobs_without_a_task():
     with fleet() as (service, harness, clock, signals):
-        specs = [("build", "workspace-write", "turn"), ("review", "", "turn"),
-                 (None, "workspace-write", "dispatch"), (None, "", "dispatch")]
-        jobs = jobs_from(service, harness, specs)
-        install_holds(service, {"build": 100, "review": 100}, 100)
+        specs = [("review", "workspace-write", "turn"), ("review", "", "turn"),
+                 (None, "workspace-write", "dispatch"), (None, "", "dispatch"),
+                 (None, "read-only", "turn"), (None, "read-only", "dispatch")]
+        jobs = list(jobs_from(service, harness, specs).values())
+        install_holds(service, {"review": 200}, 100)
         service._admit()
-        assert all(len(attempts(service, ident)) == 1 for ident in jobs.values()), "S5: exempt job was held"
+        assert [len(attempts(service, ident)) for ident in jobs] == [0, 0, 0, 0, 1, 1]
+        assert [(row.get("task") or row.get("sandbox"), row["waiting"]) for row in listing(service)] == [
+            ("review", 0), ("workspace-write", 4)]
+        assert sandbox_release(service)["woken"] == 4
+        service._admit()
+        assert all(len(attempts(service, ident)) == 1 for ident in jobs)
+
+
+@pytest.mark.parametrize("end", ["release", "expiry"])
+@pytest.mark.parametrize("kind,sandbox", [("turn", "workspace-write"), ("dispatch", "workspace-write"),
+                                          ("dispatch", FULL_ACCESS)])
+def test_writable_work_submitted_during_a_sandbox_hold(monkeypatch, kind, sandbox, end):
+    """The turn and detached passes both take new arrivals and clear their waits."""
+    with fleet() as (service, harness, clock, signals):
+        sandbox_hold(service, 100)
+        notes = []
+        if kind == "turn":
+            def note_wait(message_id, job_id, reason):
+                notes.append(reason)
+                return True
+
+            monkeypatch.setattr(service.conversations.store, "note_wait", note_wait)
+            args = protocol.SubmitArgs(**harness.submit_args(
+                request_id="turn:message-393:0", kind="turn", name="turn-conversation-393", sandbox=sandbox,
+                in_place=True, independent=True, no_preamble=True, max_attempts=1))
+            ident = service.submit(args, turn={"conversation_id": "conversation-393", "message_id": "message-393",
+                                               "provider": "codex", "allow_main": True, "digest": "digest-393"})["job_id"]
+        else:
+            service.policy["full_access"] = {"tasks": ["*"]}
+            monkeypatch.setattr(daemon_module, "git_head", lambda *args, **kwargs: "a" * 40)
+            monkeypatch.setattr(daemon_module, "git_common_dir", lambda *args, **kwargs: None)
+            monkeypatch.setattr(daemon_module, "_git_prefix", lambda *args, **kwargs: ".")
+            ident = submit(service, harness, None, "writer-393", sandbox=sandbox)
+        row = job(service, ident)
+        assert not row["task"] and row["sandbox"] == "workspace-write"
+        assert bool(row["full_access"]) == (sandbox == FULL_ACCESS)
+        service._admit()
+        assert attempts(service, ident) == []
+        row = job(service, ident)
+        assert (row["state"], row["wait_reason"], row["next_check_at"]) == ("waiting", "task-held", stamp(100))
+        assert service._holds[ident] == {"reason": "task-held", "sandbox": "workspace-write", "until": stamp(100),
+                                         "note": "disk brake", "next_check_at": stamp(100)}
+        if kind == "turn":
+            assert notes == [f"admission: the operator holds sandbox workspace-write until {stamp(100)} (disk brake)"]
+        if end == "release":
+            assert sandbox_release(service)["woken"] == 1
+            assert job(service, ident)["state"] == "queued"
+        else:
+            clock[0] = 100
+        service._admit()
+        assert len(attempts(service, ident)) == 1
+        assert ident not in service._holds
+        assert job(service, ident)["wait_reason"] is None
+        assert job(service, ident)["next_check_at"] is None
+        if kind == "turn":
+            assert notes[-1] == waits.PLACED
+        assert signals == []
 
 
 def test_expired_sandbox_hold_stops_nothing_without_being_reaped():
@@ -322,11 +378,11 @@ def test_s7_hold_list_replace_release_round_trip():
     with fleet() as (service, harness, clock, signals):
         sandbox_hold(service, 100, note="first brake")
         assert listing(service) == [{"sandbox": "workspace-write", "until": stamp(100),
-                                     "note": "first brake", "since": stamp(0)}]
+                                     "note": "first brake", "since": stamp(0), "waiting": 0}]
         clock[0] = 10
         sandbox_hold(service, 200, note="second brake")
         assert listing(service) == [{"sandbox": "workspace-write", "until": stamp(200),
-                                     "note": "second brake", "since": stamp(0)}]
+                                     "note": "second brake", "since": stamp(0), "waiting": 0}]
         row = service.store.one("SELECT * FROM leases WHERE lease_key='sandbox-hold:workspace-write'")
         assert (row["acquired_at"], row["expires_at"], row["holder"]) == \
             (stamp(0), stamp(200), "operator: second brake")
@@ -427,7 +483,7 @@ def test_sandbox_hold_survives_lease_reapers_and_is_outside_task_range():
             service.store.release_leases(holder)
         service._recover_probes()
         assert listing(service) == [{"sandbox": "workspace-write", "until": stamp(100),
-                                     "note": "disk brake", "since": stamp(0)}], "reaper deleted sandbox hold"
+                                     "note": "disk brake", "since": stamp(0), "waiting": 0}], "reaper deleted sandbox hold"
         low, high = task_holds.ROWS_PARAMS
         assert not low <= "sandbox-hold:workspace-write" < high, "sandbox key entered the task-hold range"
 

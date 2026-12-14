@@ -107,5 +107,5 @@ def test_sequences_match_one_row_model_for_two_automations_and_operator(steps):
             }])
             assert service.store.query(task_holds.ROWS_SQL, task_holds.ROWS_PARAMS) == expected_rows, "CAS-model: lease differs"
             assert service.dispatch("tasks", {"action": "list"}) == {
-                "task_holds": [model.reply()] if model is not None and model.until > now else []
+                "task_holds": [{**model.reply(), "waiting": 0}] if model is not None and model.until > now else []
             }, "CAS-model: listing differs"
