@@ -12,12 +12,20 @@ from __future__ import annotations
 import copy
 import json
 import os
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
+from hypothesis import given, settings, strategies as st
 
 from subfleet import daemon as daemon_module
-from subfleet.contracts import Outcome, OutcomeClass
+from subfleet.contracts import ClockSource, Closure, ClosureReason, Outcome, OutcomeClass
+from subfleet.daemon import after
+from tests.fake.test_admission_latency import fleet_daemon
+from tests.fake.test_admission_properties import end, lane, measured
+from tests.fake.test_idle_capacity_events import clock, release  # noqa: F401
+from tests.fake.test_probe_turn import CUT, Probes
 from tests.machine_guard_reference import LEGACY_GUARD
 from tests.caps import capped
 from tests.fake.test_state_contract import receipt_fixture, reserve, state_daemon  # noqa: F401 (fixture)
@@ -742,3 +750,284 @@ def test_c10_3_a_record_is_never_older_than_the_one_before_it(state_daemon):
         daemon._desktop_record_lock.release()
     recorder.join(10)
     assert [row["in_use"] for row in _uses(daemon)] == []
+
+
+# A lane can have scarce starts even when the pool has no count cap.
+@pytest.fixture
+def opening(state_daemon, clock, monkeypatch):
+    service, harness = state_daemon
+    service.policy["admission"].update(priority_callers=["fixture-first"], prove_idle_s=900)
+    monkeypatch.setattr("subfleet.store.utc_now", daemon_module.utcnow)
+    monkeypatch.setattr(daemon_module, "git_head", lambda *a, **kw: None)
+    monkeypatch.setattr(daemon_module, "git_toplevel", lambda *a, **kw: None)
+    monkeypatch.setattr(service, "_workspace", lambda job: (job["workdir"], None, None, []))
+    return service, harness, clock
+
+
+@pytest.mark.parametrize("event", ["release", "release-needs-probe", "release-same-tier", "pilot-answer", "slot-free"])
+def test_open_lane_after_census_respects_priority_order(opening, monkeypatch, event):
+    """The change can commit after the pass has polled for it, before the first look."""
+    service, harness, _ = opening
+    probes = Probes(service, monkeypatch)
+    if event != "release-needs-probe":
+        measured(service, "codex-1")
+    if event == "slot-free":
+        service.policy["caps"]["max_in_flight_per_lane"] = 1
+    if event.startswith("release"):
+        closure = service.store.add_closure(Closure("codex-1", "account", after(7200),
+                                                    ClosureReason.OPERATOR_HOLD, ClockSource.REPORTED, "fixture"))
+    else:
+        pilot = submit(service, harness, "pilot")
+        service._admit()
+        attempt, = service.store.list_attempts(pilot)
+    caller = "fixture-other" if event == "release-same-tier" else "fixture-first"
+    head = submit(service, harness, "first", tier="hard", caller_session=caller)
+    service._admit()
+    assert head in service._capacity_waits
+    service.store.update_job(head, next_check_at=after(30))
+    later = submit(service, harness, "later", tier="hard" if event == "release-same-tier" else "trivial",
+                   pinned_model="terra", caller_session=caller)
+    news = service._take_answer_news
+
+    def after_census():
+        result = news()
+        if event.startswith("release"):
+            release(service, closure)
+        elif event == "pilot-answer":
+            service._record_answer("codex-1", "stream", attempt=attempt)
+        else:
+            end(service, pilot)
+        return result
+
+    monkeypatch.setattr(service, "_take_answer_news", after_census)
+    service._admit()
+    assert [j for j in reservation_order(service) if j in (head, later)][:1] == [head]
+    assert probes.jobs() == ([head] if event == "release-needs-probe" else [])
+
+
+@pytest.mark.parametrize("priority", [True, False])
+def test_open_lane_reading_ends_probe_wait_without_another_probe(opening, monkeypatch, priority):
+    service, harness, _ = opening
+    caller = "fixture-first" if priority else "fixture-other"
+    head = submit(service, harness, "first", tier="hard", caller_session=caller)
+    probes = Probes(service, monkeypatch, [(CUT, 1)])
+    service._admit()
+    assert service._capacity_waits[head]["expedite"] is False
+    measured(service, "codex-1")
+    later = submit(service, harness, "later", tier="hard", caller_session=caller)
+    service._admit()
+    assert probes.jobs() == [head]
+    assert reservation_order(service) == [head]     # first is the pilot
+
+
+@pytest.mark.parametrize("event", ["release", "release-same-tier", "reading"])
+def test_open_lane_during_later_look_returns_to_the_waiter(opening, monkeypatch, event):
+    service, harness, _ = opening
+    probes = Probes(service, monkeypatch, [(CUT, 1)])
+    if event != "reading":
+        measured(service, "codex-1")
+        hold = service.store.add_closure(Closure("codex-1", "account", after(120),
+                                                ClosureReason.OPERATOR_HOLD, ClockSource.REPORTED, "fixture"))
+    caller = "fixture-other" if event == "release-same-tier" else "fixture-first"
+    head = submit(service, harness, "first", tier="hard", caller_session=caller)
+    service._admit()
+    if event != "reading":
+        service.store.update_job(head, next_check_at=after(30))
+    later = submit(service, harness, "later", tier="hard" if event == "release-same-tier" else "standard",
+                   caller_session="fixture-other")
+    prepare = service._workspace
+
+    def open_on_later(row):
+        if row["job_id"] == later:
+            if event == "reading":
+                measured(service, "codex-1")
+            else:
+                release(service, hold)
+            monkeypatch.setattr(service, "_workspace", prepare)
+        return prepare(row)
+
+    monkeypatch.setattr(service, "_workspace", open_on_later)
+    service._admit()
+    assert reservation_order(service) == [head]
+    assert probes.jobs() == ([head] if event == "reading" else [])
+
+
+def test_open_lane_probe_clock_keeps_only_thirty_seconds_of_starts(opening, monkeypatch):
+    service, harness, advance = opening
+    head = submit(service, harness, "first", tier="hard", caller_session="fixture-first")
+    later = submit(service, harness, "later", tier="standard", pinned_model="terra")
+    probes = Probes(service, monkeypatch, [(CUT, 1)])
+    service._admit()
+    assert reservation_order(service) == []
+    assert service._holds[later]["behind"] == head
+    assert service.store.acquire_lease("out:/fixture-never-exists", "fixture-unrelated")
+    service._admit()
+    service.store.release_leases("fixture-unrelated")
+    advance(29)
+    service._admit()
+    assert probes.jobs() == [head] and not reservation_order(service)
+    advance(1)
+    service._admit()
+    assert probes.jobs() == [head] and reservation_order(service) == [later]
+
+
+def test_open_lane_probe_free_look_cannot_spend_the_provider_clock(opening, monkeypatch):
+    service, harness, advance = opening
+    head = submit(service, harness, "first", tier="hard", caller_session="fixture-first")
+    probes = Probes(service, monkeypatch, [(CUT, 1)])
+    service._admit()
+    deadline = service.store.get_job(head)["next_check_at"]
+    measured(service, "codex-1")
+    prepare = service._workspace
+
+    def reading_lost(job):
+        with service.store.transaction("fixture.reading_lost") as tx:
+            tx.execute("DELETE FROM readings")
+        monkeypatch.setattr(service, "_workspace", prepare)
+        return prepare(job)
+
+    monkeypatch.setattr(service, "_workspace", reading_lost)
+    service._admit()
+    assert probes.jobs() == [head] and not reservation_order(service)
+    assert service.store.get_job(head)["next_check_at"] == deadline
+    advance(1)
+    measured(service, "codex-1")
+    service._admit()
+    assert probes.jobs() == [head] and reservation_order(service) == [head]
+
+
+def test_open_lane_long_workspace_clock_releases_the_start_at_thirty_seconds(opening, monkeypatch):
+    service, harness, advance = opening
+    measured(service, "codex-1")
+    head = submit(service, harness, "first", tier="hard", caller_session="fixture-first")
+    service._workspace_deferrals[head] = 3  # the fourth delay is 40 seconds
+    later = submit(service, harness, "later", tier="trivial")
+    prepare = service._workspace
+    logs = []
+    monkeypatch.setattr(service.log, "warning", lambda fmt, *args: logs.append(fmt % args))
+    monkeypatch.setattr(service, "_add_census", lambda row: daemon_module.procs.Containment(
+        group_pids=frozenset({910001}), marker_pids=frozenset({910002})))
+
+    def fail_first(job):
+        if job["job_id"] == head:
+            service._require_add_empty(job)
+        return prepare(job)
+
+    monkeypatch.setattr(service, "_workspace", fail_first)
+    service._admit()
+    assert any(line.endswith("SalvageError: worktree add still has processes: 2 live (group 1, marked 1)")
+               for line in logs)
+    assert not reservation_order(service)
+    advance(29)
+    service._admit()
+    assert not reservation_order(service)
+    advance(1)
+    service._admit()
+    assert reservation_order(service) == [later]
+    assert service._workspace_deferrals[head] == 4
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_open_lane_workspace_failure_keeps_its_start_and_clock(opening, monkeypatch, fresh):
+    service, harness, advance = opening
+    monkeypatch.setattr(daemon_module, "git_head", lambda *a, **kw: "a" * 40)
+    monkeypatch.setattr(daemon_module, "git_toplevel", lambda *a, **kw: str(harness.workdir))
+    monkeypatch.setattr(daemon_module, "git_common_dir", lambda *a, **kw: None)
+    monkeypatch.setattr(daemon_module, "_git_prefix", lambda *a, **kw: ".")
+    service.store.put_lane(lane("fixture-away", "codex"))
+    for identity in ("codex-1", "fixture-away"):
+        measured(service, identity)
+    head = submit(service, harness, "first", tier="hard", pinned_lane="codex-1",
+                  caller_session="fixture-first", sandbox="workspace-write" if fresh else "read-only")
+    later = submit(service, harness, "later", tier="trivial", caller_session="fixture-first",
+                   pinned_lane="codex-1", pinned_model="terra")
+    away = submit(service, harness, "away", pinned_lane="fixture-away")
+    tries = []
+
+    def prepare(job):
+        if job["job_id"] == head:
+            tries.append(daemon_module.utcnow())
+            if len(tries) == 1:
+                raise daemon_module.SalvageError("fixture transient", transient=True)
+        return job["workdir"], None, None, []
+
+    monkeypatch.setattr(service, "_workspace", prepare)
+    assert service.store.acquire_lease("out:/fixture-never-exists", "fixture-unrelated")
+    service._admit()
+    assert service.store.get_job(head)["wait_reason"] == "workspace"
+    assert reservation_order(service) == [away]
+    assert service._holds[later]["behind"] == head
+    service.store.release_leases("fixture-unrelated")
+    advance(4)
+    service._admit()
+    assert reservation_order(service) == [away] and len(tries) == 1
+    advance(1)
+    service._admit()
+    assert reservation_order(service) == [away, head] and len(tries) == 2
+
+
+@settings(max_examples=40, deadline=None, derandomize=True, database=None)
+@given(order=st.permutations(range(5)), clocks=st.lists(st.integers(0, 600), min_size=5, max_size=5),
+       opening_event=st.sampled_from(["release", "expires", "reading", "pilot", "lease"]),
+       lane_id=st.sampled_from(["codex-1", "codex-2"]), late=st.booleans())
+def test_open_lane_never_passes_a_runnable_priority_job(order, clocks, opening_event, lane_id, late):
+    """The independent oracle is submission order among eligible priority jobs, across tiers."""
+    with tempfile.TemporaryDirectory() as tmp, fleet_daemon(Path(tmp) / "fleet") as (service, harness, patch):
+        service.policy["admission"]["priority_callers"] = ["fixture-first"]
+        patch.setattr(daemon_module, "git_head", lambda *a, **kw: None)
+        patch.setattr(daemon_module, "git_toplevel", lambda *a, **kw: None)
+        patch.setattr(service, "_workspace", lambda job: (job["workdir"], None, None, []))
+        patch.setattr(service, "_execute_probe", lambda *a: pytest.fail("unexpected probe"))
+        measured(service, "codex-3")
+        if opening_event != "reading":
+            measured(service, lane_id)
+        if opening_event in ("pilot", "lease"):
+            if opening_event == "pilot":
+                service.policy["admission"]["prove_idle_s"] = 900
+            pilot = submit(service, harness, "pilot", pinned_lane=lane_id)
+            service._admit()
+            attempt, = service.store.list_attempts(pilot)
+        elif opening_event != "reading":
+            closure = service.store.add_closure(Closure(lane_id, "account", after(7200),
+                                                        ClosureReason.OPERATOR_HOLD, ClockSource.REPORTED, "fixture"))
+        ids = {}
+        for n in order:
+            ids[n] = submit(service, harness, f"fixture-{n}", pinned_lane=lane_id if n != 4 else "codex-3",
+                            tier=("hard", "trivial", "standard", "easy", "hard")[n],
+                            caller_session="fixture-first" if n != 3 else "fixture-other")
+        expected = [ids[n] for n in order if n < 3]
+        # A capacity clock may have no in-memory verdict, e.g. after recovery.
+        for n in order:
+            if n < 3:
+                service.store.update_job(ids[n], state="waiting", wait_reason="capacity", next_check_at=after(clocks[n]))
+                if n != 0:
+                    service._capacity_wait(ids[n], "fixture", {"reason": "no-slot"})
+        service._capacity_change_news("detached")
+
+        def change():
+            if opening_event == "pilot":
+                service._record_answer(lane_id, "stream", attempt=attempt)
+            elif opening_event == "reading":
+                measured(service, lane_id)
+            elif opening_event == "lease":
+                end(service, pilot)
+            elif opening_event == "expires":
+                with service.store.transaction("fixture.expires") as tx:
+                    tx.execute("UPDATE closures SET until_at=? WHERE closure_id=?", (after(-1), closure))
+            else:
+                release(service, closure)
+
+        if late:
+            poll = service._take_answer_news
+
+            def after_poll():
+                news = poll()
+                change()
+                return news
+            patch.setattr(service, "_take_answer_news", after_poll)
+        else:
+            change()
+        service._admit()
+        actual = [row["job_id"] for row in service.store.query(
+            "SELECT job_id FROM attempts WHERE lane_id=? ORDER BY rowid", (lane_id,)) if row["job_id"] in ids.values()]
+        assert actual == [*expected, ids[3]]

@@ -15,7 +15,8 @@ against the code that produced it:
   and every job the pass leaves pending has a stated reason.
 - P2 non-interference (C-6.9, C-11.2, C-11.8): `behind-older-job` names an
   older job of the same tier that competes with the held job, by the models
-  routing walks and the lanes the pins name; in a capped pool a younger job
+  routing walks and the lanes the pins name, or by selection of the same
+  lane during a protected retry (even without caps). In a capped pool a younger job
   that competes with a job waiting for a slot, a lane or a probe is not placed
   past it, even when the waiter is itself held behind an older job while its
   capacity clock runs. One placed past such a waiter or a lease waiter leaves the last
@@ -743,7 +744,7 @@ class AdmissionMachine(RuleBasedStateMachine):
                 assert (hold["max_active_attempts"] == self.provider_caps.get(hold["provider"])
                         and hold["key"] == f"providers.{hold['provider']}.max_active_attempts"), \
                     f"C-6.4a: {job_id}'s {reason} hold names a count the policy does not set: {hold}"
-            if not self.capped(job, roster):
+            if not self.capped(job, roster) and not (reason == "behind-older-job" and hold.get("start_lane")):
                 assert reason not in CAPPED_ONLY, (
                     f"C-6.9, C-6.11: {job_id} is held {hold} in a pool with no count cap, where no job waits "
                     f"behind another")
@@ -832,6 +833,23 @@ class AdmissionMachine(RuleBasedStateMachine):
             assert tier_of(self.policy, after[older]) == tier_of(self.policy, after[job_id]) == hold["tier"], \
                 f"P2, C-6.9: {job_id} ({after[job_id]['tier']}) is held behind {older} ({after[older]['tier']}) of another tier"
             assert self.seq[older] < self.seq[job_id], f"P2, C-6.9: {job_id} is held behind {older}, which is younger"
+            if lane := hold.get("start_lane"):
+                # Independent of model competition: only the lane both jobs
+                # selected can be kept, and only during a short protected wait.
+                assert holds[older]["reason"] in {"workspace", "probe-pending"}
+                assert parse(after[older]["next_check_at"]) > self.clock.instant
+                if holds[older]["reason"] == "workspace":
+                    since = self.store.one("SELECT ts FROM events WHERE job_id=? AND kind='job.workspace_deferred' "
+                                           "ORDER BY event_id DESC LIMIT 1", (older,))["ts"]
+                else:
+                    wait = self.service._capacity_waits[older]
+                    assert not wait["expedite"]
+                    since = wait["checked_at"]
+                assert parse(since) <= self.clock.instant < parse(since) + timedelta(seconds=30)
+                assert self.decided[older].chosen_lane == lane
+                if job_id in self.decided:
+                    assert self.decided[job_id].chosen_lane == lane
+                continue
             assert holds[older]["reason"] not in HOLD_NOBODY and "for_good" not in holds[older], \
                 f"P2, C-4.1: {job_id} is held behind {older}, whose own hold {holds[older]} holds back nobody"
             assert any(self.competes(mine, theirs, roster) for mine in demand[job_id] for theirs in demand[older]), (
@@ -845,6 +863,9 @@ class AdmissionMachine(RuleBasedStateMachine):
             hold = holds.get(older, {})
             if "for_good" in hold:
                 return False
+            if hold.get("start_lane") or (hold.get("reason") == "probe-pending" and
+                                         not self.service._capacity_waits.get(older, {}).get("expedite", True)):
+                return False  # The start is lane-specific. It keeps no count slot.
             if hold.get("reason") == "behind-older-job":
                 job = after[older]
                 return (job["state"] == "waiting" and job["wait_reason"] == "capacity" and bool(job["next_check_at"])
@@ -1166,6 +1187,29 @@ class ProviderCapMachine(AdmissionMachine):
 
 ProviderCapMachine.TestCase.settings = PROFILE
 TestAdmissionPassProviderCaps = ProviderCapMachine.TestCase
+
+
+@settings(max_examples=1, deadline=None, database=None)
+@given(st.just(None))
+def test_open_lane_same_tier_workspace_wait_keeps_the_start_without_a_cap(_):
+    machine = AdmissionMachine()
+    try:
+        job = {"tier": "standard", "model": "terra", "task": None, "pin": None,
+               "legacy": False, "authorize": False, "exclusions": "[]"}
+        machine.fleet(cap=None, per_lane=None, reserve=False, claude=[], codex_email=None,
+                      second_codex=False, capacity=[], queue=[job, dict(job)], probe="ok", prove=None)
+        older, younger = sorted(machine.seq, key=machine.seq.get)
+        machine.workspace_faults.add(older)
+        machine.admission_pass()
+        assert not machine.live()
+        assert machine.service._holds[younger]["start_lane"] == "codex-1"
+        machine.workspace_faults.clear()
+        machine.clock.advance(5)
+        machine.admission_pass()
+        assert [row["job_id"] for row in machine.store.query("SELECT job_id FROM attempts ORDER BY rowid")] == [
+            older, younger]
+    finally:
+        machine.teardown()
 
 
 @settings(max_examples=1, deadline=None, database=None)

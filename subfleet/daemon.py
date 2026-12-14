@@ -1319,7 +1319,7 @@ class Daemon:
         self._provider_quarantines_seen: dict[str, frozenset[str]] = {}
         # C-6.10: each pool observes closure endings, lane enrollment/enabling
         # and policy changes even while its jobs' capacity clocks run.
-        self._capacity_changes_seen: dict[str, tuple[frozenset, frozenset, str, int]] = {}
+        self._capacity_changes_seen: dict[str, tuple[frozenset, frozenset, str, int, dict | None]] = {}
         # A failed pass may have consumed census news before reaching every
         # waiter. Keep that news until a whole pass of this pool succeeds.
         self._capacity_change_retry: set[str] = set()
@@ -1389,6 +1389,9 @@ class Daemon:
         # this round (`_probe_choice`). In memory as C-6.10's records are; replaced
         # whole on each change.
         self._probe_misses: dict[str, dict[str, frozenset[str]]] = {}
+        # A probe-free early look can end in a different wait (e.g. a
+        # lease). Keep the provider deadline independent of that new clock.
+        self._probe_backoffs: dict[str, dict] = {}
         # C-6.3: reservations whose early decision stood (`reused`) and those
         # whose check chose again from the lanes that changed (`rechosen`); the
         # evaluations made again off the lock after a check refused one, and why
@@ -7168,8 +7171,23 @@ class Daemon:
 
     def _require_add_empty(self, job: dict) -> None:
         census = self._add_census(job)
-        if not census.verified_empty or census.errors:
-            raise SalvageError("worktree add still has processes or its census is unverifiable", transient=True)
+        # The error reaches both the workspace event and daemon.log. A process
+        # may match both sources, and inspection errors may contain private text.
+        live = census.live_pids | census.held_pids | census.cwd_pids
+        problems = []
+        if live:
+            problems.append(f"worktree add still has processes: {len(live)} live "
+                            f"(group {len(census.group_pids)}, marked {len(census.marker_pids)})")
+        if census.unverifiable or census.errors or census.markers_unread:
+            detail = []
+            if count := len(census.markers_unread):
+                detail.append(f"{count} {'process' if count == 1 else 'processes'} unreadable")
+            if census.errors and not census.only_markers_unread:
+                count = len(census.errors)
+                detail.append(f"{count} {'error' if count == 1 else 'errors'}")
+            problems.append("worktree add census unverifiable" + (": " + ", ".join(detail) if detail else ""))
+        if problems:
+            raise SalvageError(". ".join(problems), transient=True)
 
     def _settle_worktree_add(self, job: dict) -> None:
         deadline = time.monotonic() + self.kill_settle_s
@@ -7892,6 +7910,23 @@ class Daemon:
             # inconclusive went on a clock by itself while every job behind it
             # probed the same lanes and started (defect D-1, 2026-10-03).
             note = self._probe_notes[job["job_id"]] = {"lane": pair[0], "model": pair[1]}
+            # A reading can make a job runnable during its probe backoff.
+            # If it aged out again between the early look and this route,
+            # the look still cannot authorize another provider call.
+            backoff = self._probe_backoffs.get(job["job_id"])
+            if backoff and backoff["hold"]["next_check_at"] > utcnow():
+                deadline = backoff["hold"]["next_check_at"]
+                if current["next_check_at"] != deadline or current["wait_reason"] != "capacity":
+                    with self.store.transaction("job.probe_deferred", job_id=job["job_id"]) as tx:
+                        if self._task_held_at_write(tx, current, None) is not None:
+                            return None, desktop
+                        tx.execute("UPDATE jobs SET state='waiting',wait_reason='capacity',next_check_at=? "
+                                   "WHERE job_id=? AND state IN ('queued','waiting') AND cancel_requested_at IS NULL",
+                                   (deadline, job["job_id"]))
+                note["next_check_at"] = deadline
+                self._capacity_waits[job["job_id"]] = {
+                    **backoff, "hold": {"reason": "probe-pending", **note}}
+                return None, desktop
             if ahead:
                 note["behind"] = ahead
                 return None, desktop
@@ -7966,8 +8001,8 @@ class Daemon:
                 # A `limited` probe closed its lane and an `auth-dead` one disabled it
                 # (C-23.44), so the next evaluation goes elsewhere at once; anything
                 # else waits.
-                # C-6.10: this wait keeps its own clock and is never brought forward
-                # (a released lease must not re-probe the provider), but a probe that
+                # C-6.10: this wait keeps its own provider clock even if a
+                # fresh reading allows a probe-free start. A probe that
                 # ends the same way adds no second decision row. The clock is
                 # `PROBE_RETRY_S` from the probe's reservation, not from its end: a
                 # probe its deadline stopped has used the whole of it, and its
@@ -8104,6 +8139,12 @@ class Daemon:
             # stretch with the queue untouched. C-5.10 logs and paces the failure.
             try:
                 self._admit_pass(holds, tally, kind=kind)
+                if tally.pop("revisit", False):
+                    # Capacity appeared between two jobs. Rebuild the queues
+                    # in order under this pass's lock. Bound churn just as a
+                    # moved route is bounded: further changes keep their wake.
+                    holds.clear()
+                    self._admit_pass(holds, tally, kind=kind)
             except BaseException:
                 with self._admission_lock:
                     self._capacity_change_retry.add(kind)
@@ -8431,15 +8472,20 @@ class Daemon:
             lanes = frozenset((row["lane_id"], row["enabled"], row["credential_epoch"], row["owner"],
                                row["desktop"], row["credential_ref"])
                               for row in self.store.lane_rows())
-        current = (closures, lanes, self.policy_digest, revision)
+            # A fresh reading can lift a floor or remove a probe requirement
+            # without changing the lane row, a lease or a closure.
+            # As in _capacity_rows, keep the row: after a deletion SQLite
+            # can reuse the same reading_id for a different observation.
+            reading = (self.store.one("SELECT * FROM readings ORDER BY reading_id DESC LIMIT 1")
+                       if kind == "detached" else None)
+        current = (closures, lanes, self.policy_digest, revision, reading)
         with self._admission_lock:
             previous = self._capacity_changes_seen.get(kind)
             self._capacity_changes_seen = {**self._capacity_changes_seen, kind: current}
             retry = kind in self._capacity_change_retry
         if retry:
             return True
-        return bool(previous and (previous[0] - closures or previous[1] != lanes
-                                  or previous[2] != current[2] or previous[3] != revision))
+        return bool(previous and (previous[0] - closures or previous[1:] != current[1:]))
 
     def _admit_pass(self, holds: dict[str, dict], tally: dict, *, kind: str = "detached") -> None:
         """One pass over the queued jobs of one kind: `turn` or `detached` (C-26.9)."""
@@ -8478,7 +8524,7 @@ class Daemon:
                     self._push_workspace_store_first_failure.pop(job_id, None)
                     self.pushes.submit(self._run_worker, self._discard_cancelled_push_workspace, job_id)
         tables = (self._capacity_waits, self._capacity_news, self._route_deferrals, self._retry_verdicts, self._turn_check_errors,
-                  self._pin_episodes, self._probe_misses)
+                  self._pin_episodes, self._probe_misses, self._probe_backoffs)
         gone = {job_id for table in tables for job_id in table.copy() if job_id not in pending}
         if gone:
             # A job submitted after the read above, whose entry the other pass has
@@ -8565,6 +8611,87 @@ class Daemon:
                 return own
             first = {waiter[0] for waiter in priority_waiters}
             return [*priority_waiters, *(waiter for waiter in own if waiter[0] not in first)]
+
+        # A start in a short opening (including the pilot) is scarce even
+        # without a count cap. Keep only the selected lane, never a provider
+        # or a fleet slot. A protected clock must not slide on each pass.
+        starts: dict[str, list[tuple[str, str | None, str]]] = {}
+
+        def keep_start(lane_id, until):
+            if lane_id and kind == "detached" and until > utcnow():
+                starts.setdefault(lane_id, []).append(
+                    (job["job_id"], None if klass == "priority" else tier, until))
+
+        # A release can also come *after* the head's look. Reuse its
+        # evaluation at the reservation boundary, exactly as for this job.
+        # Only a lane it actually considered can be taken out of order.
+        waiting_routes: dict[str, dict[str, tuple]] = {}
+
+        def watch_lane(lane_id, basis, decision):
+            if kind == "detached" and (klass == "priority" or index < due_by_tier.get(tier, -1)):
+                scope_tier = None if klass == "priority" else tier
+                waiting_routes.setdefault(lane_id, {})[job["job_id"]] = (scope_tier, basis, decision)
+
+        def remember_refusal(decision, basis):
+            if kind == "detached" and not decision.chosen_lane:
+                for evaluation in decision.evaluations:
+                    for row in evaluation["rejections"]:
+                        if "excluded" not in row["reasons"]:
+                            watch_lane(row["lane_id"], basis, decision)
+
+        def start_ahead(lane_id):
+            for older, (own_tier, snapshot, waiting) in waiting_routes.get(lane_id, {}).items():
+                if own_tier is not None and own_tier != tier:
+                    continue
+                try:
+                    _, _, current = self._route_stands(snapshot, waiting)
+                    if not current or current.chosen_lane != lane_id:
+                        continue
+                    # A selected lane was waiting for a probe. Only a
+                    # probe-free start can end that wait before its clock.
+                    if waiting.chosen_lane and self._needs_probe(current, snapshot["job"]):
+                        continue
+                except (_RouteMoved, Unroutable):
+                    continue  # Only the older job's own look handles its errors.
+                self._capacity_news[older] = True
+                tally["revisit"] = True
+                self._wake_admission()
+                return older
+            for older, own_tier, until in starts.get(lane_id, ()):
+                if (own_tier is None or own_tier == tier) and until > utcnow():
+                    return older
+            return None
+
+        def check_opening():
+            """A route only. No workspace, probe, retry count or verdict write."""
+            check = {}
+            candidate = self._route(retry or routed_job, extra_exclusions=extra_exclusions,
+                                    desktop=desktop_account, basis=check)
+            remember_refusal(candidate, check)
+            return candidate, check
+
+        def keep_workspace_start(row, lane_id=None):
+            if kind != "detached" or row["wait_reason"] != "workspace" or not row["next_check_at"]:
+                return
+            # The event dates the deferral even across restart. A 40 s or
+            # longer retry releases its start at 30 s, without retrying Git.
+            event = self.store.one("SELECT ts FROM events WHERE job_id=? AND kind='job.workspace_deferred' "
+                                   "ORDER BY event_id DESC LIMIT 1", (row["job_id"],))
+            until = row["next_check_at"]
+            if event:
+                until = min(until, _later(event["ts"], CAPACITY_RECHECK_CEILING_S))
+            elif until > after(CAPACITY_RECHECK_CEILING_S):
+                return
+            if until <= utcnow():
+                return
+            if not lane_id:
+                try:
+                    candidate, _ = check_opening()
+                    lane_id = candidate.chosen_lane
+                except Unroutable:
+                    return  # The due look owns the error and its retry count.
+            keep_start(lane_id, until)
+
         # C-6.9: job id -> its ancestors, for holds scoped to a family (`hold_scope`).
         ancestry: dict[str, frozenset[str]] = {job["job_id"]: frozenset() for job in queued
                                                if not job.get("parent_job_id")}
@@ -8615,7 +8742,16 @@ class Daemon:
                 self._pin_stale.update(job["job_id"] for job in queued
                                        if self._pin_episodes.get(job["job_id"], {}).get("open"))
         episodes_after_commits(task_hold_read[0])
-        for job in scheduler.ordered_jobs(self.policy, queued, liveness, ancestors=priority_jobs):
+        ordered = scheduler.ordered_jobs(self.policy, queued, liveness, ancestors=priority_jobs)
+        now = utcnow()
+        default_tier = "standard" if "standard" in self.policy["tiers"] else self.policy["tiers"][0]
+        # A waiter behind a protected start can also run as soon as that
+        # protection ends, even when its own clock is still in the future.
+        due_by_tier = {row["tier"] or default_tier: i for i, row in enumerate(ordered)
+                       if not row["next_check_at"] or row["next_check_at"] <= now
+                       or self._capacity_waits.get(row["job_id"], {}).get("hold", {}).get("start_lane")}
+        last_due = max(due_by_tier.values(), default=-1)
+        for index, job in enumerate(ordered):
             # Save news before any temporary guard can skip this waiter. Repeated
             # news coalesces; only ordinary expedited capacity waits retain it.
             known = self._capacity_waits.get(job["job_id"])
@@ -8624,7 +8760,7 @@ class Daemon:
                     self._capacity_news[job["job_id"]] = True
             else:
                 self._capacity_news.pop(job["job_id"], None)
-            if job["job_id"] in workspace_skips:
+            if job["job_id"] in workspace_skips and job["wait_reason"] != "workspace":
                 continue
             if task_hold_read[0] != self._task_hold_epoch:
                 task_hold_read = [self._task_hold_epoch]
@@ -8647,7 +8783,7 @@ class Daemon:
                 job = self._task_hold_ended(job, holds=holds)
                 if job is None:
                     continue                    # C-11.10: held again since the door's read
-            tier = job["tier"] or ("standard" if "standard" in self.policy["tiers"] else self.policy["tiers"][0])
+            tier = job["tier"] or default_tier
             tier = scheduler.waiter_class(job, tier)     # C-26.9: turns queue apart from detached jobs
             klass = (scheduler.priority_class(job, liveness, policy=self.policy, jobs=priority_jobs)
                      if job["kind"] != "turn" else "attended")
@@ -8749,6 +8885,9 @@ class Daemon:
             # C-6.9, C-9.5: FIFO must see the same live steer as routing,
             # including when a backed-off waiter is not due for evaluation.
             routed_job = self._route_job(job, previous)
+            if job["job_id"] in workspace_skips:
+                keep_workspace_start(job)
+                continue
             models = scheduler.demand_models(self.policy, routed_job if let_go else retry or routed_job)
             if routed_job.get("capacity_steer"):
                 original = scheduler.demand_models(self.policy, job)
@@ -8891,9 +9030,38 @@ class Daemon:
                            if known and known["hold"].get("reason") == "behind-older-job" else None)
             unblocked = predecessor is not None and not any(
                 waiter[0] == predecessor and not waiter[3] for waiter in older_waiters(tier))
+            start_lane = known["hold"].get("start_lane") if predecessor else None
+            if start_lane:
+                unblocked = not any(older == predecessor and until > utcnow()
+                                    for older, _, until in starts.get(start_lane, ()))
             saved_news = self._capacity_news.pop(job["job_id"], False)
             hurried = bool((freed or saved_news) and known and known["expedite"]) or turn_came or unblocked
+            # A release or answer can land after the pass census. Before
+            # yielding to a due job, check whether the head can run now.
+            # This is a route only: no workspace, probe or recheck spent on
+            # unchanged capacity. A transient attempt's own retry is C-4.5.
+            own_probe = bool(known and not known["expedite"])
+            competing = (index < last_due if klass == "priority" else
+                         known and (known["lane_wait"] or probing) and index < due_by_tier.get(tier, -1))
+            if (kind == "detached" and not due and not hurried and job["wait_reason"] == "capacity"
+                    and (known or not previous or previous[-1]["outcome_class"] != "transient")
+                    and (competing or (klass == "priority" and not known)
+                         or (own_probe and freed and (probing or klass == "priority")))):
+                try:
+                    candidate, check = check_opening()
+                    if candidate.chosen_lane:
+                        hurried = not own_probe or not self._needs_probe(candidate, job)
+                        if own_probe and hurried:
+                            self._probe_backoffs[job["job_id"]] = {
+                                **known, "hold": {**known["hold"], "next_check_at": job["next_check_at"]}}
+                        elif own_probe:
+                            watch_lane(candidate.chosen_lane, check, candidate)
+                            keep_start(candidate.chosen_lane, min(job["next_check_at"],
+                                       _later(known["checked_at"], CAPACITY_RECHECK_CEILING_S)))
+                except Unroutable:
+                    pass  # Keep the clock. Route errors are counted only at a look.
             if job["next_check_at"] and job["next_check_at"] > utcnow() and not hurried:
+                keep_workspace_start(job)
                 # C-11.8: a job every lane refuses now for a reason no wait ends waits
                 # for nothing another job could take, however its clock was set (a
                 # transient retry's 60 s, or lanes that turned since its last look).
@@ -8906,7 +9074,8 @@ class Daemon:
                     # C-6.9: a lease wait, those kept for an older job too, is no slot wait.
                     waiting_for = (frozenset([*(known["hold"].get("leases") or ()), *(known["hold"].get("queued") or ())])
                                    if lease_held else frozenset())
-                    wait(tier, klass, (job["job_id"], models, lanes, waiting_for))
+                    if not own_probe and not start_lane:
+                        wait(tier, klass, (job["job_id"], models, lanes, waiting_for))
                     if probing:
                         probe_line.append((job["job_id"], probing["model"],
                                            self._probe_reach(roster, job, probing["model"], lanes, extra_exclusions)))
@@ -8947,8 +9116,9 @@ class Daemon:
                         # Standing refusals omit reading/slot reasons. Judge the
                         # whole verdict before granting the event-only ceiling,
                         # and retain every known reset without preparing a tree.
+                        check = {}
                         waiting_decision = self._route(routed_job, extra_exclusions=extra_exclusions,
-                                                       desktop=desktop_account)
+                                                       desktop=desktop_account, basis=check)
                     except Unroutable as exc:
                         self._unroutable(job, exc, holds)
                         continue
@@ -8971,6 +9141,7 @@ class Daemon:
                                        "AND cancel_requested_at IS NULL", (next_check, job["job_id"]))
                     if taken is not None:
                         continue
+                    remember_refusal(waiting_decision, check)
                     if not for_good:
                         wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
                     holds[job["job_id"]] = {**hold, "next_check_at": next_check}
@@ -9094,6 +9265,7 @@ class Daemon:
                     continue                                        # C-11.10: held since the door's look
                 self._capacity_waits.pop(job["job_id"], None)      # C-6.10: the wait is C-6.8's now
                 holds[job["job_id"]] = {"reason": "workspace", **self._hold_error(exc)}
+                keep_workspace_start(self._job(job["job_id"]))
                 continue
             write_target = self._write_target(job, workspace) if job["sandbox"] == "workspace-write" else None
             # C-8.4: a read-only turn's Git hold, which may differ from its cwd.
@@ -9247,16 +9419,19 @@ class Daemon:
                     if taken is not None:
                         continue
                     hold["next_check_at"] = next_check
-                elif clocked:
-                    if "next_check_at" not in hold:
-                        # No probe set it: the clock the job carried here, which a
-                        # look brought forward may have from an event-only verdict.
-                        taken, hold["next_check_at"] = self._clip_carried_clock(
-                            job, current["next_check_at"], holds, "probe-pending")
-                        if taken:
-                            continue
+                elif "next_check_at" not in hold:
+                    # No probe set it: the clock the job carried here, which a
+                    # look brought forward may have from an event-only verdict.
+                    taken, hold["next_check_at"] = self._clip_carried_clock(
+                        job, current["next_check_at"], holds, "probe-pending")
+                    if taken:
+                        continue
                     self._refresh_hold(job["job_id"], hold)
-                wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
+                if probe_note and "next_check_at" in probe_note:
+                    checked = self._capacity_waits[job["job_id"]]["checked_at"]
+                    keep_start(hold["lane"], min(hold["next_check_at"], _later(checked, CAPACITY_RECHECK_CEILING_S)))
+                else:
+                    wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
                 holds[job["job_id"]] = hold
                 if kind == "detached" and hold.get("model"):
                     # C-6.9: it waits on this probe, so it carries the next one (a job
@@ -9448,7 +9623,14 @@ class Daemon:
                                 provider_hold = {"provider": provider, "live": provider_count,
                                                  "max_active_attempts": provider_limit,
                                                  "key": f"providers.{provider}.max_active_attempts"}
+                        # Check the actual selection, including a change during
+                        # workspace preparation. Use the regular capacity clock
+                        # and verdict, but keep no slot on any other lane.
+                        start_behind = start_ahead(decision.chosen_lane) if decision.chosen_lane else None
+                        fifo_behind = start_behind or fifo_behind
                         if not decision.chosen_lane or at_limit or provider_at_limit or provider_behind or fifo_behind:
+                            if not rotation:
+                                remember_refusal(evaluated_decision, basis)
                             # C-11.8: a job every lane refuses for a reason no wait ends
                             # (the pinned lane turned so since this pass's check) waits
                             # for no slot, so it holds no later job back (C-6.9).
@@ -9462,7 +9644,7 @@ class Daemon:
                                 # cover the whole chain, as while the job's clock runs.
                                 # A fully steered chain has no refusal evaluations.
                                 for_good = unadmittable_now()[0]
-                            if not for_good:
+                            if not for_good and not start_behind:
                                 wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
                             # C-6.10: a wait that reaches the verdict it reached last time
                             # is rechecked later each time and adds no decision row. On
@@ -9504,6 +9686,8 @@ class Daemon:
                                 hold.update(kept_for=provider_kept[0][0], tier=tier)
                             if fifo_behind or provider_behind:
                                 hold.update(behind=fifo_behind or provider_behind, tier=tier)
+                                if start_behind:
+                                    hold["start_lane"] = decision.chosen_lane
                                 if provider_behind:
                                     hold.update(provider_hold)
                             if kind == "turn" and not decision.chosen_lane:
@@ -9813,6 +9997,7 @@ class Daemon:
                         if not self._workspace_failed(job, exc, holds):
                             self._capacity_waits.pop(job["job_id"], None)
                             holds[job["job_id"]] = {"reason": "workspace", **self._hold_error(exc)}
+                            keep_workspace_start(self._job(job["job_id"]), lane_id)
                         status = "held"
                         break
                     deferred_workspace = False
@@ -9888,6 +10073,7 @@ class Daemon:
                 continue
             if status == "absent":
                 self._folder_absent(job, named, absent, holds)
+                keep_workspace_start(self._job(job["job_id"]), decision.chosen_lane)
                 continue
             if status != "placed":
                 continue
