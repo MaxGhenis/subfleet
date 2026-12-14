@@ -153,8 +153,12 @@ def test_successful_probe_cannot_override_new_capacity_evidence(reserve_state, m
     assert not service.store.list_attempts(job_id)
     assert not service._pending_launches
     assert service.store.get_job(job_id)["state"] == "waiting"
-    expected = {"closure": "closed:", "measured-reserve": "reserve:fable:reserved", "floor": "below-floor"}
-    assert expected[blocker] in service.dispatch("why", {"job_id": job_id})["text"]
+    why = service.dispatch("why", {"job_id": job_id})
+    expected = {"closure": f"account reached its limit on {MODEL}", "measured-reserve": "reserve:fable:reserved",
+                "floor": "below-floor"}
+    assert expected[blocker] in why["text"]
+    if blocker == "closure":
+        assert why["job"]["hold"]["reason"] == f"closed:{MODEL}"
 
 
 @pytest.mark.parametrize("continuation", [False, True], ids=["next-job", "resume"])

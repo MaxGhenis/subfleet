@@ -17,7 +17,7 @@ from subfleet.operations import brief, error_report
 from subfleet.offline import Offline
 from subfleet.policy import DEFAULT_POLICY_PATH, load_policy
 from subfleet.scheduler import evaluate
-from subfleet.status_json import build_status, closure_rows, decision_rows
+from subfleet.status_json import build_status, closure_rows, decision_rows, lane_verdict, shown_decision
 from subfleet.store import Store
 from tests.caps import capped
 
@@ -338,6 +338,38 @@ def test_brief_and_alert_use_exhausted_window_not_latest_deadline():
     assert f"earliest reset {RESET}" in body and UNTIL not in body
 
 
+@pytest.mark.parametrize("expired", [iso(NOW - timedelta(minutes=5)), iso(NOW)])
+@pytest.mark.parametrize("surface", ["why", "picker", "status", "capacity", "brief", "alerts", "menu"])
+def test_expired_reset_is_not_a_future_clock(expired, surface):
+    other = "nonexistent-other"
+    lanes = [{**lane_row(), "lane_id": identity, "home": f"/absent/{identity}", "account_key": identity}
+             for identity in (LANE, other)]
+    limits = [held(lane_id=identity, reason="provider-limit", source_event="synthetic") for identity in (LANE, other)]
+    readings = [usage(resets_at=expired), usage(window="seven_day", utilization=.2, resets_at=UNTIL),
+                usage(lane_id=other)]
+    view = build_view(lanes, readings, limits, now=NOW)
+    if surface == "menu":
+        menu = build_status(view)
+        assert menu["codex"]["fleet"]["earliest_reset"] == RESET
+        home = next(row for row in menu["codex"]["homes"] if row["lane_id"] == LANE)
+        assert home["windows"]["five_hour"]["reset_at"] is None
+        return
+    if surface == "alerts":
+        alerts = evaluate_conditions(view)
+        body = next(row["body"] for row in alerts if row["key"] == "codex-fleet-empty")
+        assert f"earliest reset {RESET}" in body
+        text = " ".join(row["body"] for row in alerts)
+    elif surface == "why":
+        decision = decision_rows(asdict(evaluate(POLICY, view, JOB)))
+        text = render.why(decision) + cli._format_decision(decision) + render.admission_reason("closed:account", decision)
+    elif surface == "picker":
+        text = " ".join(row["reason_text"] for row in picker.rank(POLICY, view)["excluded"])
+    else:
+        text = {"status": format_status, "capacity": render.status, "brief": brief}[surface](view)
+    assert "reset unknown" in text and f"resets {RESET}" in text
+    assert f"resets {expired}" not in text and f"reset={expired}" not in text
+
+
 @pytest.mark.parametrize(("readings", "known"), [
     ([], False), ([usage()], True), ([usage(label="local-backoff")], False),
     ([usage(resets_at=iso(NOW))], False)])
@@ -348,9 +380,12 @@ def test_public_decision_is_a_copy_and_hold_still_clips_rechecks(readings, known
     decision = evaluate(POLICY, view, {**JOB, "job_id": "nonexistent-job"})
     raw = asdict(decision)
     before = json.dumps(raw)
-    public = decision_rows(raw)  # same projection as the run --why dry-run response
+    public = decision_rows(raw)
     assert f"earliest reset: {end}" not in public["reason"]
-    assert (RESET in public["reason"]) is known
+    if known:
+        assert f"earliest reset: {RESET}" in public["reason"]
+    else:
+        assert "earliest reset" not in public["reason"]
     assert json.dumps(raw) == before and f"earliest reset: {end}" in raw["reason"]
     assert scheduler.waiting_metadata(decision, NOW, rechecks=10)["next_check_at"] == end
 
@@ -402,6 +437,69 @@ def test_bare_show_keeps_accepted_result_with_incomplete_closure(tmp_path, monke
     assert "reason unknown" in json.loads(metadata)["decision"]["evaluations"][0]["rejected"][0]["reason"]
 
 
+@pytest.mark.parametrize("damage", ["evaluation", "readings", "capacity_readings", "closures"])
+def test_why_drops_malformed_evidence(damage):
+    evaluation = {"model": "nonexistent-model", "closures": [held(lane_id=LANE)]}
+    walk = [evaluation]
+    if damage == "evaluation":
+        walk.insert(0, None)
+    elif damage == "closures":
+        evaluation["closures"].insert(0, None)
+    else:
+        bad = usage()
+        del bad["lane_id"]
+        evaluation[damage] = [bad]
+    shown = shown_decision({"decision_json": json.dumps({"evaluations": walk})})
+    assert "operator-hold" in render.admission_reason("closed:account", shown)
+    assert "operator-hold" in render.why(shown)
+    [valid] = shown["evaluations"]
+    assert len(valid["closures"]) == 1 and not valid.get("readings") and not valid.get("capacity_readings")
+
+
+@pytest.mark.parametrize("damage", ["closure", "window", "reading", "reset"])
+def test_bad_status_evidence_does_not_block_other_lanes_or_alerts(damage):
+    lane = {**lane_row(), "lane_id": LANE, "closures": [held(lane_id=LANE)], "readings": [usage()]}
+    if damage == "closure":
+        lane["closures"].insert(0, None)
+    elif damage == "window":
+        del lane["readings"][0]["window"]
+    elif damage == "reading":
+        lane["readings"].insert(0, None)
+    else:
+        lane["readings"] = [usage(window="seven_day", utilization=.2, resets_at="bad")]
+    view = {"lanes": [lane], "now": iso(NOW)}
+    assert lane_verdict(lane) == "held"
+    [home] = build_status(view)["codex"]["homes"]
+    assert home["verdict"] == "held"
+    assert [row["key"] for row in evaluate_conditions(view)] == ["codex-fleet-empty"]
+
+
+@pytest.mark.parametrize("reason", [None, "nonexistent-cause"])
+def test_unrecognised_closure_is_not_a_limit(reason):
+    row = held(lane_id=LANE)
+    if reason is None:
+        del row["reason"]
+    else:
+        row["reason"] = reason
+    evaluation = {"model": "nonexistent-model", "closures": [row],
+                  "rejected": [{"lane_id": LANE, "reason": f"closed:account:{UNTIL}"}]}
+    shown = shown_decision({"decision_json": json.dumps({"evaluations": [evaluation]})})
+    [projected] = shown["evaluations"]
+    assert all(item["kind"] == "unknown" for item in projected["closures"])
+    assert "unknown" in projected["rejected"][0]["reason_text"]
+    lane = {**lane_row(), "lane_id": LANE, "closures": [row]}
+    assert lane_verdict(lane) == "unknown"
+    assert [item["key"] for item in evaluate_conditions({"lanes": [lane]}, now=NOW)] == ["codex-fleet-empty"]
+
+
+def test_recorded_window_requires_matching_exhaustion():
+    closure = held(lane_id=LANE, reason="provider-limit", window="seven_day", source_event="synthetic")
+    text = render.closure_description(closure, [usage(), usage(window="seven_day", utilization=.2, resets_at=UNTIL)])
+    assert "window unknown" in text and "reset unknown" in text
+    supported = render.closure_description(closure, [usage(), usage(window="seven_day", resets_at=UNTIL)])
+    assert f"window seven_day), resets {UNTIL}" in supported
+
+
 def test_conversation_missing_summary_cannot_identify_a_provider_limit():
     for label in ("closed:account", f"closed:account:{UNTIL}"):
         text = waits.lanes_reason(None, label)
@@ -413,7 +511,7 @@ def test_rejection_uses_only_its_lane_and_matching_window():
     lane, other = "nonexistent-first", "nonexistent-second"
     limit = held(lane_id=lane, reason="provider-limit", source_event="synthetic")
     reading = {"lane_id": lane, "scope": "account", "window": "seven_day", "label": "provider",
-               "utilization": 1, "resets_at": UNTIL}
+               "utilization": 1, "resets_at": RESET}
     evaluation = {"model": "synthetic", "closures": [limit, held("running cap", lane_id=other)],
                   "readings": [reading, {**reading, "lane_id": other, "window": "five_hour"},
                                {**reading, "window": "five_hour", "scope": "nonexistent-model"},
@@ -421,7 +519,8 @@ def test_rejection_uses_only_its_lane_and_matching_window():
                   "rejections": [{"lane_id": identity, "reason": f"closed:account:{UNTIL}"} for identity in (lane, other)]}
     decision = {"evaluations": [evaluation]}
     text = cli._format_decision(decision)
-    assert f"{lane}: account reached its limit (provider-limit, window seven_day), resets {UNTIL}" in text
+    assert f"{lane}: account reached its limit (provider-limit, window seven_day), resets {RESET}" in text
+    assert f"closure until {UNTIL}" in text and f"resets {UNTIL}" not in text
     assert f"{other}: held (operator-hold) until at most {UNTIL} - running cap" in text
     evaluation["readings"].append({**reading, "window": "five_hour"})
     assert "window unknown" in cli._format_decision(decision)

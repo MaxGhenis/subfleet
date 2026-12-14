@@ -685,7 +685,7 @@ def format_status(data: dict[str, Any]) -> str:
         lines.append("closures")
         for closure in closures:
             lane = next((row for row in lanes if row.get("lane_id") == closure.get("lane_id")), closure)
-            lines.append("  " + render.closure_line(closure, home=render.lane_home(lane), readings=readings))
+            lines.append("  " + render.closure_line(closure, home=render.lane_home(lane), readings=readings, now=at))
     holds = rows_of(data.get("task_holds"))
     if holds:
         # C-11.10: the operator's holds, each with the jobs it keeps waiting.
@@ -1586,13 +1586,14 @@ def _format_ranking_usage(detail: dict[str, Any], *, now: str | None = None) -> 
         return "unknown" if value is None else f"{100 * value:.1f}%"
     from .scheduler import ranking_reading_age
     age = ranking_reading_age(detail, now) if now else detail.get("reading_age_s")
+    reset = render.future_reset(detail.get("seven_day_reset") or detail.get("weekly_reset_at"), now)
     return (f"reserve={detail.get('reserve_class', 'unknown')} "
             f"usage={'measured' if detail.get('measured') else 'unmeasured'} "
             f"ranking={'measured' if detail.get('ranking_measured', detail.get('measured')) else 'unmeasured'} "
             f"renewal={'pending' if detail.get('reading_renewed') else 'none'} "
             f"admission-headroom={percent('headroom')} "
             f"weekly-scope={detail.get('weekly_scope') or 'unknown'} "
-            f"weekly-reset={detail.get('seven_day_reset') or detail.get('weekly_reset_at') or 'unknown'} "
+            f"weekly-reset={reset or 'unknown'} "
             f"weekly-headroom={percent('weekly_headroom')} "
             f"five-hour-headroom={percent('five_hour_headroom')} "
             f"reading-age={'unknown' if age is None else f'{age:.1f}s'}")

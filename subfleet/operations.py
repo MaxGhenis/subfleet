@@ -62,7 +62,7 @@ def brief(view: dict) -> str:
             evidence = lane.get('readings', [row for row in readings if row['lane_id'] == lane['lane_id']])
             windows = [row for row in evidence if row.get('scope') == 'account' and
                        row.get('window') in ('five_hour', 'seven_day')]
-            text = '; '.join(render.reading_text(row) for row in windows) or 'usage unknown'
+            text = '; '.join(render.reading_text(row, now=view.get('now')) for row in windows) or 'usage unknown'
             conditions = []
             if not lane.get('enabled', True):
                 conditions.append('disabled')
@@ -73,8 +73,8 @@ def brief(view: dict) -> str:
             if lane.get('identity_status') in ('mismatch', 'unverified'):
                 conditions.append('identity ' + lane['identity_status'])
             closures = lane.get('closures', [row for row in view.get('closures', ()) if row['lane_id'] == lane['lane_id']])
-            conditions.extend(render.closure_text(row, home=render.lane_home(lane), readings=evidence)
-                              for row in closures)
+            conditions.extend(render.closure_text(row, home=render.lane_home(lane), readings=evidence,
+                                                  now=view.get('now')) for row in closures)
             lines.append(f"  - {lane['lane_id']}: {text}" + ('; ' + '; '.join(conditions) if conditions else ''))
     return '\n'.join(lines)
 

@@ -1253,7 +1253,7 @@ def test_r3_p3_1_the_source_guard_catches_each_sql_form_it_reads(tmp_path, case)
 def test_r1_p3_4_i3_catches_a_rendered_count_dropped(monkeypatch):
     original = alerts.fleet_empty_body
     monkeypatch.setattr(alerts, "fleet_empty_body",
-                        lambda provider, causes: original(provider, causes).replace("1 disabled", "disabled"))
+                        lambda *a, **kw: original(*a, **kw).replace("1 disabled", "disabled"))
     rows = [lane("codex-1", enabled=False, dispatchable=False)]
     assert alerts.evaluate_conditions({"lanes": rows})[0]["causes"]["disabled"] == 1
     with pytest.raises(AssertionError):

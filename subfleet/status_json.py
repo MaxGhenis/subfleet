@@ -59,13 +59,19 @@ def _readings_verdict(lane: Mapping[str, Any]) -> str:
 
 def provider_limited(lane: Mapping[str, Any]) -> bool:
     """C-9.6: an open account-scope limit (`provider-limit`, `credits`, `cooldown`), not a hold."""
-    return any(row.get("scope") == "account" and row.get("reason") not in HOLD_REASONS
-               for row in lane.get("closures", ()))
+    return any(row.get("scope") == "account" and row.get("reason") in render.PROVIDER_LIMITS
+               for row in render.evidence_rows(lane.get("closures")))
 
 
 def operator_held(lane: Mapping[str, Any]) -> bool:
     """C-9.6: an open `operator-hold` closure, of any scope."""
-    return any(row.get("reason") == "operator-hold" for row in lane.get("closures", ()))
+    return any(row.get("reason") == "operator-hold" for row in render.evidence_rows(lane.get("closures")))
+
+
+def display_lane(lane: Mapping[str, Any]) -> dict[str, Any]:
+    """Discard damaged evidence on the display copy only, before status and alert calculations."""
+    return {**lane, "closures": render.evidence_rows(lane.get("closures")),
+            "readings": render.evidence_rows(lane.get("readings"))}
 
 
 def lane_verdict(lane: Mapping[str, Any]) -> str:
@@ -80,6 +86,7 @@ def lane_verdict(lane: Mapping[str, Any]) -> str:
     (C-18.1), so its last verdict says nothing of the hold, and a limit whose
     closure has ended or been released is over. `dispatchable` does not read
     this verdict (`_admission_verdict`)."""
+    lane = display_lane(lane)
     explicit = _explicit_verdict(lane)
     if explicit in CREDENTIAL_VERDICTS:
         return explicit
@@ -133,9 +140,11 @@ def dispatchable(lane: Mapping[str, Any]) -> bool:
 
 
 def closure_kind(row: Mapping[str, Any]) -> str:
-    """D-STATUS-SRC1: `hold` (an operator's), `auth` (a dead credential) or `limit` (the provider's)."""
+    """D-STATUS-SRC1: missing or unsupported evidence cannot establish a provider limit."""
     reason = row.get("reason")
-    return "hold" if reason == "operator-hold" else "auth" if reason == "auth-dead" else "limit"
+    if reason in render.PROVIDER_LIMITS:
+        return "limit"
+    return "hold" if reason == "operator-hold" else "auth" if reason == "auth-dead" else "unknown"
 
 
 def closure_note(row: Mapping[str, Any]) -> str | None:
@@ -167,27 +176,30 @@ def closure_rows(view: dict[str, Any]) -> dict[str, Any]:
     """D-STATUS-SRC1: a capacity view's closure rows, the fleet's and each lane's, as
     `closure_row` shows them. `daemon.status` and the `lanes hold` answer both show
     theirs through this one helper (review r1 of #263, P3-2)."""
-    view["closures"] = [closure_row(row) for row in view["closures"]]
+    view["closures"] = [closure_row(row) for row in render.evidence_rows(view["closures"])]
     for lane in view["lanes"]:
-        lane["closures"] = [closure_row(row) for row in lane.get("closures", ())]
+        lane["closures"] = [closure_row(row) for row in render.evidence_rows(lane.get("closures"))]
     return view
 
 
 def decision_rows(decision: Any) -> Any:
     """C-9.6, C-11.5: explain a copy, leaving the recorded walk and its codes intact."""
-    if not isinstance(decision, dict):
-        return decision
+    if not isinstance(decision, dict) or not isinstance(decision.get("reason", ""), str):
+        return None
     decision = deepcopy(decision)
-    for evaluation in decision.get("evaluations") or ():
-        if not isinstance(evaluation, dict):
-            continue
+    decision["evaluations"] = [row for row in render.evidence_rows(decision.get("evaluations"))
+                               if isinstance(row.get("reason") or "", str)]
+    for evaluation in decision["evaluations"]:
+        for key in ("readings", "capacity_readings"):
+            if key in evaluation:
+                evaluation[key] = render.evidence_rows(evaluation[key], "lane_id", "scope", "window")
         for key in ("closures", "stranding_closures"):
-            if isinstance(evaluation.get(key), list):
-                evaluation[key] = [closure_row(row) if isinstance(row, Mapping) else row
-                                   for row in evaluation[key]]
+            if key in evaluation:
+                evaluation[key] = [closure_row(row) for row in render.evidence_rows(evaluation[key], "scope", "until_at")]
         for key in ("rejections", "rejected"):
-            for rejected in evaluation.get(key) or ():
-                if isinstance(rejected, dict):
+            if key in evaluation:
+                evaluation[key] = render.evidence_rows(evaluation[key], "lane_id")
+                for rejected in evaluation[key]:
                     rejected["reason_text"] = "; ".join(render.rejection_reasons(rejected, evaluation))
     if decision.get("reason"):
         decision["reason"] = render.decision_summary(decision)
@@ -199,16 +211,15 @@ def shown_decision(record: Any) -> dict[str, Any] | None:
     if record is None:
         return None
     try:
-        decision = json.loads(record["decision_json"])
-        return decision_rows(decision) if isinstance(decision, dict) else None
-    except (json.JSONDecodeError, TypeError):
+        return decision_rows(json.loads(record["decision_json"]))
+    except (KeyError, ValueError, TypeError):
         return None
 
 
-def _windows(lane: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+def _windows(lane: Mapping[str, Any], now: datetime) -> dict[str, dict[str, Any]]:
     """C-9.1: utilization from any other evidence label is discarded."""
     windows: dict[str, dict[str, Any]] = {}
-    for reading in lane.get("readings", ()):
+    for reading in render.evidence_rows(lane.get("readings"), "window"):
         if reading.get("scope") != "account":
             continue
         key = reading["window"]
@@ -217,10 +228,10 @@ def _windows(lane: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
                   "as_of": reading.get("observed_at"), "age_s": reading.get("age_s"),
                   "stale": label == "stale-provider"}
         utilization = reading.get("utilization")
-        if (label in {"provider", "stale-provider"}
+        if (label in ("provider", "stale-provider")
                 and isinstance(utilization, (int, float)) and not isinstance(utilization, bool)
                 and math.isfinite(utilization) and 0 <= utilization <= 1):
-            result.update(used_percent=utilization * 100, reset_at=reading.get("resets_at"))
+            result.update(used_percent=utilization * 100, reset_at=render.future_reset(reading.get("resets_at"), now))
         windows[key] = result
     return windows
 
@@ -240,11 +251,12 @@ def _iso_or_none(value: Any) -> str | None:
         return None
     try:
         return timestamp(value)
-    except (AttributeError, TypeError, ValueError):      # not an ISO string or a datetime
+    except (AttributeError, TypeError, ValueError, OverflowError):      # not an ISO string or a datetime
         return None
 
 
-def scoped_windows(lane: Mapping[str, Any], model_names: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+def scoped_windows(lane: Mapping[str, Any], model_names: Mapping[str, str] | None = None, *,
+                   now: datetime | None = None) -> list[dict[str, Any]]:
     """C-9.1, C-29.6: every window a provider reported for this lane, keyed by (scope, window).
 
     A reading's scope is `account` or a model id (C-9.8, C-9.9: the Fable weekly
@@ -258,7 +270,7 @@ def scoped_windows(lane: Mapping[str, Any], model_names: Mapping[str, str] | Non
     """
     names = model_names or {}
     newest: dict[tuple[str, str], tuple[tuple[str, int], dict[str, Any]]] = {}
-    for reading in lane.get("readings", ()):
+    for reading in render.evidence_rows(lane.get("readings"), "window"):
         label = reading.get("label")
         if label not in PERCENT_LABELS or not _fraction(reading.get("utilization")):
             continue
@@ -268,7 +280,7 @@ def scoped_windows(lane: Mapping[str, Any], model_names: Mapping[str, str] | Non
                "model": None if scope == "account" else names.get(scope),
                "status": label, "stale": label == "stale-provider",
                "used_percent": reading["utilization"] * 100,
-               "reset_at": _iso_or_none(reading.get("resets_at")),
+               "reset_at": render.future_reset(_iso_or_none(reading.get("resets_at")), now),
                "source": reading.get("source"), "as_of": reading.get("observed_at"),
                "age_s": reading.get("age_s")}
         if (scope, window) not in newest or order > newest[(scope, window)][0]:
@@ -455,7 +467,8 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
     for lane in snapshot.get("lanes", ()):
         if lane.get("superseded_by"):
             continue
-        verdict, windows = lane_verdict(lane), _windows(lane)
+        lane = display_lane(lane)
+        verdict, windows = lane_verdict(lane), _windows(lane, at)
         common = {"lane_id": lane["lane_id"], "verdict": verdict,
                   "enabled": bool(lane.get("enabled", True)), "owner": lane.get("owner", "v2"),
                   "dispatchable": dispatchable(lane),
@@ -506,7 +519,7 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
             claude.append({**common, "email": str(email), "active": bool(lane.get("desktop", False)),
                            "desktop_in_use": lane.get("desktop_in_use"),
                            "enrolled": bool(lane.get("enabled", True)), "probe": probe, "live": live,
-                           "oauth_status": verdict, "windows": scoped_windows(lane, model_names)})
+                           "oauth_status": verdict, "windows": scoped_windows(lane, model_names, now=at)})
     available = [lane for lane in codex if lane["dispatchable"]]
     reset_times = [window["reset_at"] for lane in codex for key, window in lane["windows"].items()
                    if key in {"five_hour", "seven_day"} and window.get("reset_at")]
@@ -518,7 +531,7 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
             "jobs": _jobs(snapshot), "conversations": _conversations(snapshot), "alerts": _alerts(snapshot),
             "codex": {"homes": codex, "fleet": {"total_homes": len(codex), "dispatchable_now": len(available),
                        "best_home": available[0]["home"] if available else None,
-                       "earliest_reset": min(reset_times, default=None), "reset_credits_remaining": credits,
+                       "earliest_reset": min(reset_times, key=instant, default=None), "reset_credits_remaining": credits,
                        "probe_held": _probe_held(codex)}},
             "claude": {"accounts": claude, "earliest_reset": claude_earliest_reset(claude, at),
                        "lanes": {"enrolled": sum(row["enrolled"] for row in claude),

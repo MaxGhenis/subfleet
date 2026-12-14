@@ -16,6 +16,8 @@ from .contracts import READING_TTL_S, attempt_dir, hold_note_of, hold_source
 from .launch_env import refused_reference
 from .quota_projection import instant, weekly_projections
 
+PROVIDER_LIMITS = ("provider-limit", "credits", "cooldown")
+
 
 def projection_text(projection: Mapping[str, Any]) -> str:
     reset = instant(projection["resets_at"]).strftime("%a %H:%MZ")
@@ -49,6 +51,14 @@ def _label(value: Any) -> str:
     return str(getattr(value, "value", value))
 
 
+def evidence_rows(value: Any, *fields: str) -> list[Mapping[str, Any]]:
+    """Only display rows with the text fields their reader needs."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [row for row in value if isinstance(row, Mapping)
+            and all(isinstance(row.get(key), str) and row[key] for key in fields)]
+
+
 def _provider_usage(row: Mapping[str, Any]) -> bool:
     used = row.get("utilization")
     return (row.get("label") in ("provider", "stale-provider")
@@ -56,7 +66,18 @@ def _provider_usage(row: Mapping[str, Any]) -> bool:
             and math.isfinite(used) and used >= 0)
 
 
-def reading_text(value: Any) -> str:
+def future_reset(value: Any, now: str | datetime | None) -> str | None:
+    """Keep a provider clock only while it is ahead of the view being explained."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        reset = instant(value)
+        return value if now is None or reset > instant(now) else None
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def reading_text(value: Any, *, now: str | datetime | None = None) -> str:
     """C-9.1: provider numbers are percentages; all other evidence is words."""
     reading = _row(value)
     label = _label(reading.get("label", "unknown"))
@@ -67,11 +88,11 @@ def reading_text(value: Any) -> str:
     details = [label] if numeric else []
     if reading.get("source"):
         details.append(f"source={reading['source']}")
-    if reading.get("age_s") is not None:
+    if isinstance(reading.get("age_s"), (int, float)):
         details.append(f"age={reading['age_s']:g}s")
     elif reading.get("observed_at"):
         details.append(f"observed={reading['observed_at']}")
-    if numeric and reading.get("resets_at"):
+    if numeric and future_reset(reading.get("resets_at"), now):
         details.append(f"reset={reading['resets_at']}")
     if label == "stale-provider":
         details.append("stale")
@@ -125,11 +146,14 @@ def earliest_usage_reset(readings: Iterable[Mapping[str, Any]], *,
     return reset.isoformat().replace("+00:00", "Z"), source
 
 
-def closure_description(closure: Mapping[str, Any], readings: Iterable[Mapping[str, Any]] = ()) -> str:
+def closure_description(closure: Mapping[str, Any], readings: Iterable[Mapping[str, Any]] = (), *,
+                        now: str | datetime | None = None) -> str:
     """C-9.6: scope determines where a closure applies, never why it applies."""
-    reason = _label(closure.get("reason") or closure.get("kind") or "closure")
+    reason = _label(closure.get("reason"))
     if reason == "operator-hold":
         return _held_text(closure)
+    if reason not in PROVIDER_LIMITS and reason != "auth-dead":
+        return "lane unavailable (reason unknown)"
     scope = closure.get("scope")
     model = f" on {scope}" if scope and scope != "account" else ""
     end = closure.get("until_at") or "unknown"
@@ -137,8 +161,8 @@ def closure_description(closure: Mapping[str, Any], readings: Iterable[Mapping[s
     if reason == "provider-limit":
         exhausted = exhausted_readings(closure, readings)
         windows = {row["window"] for row in exhausted}
-        window = closure.get("window") or (next(iter(windows)) if len(windows) == 1 else "unknown")
-        reset, source = earliest_usage_reset(exhausted)
+        window = next(iter(windows)) if len(windows) == 1 else "unknown"
+        reset, source = earliest_usage_reset(exhausted, now=now)
         text = f"account reached its limit{model} (provider-limit, window {window})"
         if reset:
             action = "earliest reset" if len(windows) > 1 else "resets"
@@ -151,19 +175,21 @@ def closure_description(closure: Mapping[str, Any], readings: Iterable[Mapping[s
     return f"{reason}{model} until {end}{clock}"
 
 
-def closure_line(value: Any, *, home: str | None = None, readings: Iterable[Mapping[str, Any]] = ()) -> str:
+def closure_line(value: Any, *, home: str | None = None, readings: Iterable[Mapping[str, Any]] = (),
+                 now: str | datetime | None = None) -> str:
     """One named lane in status or a pin refusal."""
     closure = _row(value)
     lane = (home or lane_home(closure)) if closure.get("reason") == "operator-hold" else closure.get("lane_id")
-    return f"{lane}: {closure_description(closure, readings)}"
+    return f"{lane}: {closure_description(closure, readings, now=now)}"
 
 
-def closure_text(value: Any, *, home: str | None = None, readings: Iterable[Mapping[str, Any]] = ()) -> str:
+def closure_text(value: Any, *, home: str | None = None, readings: Iterable[Mapping[str, Any]] = (),
+                 now: str | datetime | None = None) -> str:
     """Detailed capacity and decision evidence includes the source event."""
     closure = _row(value)
     if closure.get("reason") == "operator-hold":
         return _held_text(closure, home=home or lane_home(closure))
-    result = closure_description(closure, readings)
+    result = closure_description(closure, readings, now=now)
     if closure.get("source_event"):
         result += f" (event={closure['source_event']})"
     return result
@@ -292,8 +318,13 @@ def status(view: Mapping[str, Any]) -> str:
     # Rebuild only from supplied rows, for the same time, so offline and online
     # callers share latest-evidence selection and display ordering.
     lanes = view.get("lanes", ())
-    readings = view.get("readings", [row for lane in lanes for row in lane.get("readings", ())])
-    closures = view.get("closures", [row for lane in lanes for row in lane.get("closures", ())])
+    readings = view.get("readings", [row for lane in lanes for row in evidence_rows(lane.get("readings"))])
+    closures = view.get("closures", [row for lane in lanes for row in evidence_rows(lane.get("closures"))])
+    readings = [row for row in evidence_rows(readings, "lane_id", "scope", "window", "label", "observed_at")
+                if future_reset(row["observed_at"], None)
+                and (not row.get("resets_at") or future_reset(row["resets_at"], None))]
+    closures = [row for row in evidence_rows(closures, "lane_id", "scope", "reason", "until_at")
+                if future_reset(row["until_at"], None)]
     snapshot = build_view(lanes, readings, closures, view.get("attempts", ()), view.get("jobs", ()),
                           now=view.get("now"), reading_ttl_s=view.get("reading_ttl_s", READING_TTL_S),
                           weekly_samples=view.get("weekly_samples"))
@@ -325,15 +356,15 @@ def status(view: Mapping[str, Any]) -> str:
             flags.append(f"probe={_label(lane['probe_state'])}")
         weekly = [row["resets_at"] for row in lane["readings"]
                   if row["window"] == "seven_day" and row["label"] in {"provider", "stale-provider"}
-                  and row.get("resets_at")]
+                  and future_reset(row.get("resets_at"), snapshot["now"])]
         rows.append([lane["lane_id"], lane["provider"], lane.get("account_key", "unknown"),
                      _label(lane.get("owner", "unknown")), ", ".join(flags) or "-",
                      str(lane["in_flight"]), min(weekly, default="unknown"),
-                     "; ".join(reading_text(row) + (
+                     "; ".join(reading_text(row, now=snapshot["now"]) + (
                          " · " + projection_text(lane["weekly_projections"][row["scope"]])
                          if row["window"] == "seven_day" and row["scope"] in lane["weekly_projections"] else "")
                          for row in lane["readings"]) or "unknown",
-                     "; ".join(closure_text(row, home=lane_home(lane), readings=lane["readings"])
+                     "; ".join(closure_text(row, home=lane_home(lane), readings=lane["readings"], now=snapshot["now"])
                                for row in lane["closures"]) or "none"])
     lines.append(_table(["Lane", "Provider", "Account", "Owner", "Flags", "In-flight",
                          "Weekly reset", "Readings", "Closures"], rows))
@@ -480,17 +511,19 @@ def admission_reason(reason: str, decision: Mapping[str, Any] | None = None) -> 
         return reason
     _, scope, *end = reason.split(":", 2)
     details = []
-    for evaluation in (decision or {}).get("evaluations") or ():
+    for evaluation in evidence_rows((decision or {}).get("evaluations")):
         for label, rows in _closures_by_label(evaluation.get("closures") or ()).items():
             if label == reason or (not end and label.startswith(reason + ":")):
-                details.extend(closure_line(row, readings=evaluation.get("readings") or ()) for row in rows)
+                details.extend(closure_line(row, readings=evaluation.get("readings") or (),
+                                            now=evaluation.get("evaluated_at")) for row in rows)
     if details:
         return "; ".join(dict.fromkeys(details))
     return "lane unavailable" if scope == "account" else f"lane unavailable on {scope}"
 
 
 def _complete_closure(row: Any) -> bool:
-    return isinstance(row, Mapping) and all(row.get(key) for key in ("scope", "until_at", "reason"))
+    return (isinstance(row, Mapping) and row.get("reason") in (*PROVIDER_LIMITS, "operator-hold", "auth-dead")
+            and all(row.get(key) for key in ("scope", "until_at")))
 
 
 def _closures_by_label(rows: Iterable[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
@@ -509,10 +542,13 @@ def rejection_reasons(rejection: Mapping[str, Any], evaluation: Mapping[str, Any
                                if isinstance(row, Mapping) and row.get("lane_id")
                                and row["lane_id"] == rejection.get("lane_id"))
     parts = []
-    reasons = rejection.get("reasons") or [rejection.get("reason")]
+    reasons = rejection.get("reasons")
+    if not isinstance(reasons, (list, tuple)) or not reasons:
+        reasons = [rejection.get("reason")]
     for reason in dict.fromkeys(item for item in reasons if isinstance(item, str)):
         if reason in groups:
-            parts.extend(closure_description(row, evaluation.get("readings") or ()) for row in groups[reason])
+            parts.extend(closure_description(row, evaluation.get("readings") or (),
+                                             now=evaluation.get("evaluated_at")) for row in groups[reason])
         elif reason.startswith("closed:"):
             scope = reason.split(":", 2)[1]
             model = "" if scope == "account" else f" on {scope}"
@@ -737,6 +773,8 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
         lines.append(f"Next check: {standing['next_check_at']}")
     if standing.get("decision_source") == "evaluated-now":
         lines.append("Decision: none recorded; evaluated now for this answer, not by admission")
+    elif standing.get("decision_source") == "last-look":
+        lines.append("Decision: latest admission look")
     elif standing.get("decided_at"):
         lines.append(f"Decision: recorded {standing['decided_at']}")
     return lines
@@ -745,12 +783,14 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
 def decision_summary(decision: Mapping[str, Any]) -> str:
     """The stored reason uses the scheduling clock, which also includes hold bounds."""
     reason = decision.get("reason") or ""
+    if not isinstance(reason, str):
+        return ""
     summary, separator, _ = reason.rpartition("; earliest reset: ")
     if not separator:
         summary, separator, _ = reason.rpartition("; earliest reset ")  # older records
     if not separator:
         return reason
-    evaluations = [row for row in decision.get("evaluations") or () if isinstance(row, Mapping)]
+    evaluations = evidence_rows(decision.get("evaluations"))
     reset, source = earliest_usage_reset(
         (reading for row in evaluations for reading in row.get("readings") or ()),
         now=next((row["evaluated_at"] for row in evaluations if row.get("evaluated_at")), None))
@@ -769,10 +809,12 @@ def why(decision: Any) -> str:
         value = json.loads(value["decision_json"])
     lines = [f"Policy: {value.get('policy_hash', 'unknown')}",
              "Walk: " + (" -> ".join(value.get("chain", ())) or "none")]
-    for item in value.get("evaluations", ()):
-        evaluation = _row(item)
+    for evaluation in evidence_rows(value.get("evaluations"), "model"):
+        at = evaluation.get("evaluated_at")
         model = evaluation["model"]
         reason = evaluation.get("reason") or ("candidates found" if evaluation.get("candidates") else "no candidate lanes")
+        if not isinstance(reason, str):
+            continue
         lines.append(reason if reason.startswith(f"{model}:") else f"{model}: {reason}")
         details = evaluation.get("candidate_details", {})
         for candidate in evaluation.get("candidates", ()):
@@ -782,21 +824,22 @@ def why(decision: Any) -> str:
             line = f"  candidate {identity}: {state}"
             if info.get("in_flight") is not None:
                 line += f"; in-flight={info['in_flight']}"
-            if info.get("seven_day_reset"):
+            if future_reset(info.get("seven_day_reset"), at):
                 line += f"; weekly reset={info['seven_day_reset']}"
             lines.append(line)
-        for rejection in evaluation.get("rejections", evaluation.get("rejected", ())):
+        for rejection in evidence_rows(evaluation.get("rejections", evaluation.get("rejected")), "lane_id"):
             reasons = rejection_reasons(rejection, evaluation)
             lines.append(f"  rejected {rejection['lane_id']}: {', '.join(reasons)}")
-        for reading in evaluation.get("readings", ()):
-            lines.append(f"  reading {reading['lane_id']}: {reading_text(reading)}")
-        for reading in evaluation.get("capacity_readings", ()):
-            if reading not in evaluation.get("readings", ()):
-                lines.append(f"  capacity reading {reading['lane_id']}: {reading_text(reading)}")
-        for closure in evaluation.get("closures", ()):
+        readings = evidence_rows(evaluation.get("readings"), "lane_id", "window")
+        for reading in readings:
+            lines.append(f"  reading {reading['lane_id']}: {reading_text(reading, now=at)}")
+        for reading in evidence_rows(evaluation.get("capacity_readings"), "lane_id", "window"):
+            if reading not in readings:
+                lines.append(f"  capacity reading {reading['lane_id']}: {reading_text(reading, now=at)}")
+        for closure in evidence_rows(evaluation.get("closures")):
             if not _complete_closure(closure) or not closure.get("lane_id"):
                 continue
-            detail = closure_text(closure, readings=evaluation.get("readings", ()))
+            detail = closure_text(closure, readings=readings, now=at)
             lines.append(f"  closure {closure['lane_id']}: {detail}")
     if value.get("chosen_lane"):
         lines.append(f"Chosen: {value['chosen_model']} on {value['chosen_lane']}")

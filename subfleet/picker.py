@@ -127,7 +127,8 @@ def rank(policy: dict, view: dict, *, family: str = "codex", model: str | None =
             # The unknown-model walk can also reject retired scopes absent
             # from every evaluation. Explain them once alongside exact labels.
             words = [reason for reason in why if not reason.startswith("closed:")]
-            words.extend(render.closure_description(item, view.get("readings", ())) for item in closures[identity])
+            words.extend(render.closure_description(item, view.get("readings", ()), now=now)
+                         for item in closures[identity])
             excluded.append({**row, "verdict": why[0], "reasons": why,
                              "reason_text": "; ".join(words), "closures": closures[identity]})
             continue

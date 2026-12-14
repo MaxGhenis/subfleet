@@ -15,8 +15,9 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
-from .render import _held_text, closure_description, earliest_usage_reset, exhausted_readings, lane_home as _home
-from .status_json import CREDENTIAL_VERDICTS, dispatchable, instant, lane_verdict, timestamp
+from .render import (PROVIDER_LIMITS, _held_text, closure_description, earliest_usage_reset, exhausted_readings,
+                     future_reset, lane_home as _home)
+from .status_json import CREDENTIAL_VERDICTS, dispatchable, display_lane, instant, lane_verdict, timestamp
 
 
 def _login(lane: Mapping[str, Any]) -> str:
@@ -40,7 +41,8 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
                            "body": body, "home": home, **extra}
 
     groups: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
-    lanes = [lane for lane in snapshot.get("lanes", ()) if lane.get("owner", "v2") == "v2" and not lane.get("superseded_by")]
+    lanes = [display_lane(lane) for lane in snapshot.get("lanes", ())
+             if lane.get("owner", "v2") == "v2" and not lane.get("superseded_by")]
     for lane in lanes:
         provider, home, verdict = lane["provider"], _home(lane), lane_verdict(lane)
         email = lane.get("email") or str(lane.get("account_key", home)).removeprefix(f"{provider}:")
@@ -65,8 +67,8 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
                       and row.get("scope") == "account" and row.get("label") == "provider"]
             for reading in weekly:
                 utilization, reset_at = reading.get("utilization"), reading.get("resets_at")
-                if (_number(utilization) and 0 <= utilization < 1 and reset_at
-                        and timedelta(0) < instant(reset_at) - at <= timedelta(days=1)):
+                if (_number(utilization) and 0 <= utilization < 1 and future_reset(reset_at, at)
+                        and instant(reset_at) - at <= timedelta(days=1)):
                     add(f"codex-capacity-expiring:{home}", "warn", f"codex: unused capacity resets in {home}",
                         f"{home} has provider-observed unused weekly capacity that resets at {reset_at}. "
                         "Queue Codex work before that reset; inspect with subfleet status.", home=home, daily=True)
@@ -74,7 +76,7 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
             # D-STATUS-SRC1: an operator hold is the operator's own act, and
             # `status` shows it; a dead credential has its alert above. Only a
             # limit is called limited.
-            if closure.get("reason") in ("auth-dead", "operator-hold"):
+            if closure.get("reason") not in PROVIDER_LIMITS:
                 continue
             scope = str(closure.get("scope", "account"))
             until = closure.get("until_at") or "unknown"
@@ -82,7 +84,7 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
                    else f"{provider}-scoped-limit:{email}:{scope}")
             label = f"{scope} limited" if closure.get("reason") == "provider-limit" else closure.get("reason")
             add(key, "warn" if scope == "account" else "critical", f"{provider}: {home} {label}",
-                f"{home}: {closure_description(closure, lane.get('readings', ()))}.", home=home)
+                f"{home}: {closure_description(closure, lane.get('readings', ()), now=at)}.", home=home)
 
     for (provider, account), members in groups.items():
         homes = sorted({_home(lane) for lane in members} | {str(lane["duplicate_of"]) for lane in members if lane.get("duplicate_of")})
@@ -101,7 +103,7 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
             # D-STATUS-SRC1: a fleet the operators hold is their own act.
             held_only = len(causes["held"]) == len(members)
             add(key, "warn" if held_only or provider != "codex" else "critical",
-                f"{provider}: no dispatchable lanes", fleet_empty_body(provider, causes),
+                f"{provider}: no dispatchable lanes", fleet_empty_body(provider, causes, now=at),
                 home=f"fleet:{provider}", causes={cause: len(rows) for cause, rows in causes.items()})
         elif provider == "codex" and len(available) == 1:
             add("codex-fleet-low", "warn", "codex: only one dispatchable lane",
@@ -117,7 +119,7 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
     if not _number(unused):
         unused = expiry.get("known_projected_unused_windows_raw", expiry.get("known_projected_unused_windows"))
     reset = expiry.get("earliest_reset_at")
-    if _number(unused) and unused > 1 and reset and timedelta(0) < instant(reset) - at < timedelta(days=3):
+    if _number(unused) and unused > 1 and future_reset(reset, at) and instant(reset) - at < timedelta(days=3):
         add("codex-capacity-expiring", "warn", "codex: capacity expiring unused",
             f"More than one observed weekly window of capacity is projected to expire unused by {reset}. "
             "Queue Codex work before the reset; inspect with subfleet status.", home="fleet:codex", daily=True)
@@ -141,7 +143,7 @@ def fleet_causes(members: Iterable[Mapping[str, Any]]) -> dict[str, list[Mapping
     return causes
 
 
-def fleet_empty_body(provider: str, causes: Mapping[str, list[Mapping[str, Any]]]) -> str:
+def fleet_empty_body(provider: str, causes: Mapping[str, list[Mapping[str, Any]]], *, now: datetime) -> str:
     """D-STATUS-SRC1: the fleet-empty alert's body, naming each cause with its count.
 
     Only provider-limited lanes are called limited. Held lanes carry their
@@ -155,8 +157,8 @@ def fleet_empty_body(provider: str, causes: Mapping[str, list[Mapping[str, Any]]
     limited = causes.get("limited") or []
     if limited:
         reset, source = earliest_usage_reset(
-            reading for lane in limited for row in lane.get("closures", ()) if row.get("scope") == "account"
-            for reading in exhausted_readings(row, lane.get("readings", ())))
+            (reading for lane in limited for row in lane.get("closures", ()) if row.get("scope") == "account"
+             for reading in exhausted_readings(row, lane.get("readings", ()))), now=now)
         detail = f"earliest reset {reset}, {source} clock" if reset else "reset unknown"
         parts.append(f"{len(limited)} provider-limited ({detail})")
     for cause, words in (("credential", "credential-blocked"), ("disabled", "disabled"),

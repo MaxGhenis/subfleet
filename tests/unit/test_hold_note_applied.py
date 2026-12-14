@@ -122,20 +122,20 @@ def test_a_lane_held_and_limited_at_one_end_waits_as_closed():
 
 
 def test_a_holds_end_is_never_a_closed_lanes_reset():
-    """A hold's end is a latest bound, not a reset: with one lane held to 20:00 and
-    another limited to 23:00, the closed lanes' earliest reset is 23:00."""
+    """A reading at 21:00 supplies the reset between the hold and closure deadlines."""
     first, second = "nonexistent-held", "nonexistent-limited"
     decision = wait_evaluation((first, [closure(first, "operator-hold", "2026-10-26T20:00:00Z", "bound")]),
                                (second, [closure(second, "provider-limit", "2026-10-26T23:00:00Z")]))
     decision["evaluations"][0]["readings"] = [{"lane_id": second, "scope": "account", "label": "provider",
                                                "utilization": 1, "window": "five_hour",
-                                               "resets_at": "2026-10-26T23:00:00Z"}]
+                                               "resets_at": "2026-10-26T21:00:00Z"}]
     summary = waits.lane_summary(decision)
     assert summary["lanes"] == {"operator-hold": [first], "closed:account": [second]}
-    assert summary["reset"] == "2026-10-26T23:00:00Z"
+    assert summary["reset"] == "2026-10-26T21:00:00Z"
     text = waits.lanes_reason(summary, "closed:account")
     assert "every Codex lane" not in text and "20:00 UTC" not in text
-    assert "1 provider-limited (earliest reset 2026-10-26 23:00 UTC" in text
+    assert "1 provider-limited (earliest reset 2026-10-26 21:00 UTC" in text
+    assert "23:00 UTC" not in text
     assert "1 held by the operator" in text
 
 
