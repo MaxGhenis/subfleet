@@ -39,6 +39,7 @@ from ..launch_env import build_environment
 from ..sessions import transcripts
 from ..home_paths import codex_app_home as default_codex_app_home
 from ..state_files import open_state
+from ..store import LANE_SESSIONS
 from .redact import scrub
 from .store import PROVIDERS, canonical_native
 
@@ -211,7 +212,7 @@ def build(root: Path, *, lanes: list[dict], claude_projects: Path | None = None,
     claude_record = functools.partial(_claude_record, opener=open)
     codex_record = functools.partial(_codex_record, opener=open)
     projects = claude_projects or transcripts.projects_dir()
-    known_attempts = set(_attempt_native_ids(root))
+    known_attempts = {canonical_native(sid) for sid in _attempt_native_ids(root)}
     # Claude
     paths: list[Path] = []
     try:
@@ -243,7 +244,7 @@ def build(root: Path, *, lanes: list[dict], claude_projects: Path | None = None,
         if record and str(path) in fresh:
             native_records[f"claude:{canonical_native(sid)}"] = {"path": str(path), "mtime": fresh[str(path)]["mtime"],
                                                                 "size": fresh[str(path)]["size"]}
-        if record.get("headless") or sid in known_attempts or not record:
+        if record.get("headless") or canonical_native(sid) in known_attempts or not record:
             continue
         cwd = record.get("workspace") or ""
         blocker = "tmp-workspace" if _temporary(cwd) else None
@@ -270,7 +271,7 @@ def build(root: Path, *, lanes: list[dict], claude_projects: Path | None = None,
                 if record.get("id") and str(path) in fresh:
                     native_records[f"codex:{record['id']}"] = {"path": str(path), "mtime": fresh[str(path)]["mtime"],
                                                              "size": fresh[str(path)]["size"]}
-                if not record or record.get("excluded") or not record.get("id") or record["id"] in known_attempts:
+                if not record or record.get("excluded") or not record.get("id") or canonical_native(record["id"]) in known_attempts:
                     continue
                 items.append({"provider": "codex", "native_session_id": record["id"], "path": str(path),
                               "home": str(home), "lane_id": lane_id,
@@ -411,9 +412,7 @@ def _attempt_native_ids(root: Path) -> Iterable[str]:
     try:
         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
         try:
-            return [r[0] for r in db.execute(
-                "SELECT DISTINCT a.native_session_id FROM attempts a JOIN jobs j USING(job_id) "
-                "WHERE a.native_session_id IS NOT NULL AND j.kind NOT IN ('revive','turn')")]
+            return [r[0] for r in db.execute(LANE_SESSIONS)]
         finally:
             db.close()
     except sqlite3.Error:

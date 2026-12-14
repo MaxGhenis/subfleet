@@ -385,8 +385,12 @@ class FakeSessions:
         self.notice_id -= 1
         return {"pong": True, "session_id": session_id, "notice_id": self.notice_id}
 
-    def resolves_session_sandbox(self) -> bool:
-        return False
+    def require_session_sandbox(self) -> frozenset[str]:
+        from subfleet.protocol import SESSION_SANDBOX_CAPABILITY
+        return frozenset({SESSION_SANDBOX_CAPABILITY})
+
+    def preview_handoff(self, args: Any) -> str:
+        return "read-only"
 
     def submit(self, args: Any, *, minted: bool = False) -> dict[str, Any]:
         self.submits.append(args)

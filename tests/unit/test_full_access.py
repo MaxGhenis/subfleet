@@ -172,13 +172,15 @@ def test_isolated_review_preparation_preserves_the_request_for_the_daemon(tmp_pa
         assert error is None and submit.sandbox == (sandbox or protocol.ISOLATED_DEFAULT) and submit.isolated_review
 
 
-@pytest.mark.parametrize("sandbox", [None, "read-only", FULL_ACCESS])
-def test_full_isolated_mcp_cli_never_suggests_an_incompatible_sandbox(tmp_path, monkeypatch, capsys, sandbox):
+@pytest.mark.parametrize("sandbox,granted", [(None, True), ("read-only", True),
+                                               (FULL_ACCESS, True), (FULL_ACCESS, False)])
+def test_full_isolated_mcp_cli_never_suggests_an_incompatible_sandbox(tmp_path, monkeypatch, capsys, sandbox, granted):
     from subfleet.gate.cli import MANAGED
 
     monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
     policy = json.loads(DEFAULT_POLICY_PATH.read_text())
-    policy["permissions"] = {"*": FULL_ACCESS}
+    if granted:
+        policy["permissions"] = {"*": FULL_ACCESS}
     (tmp_path / "policy.json").write_text(json.dumps(policy))
     for name in MANAGED:
         monkeypatch.delenv(name, raising=False)
@@ -186,14 +188,17 @@ def test_full_isolated_mcp_cli_never_suggests_an_incompatible_sandbox(tmp_path, 
                                           *(["-s", sandbox] if sandbox else []), "--mcp", "no-such-server"])
     assert cli._validate_run(args) == (None, 7)
     error = capsys.readouterr().err
-    assert "isolated review" in error and "drop --mcp" in error
-    assert "workspace-write" not in error and "read-only" not in error
+    if granted:
+        assert "isolated review" in error and "drop --mcp" in error
+    else:
+        assert "policy does not allow full access" in error
+    assert "workspace-write" not in error and "a read-only job" not in error
 
 
 @pytest.mark.parametrize("command", [["handoff"], ["sessions", "handoff"]], ids=["top-level", "nested"])
 @pytest.mark.parametrize("sandbox", [None, FULL_ACCESS, "read-only"])
 @pytest.mark.parametrize("modern", [True, False])
-def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monkeypatch, command, sandbox, modern):
+def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monkeypatch, capsys, command, sandbox, modern):
     from subfleet.sessions import cli as sessions_cli
     from subfleet.sessions.client import Sessions
 
@@ -230,19 +235,18 @@ def test_handoff_preserves_the_requested_access_and_review_caller(tmp_path, monk
     monkeypatch.setattr(handoff, "resolve_source", lambda *args, **kwargs: (session, transcript))
     monkeypatch.setattr(handoff.registry, "is_lane_run", lambda *args, **kwargs: False)
     monkeypatch.setattr(handoff, "resolve_workdir", lambda *args: (tmp_path, str(tmp_path)))
-    def probe(*a, **kw):
-        assert not modern and not sandbox
-        return "a" * 40
-    monkeypatch.setattr(handoff, "git_head", probe)
     monkeypatch.setattr(handoff, "build_brief", lambda *args: SimpleNamespace(
         text="Review synthetic material.", session_id=session, workdir=tmp_path, transcript=transcript, redactions=0))
 
     args = cli.build_parser().parse_args([*command, session, "--task", "review", "--tier", "standard",
                                           "--to", "astra", *(["-s", sandbox] if sandbox else [])])
+    if not modern and not sandbox:
+        assert args.handler(args) == 7 and not seen
+        assert "predates policy access defaults" in capsys.readouterr().err
+        return
     assert args.handler(args) == 0
     submit, = seen
-    default = protocol.POLICY_SANDBOX if modern else "workspace-write"
-    assert (submit.kind, submit.task, submit.sandbox) == ("handoff", "review", sandbox or default)
+    assert (submit.kind, submit.task, submit.sandbox) == ("handoff", "review", sandbox or protocol.POLICY_SANDBOX)
     assert (submit.caller_session, submit.caller_session_kind, submit.caller_family) == (caller, "claude", "claude")
 
 
@@ -269,33 +273,87 @@ def test_automatic_native_revive_leaves_access_to_the_daemon(tmp_path):
     assert args.caller_session == candidate.session_id and args.in_place and args.max_attempts == 1
 
 
-@pytest.mark.parametrize("modern", [True, False])
 @pytest.mark.parametrize("kind", ["revive", "handoff"])
-def test_kit_negotiates_resolution_before_sending(tmp_path, monkeypatch, modern, kind):
+def test_kit_renegotiates_policy_for_each_submission(tmp_path, monkeypatch, kind):
     from subfleet.sessions.client import Sessions
-    from subfleet.sessions.revive import Candidate, submit_args
+
+    sent = []
+    capabilities = [protocol.SESSION_SANDBOX_CAPABILITY]
 
     class Client:
         root = tmp_path
 
         def call(self, op, args):
             assert op == "capabilities"
-            return {"capabilities": [protocol.SESSION_SANDBOX_CAPABILITY] if modern else []}
+            return {"capabilities": capabilities}
 
         def call_settled(self, op, args, **kwargs):
-            assert op == "submit" and args["kind"] == kind
-            if kind == "revive":
-                assert args["in_place"] and args["no_preamble"]
-            legacy = "workspace-write" if kind == "revive" else "read-only"
-            assert args["sandbox"] == (protocol.POLICY_SANDBOX if modern else legacy)
+            sent.append(args["sandbox"])
             return {"job_id": "no-such-job"}
 
     monkeypatch.setattr(cli, "_review_caller_family", lambda *a: None)
-    ask = submit_args(Candidate("no-such-session", cwd=str(tmp_path)), model="astra",
-                      request_id="no-such-request", prompt_path=str(tmp_path / "no-such-prompt"))
-    if kind == "handoff":
-        ask = dataclasses.replace(ask, kind=kind, in_place=False, no_preamble=False)
-    Sessions(Client()).submit(ask)
+    kit = Sessions(Client())
+    ask = protocol.SubmitArgs("no-such-request", kind, str(tmp_path), "no-such-prompt",
+                              "policy", pinned_model="astra")
+    kit.submit(ask)
+    capabilities.clear()
+    with pytest.raises(protocol.ProtocolError) as caught:
+        kit.submit(dataclasses.replace(ask, request_id="no-such-second"))
+    assert (caught.value.code, caught.value.reason) == (7, "daemon-predates-policy-sandbox")
+    assert "restart" in caught.value.fix and "-s" in caught.value.fix
+    kit.submit(dataclasses.replace(ask, request_id="no-such-explicit", sandbox="read-only"))
+    assert sent == ["policy", "read-only"]
+
+
+def test_policy_retry_after_busy_rechecks_capabilities(tmp_path, monkeypatch):
+    from subfleet.client import Client, DaemonError
+    from subfleet.sessions.client import Sessions
+
+    client = Client(tmp_path)
+    calls = []
+
+    def once(op, args, **kwargs):
+        calls.append(op)
+        if op == "capabilities":
+            return {"capabilities": [protocol.SESSION_SANDBOX_CAPABILITY] if len(calls) == 1 else []}
+        assert calls == ["capabilities", "submit"]
+        raise DaemonError(69, "busy")
+
+    monkeypatch.setattr(client, "_call_once", once)
+    monkeypatch.setattr(cli, "_review_caller_family", lambda *a: None)
+    ask = protocol.SubmitArgs("no-such-request", "handoff", str(tmp_path), "no-such-prompt", "policy")
+    with pytest.raises(protocol.ProtocolError) as caught:
+        Sessions(client).submit(ask)
+    assert (caught.value.code, caught.value.reason) == (7, "daemon-predates-policy-sandbox")
+    assert calls == ["capabilities", "submit", "capabilities"]
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_policy_resend_rechecks_the_replacement_daemon(tmp_path, monkeypatch, committed):
+    from subfleet.client import Client, ResponseLost
+    from subfleet.sessions.client import Sessions
+
+    client = Client(tmp_path)
+    sent = []
+    def call(op, args, **kwargs):
+        if op == "capabilities":
+            return {"capabilities": [] if sent else [protocol.SESSION_SANDBOX_CAPABILITY]}
+        assert op == "submit" and args["sandbox"] == "policy"
+        sent.append(args)
+        raise ResponseLost("no-such-reply")
+
+    monkeypatch.setattr(cli, "_review_caller_family", lambda *a: None)
+    monkeypatch.setattr(client, "call", call)
+    job = {"job_id": "no-such-job", "sandbox": FULL_ACCESS}
+    monkeypatch.setattr(client, "find_request", lambda _: job if committed else None)
+    ask = protocol.SubmitArgs("no-such-request", "revive", str(tmp_path), "no-such-prompt", "policy")
+    if committed:
+        assert Sessions(client).submit(ask, minted=True)["sandbox"] == FULL_ACCESS
+    else:
+        with pytest.raises(protocol.ProtocolError) as caught:
+            Sessions(client).submit(ask, minted=True)
+        assert (caught.value.code, caught.value.reason) == (7, "daemon-predates-policy-sandbox")
+    assert len(sent) == 1
 
 
 @pytest.mark.parametrize("code", [7, 69], ids=["refused", "busy"])

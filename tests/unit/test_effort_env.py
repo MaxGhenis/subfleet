@@ -123,6 +123,8 @@ PROPERTIES = settings(max_examples=120, deadline=None, derandomize=True, databas
 @PROPERTIES
 @example(case=dict(path="job", sandbox="workspace-write", task="review", isolated=False,
                    effort="high", tmp=True, mcp=True))
+@example(case=dict(path="job", sandbox="read-only", task="build", isolated=True,
+                   effort=None, tmp=False, mcp=False))
 @example(case=dict(path="job", sandbox="read-only", task="review", isolated=True,
                    effort=None, tmp=False, mcp=False))
 @given(case=JOB_CASES)
@@ -140,7 +142,8 @@ def test_property_job_effort_pins_settings_and_preserves_argv(case, tmp_path):
         lsc.MODEL, case["effort"], Path(job.prompt_path), None,
     )
     expected_env = dict(credentials)
-    if case["task"] == "review":
+    # The isolated-review publish guard applies even to a taskless or build job.
+    if case["task"] == "review" or case["isolated"]:
         expected_env.update({
             "GIT_ALLOW_PROTOCOL": "",
             "GIT_CONFIG_PARAMETERS": "'url.subfleet-publish-denied::.pushInsteadOf'='' "

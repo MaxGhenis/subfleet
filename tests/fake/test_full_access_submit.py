@@ -219,6 +219,78 @@ def test_direct_revive_cannot_continue_an_isolated_lane(state_daemon, monkeypatc
     assert any("headless lane" in n["text"] for n in daemon.store.list_notices() if n["job_id"] == job)
 
 
+def test_completed_resumes_keep_the_original_native_session_provenance(state_daemon, monkeypatch):
+    from subfleet.conversations.catalog import _attempt_native_ids
+    daemon, harness = state_daemon
+    monkeypatch.setattr("subfleet.sessions.revive.recorded_model", lambda _: None)
+    native = "no-such-operator-session"
+    ask = dict(kind="revive", caller_session=native, sandbox="policy")
+    source = _finished(daemon, harness, **ask)
+    daemon.store.update_attempt(f"{source}/a1", native_session_id=native)
+    for _ in range(2):
+        source = _finished(daemon, harness, kind="resume", parent_job_id=source)
+        daemon.store.update_attempt(f"{source}/a1", native_session_id=native)
+    assert daemon.dispatch("submit", harness.submit_args(**ask))["created"]
+    assert native not in daemon._lane_session_ids()
+    assert native not in _attempt_native_ids(daemon.root)
+
+
+@pytest.mark.parametrize("origin", ["dispatch", "revive", "turn"])
+def test_lane_provenance_follows_resume_links_even_with_a_legacy_root(state_daemon, origin):
+    from subfleet.conversations.catalog import _attempt_native_ids
+    daemon, harness = state_daemon
+    root = _finished(daemon, harness)
+    native = "no-such-continuation"
+    parent = root
+    for _ in range(2):
+        parent = _finished(daemon, harness, kind="resume", parent_job_id=parent)
+        daemon.store.update_attempt(f"{parent}/a1", native_session_id=native)
+    # Imported roots can have their native ID recovered from artifacts only.
+    daemon.store.update_attempt(f"{root}/a1", native_session_id=None)
+    daemon.store.update_job(root, kind=origin)
+    for listing in (daemon._lane_session_ids(), _attempt_native_ids(daemon.root)):
+        assert (native in listing) is (origin == "dispatch")
+
+
+@pytest.mark.parametrize("alias", ["00000000-0000-4000-8000-00000000ABCF", "0000000000004000800000000000abcf"])
+def test_direct_revive_recognizes_a_headless_transcript_without_a_retained_attempt(
+        state_daemon, monkeypatch, tmp_path, alias):
+    from tests import sessions_fixtures as fx
+    daemon, harness = state_daemon
+    home = fx.claude_home(tmp_path, monkeypatch)
+    fx.transcript(home, "00000000-0000-4000-8000-00000000abcf", fx.headless())
+    monkeypatch.setattr("subfleet.sessions.revive.recorded_model", lambda _: None)
+    with pytest.raises(AdapterError) as caught:
+        daemon.dispatch("submit", harness.submit_args(kind="revive", caller_session=alias, sandbox="policy"))
+    assert (caught.value.reason, caught.value.code) == ("revive-lane-session", 7)
+    assert not daemon.store.list_jobs()
+
+
+def test_revive_reservation_checks_one_identity_with_sql_exists(state_daemon, monkeypatch):
+    daemon, harness = state_daemon
+    native = "00000000-0000-4000-8000-00000000abcf"
+    source = _finished(daemon, harness)
+    daemon.store.update_attempt(f"{source}/a1", native_session_id=native.upper())
+    monkeypatch.setattr(daemon, "_lane_session_ids", lambda: pytest.fail("enumerated retained identities"))
+    monkeypatch.setattr("subfleet.sessions.transcripts.transcript_path",
+                        lambda *a: pytest.fail("read transcript during reservation"))
+    checks = []
+    one = daemon.store.one
+
+    def observe(sql, params=()):
+        if "EXISTS" in sql.upper() and "native_session_id" in sql:
+            assert daemon.store._holds_writer()
+            checks.append(params)
+        return one(sql, params)
+
+    monkeypatch.setattr(daemon.store, "one", observe)
+    with daemon.store.transaction():
+        with pytest.raises(AdapterError) as caught:
+            daemon._check_native_session(native.replace("-", ""), "revive")
+    assert caught.value.reason == "revive-lane-session"
+    assert len(checks) == 1 and native in checks[0]
+
+
 def test_shipped_isolated_dispatch_still_requires_explicit_read_only(state_daemon):
     daemon, harness = state_daemon
     ask = harness.submit_args(sandbox=protocol.ISOLATED_DEFAULT, isolated_review=True, review_root=str(harness.workdir))
@@ -643,6 +715,59 @@ def test_legacy_reader_does_not_inherit_an_unrelated_writers_template(state_daem
     answer = daemon.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=reader))
     manifest = daemon.root / "jobs" / answer["job_id"] / "manifest.json"
     assert json.loads(manifest.read_bytes())["preamble"] is False
+
+
+@pytest.mark.parametrize("damage", ["truncated", "symlink", "mismatch", "missing"])
+def test_untrusted_ancestor_uses_the_original_sources_prepared_file(state_daemon, damage):
+    daemon, harness = state_daemon
+    prepared = damage == "missing"
+    writer = _finished(daemon, harness, sandbox="workspace-write", no_preamble=prepared)
+    reader = _old_reader(daemon, writer, Path(daemon.store.get_job(writer)["worktree"]))
+    path = daemon.root / "jobs" / writer / "manifest.json"
+    if damage == "truncated":
+        path.write_bytes(b'{"job":')
+    elif damage == "symlink":
+        path.symlink_to(path.rename(path.with_suffix(".other")))
+    elif damage == "mismatch":
+        record = json.loads(path.read_bytes())
+        record["job"]["job_id"] = "no-such-other-job"
+        path.write_text(json.dumps(record))
+    else:
+        path.unlink()
+        (daemon.root / "jobs" / reader / "prompt.prepared.md").write_text("synthetic")
+    daemon.policy["permissions"] = {"*": FULL_ACCESS}
+    answer = daemon.dispatch("submit", harness.submit_args(kind="resume", parent_job_id=reader))
+    manifest = daemon.root / "jobs" / answer["job_id"] / "manifest.json"
+    assert json.loads(manifest.read_bytes())["preamble"] is prepared
+
+
+@pytest.mark.parametrize("turn", [False, True])
+def test_resume_distinguishes_live_and_quarantined_lease_owners(state_daemon, turn):
+    from subfleet import folders
+    daemon, harness = state_daemon
+    source = _finished(daemon, harness, sandbox="workspace-write", task="build")
+    folder = daemon.store.get_job(source)["worktree"]
+    owner = _finished(daemon, harness)
+    key = folders.turn_key(folder, owner, writable=True) if turn else folders.exclusive_key(folder)
+    daemon.store.update_job(owner, state="running", kind="turn" if turn else "dispatch")
+    daemon.store.update_attempt(f"{owner}/a1", state="running")
+    with daemon.store.transaction() as tx:
+        tx.execute("INSERT INTO leases(lease_key,holder,acquired_at) VALUES(?,?,?)", (key, owner, utcnow()))
+
+    def repair():
+        ask = harness.submit_args(kind="resume", parent_job_id=source)
+        with pytest.raises(AdapterError) as caught:
+            daemon.dispatch("submit", ask)
+        assert caught.value.reason == ("conversation-writer" if turn else "worktree-lease")
+        reply = protocol.refuse("no-such-id", caught.value).error
+        assert reply.fix == caught.value.fix
+        return reply.fix
+
+    assert "wait for the current writer" in repair()
+    daemon.store.update_job(owner, state="lost")
+    daemon.store.update_attempt(f"{owner}/a1", state="quarantined")
+    fix = repair()
+    assert "resolve" in fix and "quarantine" in fix and owner in fix and "wait" not in fix
 
 
 @pytest.mark.parametrize("reason", ["worktree-writer", "path-lease", "conversation-writer"])

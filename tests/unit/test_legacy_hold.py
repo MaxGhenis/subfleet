@@ -718,6 +718,7 @@ def resume_daemon(world: World, svc: ConversationService, kind: str, attempt: di
         policy=load_policy(DEFAULT_POLICY_PATH),
         store=types.SimpleNamespace(one=lambda sql, params=(): None, get_attempt=lambda aid: attempt),
         _legacy_resume_identity=lambda attempt: None, _read_json=Daemon._read_json,
+        _resume_preamble=lambda source, manifest, native: False,
         _source_launch_prefix=lambda source, attempt, manifest: None)
 
 

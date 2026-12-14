@@ -1017,6 +1017,10 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
             validate_names(mcp)
         except ValueError as exc:
             return None, fail(Exit.INVALID_INPUT, f"run --mcp: {exc}")
+        if isolated and args.s == FULL_ACCESS and not full_access_permitted(policy, args.task):
+            message, fix = refusals.render("full-access-policy", {"task": args.task,
+                                                                  refusals.FULL_ACCESS_ISOLATED: True})
+            return None, fail(Exit.REFUSED, message, fix)
         if isolated and full_access_permitted(policy, args.task):
             return None, fail(Exit.REFUSED, "run --mcp: an isolated review starts no MCP servers (C-12.9)",
                               "drop --mcp for an isolated review")

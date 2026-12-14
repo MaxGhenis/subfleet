@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from subfleet import cli, daemon as module, protocol, uncommitted
+from subfleet import cli, protocol, uncommitted
 from subfleet.adapters.base import AdapterError
 from subfleet.contracts import FULL_ACCESS
 from subfleet.gate.cli import MANAGED
@@ -80,8 +80,14 @@ CASES = {
 }
 
 
+# Each mixed-version case reuses its historical row. Keep the original JSON
+# and exercise the same request against both capability answers.
+MIXED = {f"older-daemon-{case}": case for case, request in CASES.items() if "client" in request}
+CASES.update({case: dict(CASES[original], older=True) for case, original in MIXED.items()})
+
+
 def _observe(daemon, harness, monkeypatch, capsys, *, tree="clean", source=None,
-             client=None, cli_args=None, **options):
+             client=None, cli_args=None, older=False, **options):
     daemon.policy = load_policy(DEFAULT_POLICY_PATH)
     folder = harness.workdir if tree != "outside" else daemon.root
     names = []
@@ -91,7 +97,6 @@ def _observe(daemon, harness, monkeypatch, capsys, *, tree="clean", source=None,
             file.truncate(17 * 1024 * 1024 if tree == "large" else 17)
     monkeypatch.setattr(uncommitted, "_git", lambda top, verb, *a, **kw:
                         b"".join(name.encode() + b"\0" for name in names) if verb == "ls-files" else b"")
-    monkeypatch.setattr(handoff, "git_head", module.git_head, raising=False)
     monkeypatch.setattr(revive, "recorded_model", lambda _: None)
     monkeypatch.setattr(cli, "_review_caller_family", lambda *a: None)
     monkeypatch.setenv("SUBFLEET_HOME", str(daemon.root))
@@ -101,7 +106,10 @@ def _observe(daemon, harness, monkeypatch, capsys, *, tree="clean", source=None,
 
     def submit(op, args, **kwargs):
         if op == "capabilities":
+            if older:
+                return {"capabilities": []}
             return daemon.conversations.handle(op, args, None)
+        assert not older, "submitted policy access to an older daemon"
         result = daemon.dispatch(op, {**args, "allow_tmp": True} if op == "submit" else args)
         if op == "submit" and result.get("job_id"):
             job = daemon.store.get_job(result["job_id"])
@@ -172,10 +180,14 @@ def _observe(daemon, harness, monkeypatch, capsys, *, tree="clean", source=None,
 @pytest.mark.parametrize("case", CASES)
 def test_shipped_policy(state_daemon, monkeypatch, capsys, case):
     actual = _observe(*state_daemon, monkeypatch, capsys, **CASES[case])
-    expected = json.loads(TABLE.read_text())[case]
+    expected = json.loads(TABLE.read_text())[MIXED.get(case, case)]
     # Keep the original observations intact. The native identity requirement,
     # automatic writer fallback and actionable repairs explicitly supersede them.
-    if case in ("revive-client-missing", "revive-direct-missing"):
+    if case in MIXED:
+        expected.update(sandbox=None, copied=[], json_sandbox=None, exit=7,
+                        reason="daemon-predates-policy-sandbox", message="the daemon predates policy access defaults",
+                        fix="finish the install (restart the daemon), or pass -s explicitly")
+    elif case in ("revive-client-missing", "revive-direct-missing"):
         expected.update(sandbox=None, json_sandbox=None, exit=7, reason="revive-no-session",
                         message="revive requires a native session", fix="name the session to revive")
     elif case == "revive-direct":

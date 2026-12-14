@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..client import Client, DaemonError, DaemonUnavailable, OutcomeUnknown, ResponseLost
+from ..contracts import Exit
 from ..protocol import (POLICY_SANDBOX, SESSION_SANDBOX_CAPABILITY, UNKNOWN_OP,
                         PingArgs, ProtocolError, SessionsArgs, SubmitArgs)
 
@@ -37,7 +38,7 @@ def _asdict(value: Any) -> dict[str, Any]:
 
 
 def local_policy(root: Path) -> dict[str, Any]:
-    """Session settings and the legacy sandbox fallback when no daemon resolves it."""
+    """Local session settings, including batch and brief limits."""
     from ..policy import DEFAULT_POLICY_PATH, PolicyError, load_policy
     for path in (root / "policy.json", DEFAULT_POLICY_PATH):
         try:
@@ -54,7 +55,6 @@ class Sessions:
                  on_lost: Callable[[ResponseLost], None] | None = None):
         self.client = client
         self.on_lost = on_lost          # C-16.3: told before a lost submit is re-sent
-        self._submit_capabilities: frozenset[str] | None = None
 
     # --- durable facts (C-23.33, C-23.35, C-23.55) ---------------------------
 
@@ -107,19 +107,23 @@ class Sessions:
 
     def require_handoff_capabilities(self, *, attributed: bool) -> None:
         """C-25.1: discover family support before a family-aware handoff's state reads."""
-        from ..cli import _daemon_capabilities, _require_review_capabilities
-        self._submit_capabilities = _daemon_capabilities(self.client)
-        _require_review_capabilities(self.client, subject=attributed, family=True,
-                                     known=self._submit_capabilities)
+        from ..cli import _require_review_capabilities
+        _require_review_capabilities(self.client, subject=attributed, family=True)
 
-    def resolves_session_sandbox(self) -> bool:
+    def require_session_sandbox(self) -> frozenset[str]:
+        """Each request reconnects. Never reuse a previous daemon's answer."""
         from ..cli import _daemon_capabilities
-        if self._submit_capabilities is None:
-            self._submit_capabilities = _daemon_capabilities(self.client)
-        return SESSION_SANDBOX_CAPABILITY in self._submit_capabilities
+        from ..refusals import HANDLER_MESSAGES
+        capabilities = _daemon_capabilities(self.client)
+        if SESSION_SANDBOX_CAPABILITY not in capabilities:
+            message, fix = HANDLER_MESSAGES["daemon-predates-policy-sandbox"]
+            raise ProtocolError(message, Exit.REFUSED, fix, reason="daemon-predates-policy-sandbox")
+        return capabilities
 
     def preview_handoff(self, args: SubmitArgs) -> str:
         """Resolve just the sandbox, without staging the brief or creating a job."""
+        if args.sandbox == POLICY_SANDBOX:
+            self.require_session_sandbox()
         return self._call("submit", _asdict(dataclasses.replace(args, dry_run=True)))["sandbox"]
 
     def submit(self, args: SubmitArgs, *, minted: bool = False) -> dict[str, Any]:
@@ -139,16 +143,10 @@ class Sessions:
             args = dataclasses.replace(args, caller_family=_review_caller_family(args.task, args.caller_family))
         except ValueError as exc:
             raise ProtocolError(str(exc), reason="caller-family") from exc
-        if (args.kind in ("revive", "handoff") and args.sandbox == POLICY_SANDBOX
-                and not self.resolves_session_sandbox()):
-            sandbox = "workspace-write"
-            if args.kind == "handoff":
-                # Direct kit callers also negotiate, even without the CLI's
-                # pre-staging check and local policy snapshot.
-                from .handoff import _legacy_sandbox
-                sandbox = _legacy_sandbox(local_policy(self.client.root), args.task, Path(args.workdir))
-            args = dataclasses.replace(args, sandbox=sandbox)
-        _require_review_capability(self.client, args, known=self._submit_capabilities)
+        known = None
+        if args.kind in ("revive", "handoff") and args.sandbox == POLICY_SANDBOX:
+            known = self.require_session_sandbox()
+        _require_review_capability(self.client, args, known=known)
         return self.client.call_settled("submit", _asdict(args), request_id=args.request_id,
                                         minted=minted, on_lost=self.on_lost)
 

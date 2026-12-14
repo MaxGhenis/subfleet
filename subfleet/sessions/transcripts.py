@@ -51,6 +51,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from ..ids import canonical_native
+
 #: The desktop app's synthetic resume pair (v1 `tickle.RESUME_STUB_*`).
 RESUME_STUB_USER = "Continue from where you left off."
 RESUME_STUB_ASSISTANT = "No response requested."
@@ -701,9 +703,8 @@ def cold_sessions(*, live_ids: set[str], lane_ids: set[str], max_age_s: float,
     """
     now = now or datetime.now(timezone.utc)
     cutoff = now.timestamp() - max_age_s
-    # C-26.3: a transcript and the daemon's list may spell one UUID in either case
-    # (`registry.is_conversation_session`).
-    bound = {item.lower() for item in conversation_ids if isinstance(item, str)}
+    excluded = {canonical_native(item) for group in (live_ids, lane_ids, conversation_ids)
+                for item in group if isinstance(item, str)}
     rows: list[ColdSession] = []
     try:
         directories = [item for item in projects_dir().iterdir() if item.is_dir()]
@@ -716,8 +717,7 @@ def cold_sessions(*, live_ids: set[str], lane_ids: set[str], max_age_s: float,
             continue
         for entry in entries:
             session_id = entry.name[:-len(".jsonl")]
-            if session_id in live_ids or session_id in lane_ids \
-                    or session_id.lower() in bound:
+            if canonical_native(session_id) in excluded:
                 continue
             try:
                 if entry.stat().st_mtime < cutoff:

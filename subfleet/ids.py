@@ -16,6 +16,14 @@ from typing import Any
 from .contracts import JOB_ID_SLUG_MAX, REQUEST_ID_MAX
 
 
+def canonical_native(session_id: Any) -> Any:
+    """Use the provider's canonical UUID spelling and preserve opaque IDs exactly."""
+    try:
+        return str(uuid.UUID(session_id))
+    except (ValueError, AttributeError, TypeError):
+        return session_id
+
+
 def canonical_json(value: Any) -> bytes:
     """Return unambiguous UTF-8 JSON with sorted keys and no insignificant space."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,

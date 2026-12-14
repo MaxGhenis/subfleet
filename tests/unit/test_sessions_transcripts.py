@@ -399,6 +399,15 @@ def test_a_recorded_lane_id_excludes_a_transcript_the_shape_test_would_miss(home
     assert rows == []
 
 
+def test_cold_scan_canonicalizes_only_uuid_lane_ids(home):
+    fx.transcript(home, SESSION, fx.interrupted(age_s=600))
+    fx.transcript(home, "opaque-ID", fx.interrupted(age_s=600))
+    lanes = {SESSION.upper().replace("-", ""), "opaque-id"}
+    rows = transcripts.cold_sessions(live_ids=set(), lane_ids=lanes, max_age_s=7200, now=fx.NOW)
+    assert [row.session_id for row in rows] == ["opaque-ID"]
+    assert not registry.is_lane_run("opaque-ID", lane_ids=lanes)
+
+
 def test_the_offset_readers_agree_with_a_plain_split_of_the_bytes(tmp_path):
     """Property check of `lines_reversed_with_offsets` (with and without `end`, any
     chunk, a byte budget), `lines_forward_with_offsets` and `line_start` against

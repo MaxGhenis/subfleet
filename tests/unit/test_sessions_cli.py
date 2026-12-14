@@ -615,6 +615,16 @@ def test_v1s_revive_spelling_naming_a_conversations_session_exits_seven(argv, co
     assert daemon.submits == []
 
 
+@pytest.mark.parametrize("alias", [LANE.upper(), LANE.replace("-", "")])
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_named_lane_alias_is_refused_even_without_its_transcript(cold_kit, monkeypatch, alias, extra):
+    daemon, _ = cold_kit
+    monkeypatch.setattr("subfleet.sessions.transcripts.transcript_path", lambda *a: None)
+    code, out, err = run(["sessions", "revive", alias, "--revive", "--force", *extra], monkeypatch)
+    assert code == 7 and "headless lane run" in err, (out, err)
+    assert not daemon.submits
+
+
 def test_the_cold_scope_refuses_a_named_lane_run_the_same_way(cold_kit, monkeypatch):
     """C-23.31 in the cold scope: a named headless lane run is refused with the
     reason and the lane's fix, as the interrupted scope refuses one."""

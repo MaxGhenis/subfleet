@@ -298,6 +298,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     # C-12.12, D-FULL-ACCESS1: a full-access request the daemon or the Codex launch refuses.
     "codex-full-access-refused": ("full access requires a writable job",
                                   "use the sandbox supported by this job"),
+    "daemon-predates-policy-sandbox": ("the daemon predates policy access defaults",
+                                        "finish the install (restart the daemon), or pass -s explicitly"),
     "full-access-policy": ("the policy does not allow full access for {task} jobs", FULL_ACCESS_FIX),
     "codex-publish-hook-required": ("Writable Codex reviews require the review publish hook",
                                     "Run the guard trust preflight with the publish hook and supply its hooks override."),
@@ -700,6 +702,10 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
             and permission in ("read-only", "workspace-write", "worktree-write", "danger-full-access")):
         message += f" (current policy permission: {permission})"
         fix = RESUME_ACCESS_FIXES.get(reason, fix)
+        if reason in ("worktree-lease", "conversation-writer") and details.get("quarantined") is True:
+            owner = details.get("job_id")
+            who = f"job {owner}" if checked("job_id", owner) else "the lease owner"
+            fix = f"resolve the quarantine of {who}, then retry the resume"
     if details.get(BY_POLICY) is True:
         # d261: a writer's refusal of a job its caller did not ask to write.
         task = details.get("task") if checked("task", details.get("task")) else "these"

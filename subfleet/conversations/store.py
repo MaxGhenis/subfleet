@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
+from ..ids import canonical_native
 from ..lockwatch import WatchedLock
 from ..sessions.transcripts import NotRegularFile
 from ..state_files import read_state
@@ -219,18 +220,6 @@ def canonical_uuid(value: Any) -> str:
     if str(parsed) != str(value).lower():
         raise ConversationError("bad-message-id", "message_id must be a canonical lowercase UUID")
     return str(parsed)
-
-
-def canonical_native(session_id: Any) -> Any:
-    """A native session id as a conversation binds it: a UUID in lower case,
-    anything else as given (review L1). Claude Code names a transcript by the
-    lower-case id, and `UNIQUE (provider, native_session_id)` and the `native:`
-    lease compare ids exactly, so one session has one spelling here."""
-    try:
-        parsed = str(uuid.UUID(session_id))
-    except (ValueError, AttributeError, TypeError):
-        return session_id
-    return parsed
 
 
 def validate_settings(provider: str, settings: Any) -> dict:

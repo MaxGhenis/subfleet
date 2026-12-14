@@ -29,6 +29,7 @@ from subfleet.daemon import ADMISSION_EVENT, Daemon, revive_lease_key
 from subfleet.sessions import handoff as handoff_module
 from subfleet.sessions import nudge as nudge_module
 from subfleet.sessions import revive as revive_module
+from subfleet.sessions.client import Sessions
 from tests import sessions_fixtures as fx
 from tests.fake_adapter import FakeAdapter
 
@@ -74,6 +75,13 @@ class Client:
 
     def __init__(self, service: Daemon):
         self.service = service
+
+    def call(self, op, args, **kwargs):
+        if self.service.conversations.owns(op):
+            return self.service.conversations.handle(op, args, None)
+        return self.service.dispatch(op, args)
+
+    call_settled = call
 
     def state(self, session_ids=None):
         return self.service.dispatch("sessions", {
@@ -873,7 +881,7 @@ def test_handoff_dispatches_detached_through_the_normal_submit_path(world):
         fx.assistant_text("stopped here", uuid="last", at=fx.ago(60))], cwd=str(repo))
 
     result = handoff_module.handoff(
-        client, policy, session_id=ALICE, last=False, model="astra",
+        Sessions(client), policy, session_id=ALICE, last=False, model="astra",
         stage_prompt=stage(root), workdir=repo, caller_session="operator-1",
         caller_pid=os.getpid())
 
@@ -911,7 +919,7 @@ def test_handoff_prompt_created_private_and_unlinked_after_dispatch(world):
         fx.typed_prompt("port the importer", uuid="p0", at=fx.ago(3600)),
         fx.assistant_text("stopped here", uuid="last", at=fx.ago(60))], cwd=str(repo))
     result = handoff_module.handoff(
-        client, policy, session_id=ALICE, last=False, model="astra",
+        Sessions(client), policy, session_id=ALICE, last=False, model="astra",
         stage_prompt=stage(root), workdir=repo, caller_session="operator-1")
 
     job = service.store.get_job(result.job_id)

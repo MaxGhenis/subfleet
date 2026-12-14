@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ..contracts import FULL_ACCESS, Exit, Sandbox
-from ..ids import request_id_arg as validate_request_id
+from ..ids import canonical_native, request_id_arg as validate_request_id
 from ..protocol import ProtocolError
 from . import handoff as handoff_module
 from . import mirror as mirror_module
@@ -257,8 +257,9 @@ def _fenced_refusal(verb: str, named: Sequence[str], *, conversations: Sequence[
     wanted = registry.folded(named)                  # C-26.3: whichever case a UUID is spelled in
     if not wanted:
         return None
-    bound = [item for item in dict.fromkeys(conversations) if item.lower() in wanted]
-    lane_runs = [item for item in dict.fromkeys(lanes) if item.lower() in wanted and item not in bound]
+    bound = [item for item in dict.fromkeys(conversations) if canonical_native(item) in wanted]
+    remaining = wanted - registry.folded(bound)
+    lane_runs = [item for item in dict.fromkeys(lanes) if canonical_native(item) in remaining]
     if not wanted <= registry.folded([*bound, *lane_runs]):
         return None
     if quiet:
@@ -668,9 +669,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     except DaemonUnavailable:
         if not args.dry_run:
             raise
-        # Offline previews submit nothing. A connected daemon must still
-        # supply the conversation fence, even if it predates sandbox previews.
-        sessions, facts = None, {}
+        return fail(Exit.REFUSED, handoff_module.OFFLINE_PREVIEW)
     result = handoff_module.handoff(
         sessions, policy,
         session_id=getattr(args, "session_id", None),
@@ -689,7 +688,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         current_session=os.environ.get("CLAUDE_CODE_SESSION_ID"),
         request_id=request_id, minted=not getattr(args, "request_id", None),   # C-16.3
         lane_ids=facts.get("lane_sessions") or [],
-        conversation_ids=registry.conversation_ids_of(facts) if sessions is not None else (),
+        conversation_ids=registry.conversation_ids_of(facts),
         dry_run=bool(getattr(args, "dry_run", False)))
     if args.json:
         emit(result.to_dict())

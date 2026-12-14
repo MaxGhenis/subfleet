@@ -51,7 +51,8 @@ from . import daemon_log, refusals, resource_leases, review_subject, task_holds
 from .actions import demand_verdict
 from . import attempt_tmp, worktree_add
 from .attempt_tmp import AttemptTemp, env_value, probe_tmpdir_rows
-from .conversations.store import canonical_native, native_any_case
+from .conversations.store import native_any_case
+from .ids import canonical_native
 from .conversations.peers import peer_token
 from .adapters import claude_mcp
 from .descriptors import busy_answer, send_reply  # noqa: F401 - busy_answer: the tests' busy line
@@ -91,7 +92,9 @@ from .salvage import (
 from .sessions import registry
 from .sessions.registry import CONVERSATION_FIX
 from .sessions.transcripts import NotRegularFile, open_regular, read_regular
-from .store import (CLOSE_WAIT_S as STORE_CLOSE_WAIT_S, Store, _pin_notice_key, batch_submission_rows, cancel_info,
+from .state_files import read_state
+from .store import (CLOSE_WAIT_S as STORE_CLOSE_WAIT_S, LANE_ORIGIN, LANE_SESSIONS, Store,
+                    _pin_notice_key, batch_submission_rows, cancel_info,
                     job_flags, notice_fingerprint, notice_rows, pin_notice_jobs, public_job, shell_flags)
 from . import uncommitted
 
@@ -3281,6 +3284,11 @@ class Daemon:
 
     def _resume_refusal(self, exc: AdapterError, task: str | None) -> AdapterError:
         details = {**(exc.details or {}), "resume_permission": task_permission(self.policy, task)}
+        if exc.reason in ("worktree-lease", "conversation-writer") and self.store.one(
+                "SELECT 1 FROM jobs j JOIN attempts a USING(job_id) WHERE j.job_id=? "
+                "AND j.state IN ('succeeded','failed','cancelled','lost') AND a.state='quarantined' LIMIT 1",
+                (details.get("job_id"),)):
+            details["quarantined"] = True
         message, fix = refusals.render(exc.reason, details)
         return AdapterError(message, code=exc.code, fix=fix, reason=exc.reason, details=details)
 
@@ -3328,7 +3336,9 @@ class Daemon:
         if args.push_branch is not None and args.kind != "dispatch":
             raise AdapterError("host push is supported for dispatch jobs", code=7,
                                fix="submit a dispatch with --push-branch", reason="push-dispatch-only")
-        with self._submit_lock, self._submission_repairs(args):
+        repairs = (self._submission_repairs(args) if args.kind == "resume" or args.isolated_review
+                   else contextlib.nullcontext())
+        with self._submit_lock, repairs:
             reason = args.unmeasured_reserve_reason
             if reason is not None:
                 if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
@@ -3378,7 +3388,7 @@ class Daemon:
             # validation, so the refusal is what a new request hears.
             accepted = bool(fence) and self._accepted_request(args.request_id)
             if fence and not accepted:
-                self._check_native_session(*fence)
+                self._check_native_session(*fence, check_transcript=True)
             # An empty task or tier is none: `evaluate` would reject '' on every
             # pass of a job submit had accepted (C-6.12).
             args = dataclasses.replace(args, task=args.task or None, tier=args.tier or None)
@@ -3710,7 +3720,7 @@ class Daemon:
             if fence and accepted:
                 # The accepted job is gone (retention pruned it since the check
                 # above), so this request makes a new job after all.
-                self._check_native_session(*fence)
+                self._check_native_session(*fence, check_transcript=True)
             job_id = ids.job_id(args.name or args.task or model,
                                 existing=[r["job_id"] for r in self.store.query("SELECT job_id FROM jobs")])
             jobdir = self.root / "jobs" / job_id
@@ -4149,6 +4159,7 @@ class Daemon:
         Follow only stored parent links corroborated by the resume block and
         the referenced attempt of this same native session.
         """
+        original = self.root / "jobs" / source["job_id"]
         seen = set()
         while source["job_id"] not in seen:
             seen.add(source["job_id"])
@@ -4171,8 +4182,17 @@ class Daemon:
             source = self.store.get_job(parent)
             if not source:
                 break
-            manifest = self._read_json(self.root / "jobs" / parent / "manifest.json") or {}
-        return False
+            try:
+                path = self.root / "jobs" / parent / "manifest.json"
+                manifest = json.loads(read_state(path, limit=16 << 20))
+            except (OSError, ValueError, RecursionError):
+                break
+            job = manifest.get("job") if isinstance(manifest, dict) else None
+            if (not isinstance(job, dict) or job.get("job_id") != parent
+                    or any(not isinstance(manifest[key], bool)
+                           for key in ("preamble", "write_preamble") if key in manifest)):
+                break
+        return (original / "prompt.prepared.md").is_file()
 
     def _source_launch_prefix(self, source: dict, attempt: dict, source_manifest: dict) -> str | None:
         """Keep the native session's place in an allocated worktree across resumes."""
@@ -4571,8 +4591,10 @@ class Daemon:
             if job.get("in_place"):
                 conflicts.append(("workdir", job["workdir"], "wait for the current writer or choose another worktree"))
                 for folder in {job["workdir"], write_target or job["workdir"]}:
-                    if self.store.one("SELECT * FROM leases WHERE lease_key=?", (folders.exclusive_key(folder),)):
-                        raise AdapterError("worktree has a lease", fix="resolve its owner before reusing the workspace", reason="worktree-lease")
+                    lease = self.store.one("SELECT holder FROM leases WHERE lease_key=?", (folders.exclusive_key(folder),))
+                    if lease:
+                        raise AdapterError("worktree has a lease", fix="resolve its owner before reusing the workspace",
+                                           reason="worktree-lease", details={"job_id": lease["holder"]})
                     # C-6.5, C-24.5: a writable conversation turn holds its folder with a
                     # row of its own (one live after its job ended, while its attempt is
                     # quarantined, too); a detached writer never joins it there.
@@ -5301,29 +5323,9 @@ class Daemon:
         return latest
 
     def _lane_session_ids(self) -> list[str]:
-        """Every session id subfleet itself CREATED as a headless lane (C-23.31).
-
-        A revive's attempt records the session it continued, not one it created —
-        `resume_launch` is handed the operator's own session id. Counting those
-        would mark every revived session a lane run permanently, and C-23.31
-        makes a lane run un-nudgeable, un-listable and un-revivable: one revive
-        would retire the session from the fleet for good.
-
-        A turn is left out for the same reason and one more. A conversation
-        opened on an existing session (`conversation.open` with `native`) runs
-        its turns with `--resume <that session>`, so a turn's attempt can
-        record a session Subfleet did not create; and a turn's session is not a
-        headless lane run, so C-23.31's label, its reason ("headless lane run")
-        and its fix (`subfleet runs show`) would all be wrong for it. Turn
-        sessions are reported apart, as `conversation_sessions` (C-26.13), which
-        the kit excludes with its own reason. Every other kind launches under a
-        `--session-id` this daemon minted, so every other kind belongs here.
-        """
-        return sorted({row["native_session_id"] for row in self.store.query(
-            "SELECT DISTINCT a.native_session_id FROM attempts a "
-            "JOIN jobs j USING(job_id) "
-            "WHERE a.native_session_id IS NOT NULL AND j.kind NOT IN ('revive','turn')")
-            if row["native_session_id"]})
+        """Sessions created by a lane, including their continuations (C-23.31)."""
+        return sorted(row["native_session_id"] for row in self.store.query(LANE_SESSIONS)
+                      if row["native_session_id"])
 
     def _conversation_session_ids(self) -> list[str]:
         """C-26.13: every session a conversation binds or a turn job ran.
@@ -5343,7 +5345,6 @@ class Daemon:
         # Review L1: one session, one spelling. A UUID is listed in the lower
         # case Claude Code names its transcript with, as well as as recorded, so
         # a reader comparing either way finds it.
-        from .conversations.store import canonical_native
         ids |= {canonical_native(item) for item in ids if item}
         return sorted(item for item in ids if item)
 
@@ -5370,13 +5371,21 @@ class Daemon:
             f"WHERE {match} AND j.kind='turn' ORDER BY a.reserved_at LIMIT 1", params)
         return f"turn job {row['job_id']}" if row else None
 
-    def _check_native_session(self, session_id: str | None, verb: str) -> None:
+    def _check_native_session(self, session_id: str | None, verb: str, *, check_transcript: bool = False) -> None:
         """C-26.13 and C-23.31, checked again inside the reservation transaction."""
         if verb == "revive" and (not isinstance(session_id, str) or not session_id.strip()):
             raise AdapterError("revive requires a native session", code=7,
                                fix="name the session to revive", reason="revive-no-session")
         self._refuse_conversation_session(session_id, verb)
-        if verb == "revive" and canonical_native(session_id) in map(canonical_native, self._lane_session_ids()):
+        if verb != "revive":
+            return
+        match, params = native_any_case("a.native_session_id", session_id)
+        recorded = self.store.one(
+            f"SELECT EXISTS (SELECT 1 FROM attempts a JOIN jobs j USING(job_id) "
+            f"WHERE {match} AND {LANE_ORIGIN}) AS found", params)
+        # Only submission may read the filesystem. Reservation repeats the SQL
+        # against the same transaction that will claim the native lease.
+        if recorded["found"] or (check_transcript and registry.is_lane_run(session_id)):
             raise AdapterError("revive refused: a headless lane run cannot be revived", code=7,
                                fix="submit a fresh dispatch", reason="revive-lane-session")
 
