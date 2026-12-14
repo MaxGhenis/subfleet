@@ -22,7 +22,7 @@ from ..home_paths import PersonalPathRefused, codex_app_home, home_path
 from ..launch_env import build_environment
 from ..state_files import read_state
 from . import mirror
-from .find_sqlite import DatabaseBusy, SnapshotChanged, read_only
+from .find_sqlite import DatabaseBusy, DatabaseTooLarge, SnapshotChanged, read_only
 
 Note = Callable[[str], None]
 RECORD_LIMIT = 1024 * 1024
@@ -46,6 +46,10 @@ class Session:
     @property
     def titles(self) -> set[str]:
         return {" ".join(t.casefold().split()) for t in (self.title, self.name) if t.strip()}
+
+    @property
+    def logpile_id(self) -> str:
+        return self.cli_session_id if self.tool == "claude" else self.id
 
 
 def _text(value: Any) -> str:
@@ -82,7 +86,7 @@ class _Directory:
 _Folder = tuple[_Directory, _Directory]
 
 
-def _versions(root: int, note: Note) -> dict[str, dict[tuple[int, int], list[_Folder]]]:
+def _versions(root: int, note: Note, exclude: tuple[str, ...]) -> dict[str, dict[tuple[int, int], list[_Folder]]]:
     """Keep one pair of directory identities per folder across the mirror."""
     groups = defaultdict(dict)
     skipped = 0
@@ -115,6 +119,10 @@ def _versions(root: int, note: Note) -> dict[str, dict[tuple[int, int], list[_Fo
             for entry in entries(org_fd):
                 if not (entry.name.startswith("local_") and entry.name.endswith(".json")):
                     continue
+                if exclude:
+                    local_id = entry.name[:-5]
+                    if local_id.startswith(exclude) or local_id.removeprefix("local_").startswith(exclude):
+                        continue
                 try:
                     info = entry.stat(follow_symlinks=False)
                 except OSError:
@@ -131,9 +139,9 @@ def _versions(root: int, note: Note) -> dict[str, dict[tuple[int, int], list[_Fo
     return groups
 
 
-def _claude_records(root: int, note: Note) -> Iterator[Session]:
+def _claude_records(root: int, note: Note, exclude: tuple[str, ...]) -> Iterator[Session]:
     skipped = 0
-    for name, versions in _versions(root, note).items():
+    for name, versions in _versions(root, note, exclude).items():
         best = None
         for (mtime, _size), folders in versions.items():
             # Parse one valid record per distinct save. A malformed mirror
@@ -154,20 +162,25 @@ def _claude_records(root: int, note: Note) -> Iterator[Session]:
                 break
         if best is not None:
             activity, _, data = best
+            # Only the local ID is in the filename. The CLI ID can differ,
+            # and a stale mirror may not have one yet.
+            cli_id = _text(data.get("cliSessionId"))
+            if cli_id.startswith(exclude):
+                continue
             yield Session(
                 "claude", name[:-5], _text(data.get("title")),
                 _text(data.get("cwd")) or _text(data.get("originCwd")),
                 _text(data.get("model")), activity, bool(data.get("isArchived")),
-                cli_session_id=_text(data.get("cliSessionId")))
+                cli_session_id=cli_id)
     if skipped:
         _note(note, f"skipped {skipped} unreadable or malformed Claude records")
 
 
-def _claude(note: Note) -> Iterator[Session]:
+def _claude(note: Note, exclude: tuple[str, ...]) -> Iterator[Session]:
     try:
         root = os.open(mirror.store_dir(), _DIRECTORY_FLAGS)
         try:
-            yield from _claude_records(root, note)
+            yield from _claude_records(root, note, exclude)
         finally:
             os.close(root)
     except PersonalPathRefused:
@@ -180,7 +193,12 @@ _THREAD_FIELDS = ("id", "title", "name", "cwd", "model", "archived", "source",
                   "recency_at_ms", "updated_at_ms", "updated_at", "created_at_ms", "created_at")
 
 
-def _codex(include_all: bool, note: Note) -> list[Session]:
+def _mb(size: int) -> str:
+    # Preserve one-byte differences at the limit without trailing zeroes.
+    return f"{size / 1_000_000:.6f}".rstrip("0").rstrip(".")
+
+
+def _codex(include_all: bool, note: Note, exclude: tuple[str, ...]) -> list[Session]:
     result = []
     try:
         home = Path(home_path("SUBFLEET_CODEX_APP_HOME", codex_app_home, expand_override=True))
@@ -195,7 +213,12 @@ def _codex(include_all: bool, note: Note) -> list[Session]:
             if "id" not in columns:
                 raise sqlite3.DatabaseError("missing threads.id")
             selected = [key for key in _THREAD_FIELDS if key in columns]
-            for values in db.execute("SELECT " + ", ".join(selected) + " FROM threads"):
+            sql = "SELECT " + ", ".join(selected) + " FROM threads"
+            if exclude:
+                # Filter on ID in SQLite, before decoding any other fields.
+                db.create_function("excluded", 1, lambda key: _text(key).startswith(exclude))
+                sql += " WHERE NOT excluded(id)"
+            for values in db.execute(sql):
                 row = dict(zip(selected, values))
                 source = _text(row.get("source"))
                 if "source" in columns and source != "vscode":
@@ -216,6 +239,9 @@ def _codex(include_all: bool, note: Note) -> list[Session]:
         _note(note, "Codex database missing")
     except DatabaseBusy:
         _note(note, "Codex database busy")
+    except DatabaseTooLarge as exc:
+        _note(note, f"Codex database too large ({_mb(exc.size)} MB; limit {_mb(exc.limit)} MB), "
+                    "Codex threads skipped")
     except SnapshotChanged:
         _note(note, "Codex database changed during capture")
     except sqlite3.NotSupportedError:
@@ -233,7 +259,7 @@ def _codex(include_all: bool, note: Note) -> list[Session]:
 _Hits = dict[str, dict[str, str]]
 
 
-def _logpile(words: list[str], limit: int, note: Note) -> _Hits:
+def _logpile(words: list[str], limit: int, note: Note, eligible: set[str] | None = None) -> _Hits:
     try:
         binary = home_path("SUBFLEET_LOGPILE", lambda: Path.home() / "logpile/.venv/bin/logpile",
                            expand_override=True)
@@ -267,7 +293,8 @@ def _logpile(words: list[str], limit: int, note: Note) -> _Hits:
                 raise ValueError("missing results")
             for item in data["results"]:
                 if isinstance(item, dict) and (key := _text(item.get("session_id"))):
-                    hits[key].setdefault(folded, _text(item.get("excerpt")))
+                    if eligible is None or key in eligible:
+                        hits[key].setdefault(folded, _text(item.get("excerpt")))
         return hits
     except subprocess.TimeoutExpired:
         reason = "timed out"
@@ -290,7 +317,7 @@ def _match(session: Session, words: set[str], hits: _Hits) -> tuple[dict[str, bo
         tiers["title"] = title == words
     if folder:
         tiers["folder"] = folder == words
-    key = session.cli_session_id if session.tool == "claude" else session.id
+    key = session.logpile_id
     excerpt = None
     if key in hits:
         tiers["text"] = len(hits[key]) == min(len(words), LOGPILE_WORDS)
@@ -316,9 +343,11 @@ def _summary(session: Session, home: str, now: int) -> dict[str, Any]:
 
 
 def search(words: list[str], *, tool: str | None, archived: bool | None,
-           include_all: bool, limit: int, note: Note) -> list[dict[str, Any]]:
-    sessions = [*_claude(note), *_codex(include_all, note)]
-    hits = _logpile(words, limit, note)
+           include_all: bool, limit: int, note: Note, exclude: tuple[str, ...] = (),
+           count_only: bool = False) -> list[dict[str, Any]]:
+    sessions = [*_claude(note, exclude), *_codex(include_all, note, exclude)]
+    eligible = {session.logpile_id for session in sessions} if exclude else None
+    hits = _logpile(words, limit, note, eligible)
     query = {word.casefold() for word in words}
     ranked = []
     by_title = defaultdict(list)
@@ -334,10 +363,11 @@ def search(words: list[str], *, tool: str | None, archived: bool | None,
     for session in sessions:
         if archived is not None and session.archived != archived:
             continue
-        for title in session.titles:
-            by_title[session.tool, title].append(session)
-        if session.cwd and (folder := resolved(session.cwd)):
-            by_folder[session.tool, folder].append(session)
+        if not count_only:
+            for title in session.titles:
+                by_title[session.tool, title].append(session)
+            if session.cwd and (folder := resolved(session.cwd)):
+                by_folder[session.tool, folder].append(session)
         # The opposite tool and non-matching sessions still participate in pairs.
         if tool and session.tool != tool:
             continue
@@ -348,6 +378,13 @@ def search(words: list[str], *, tool: str | None, archived: bool | None,
                     -session.activity_ms, session.tool, session.id)
             ranked.append((rank, session, list(tiers), excerpt))
 
+    direct = sorted(ranked, key=lambda match: match[0])[:limit]
+    if count_only:
+        by_tool = {"claude": [], "codex": []}
+        for _, session, _, _ in direct:
+            by_tool[session.tool].append(session.id)
+        return [{"tool": key, "count": len(ids), "ids": ids} for key, ids in by_tool.items()]
+
     now, home = int(time.time()), str(Path.home())
 
     @cache
@@ -355,7 +392,7 @@ def search(words: list[str], *, tool: str | None, archived: bool | None,
         return _summary(session, home, now)
 
     rows = []
-    for _, session, tiers, excerpt in sorted(ranked, key=lambda match: match[0])[:limit]:
+    for _, session, tiers, excerpt in direct:
         other = "codex" if session.tool == "claude" else "claude"
         pairs = {pair for title in session.titles for pair in by_title.get((other, title), ())}
         if session.cwd:
@@ -375,6 +412,10 @@ def _ago(seconds: int) -> str:
 
 def _line(value: str) -> str:
     return " ".join("".join(c if c.isprintable() else " " for c in value).split())
+
+
+def render_counts(row: dict[str, Any]) -> str:
+    return _line(" ".join([row["tool"], str(row["count"]), *row["ids"]]))
 
 
 def render(row: dict[str, Any]) -> str:

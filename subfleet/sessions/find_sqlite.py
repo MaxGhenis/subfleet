@@ -15,7 +15,23 @@ from typing import BinaryIO, Iterator, NamedTuple
 
 from .transcripts import open_regular
 
-MAX_BYTES = 512 * 1024 * 1024
+# CPython's deserialize copies the entire image in one sqlite3_malloc64 call.
+# Stay below SQLite's default single-allocation ceiling (2,147,483,391 bytes).
+MAX_BYTES = 2_000_000_000
+
+
+class DatabaseTooLarge(sqlite3.DatabaseError):
+    """The main file, WAL or committed image exceeds the snapshot budget."""
+
+    def __init__(self, size: int):
+        super().__init__(size, MAX_BYTES)
+        self.size = size
+        self.limit = MAX_BYTES
+
+
+def _check_size(size: int) -> None:
+    if size > MAX_BYTES:
+        raise DatabaseTooLarge(size)
 
 
 class DatabaseBusy(sqlite3.DatabaseError):
@@ -101,7 +117,8 @@ def _snapshot(main: BinaryIO, length: int, wal: BinaryIO | None, header: bytes,
         size, count, end = _last_commit(wal, header, wal_length)
         if count:
             image_size = count * size
-    if not image_size or image_size > MAX_BYTES:
+    _check_size(image_size)
+    if not image_size:
         raise sqlite3.DatabaseError("invalid database image size")
 
     image = bytearray(image_size)
@@ -133,8 +150,9 @@ def _capture(path: Path) -> bytearray:
     before, log = _stat(path), _stat(wal_path)
     if before is None:
         raise FileNotFoundError
-    if before.size > MAX_BYTES or (log and log.size > MAX_BYTES):
-        raise sqlite3.DatabaseError("database or WAL exceeds 512 MiB")
+    _check_size(before.size)
+    if log:
+        _check_size(log.size)
 
     with ExitStack() as stack:
         def checked_open(file: Path, expected: _Stamp) -> BinaryIO:

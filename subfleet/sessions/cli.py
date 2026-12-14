@@ -182,11 +182,16 @@ def cmd_find(args: argparse.Namespace) -> int:
     words = [word.strip() for word in args.words if word.strip()]
     if not words or args.limit < 1:
         return fail(Exit.INVALID_INPUT, "sessions find needs search words and a positive --limit")
+    if any(not prefix for prefix in args.exclude):
+        return fail(Exit.INVALID_INPUT, "--exclude needs a nonempty ID prefix")
     rows = find.search(words, tool=args.tool, archived=args.archived,
-                       include_all=args.all, limit=args.limit, note=note)
+                       include_all=args.all, limit=args.limit, note=note,
+                       exclude=tuple(args.exclude), count_only=args.count_only)
     for row in rows:
         if args.json:
             emit(row)
+        elif args.count_only:
+            out(find.render_counts(row))
         else:
             out(find.render(row))
             for pair in row["paired"]:
@@ -823,6 +828,11 @@ def add_verbs(sub, *, nested: bool = True) -> None:
                         help="also include Codex exec runs and subagents")
     p_find.add_argument("--limit", type=int, default=20, metavar="N",
                         help="maximum direct results (default %(default)s)")
+    p_find.add_argument("--exclude", action="append", default=[], metavar="ID",
+                        help="omit a Claude local ID (with or without local_), Claude CLI ID "
+                             "or Codex thread ID prefix from results and pairs (repeatable)")
+    p_find.add_argument("--count-only", action="store_true",
+                        help="show only direct result counts and IDs per tool after --limit")
     add_json(p_find)
 
     p_continue = sub.add_parser("continue", help="nudge, roll-call, or recover sessions")

@@ -159,6 +159,67 @@ def test_archives_and_source_filters_apply_to_results_and_pairs(stores):
     assert set(ids(stores.rows("flag", "--tool", "codex", "--all")[0])) == {"app", "old", "run", "child"}
 
 
+def test_exclude_prefixes_skip_files_rows_text_and_pairs(stores, monkeypatch):
+    stores.session("keep", "Fixture")
+    stores.thread("keep-thread", "Fixture")
+    for account in ("first", "second"):
+        stores.session("omit-one", "Fixture", account)
+        stores.session("omit-two", "Fixture", account)
+        stores.session("hidden", "Fixture", account)
+    stores.session("other", "Fixture", cliSessionId="alternate-cli-id")
+    stores.thread("bad-thread", "Fixture")
+    stores.thread("bad-text", "Unrelated")
+    with closing(sqlite3.connect(stores.db)) as writer:
+        # Fetching the excluded row's title would fail decoding and lose keep-thread.
+        writer.execute("UPDATE threads SET title=CAST(x'ff' AS TEXT) WHERE id='bad-thread'")
+        writer.commit()
+    stores.results["fixture"] = [
+        {"session_id": key, "excerpt": "private"} for key in
+        ("cli-omit-one", "cli-hidden", "alternate-cli-id", "bad-thread", "bad-text")
+    ]
+    stores.results["fixture"].append({"session_id": "cli-keep", "excerpt": "visible"})
+    original = os.open
+
+    def guard(path, *args, **kwargs):
+        if Path(path).name in {"local_omit-one.json", "local_omit-two.json", "local_hidden.json"}:
+            pytest.fail(f"opened excluded record {path}")
+        return original(path, *args, **kwargs)
+
+    match = find._match
+
+    def check_hits(session, words, hits):
+        assert set(hits) == {"cli-keep"}
+        return match(session, words, hits)
+
+    monkeypatch.setattr(os, "open", guard)
+    monkeypatch.setattr(find, "_match", check_hits)
+    rows, err = stores.rows("Fixture", "--exclude", "omit-", "--exclude", "local_hid",
+                           "--exclude", "alternate-cli", "--exclude", "bad-")
+    assert not err
+    assert ids(rows) == ["keep-thread", "local_keep"]
+    assert [ids(row["paired"]) for row in rows] == [["local_keep"], ["keep-thread"]]
+    assert rows[0]["matched_tiers"] == ["title"] and rows[0]["excerpt"] is None
+    assert rows[1]["matched_tiers"] == ["title", "text"] and rows[1]["excerpt"] == "visible"
+
+
+def test_count_only_shows_direct_ids_without_session_details(stores):
+    folder = str(stores.home / "private-folder")
+    stores.session("first", "Private title", cwd=folder)
+    stores.thread("paired-only", "Private title", cwd=folder)
+    stores.thread("direct", "Private title", cwd=folder)
+    stores.results["needle"] = [{"session_id": key, "excerpt": "private excerpt"}
+                                for key in ("cli-first", "direct")]
+    out, err = stores.run("needle", "--count-only")
+    assert not err
+    assert out.splitlines() == ["claude 1 local_first", "codex 1 direct"]
+    rows, err = stores.rows("needle", "--count-only", "--limit", "1")
+    assert not err
+    assert rows == [{"tool": "claude", "count": 0, "ids": []},
+                    {"tool": "codex", "count": 1, "ids": ["direct"]}]
+    assert stores.run("needle", "--count-only", "--exclude", "dir", "--tool", "codex").out == (
+        "claude 0\ncodex 0\n")
+
+
 def test_mirror_activity_beats_mtime_fallback_and_parse_once_per_version(stores, monkeypatch):
     older = stores.session("repeat", "copy stale", lastActivityAt=BASE)
     winner = stores.session("repeat", "copy winner", "another", lastActivityAt=BASE + 1)
@@ -215,8 +276,8 @@ def test_bad_first_mirror_tries_sibling_with_identical_metadata(stores, monkeypa
     stores.session("same", "Fixture stale", "c", lastActivityAt=BASE - 1)
     inventory = find._versions
 
-    def bad_first(root, note):
-        versions = inventory(root, note)
+    def bad_first(root, note, exclude):
+        versions = inventory(root, note, exclude)
         for copies in versions[good.name].values():
             copies.sort(key=lambda folder: folder[0].name)
         return versions
@@ -255,8 +316,8 @@ def test_replacement_or_growth_after_inventory(stores, monkeypatch, change):
     stores.thread("keep", "Fixture")
     inventory = find._versions
 
-    def replace(root, note):
-        versions = inventory(root, note)
+    def replace(root, note, exclude):
+        versions = inventory(root, note, exclude)
         org = record.parent
         if change == "account":
             # Preserve even the org inode. The parent itself must be checked.
@@ -484,6 +545,8 @@ def test_standalone_entry_help_and_usage(stores):
     assert json.loads(stores.capsys.readouterr().out)["id"] == "local_only"
     help_text = " ".join(stores.run("--help").out.split())
     assert "30 minutes old" in help_text and "per word" in help_text
+    assert "--exclude ID" in help_text and "--count-only" in help_text
+    assert sessions_cli.main(["find", "Unique", "--exclude", ""]) != 0
     assert sessions_cli.main(["find", "Unique", "--limit", "0"]) != 0
     assert sessions_cli.main(["find", "Unique", "--archived", "--no-archived"]) != 0
 
@@ -580,7 +643,7 @@ def test_rollback_journal_and_empty_main_leave_side_files_intact(stores, monkeyp
             assert "Codex database busy" in err
 
 
-@pytest.mark.parametrize("failure", ["no-deserialize", "memory"])
+@pytest.mark.parametrize("failure", ["no-deserialize", "memory", "deserialize-memory"])
 def test_snapshot_unavailable_does_not_fall_back_to_file(stores, monkeypatch, failure):
     stores.session("keep", "Fixture")
     stores.thread("unavailable", "Fixture")
@@ -594,10 +657,18 @@ def test_snapshot_unavailable_does_not_fall_back_to_file(stores, monkeypatch, fa
         def allocation_error(*args):
             raise MemoryError
 
-        monkeypatch.setattr(find_sqlite, "_snapshot", allocation_error)
+        if failure == "memory":
+            monkeypatch.setattr(find_sqlite, "_snapshot", allocation_error)
+        else:
+            def exhausted(database, **kwargs):
+                assert database == ":memory:"
+                return SimpleNamespace(deserialize=allocation_error, close=lambda: None)
+
+            monkeypatch.setattr(sqlite3, "connect", exhausted)
     rows, err = stores.rows("Fixture")
     assert ids(rows) == ["local_keep"]
-    assert "Codex database unavailable" in err and len(err.splitlines()) == 1
+    reason = "SQLite deserialize unsupported" if failure == "no-deserialize" else "insufficient memory"
+    assert err == f"subfleet sessions find: Codex database unavailable, {reason}\n"
 
 
 def write_wal(stores, *, pending=False):
@@ -655,25 +726,46 @@ def test_wal_replays_only_valid_committed_frames(stores, damage):
         assert rows[1]["title"] == ("Fixture later" if damage == "none" else "Fixture committed")
 
 
+def test_snapshot_limit_below_sqlite_single_allocation_ceiling():
+    assert find_sqlite.MAX_BYTES == 2_000_000_000
+    assert find_sqlite.MAX_BYTES < 2_147_483_391  # SQLite's default SQLITE_MAX_ALLOCATION_SIZE
+
+
+def test_database_size_boundary_keeps_readable_threads(stores, monkeypatch):
+    stores.session("keep", "Fixture")
+    stores.thread("readable", "Fixture")
+    size = stores.db.stat().st_size
+    for limit in (size + 1, size):
+        monkeypatch.setattr(find_sqlite, "MAX_BYTES", limit)
+        rows, err = stores.rows("Fixture")
+        assert not err and ids(rows) == ["readable", "local_keep"]
+    monkeypatch.setattr(find_sqlite, "MAX_BYTES", size - 1)
+    rows, err = stores.rows("Fixture")
+    assert ids(rows) == ["local_keep"]
+    assert err == (f"subfleet sessions find: Codex database too large ({size / 1_000_000} MB; "
+                   f"limit {(size - 1) / 1_000_000} MB), Codex threads skipped\n")
+
+
 @pytest.mark.parametrize("target", ["main", "wal", "image"])
 def test_size_limits_precede_read_or_allocation(stores, monkeypatch, target):
     stores.session("keep", "Fixture")
     wal, _ = write_wal(stores)
-    assert find_sqlite.MAX_BYTES == 512 * 1024 * 1024
     # Lower the limit to exercise it without creating a large (even sparse) file.
-    limit = max(stores.db.stat().st_size, wal.stat().st_size)
-    monkeypatch.setattr(find_sqlite, "MAX_BYTES", limit)
+    monkeypatch.setattr(find_sqlite, "MAX_BYTES", 1_000_000)
     if target == "image":
         def too_many_pages(*args):
-            return 1024, limit // 1024 + 1, 32
+            return 1024, 15_625, 32  # 16 decimal MB
 
         monkeypatch.setattr(find_sqlite, "_last_commit", too_many_pages)
         monkeypatch.setattr(find_sqlite, "bytearray", lambda *_: pytest.fail("allocated image"), raising=False)
     else:
-        (stores.db if target == "main" else wal).write_bytes(bytes(limit + 1))
+        (stores.db if target == "main" else wal).write_bytes(bytes(2_000_000))
         monkeypatch.setattr(find_sqlite, "open_regular", lambda *a, **kw: pytest.fail("opened oversized source"))
     rows, err = stores.rows("Fixture")
-    assert ids(rows) == ["local_keep"] and "unreadable" in err
+    assert ids(rows) == ["local_keep"]
+    size_mb = 16 if target == "image" else 2
+    assert err == (f"subfleet sessions find: Codex database too large ({size_mb} MB; limit 1 MB), "
+                   "Codex threads skipped\n")
 
 
 @pytest.mark.parametrize("change", ["main-mtime", "main-inode", "wal-inode", "wal-appears",
@@ -690,8 +782,9 @@ def test_capture_retries_once_on_file_or_header_change(stores, monkeypatch, chan
     attempts = []
 
     def changing(*args):
-        image = capture(*args)
+        # Count the retry even when it rejects the reset WAL's invalid header.
         attempts.append(True)
+        image = capture(*args)
         if len(attempts) == 1 or change == "unstable":
             path = stores.db if change.startswith("main") else wal
             if change == "wal-disappears":
