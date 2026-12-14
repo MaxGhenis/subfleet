@@ -32,6 +32,17 @@ def definition_lines(text: str) -> dict[str, int]:
 
 
 class ContractDefinitionTests(TestCase):
+    def test_protected_start_exception_is_consistent(self):
+        lines = CONTRACT.read_text(encoding="utf-8").splitlines()
+        definitions = definition_lines("\n".join(lines))
+        for clause in ("C-4.1", "C-6.8", "C-6.9", "C-6.11"):
+            with self.subTest(clause=clause):
+                text = lines[definitions[clause] - 1]
+                self.assertTrue("`start_lane`" in text, f"{clause} omits the lane-specific exception")
+                self.assertIn("C-6.9", text)
+                if clause == "C-6.9":
+                    self.assertIn("per deferral", text)
+
     def test_one_definition_per_id(self):
         """C-20.5 clause references must identify a single definition."""
         text = CONTRACT.read_text(encoding="utf-8")

@@ -7832,7 +7832,7 @@ class Daemon:
         return scheduler.probe_reach(self.policy, roster, model, lanes, (*exclusions, *extra))
 
     def _probe_choice(self, job: dict, decision_job: dict, exclusions: tuple[str, ...], desktop, decision, basis,
-                      busy: frozenset[str] = frozenset()):
+                      busy: frozenset[str] = frozenset(), *, read_only: bool = False):
         """C-11.4, C-6.9: which lane the job's next probe of the chosen model goes to,
         when the lane the evaluation chose is not its to probe now.
 
@@ -7876,7 +7876,7 @@ class Daemon:
                 return other, rotated, None
         if ahead is not None:
             return decision, basis, ahead
-        if decision.chosen_lane in missed and decision.chosen_lane not in busy:
+        if not read_only and decision.chosen_lane in missed and decision.chosen_lane not in busy:
             # Every lane that would take it said nothing this round: another round.
             misses = dict(self._probe_misses.get(job["job_id"], {}))
             misses.pop(model, None)
@@ -7926,6 +7926,7 @@ class Daemon:
                 note["next_check_at"] = deadline
                 self._capacity_waits[job["job_id"]] = {
                     **backoff, "hold": {"reason": "probe-pending", **note}}
+                self._early_routes[job["job_id"]] = (decision, basis)
                 return None, desktop
             if ahead:
                 note["behind"] = ahead
@@ -8031,6 +8032,11 @@ class Daemon:
                             tx.execute("UPDATE jobs SET state='waiting',wait_reason=?,next_check_at=? WHERE job_id=? "
                                        "AND state IN ('queued','waiting')",
                                        ("uncertain" if quarantined else "capacity", next_check, job["job_id"]))
+                    if not quarantined and job["job_id"] in self._capacity_waits:
+                        # Save only after commit, still under the wait record's
+                        # lock. Replacement of the record cannot move either clock.
+                        self._probe_backoffs[job["job_id"]] = self._capacity_waits[job["job_id"]]
+                        self._early_routes[job["job_id"]] = (decision, basis)
                 return None, desktop
         return None, desktop
 
@@ -8612,65 +8618,87 @@ class Daemon:
             first = {waiter[0] for waiter in priority_waiters}
             return [*priority_waiters, *(waiter for waiter in own if waiter[0] not in first)]
 
-        # A start in a short opening (including the pilot) is scarce even
-        # without a count cap. Keep only the selected lane, never a provider
-        # or a fleet slot. A protected clock must not slide on each pass.
-        starts: dict[str, list[tuple[str, str | None, str]]] = {}
-
-        def keep_start(lane_id, until):
-            if lane_id and kind == "detached" and until > utcnow():
-                starts.setdefault(lane_id, []).append(
-                    (job["job_id"], None if klass == "priority" else tier, until))
-
-        # A release can also come *after* the head's look. Reuse its
-        # evaluation at the reservation boundary, exactly as for this job.
-        # Only a lane it actually considered can be taken out of order.
+        # Index the lanes the older job considered. Only the one it would
+        # select at reservation can be protected, even without a count cap.
         waiting_routes: dict[str, dict[str, tuple]] = {}
 
-        def watch_lane(lane_id, basis, decision):
-            if kind == "detached" and (klass == "priority" or index < due_by_tier.get(tier, -1)):
-                scope_tier = None if klass == "priority" else tier
-                waiting_routes.setdefault(lane_id, {})[job["job_id"]] = (scope_tier, basis, decision)
+        def watch_route(decision, basis, *, evaluated=None, until=None):
+            if kind != "detached":
+                return
+            # A rejudged refusal tells us which lanes to watch. The original
+            # decision stays paired with its snapshot if the rows change back.
+            entry = (None if klass == "priority" else tier, basis, evaluated or decision, until)
+            for evaluation in decision.evaluations:
+                considered = [*evaluation["candidates"], *(row["lane_id"] for row in evaluation["rejections"]
+                                                            if "excluded" not in row["reasons"])]
+                for identity in considered:
+                    waiting_routes.setdefault(identity, {})[job["job_id"]] = entry
 
-        def remember_refusal(decision, basis):
-            if kind == "detached" and not decision.chosen_lane:
-                for evaluation in decision.evaluations:
-                    for row in evaluation["rejections"]:
-                        if "excluded" not in row["reasons"]:
-                            watch_lane(row["lane_id"], basis, decision)
+        def watch_probe(decision, basis, *, evaluated=None):
+            backoff = self._probe_backoffs[job["job_id"]]
+            until = min(backoff["hold"]["next_check_at"], _later(backoff["checked_at"], CAPACITY_RECHECK_CEILING_S))
+            watch_route(decision, basis, evaluated=evaluated, until=until)
 
-        def start_ahead(lane_id):
-            for older, (own_tier, snapshot, waiting) in waiting_routes.get(lane_id, {}).items():
+        def start_ahead(lane_id, task_holds_now, reservation):
+            # One transaction, one clock. Equivalent ordinary refusals need
+            # only one negative answer here. Never share a job's deadlines,
+            # parent count, probe turn or successful selection with another.
+            refused = set()
+            for older, (own_tier, snapshot, waiting, until) in waiting_routes.get(lane_id, {}).items():
                 if own_tier is not None and own_tier != tier:
                     continue
+                demand = None
+                route_job = snapshot["job"]
+                if not until and not route_job.get("parent_job_id") and not route_job.get("capacity_steer"):
+                    demand = tuple(route_job.get(field) for field in (
+                        "kind", "task", "tier", "pinned_model", "pinned_lane", "exclusions", "allow_desktop",
+                        "unmeasured_reserve_reason", "caller_family", "allow_same_family", "mcp_servers",
+                        "needs_shell", "sandbox", "workdir_head", "in_place", "isolated_review"))
+                    if demand in refused:
+                        continue
+                pending = self.store.one("SELECT * FROM jobs WHERE job_id=? AND state IN ('queued','waiting') "
+                                         "AND cancel_requested_at IS NULL", (older,))
+                if (not pending or pending["wait_reason"] not in ("capacity", "workspace")
+                        or self._task_hold_for(pending, task_holds_now) is not None):
+                    continue
+                workspace_wait = pending["wait_reason"] == "workspace"
+                if workspace_wait and (not until or until <= utcnow()):
+                    continue
                 try:
-                    _, _, current = self._route_stands(snapshot, waiting)
-                    if not current or current.chosen_lane != lane_id:
-                        continue
-                    # A selected lane was waiting for a probe. Only a
-                    # probe-free start can end that wait before its clock.
-                    if waiting.chosen_lane and self._needs_probe(current, snapshot["job"]):
-                        continue
+                    moved, _, current = self._route_stands({**snapshot, **reservation}, waiting)
+                    if not moved:
+                        if current.chosen_lane != lane_id:
+                            if demand is not None and not current.chosen_lane:
+                                refused.add(demand)
+                            continue
+                        if workspace_wait:
+                            return older
+                        if until and self._needs_probe(current, pending):
+                            if until > utcnow():
+                                return older
+                            continue
                 except (_RouteMoved, Unroutable):
                     continue  # Only the older job's own look handles its errors.
+                # An invalid snapshot cannot establish a refusal either. The
+                # bounded repeat refreshes the route outside the writer lock.
                 self._capacity_news[older] = True
                 tally["revisit"] = True
                 self._wake_admission()
                 return older
-            for older, own_tier, until in starts.get(lane_id, ()):
-                if (own_tier is None or own_tier == tier) and until > utcnow():
-                    return older
             return None
 
         def check_opening():
             """A route only. No workspace, probe, retry count or verdict write."""
+            selected = (retry if retry and self._retry_waits_on_a_slot(retry, extra_exclusions, desktop_account)
+                        else routed_job)
             check = {}
-            candidate = self._route(retry or routed_job, extra_exclusions=extra_exclusions,
+            candidate = self._route(selected, extra_exclusions=extra_exclusions,
                                     desktop=desktop_account, basis=check)
-            remember_refusal(candidate, check)
+            candidate, check, _ = self._probe_choice(job, selected, extra_exclusions, desktop_account,
+                                                      candidate, check, read_only=True)
             return candidate, check
 
-        def keep_workspace_start(row, lane_id=None):
+        def keep_workspace_start(row):
             if kind != "detached" or row["wait_reason"] != "workspace" or not row["next_check_at"]:
                 return
             # The event dates the deferral even across restart. A 40 s or
@@ -8684,13 +8712,11 @@ class Daemon:
                 return
             if until <= utcnow():
                 return
-            if not lane_id:
-                try:
-                    candidate, _ = check_opening()
-                    lane_id = candidate.chosen_lane
-                except Unroutable:
-                    return  # The due look owns the error and its retry count.
-            keep_start(lane_id, until)
+            try:
+                candidate, check = check_opening()
+            except Unroutable:
+                return  # The due look owns the error and its retry count.
+            watch_route(candidate, check, until=until)
 
         # C-6.9: job id -> its ancestors, for holds scoped to a family (`hold_scope`).
         ancestry: dict[str, frozenset[str]] = {job["job_id"]: frozenset() for job in queued
@@ -9032,32 +9058,32 @@ class Daemon:
                 waiter[0] == predecessor and not waiter[3] for waiter in older_waiters(tier))
             start_lane = known["hold"].get("start_lane") if predecessor else None
             if start_lane:
-                unblocked = not any(older == predecessor and until > utcnow()
-                                    for older, _, until in starts.get(start_lane, ()))
+                entry = waiting_routes.get(start_lane, {}).get(predecessor)
+                unblocked = not (entry and entry[3] and entry[3] > utcnow()
+                                 and entry[2].chosen_lane == start_lane)
             saved_news = self._capacity_news.pop(job["job_id"], False)
             hurried = bool((freed or saved_news) and known and known["expedite"]) or turn_came or unblocked
             # A release or answer can land after the pass census. Before
             # yielding to a due job, check whether the head can run now.
             # This is a route only: no workspace, probe or recheck spent on
             # unchanged capacity. A transient attempt's own retry is C-4.5.
-            own_probe = bool(known and not known["expedite"])
+            backoff = self._probe_backoffs.get(job["job_id"])
+            own_probe = bool(backoff and backoff["hold"]["next_check_at"] > utcnow())
             competing = (index < last_due if klass == "priority" else
                          known and (known["lane_wait"] or probing) and index < due_by_tier.get(tier, -1))
             if (kind == "detached" and not due and not hurried and job["wait_reason"] == "capacity"
                     and (known or not previous or previous[-1]["outcome_class"] != "transient")
                     and (competing or (klass == "priority" and not known)
-                         or (own_probe and freed and (probing or klass == "priority")))):
+                         # Another clock can become due after the census.
+                         or (own_probe and (freed or index + 1 < len(ordered))))):
                 try:
                     candidate, check = check_opening()
                     if candidate.chosen_lane:
                         hurried = not own_probe or not self._needs_probe(candidate, job)
-                        if own_probe and hurried:
-                            self._probe_backoffs[job["job_id"]] = {
-                                **known, "hold": {**known["hold"], "next_check_at": job["next_check_at"]}}
-                        elif own_probe:
-                            watch_lane(candidate.chosen_lane, check, candidate)
-                            keep_start(candidate.chosen_lane, min(job["next_check_at"],
-                                       _later(known["checked_at"], CAPACITY_RECHECK_CEILING_S)))
+                    if own_probe and not hurried:
+                        watch_probe(candidate, check)
+                    elif not candidate.chosen_lane:
+                        watch_route(candidate, check)
                 except Unroutable:
                     pass  # Keep the clock. Route errors are counted only at a look.
             if job["next_check_at"] and job["next_check_at"] > utcnow() and not hurried:
@@ -9122,6 +9148,7 @@ class Daemon:
                     except Unroutable as exc:
                         self._unroutable(job, exc, holds)
                         continue
+                if refused and not waiting_decision.chosen_lane:
                     # C-6.12: a completed evaluation ends the run of route errors.
                     self._route_deferrals.pop(job["job_id"], None)
                     hold = {"reason": scheduler.refusal_label(refused), "refused_now": refused, "unprepared": True,
@@ -9141,7 +9168,7 @@ class Daemon:
                                        "AND cancel_requested_at IS NULL", (next_check, job["job_id"]))
                     if taken is not None:
                         continue
-                    remember_refusal(waiting_decision, check)
+                    watch_route(waiting_decision, check)
                     if not for_good:
                         wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
                     holds[job["job_id"]] = {**hold, "next_check_at": next_check}
@@ -9428,8 +9455,8 @@ class Daemon:
                         continue
                     self._refresh_hold(job["job_id"], hold)
                 if probe_note and "next_check_at" in probe_note:
-                    checked = self._capacity_waits[job["job_id"]]["checked_at"]
-                    keep_start(hold["lane"], min(hold["next_check_at"], _later(checked, CAPACITY_RECHECK_CEILING_S)))
+                    if early is not None:
+                        watch_probe(*early)
                 else:
                     wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
                 holds[job["job_id"]] = hold
@@ -9521,14 +9548,20 @@ class Daemon:
                             holds[job["job_id"]] = {"reason": "attempt-live"}
                             status = "held"
                             break
-                        task_hold = self._task_hold_for(job, self._task_holds_now(read))
+                        task_holds_now = self._task_holds_now(read)
+                        task_hold = self._task_hold_for(job, task_holds_now)
                         if task_hold is not None:
                             # C-11.10, C-6.3: read again at this transaction's clock, so a hold
                             # committed after the door's read still stops the reservation.
                             self._task_held(job, task_hold, holds, tx=tx)
                             status = "held"
                             break
-                        why, judged, standing = self._route_stands(basis, decision)
+                        # Share the candidate's reads with its predecessors
+                        # only for this reservation, never across a Git gap.
+                        reservation = ({"reservation_reads": {}, "reservation_time": datetime.now(timezone.utc)}
+                                       if waiting_routes else {})
+                        why, judged, standing = self._route_stands({**basis, **reservation} if reservation else basis,
+                                                                   decision)
                         if why is not None:
                             raise _RouteMoved(why, judged)
                         # The decision as an evaluation now makes it, from the lanes
@@ -9626,11 +9659,12 @@ class Daemon:
                         # Check the actual selection, including a change during
                         # workspace preparation. Use the regular capacity clock
                         # and verdict, but keep no slot on any other lane.
-                        start_behind = start_ahead(decision.chosen_lane) if decision.chosen_lane else None
+                        start_behind = (start_ahead(decision.chosen_lane, task_holds_now, reservation)
+                                        if decision.chosen_lane else None)
                         fifo_behind = start_behind or fifo_behind
                         if not decision.chosen_lane or at_limit or provider_at_limit or provider_behind or fifo_behind:
-                            if not rotation:
-                                remember_refusal(evaluated_decision, basis)
+                            if not rotation and not decision.chosen_lane:
+                                watch_route(decision, basis, evaluated=evaluated_decision)
                             # C-11.8: a job every lane refuses for a reason no wait ends
                             # (the pinned lane turned so since this pass's check) waits
                             # for no slot, so it holds no later job back (C-6.9).
@@ -9720,14 +9754,23 @@ class Daemon:
                             # The chosen identity changed after its probe; a later pass
                             # probes the new pair (`_prepare_route`). C-6.10: on a clock,
                             # or a lane whose state keeps moving is probed every tick.
-                            wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
                             hold = {"reason": "probe-pending", "lane": decision.chosen_lane,
                                     "model": decision.chosen_model}
                             if kind == "detached":                                              # C-6.9
                                 probe_line.append((job["job_id"], decision.chosen_model, self._probe_reach(
                                     roster, job, decision.chosen_model, lanes, extra_exclusions)))
-                            rechecks = self._capacity_wait(job["job_id"], "probe-pending", hold)
-                            next_check = after(scheduler.capacity_recheck_delay(rechecks))
+                            if backoff and backoff["hold"]["next_check_at"] > utcnow():
+                                # A reading vanished between preparation and
+                                # reservation. Neither probe clock starts over.
+                                watch_probe(decision, basis, evaluated=evaluated_decision)
+                                next_check = backoff["hold"]["next_check_at"]
+                                self._capacity_waits[job["job_id"]] = {
+                                    **backoff, "hold": {**hold, "next_check_at": next_check}}
+                                rechecks = backoff["rechecks"]
+                            else:
+                                wait(tier, klass, (job["job_id"], models, lanes, frozenset()))
+                                rechecks = self._capacity_wait(job["job_id"], "probe-pending", hold)
+                                next_check = after(scheduler.capacity_recheck_delay(rechecks))
                             tx.execute("UPDATE jobs SET state='waiting',wait_reason='capacity',next_check_at=? WHERE job_id=?", (next_check, job["job_id"]))
                             self._audit_wait(opened, job, rechecks, hold, next_check)            # C-3.8
                             holds[job["job_id"]] = {**hold, "next_check_at": next_check}
@@ -9997,7 +10040,7 @@ class Daemon:
                         if not self._workspace_failed(job, exc, holds):
                             self._capacity_waits.pop(job["job_id"], None)
                             holds[job["job_id"]] = {"reason": "workspace", **self._hold_error(exc)}
-                            keep_workspace_start(self._job(job["job_id"]), lane_id)
+                            keep_workspace_start(self._job(job["job_id"]))
                         status = "held"
                         break
                     deferred_workspace = False
@@ -10073,7 +10116,7 @@ class Daemon:
                 continue
             if status == "absent":
                 self._folder_absent(job, named, absent, holds)
-                keep_workspace_start(self._job(job["job_id"]), decision.chosen_lane)
+                keep_workspace_start(self._job(job["job_id"]))
                 continue
             if status != "placed":
                 continue
@@ -10156,7 +10199,7 @@ class Daemon:
         and readings the snapshot held that are gone (`_route_rows`)."""
         if not basis or basis.get("policy") is not self.policy:
             return "moved", 0, None
-        now = datetime.now(timezone.utc)
+        now = basis.get("reservation_time") or datetime.now(timezone.utc)
         if now < basis["instant"]:
             return "old", 0, None                  # a clock that stepped back
         try:
@@ -10191,7 +10234,19 @@ class Daemon:
         while the snapshot's newest reading stands every reading added since has
         a greater id."""
         store, rows = self.store, basis["rows"]
-        lane_rows = store.query("SELECT * FROM lanes ORDER BY lane_id")
+        # Predecessor checks run against the same writer snapshot. Share
+        # read results only within it, including identical reading ranges.
+        # Each basis still validates its own mark, held ids and ancestry.
+        reads = basis.get("reservation_reads")
+
+        def shared(key, fetch, *args):
+            if reads is None:
+                return fetch(*args)
+            if key not in reads:
+                reads[key] = fetch(*args)
+            return reads[key]
+
+        lane_rows = shared("lanes", store.query, "SELECT * FROM lanes ORDER BY lane_id")
         # C-23.17: which lanes a confirmed reset-credit override covers, now, at a
         # view's clock. Whether one covers a lane turns on the lane's own row
         # (`Actions._belongs_to_lane`: its account key, its home), so a lane
@@ -10201,19 +10256,21 @@ class Daemon:
         # whose override began or ended is judged again with its readings held
         # out or put back, as a view built now holds them; one the decision does
         # not look at changes nothing (review of d04b8b3).
-        context = {**self.timers.actions.override_context(),
+        context = {**shared("overrides", self.timers.actions.override_context),
                    "lanes": {row["lane_id"]: Store.lane_from_row(row) for row in lane_rows}}
         clock = capacity._iso(now)
         holding = {row["lane_id"] for row in lane_rows
                    if self.timers.actions.confirmed_override(row["lane_id"], now=clock, context=context)}
         mark = rows["reading_mark"]
-        if mark is not None and store.one("SELECT * FROM readings WHERE reading_id=?", (mark["reading_id"],)) != mark:
+        mark_id = mark["reading_id"] if mark is not None else 0
+        if mark is not None and shared(("mark", mark_id), store.one,
+                                       "SELECT * FROM readings WHERE reading_id=?", (mark_id,)) != mark:
             return None
         held = [row["reading_id"] for row in rows["view"]["readings"]]
         for start in range(0, len(held), 500):
             chunk = held[start:start + 500]
-            found = store.one(f"SELECT count(*) AS n FROM readings WHERE reading_id IN ({','.join('?' * len(chunk))})",
-                              chunk)
+            found = shared(("held", tuple(chunk)), store.one,
+                           f"SELECT count(*) AS n FROM readings WHERE reading_id IN ({','.join('?' * len(chunk))})", chunk)
             if found["n"] != len(chunk):
                 return None
         # C-10.3: whether Claude Code uses the desktop login now, as last read off
@@ -10226,16 +10283,17 @@ class Daemon:
                      dict(row), desktop=basis["desktop"],
                      desktop_in_use=basis.get("desktop_in_use") if in_use is None else in_use))
                  for row in lane_rows]
-        probes = store.query("SELECT lease_key,holder FROM leases WHERE holder LIKE 'probe:%'")
+        probes = shared("probes", store.query, "SELECT lease_key,holder FROM leases WHERE holder LIKE 'probe:%'")
         unavailable = {row["lease_key"].split(":")[1]: row["holder"] for row in probes}
         unavailable.update({lane["lane_id"]: "credential-latched" for lane in lanes if capacity.credential_latched(lane)})
-        attempts = store.query("SELECT a.attempt_id,a.job_id,a.lane_id,a.state,a.reserved_at,j.kind,j.parent_job_id "
-                               "FROM attempts a JOIN jobs j USING(job_id) "
-                               "WHERE a.state IN ('reserved','starting','running','finalizing')")
+        attempts = shared("attempts", store.query,
+                          "SELECT a.attempt_id,a.job_id,a.lane_id,a.state,a.reserved_at,j.kind,j.parent_job_id "
+                          "FROM attempts a JOIN jobs j USING(job_id) "
+                          "WHERE a.state IN ('reserved','starting','running','finalizing')")
         if scheduler.provider_caps_on(self.policy):
-            attempts.extend(store.query(
+            attempts = attempts + shared("quarantines", store.query,
                 "SELECT a.attempt_id,a.job_id,a.lane_id,a.state,a.reserved_at,a.quarantine_reason,j.kind,j.parent_job_id "
-                "FROM attempts a JOIN jobs j USING(job_id) WHERE a.state='quarantined'"))
+                "FROM attempts a JOIN jobs j USING(job_id) WHERE a.state='quarantined'")
         # C-6.14: each lane's pilot, from the attempts in flight now and what has
         # answered by now, as `_capacity_view` lays them: an attempt placed or an
         # answer heard since the early view changes the lane, which is judged again.
@@ -10250,15 +10308,17 @@ class Daemon:
             job_id = unseen.pop()
             if job_id is None or job_id in jobs:
                 continue
-            row = known.get(job_id) or store.one("SELECT job_id,kind,parent_job_id FROM jobs WHERE job_id=?", (job_id,))
+            row = known.get(job_id) or shared(("job", job_id), store.one,
+                                              "SELECT job_id,kind,parent_job_id FROM jobs WHERE job_id=?", (job_id,))
             if row is not None:
                 jobs[job_id] = {"job_id": row["job_id"], "kind": row["kind"], "parent_job_id": row["parent_job_id"]}
                 unseen.append(row["parent_job_id"])
+        odd = tuple(row["closure_id"] for row in basis["view"].get("closures", ()) if row.get("released_at") is not None)
         return {"lanes": lanes, "attempts": attempts, "jobs": list(jobs.values()), "unavailable": unavailable,
                 "reserved_probes": len(probes), "holding": holding,
-                "readings": store.query("SELECT * FROM readings WHERE reading_id>? ORDER BY reading_id",
-                                        (mark["reading_id"] if mark is not None else 0,)),
-                "closures": self._open_closures(basis)}
+                "readings": shared(("readings", mark_id), store.query,
+                                   "SELECT * FROM readings WHERE reading_id>? ORDER BY reading_id", (mark_id,)),
+                "closures": shared(("closures", odd), self._open_closures, basis)}
 
     def _open_closures(self, basis: dict) -> list[dict]:
         """C-6.3: the closures a view counts as open, by index: those with no

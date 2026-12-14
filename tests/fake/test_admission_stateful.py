@@ -378,12 +378,20 @@ class AdmissionMachine(RuleBasedStateMachine):
             assert job["sandbox"] == "read-only", "the machine submits read-only jobs only"
             return job.get("worktree") or job["workdir"], None, None, []
 
-        real_pick = service._pick
+        # _pick can be a discarded alternative. Observe what rotation
+        # actually returned, then what the reservation found on current rows.
+        choose, stands = service._probe_choice, service._route_stands
 
-        def pick(job, **options):
-            decision = real_pick(job, **options)
-            self.decided[job["job_id"]] = decision
-            return decision
+        def choice(job, *args, **kwargs):
+            result = choose(job, *args, **kwargs)
+            self.decided[job["job_id"]] = result[0]
+            return result
+
+        def checked(basis, decision, **kwargs):
+            result = stands(basis, decision, **kwargs)
+            if result[0] is None:
+                self.decided[basis["job"]["job_id"]] = result[2]
+            return result
 
         def probe_census(record):
             return Containment(unverifiable=True) if self.quarantine else Containment()
@@ -408,7 +416,8 @@ class AdmissionMachine(RuleBasedStateMachine):
         service._launch = refuse_launch
         service._workspace = workspace
         service._execute_probe = execute_probe
-        service._pick = pick
+        service._probe_choice = choice
+        service._route_stands = checked
         service._probe_census = probe_census
         service.term_grace_s = 0
         for lane_id, meta in self.metadata.items():
@@ -825,6 +834,28 @@ class AdmissionMachine(RuleBasedStateMachine):
         lane_provider = {lane["lane_id"]: lane["provider"] for lane in roster}
         pending = self.pending(after)
         demand = {job_id: self.demands(after[job_id], roster) for job_id in set(pending) | {row["job_id"] for row in placed}}
+        # Derive the deadline from the deferral itself, independently of
+        # whether a younger job reported any hold or was placed outright.
+        protected = {}
+        for older, job in pending.items():
+            selection = self.decided.get(older)
+            if not selection or not selection.chosen_lane or not job["next_check_at"]:
+                continue
+            if job["wait_reason"] == "workspace":
+                kind = "job.workspace_deferred"
+            elif job["wait_reason"] == "capacity" and holds[older]["reason"] == "probe-pending":
+                kind = "job.probe_waiting"
+            else:
+                continue
+            event_row = self.store.one("SELECT ts,data_json FROM events WHERE job_id=? AND kind=? "
+                                       "ORDER BY event_id DESC LIMIT 1", (older, kind))
+            if not event_row:
+                continue
+            until = parse(event_row["ts"]) + timedelta(seconds=30)
+            if kind == "job.probe_waiting":
+                until = min(until, parse(json.loads(event_row["data_json"])["next_check_at"]))
+            if self.clock.instant < min(until, parse(job["next_check_at"])):
+                protected[older] = selection.chosen_lane
         for job_id, hold in holds.items():
             if hold.get("reason") != "behind-older-job" or job_id not in pending:
                 continue
@@ -836,17 +867,7 @@ class AdmissionMachine(RuleBasedStateMachine):
             if lane := hold.get("start_lane"):
                 # Independent of model competition: only the lane both jobs
                 # selected can be kept, and only during a short protected wait.
-                assert holds[older]["reason"] in {"workspace", "probe-pending"}
-                assert parse(after[older]["next_check_at"]) > self.clock.instant
-                if holds[older]["reason"] == "workspace":
-                    since = self.store.one("SELECT ts FROM events WHERE job_id=? AND kind='job.workspace_deferred' "
-                                           "ORDER BY event_id DESC LIMIT 1", (older,))["ts"]
-                else:
-                    wait = self.service._capacity_waits[older]
-                    assert not wait["expedite"]
-                    since = wait["checked_at"]
-                assert parse(since) <= self.clock.instant < parse(since) + timedelta(seconds=30)
-                assert self.decided[older].chosen_lane == lane
+                assert protected.get(older) == lane
                 if job_id in self.decided:
                     assert self.decided[job_id].chosen_lane == lane
                 continue
@@ -879,6 +900,10 @@ class AdmissionMachine(RuleBasedStateMachine):
             live += 1
             job_id, provider = row["job_id"], lane_provider[row["lane_id"]]
             provider_live[provider] += 1
+            for older, lane in protected.items():
+                if (self.seq[older] < self.seq[job_id]
+                        and tier_of(self.policy, after[older]) == tier_of(self.policy, after[job_id])):
+                    assert row["lane_id"] != lane, f"P2: {job_id} took {older}'s protected start on {lane}"
             # C-6.9: an older waiter holds back only in a pool with a count cap, and only while it waits for a
             # slot, a lane or a probe (a pilot's lane and a moved route included, C-6.11, C-6.14), never for
             # good (C-11.8) and never for a lease, though a lease waiter keeps the last slot.
@@ -1208,6 +1233,61 @@ def test_open_lane_same_tier_workspace_wait_keeps_the_start_without_a_cap(_):
         machine.admission_pass()
         assert [row["job_id"] for row in machine.store.query("SELECT job_id FROM attempts ORDER BY rowid")] == [
             older, younger]
+    finally:
+        machine.teardown()
+
+
+@pytest.mark.parametrize("wait", ["workspace", "probe"])
+@settings(PROFILE, max_examples=1)
+@given(_context=st.none())
+def test_machine_detects_a_missing_protected_start(wait, _context):
+    machine = AdmissionMachine()
+    try:
+        job = {"tier": "standard", "model": "astra", "task": None, "pin": None,
+               "legacy": False, "authorize": False, "exclusions": "[]"}
+        first = {**job, "pin": 0, "authorize": True} if wait == "probe" else job
+        machine.fleet(cap=None, per_lane=None, reserve=False, claude=[], codex_email=None,
+                      second_codex=False, capacity=[], queue=[first, {**job, "model": "terra"}],
+                      probe="unknown", prove=None)
+        older, younger = sorted(machine.seq, key=machine.seq.get)
+        if wait == "workspace":
+            machine.workspace_faults.add(older)
+        before = machine.jobs()
+        machine.admission_pass()
+        # Mutate the result to a placement that produced no hold at all.
+        machine.service._holds.pop(younger)
+        after = machine.jobs()
+        after[younger].update(state="running", wait_reason=None, next_check_at=None)
+        placed = [{"job_id": younger, "lane_id": "codex-1", "model_requested": "gpt-5.6-terra"}]
+        with pytest.raises(AssertionError, match="protected start"):
+            machine.check_non_interference(before, after, placed, 0, Counter())
+    finally:
+        machine.teardown()
+
+
+@settings(PROFILE, max_examples=1)
+@given(_context=st.none())
+def test_machine_keeps_the_choice_after_an_empty_probe_rotation(_context):
+    machine = AdmissionMachine()
+    try:
+        job = {"tier": "hard", "model": "astra", "task": None, "pin": None,
+               "legacy": False, "authorize": False, "exclusions": "[]"}
+        machine.fleet(cap=None, per_lane=None, reserve=False, claude=[], codex_email=None,
+                      second_codex=False, capacity=[], queue=[job], probe="unknown", prove=None)
+        machine.admission_pass()
+        machine.clock.advance(60)
+        machine.submit_one({**job, "model": "terra"})
+        older, younger = sorted(machine.seq, key=machine.seq.get)
+        execute = machine.service._execute_probe
+
+        def probe(row, *args):
+            machine.probe_mode = "unknown" if row["job_id"] == older else "ok"
+            return execute(row, *args)
+
+        machine.service._execute_probe = probe
+        machine.admission_pass()
+        assert machine.service._holds[younger]["start_lane"] == "codex-1"
+        assert machine.decided[older].chosen_lane == "codex-1"
     finally:
         machine.teardown()
 

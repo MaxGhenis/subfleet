@@ -89,6 +89,41 @@ def elsewhere(fn):
 
 # --- no view is built with the store lock held --------------------------------------------------
 
+def test_busy_queue_shares_predecessor_checks_per_reservation(routing_state, monkeypatch):  # noqa: F811
+    """A model closure refuses many priority jobs while the lane admits another model."""
+    service, harness = routing_state
+    service.policy["admission"]["priority_callers"] = ["fixture-first"]
+    monkeypatch.setattr(service, "_workspace", lambda job: (job["workdir"], None, None, []))
+    measure(service, "codex-1")
+    service.store.add_closure(Closure("codex-1", service.policy["models"]["astra"]["id"], after(1200),
+                                      ClosureReason.OPERATOR_HOLD, ClockSource.REPORTED, "fixture"))
+    older = {submit(service, harness, caller_session="fixture-first", pinned_model="astra",
+                    pinned_lane="codex-1" if n % 2 else None) for n in range(20)}
+    later = [submit(service, harness, pinned_model="terra") for _ in range(10)]
+    checks, reads = [], []
+    stands, query = service._route_stands, service.store.query
+
+    def count_checks(basis, decision, **kwargs):
+        if basis["job"]["job_id"] in older:
+            checks.append(basis["job"]["job_id"])
+        return stands(basis, decision, **kwargs)
+
+    def count_reads(sql, *args, **kwargs):
+        if service.store._holds_writer() and sql.startswith("SELECT * FROM lanes ORDER BY lane_id"):
+            reads.append(sql)
+        return query(sql, *args, **kwargs)
+
+    monkeypatch.setattr(service, "_route_stands", count_checks)
+    monkeypatch.setattr(service.store, "query", count_reads)
+    service._admit()
+    assert all(reserved(service, job) == ["codex-1"] for job in later)
+    assert all(not reserved(service, job) for job in older)
+    # Each refusal gets its own check, then at most one per distinct
+    # demand in each later transaction. The two demands share lane reads.
+    assert len(checks) <= len(older) + 2 * len(later)
+    assert len(reads) <= len(older) + 2 * len(later)
+
+
 def test_c6_3_no_capacity_view_is_built_with_the_store_lock_held_across_100_reservations(routing_state, monkeypatch):  # noqa: F811
     """100 jobs reserved while other threads commit readings, events and leases between
     every early evaluation and its reservation: no capacity view is read or built, and no

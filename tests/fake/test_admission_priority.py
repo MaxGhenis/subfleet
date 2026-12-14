@@ -1031,3 +1031,267 @@ def test_open_lane_never_passes_a_runnable_priority_job(order, clocks, opening_e
         actual = [row["job_id"] for row in service.store.query(
             "SELECT job_id FROM attempts WHERE lane_id=? ORDER BY rowid", (lane_id,)) if row["job_id"] in ids.values()]
         assert actual == [*expected, ids[3]]
+
+
+@pytest.mark.parametrize("lane_id", ["codex-1", "fixture-away"])
+def test_open_lane_new_probe_miss_gets_the_pilot_when_a_reading_lands(opening, monkeypatch, lane_id):
+    service, harness, advance = opening
+    if lane_id != "codex-1":
+        service.store.put_lane(lane(lane_id, "codex"))
+    probes = Probes(service, monkeypatch, [(CUT, 1)])
+    head = submit(service, harness, "first", tier="hard", caller_session="fixture-first")
+    later = submit(service, harness, "later", pinned_model="terra", pinned_lane=lane_id)
+    prepare = service._workspace
+
+    def land_reading(job):
+        if job["job_id"] == later:
+            advance(33)  # past protection, still inside the provider cooldown
+            measured(service, lane_id)
+            monkeypatch.setattr(service, "_workspace", prepare)
+        return prepare(job)
+
+    monkeypatch.setattr(service, "_workspace", land_reading)
+    service._admit()
+    assert probes.jobs() == [head]
+    assert reservation_order(service) == [head]
+
+
+@pytest.mark.parametrize("race", ["opens-before-route", "closes-during-git"])
+def test_open_lane_writer_uses_the_final_refusal(opening, monkeypatch, race):
+    service, harness, _ = opening
+    monkeypatch.setattr(daemon_module, "git_head", lambda *a, **kw: "a" * 40)
+    monkeypatch.setattr(daemon_module, "git_toplevel", lambda *a, **kw: str(harness.workdir))
+    monkeypatch.setattr(daemon_module, "git_common_dir", lambda *a, **kw: None)
+    monkeypatch.setattr(daemon_module, "_git_prefix", lambda *a, **kw: ".")
+    measured(service, "codex-1")
+    head = submit(service, harness, "first", sandbox="workspace-write", caller_session="fixture-first")
+    later = submit(service, harness, "later", pinned_model="terra")
+    closure = Closure("codex-1", "account", after(120), ClosureReason.OPERATOR_HOLD, ClockSource.REPORTED, "fixture")
+    if race == "opens-before-route":
+        held = service.store.add_closure(closure)
+        view = service._pin_view
+
+        def stale(*args, **kwargs):
+            snapshot = view(*args, **kwargs)
+            release(service, held)
+            monkeypatch.setattr(service, "_pin_view", view)
+            return snapshot
+
+        monkeypatch.setattr(service, "_pin_view", stale)
+    else:
+        prepare = service._workspace
+        held = None
+
+        def change(job):
+            nonlocal held
+            if job["job_id"] == head and held is None:
+                held = service.store.add_closure(closure)
+            elif job["job_id"] == later:
+                release(service, held)
+                monkeypatch.setattr(service, "_workspace", prepare)
+            return prepare(job)
+
+        monkeypatch.setattr(service, "_workspace", change)
+    service._admit()
+    assert reservation_order(service) == [head]
+
+
+def test_open_lane_competitor_becomes_due_after_the_census(opening, monkeypatch):
+    service, harness, advance = opening
+    probes = Probes(service, monkeypatch, [(CUT, 1)])
+    head = submit(service, harness, "first", tier="hard", caller_session="fixture-first")
+    service._admit()
+    advance(10)
+    later = submit(service, harness, "later", pinned_model="terra")
+    service.store.update_job(later, state="waiting", wait_reason="capacity", next_check_at=after(1))
+    retry = service._retry_pin
+
+    def tick(job):
+        if job["job_id"] == later:
+            advance(1)
+        return retry(job)
+
+    monkeypatch.setattr(service, "_retry_pin", tick)
+    service._admit()
+    assert probes.jobs() == [head]
+    assert reservation_order(service) == []
+    assert service._holds[later]["behind"] == head
+
+
+def test_open_lane_retry_with_a_released_pin_checks_the_submitted_route(opening, monkeypatch):
+    service, harness, _ = opening
+    measured(service, "codex-1")
+    head = submit(service, harness, "first", caller_session="fixture-first")
+    service._admit()
+    end(service, head)
+    with service.store.transaction("fixture.retry") as tx:
+        tx.execute("UPDATE attempts SET outcome_class='transient' WHERE job_id=?", (head,))
+        tx.execute("UPDATE jobs SET state='queued' WHERE job_id=?", (head,))
+    service.store.put_lane(lane("fixture-away", "codex"))
+    measured(service, "fixture-away")
+    for identity in ("codex-1", "fixture-away"):
+        held = service.store.add_closure(Closure(identity, "account", after(120), ClosureReason.OPERATOR_HOLD,
+                                                 ClockSource.REPORTED, "fixture"))
+    service._admit()
+    assert not service._retry_verdicts[head][1]
+    service.store.update_job(head, next_check_at=after(30))
+    later = submit(service, harness, "later", pinned_lane="fixture-away", pinned_model="terra")
+    poll = service._take_answer_news
+
+    def after_poll():
+        news = poll()
+        release(service, held)
+        return news
+
+    monkeypatch.setattr(service, "_take_answer_news", after_poll)
+    service._admit()
+    assert reservation_order(service) == [head, head]
+    assert service._holds[later]["reason"] == "lane-proving"
+
+
+def test_open_lane_probe_rotation_can_start_on_a_busier_measured_lane(opening, monkeypatch):
+    service, harness, _ = opening
+    service.policy["admission"].update(lane_spread=1, prove_idle_s=None)
+    service.store.put_lane(lane("fixture-away", "codex"))
+    measured(service, "fixture-away")
+    busy = submit(service, harness, "busy", pinned_lane="fixture-away")
+    service._admit()
+    probes = Probes(service, monkeypatch, [(CUT, 1)])
+    head = submit(service, harness, "first", tier="hard", caller_session="fixture-first")
+    service._admit()
+    assert probes.jobs() == [head] and reservation_order(service) == [busy]
+    later = submit(service, harness, "later", pinned_lane="fixture-away", pinned_model="terra")
+    service._admit()
+    assert probes.jobs() == [head]
+    assert reservation_order(service) == [busy, head, later]
+
+
+@pytest.mark.parametrize("deadline", ["protection", "provider"])
+def test_open_lane_moved_route_cannot_change_probe_deadlines(opening, monkeypatch, deadline):
+    service, harness, advance = opening
+    probes = Probes(service, monkeypatch, [(CUT, 0)])
+    head = submit(service, harness, "first", tier="hard", caller_session="fixture-first")
+    service._admit()
+    assert service.store.get_job(head)["next_check_at"] == after(60)
+    advance(10)
+    measured(service, "codex-1")
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_route_stands", lambda basis, decision: ("moved", 0, None))
+        service._admit()
+    assert service._holds[head]["reason"] == "route-moved"
+
+    if deadline == "protection":
+        with service.store.transaction("fixture.unmeasured") as tx:
+            tx.execute("DELETE FROM readings")
+        advance(20)
+        later = submit(service, harness, "later", pinned_model="terra")
+        service._admit()
+        assert reservation_order(service) == [later]
+    else:
+        # Another early look sees the reading, then loses it before preparation.
+        measured(service, "codex-1")
+        prepare = service._workspace
+
+        def lose(job):
+            with service.store.transaction("fixture.unmeasured") as tx:
+                tx.execute("DELETE FROM readings")
+            monkeypatch.setattr(service, "_workspace", prepare)
+            return prepare(job)
+
+        monkeypatch.setattr(service, "_workspace", lose)
+        service._admit()
+        advance(30)
+        service._admit()
+        assert probes.jobs() == [head] and not reservation_order(service)
+        advance(20)
+        service._admit()
+        assert probes.jobs() == [head, head] and reservation_order(service) == [head]
+
+
+def test_open_lane_reading_lost_at_reservation_keeps_original_start(opening, monkeypatch):
+    service, harness, advance = opening
+    head = submit(service, harness, "first", tier="hard", caller_session="fixture-first")
+    probes = Probes(service, monkeypatch, [(CUT, 0)])
+    service._admit()
+    advance(5)
+    measured(service, "codex-1")
+    later = submit(service, harness, "later", pinned_model="terra")
+    prepare = service._prepare_route
+
+    def lose(job, *args):
+        answer = prepare(job, *args)
+        if job["job_id"] == head:
+            with service.store.transaction("fixture.unmeasured") as tx:
+                tx.execute("DELETE FROM readings")
+            monkeypatch.setattr(service, "_prepare_route", prepare)
+        return answer
+
+    monkeypatch.setattr(service, "_prepare_route", lose)
+    service._admit()
+    assert reservation_order(service) == []
+    assert service._holds[later]["start_lane"] == "codex-1"
+    advance(25)
+    service._admit()
+    assert reservation_order(service) == [later] and probes.jobs() == [head]
+
+
+@pytest.mark.parametrize("wait", ["probe", "workspace", "refusal"])
+@pytest.mark.parametrize("change", ["cancel", "held", "ended", "rerouted"])
+def test_open_lane_rechecks_the_protected_job_before_reserving(opening, monkeypatch, wait, change):
+    service, harness, _ = opening
+    probes = Probes(service, monkeypatch, [(CUT, 1)])
+    head = submit(service, harness, "first", tier="hard", task="build", caller_session="fixture-first")
+    later = submit(service, harness, "later", pinned_model="terra", pinned_lane="codex-1")
+    prepare = service._workspace
+    if wait == "refusal":
+        held = service.store.add_closure(Closure("codex-1", "account", after(120), ClosureReason.OPERATOR_HOLD,
+                                                 ClockSource.REPORTED, "fixture"))
+
+    def invalidate(job):
+        if job["job_id"] == head and wait == "workspace":
+            raise daemon_module.SalvageError("fixture transient", transient=True)
+        if job["job_id"] == later:
+            if wait == "refusal":
+                release(service, held)
+            if change == "cancel":
+                service.store.update_job(head, cancel_requested_at=daemon_module.utcnow())
+            elif change == "held":
+                assert service.store.acquire_lease("task-hold:build", "operator: fixture", expires_at=after(120))
+            elif change == "ended":
+                service.store.update_job(head, state="failed")
+            else:
+                service.store.put_lane(lane("fixture-away", "codex"))
+                measured(service, "fixture-away")
+            monkeypatch.setattr(service, "_workspace", prepare)
+        return prepare(job)
+
+    monkeypatch.setattr(service, "_workspace", invalidate)
+    # A repeat would mask the lost start if the lane stayed open.
+    service._admit_pass({}, {"placed": 0})
+    assert probes.jobs() == ([head] if wait == "probe" else [])
+    assert reservation_order(service) == [later]
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_open_lane_invalidated_refusal_revisits_the_head(opening, monkeypatch, replace):
+    service, harness, _ = opening
+    measured(service, "codex-1")
+    held = service.store.add_closure(Closure("codex-1", "account", after(120), ClosureReason.OPERATOR_HOLD,
+                                             ClockSource.REPORTED, "fixture"))
+    head = submit(service, harness, "first", caller_session="fixture-first")
+    later = submit(service, harness, "later", pinned_model="terra")
+    prepare = service._workspace
+
+    def replace_reading(job):
+        if job["job_id"] == later:
+            release(service, held)
+            with service.store.transaction("fixture.unmeasured") as tx:
+                tx.execute("DELETE FROM readings")
+            if replace:
+                measured(service, "codex-1", utilization=.3)
+            monkeypatch.setattr(service, "_workspace", prepare)
+        return prepare(job)
+
+    monkeypatch.setattr(service, "_workspace", replace_reading)
+    service._admit()
+    assert reservation_order(service) == [head]
