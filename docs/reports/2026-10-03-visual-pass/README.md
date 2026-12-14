@@ -10,19 +10,19 @@ The snapshot fixture is a frozen, sanitized record assembled in the daemon's pub
 
 | Live before | Live after |
 | --- | --- |
-| ![Before live progress](before/live-dark.png) | ![After live progress](after/live-dark.png) |
+| ![Before live progress](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/before/live-dark.png) | ![After live progress](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-dark.png) |
 
 | Finished before | Finished after |
 | --- | --- |
-| ![Before finished progress](before/finished-dark.png) | ![After finished progress](after/finished-dark.png) |
+| ![Before finished progress](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/before/finished-dark.png) | ![After finished progress](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/finished-dark.png) |
 
 | Live before (light) | Live after (light) |
 | --- | --- |
-| ![Before live progress, light](before/live-light.png) | ![After live progress, light](after/live-light.png) |
+| ![Before live progress, light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/before/live-light.png) | ![After live progress, light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-light.png) |
 
 | Finished before (light) | Finished after (light) |
 | --- | --- |
-| ![Before finished progress, light](before/finished-light.png) | ![After finished progress, light](after/finished-light.png) |
+| ![Before finished progress, light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/before/finished-light.png) | ![After finished progress, light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/finished-light.png) |
 
 ## Snapshots
 
@@ -30,15 +30,15 @@ Each image renders the real views at 1440×900 points and 2880×1800 pixels. An 
 
 | Scene | Dark | Light |
 | --- | --- | --- |
-| Sidebar: 20 names, three date groups, running/needs-you/blocked | [dark](after/sidebar-dark.png) | [light](after/sidebar-light.png) |
-| Finished work, Markdown code/table, person bubble | [dark](after/finished-dark.png) | [light](after/finished-light.png) |
-| Live work and pending approval | [dark](after/live-dark.png) | [light](after/live-light.png) |
-| Expanded live work: description labels and thinking summaries | [dark](after/live-expanded-dark.png) | [light](after/live-expanded-light.png) |
-| Blocked, Continue and Leave | [dark](after/blocked-dark.png) | [light](after/blocked-light.png) |
-| New conversation | [dark](after/new-dark.png) | [light](after/new-light.png) |
-| Refused folder | [dark](after/refused-dark.png) | [light](after/refused-light.png) |
-| Widened permission: Bypass and confirmation | [dark](after/permission-dark.png) | [light](after/permission-light.png) |
-| Empty state | [dark](after/empty-dark.png) | [light](after/empty-light.png) |
+| Sidebar: 20 names, three date groups, running/needs-you/blocked | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/sidebar-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/sidebar-light.png) |
+| Finished work, Markdown code/table, person bubble | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/finished-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/finished-light.png) |
+| Live work and pending approval | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-light.png) |
+| Expanded live work: description labels and thinking summaries | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-expanded-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-expanded-light.png) |
+| Blocked, Continue and Leave | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/blocked-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/blocked-light.png) |
+| New conversation | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/new-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/new-light.png) |
+| Refused folder | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/refused-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/refused-light.png) |
+| Widened permission: Bypass and confirmation | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/permission-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/permission-light.png) |
+| Empty state | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/empty-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/empty-light.png) |
 
 ## Intentional differences and evidence
 

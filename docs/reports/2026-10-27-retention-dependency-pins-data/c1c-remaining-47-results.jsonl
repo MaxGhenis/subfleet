@@ -1,3 +1,0 @@
-{"nodeid": "tests/fake/test_writer_retention_fence.py::test_c8_4_c6_5_writer_reservation_agrees_with_an_oracle_on_any_leases", "when": "setup", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/fake/test_writer_retention_fence.py::test_c8_4_c6_5_writer_reservation_agrees_with_an_oracle_on_any_leases", "when": "call", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/fake/test_writer_retention_fence.py::test_c8_4_c6_5_writer_reservation_agrees_with_an_oracle_on_any_leases", "when": "teardown", "outcome": "passed", "xfail": null}

@@ -1,8 +1,0 @@
-{
-  "queued": "2026-10-31T03:58:20.879452+00:00",
-  "args": [
-    "--mutant",
-    "r6-oversized-pointer-treated-as-missing",
-    "tests/fake/test_retention_pointer_failures.py::test_unreadable_common_pointer_keeps_allocated_trees[oversized]"
-  ]
-}

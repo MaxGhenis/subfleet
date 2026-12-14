@@ -5451,7 +5451,7 @@ Each commit carries the co-author trailer.
 
 ### Shards and the placement counterexample
 
-The duration tool read all ten artifacts from run 40377886461: eight whole reports covered 459 files and both cancelled reports were skipped. A collect-only pass produced 1,710 test IDs across their 84 files. Only files with exactly that complete teardown-ID set were supplemented: 83 complete partial-file measurements, taking the larger Python phase sum. Twenty-four old values remain. [The audit](2026-10-26-qt-flake-r9-shards.json) lists every file without a whole report, per-Python sums and collection counts.
+The duration tool read all ten artifacts from run 40377886461: eight whole reports covered 459 files and both cancelled reports were skipped. A collect-only pass produced 1,710 test IDs across their 84 files. Only files with exactly that complete teardown-ID set were supplemented: 83 complete partial-file measurements, taking the larger Python phase sum. Twenty-four old values remain. [The audit](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-26-qt-flake-r9-shards.json) lists every file without a whole report, per-Python sums and collection counts.
 
 | Shard | Projected seconds |
 | --- | ---: |
@@ -5519,7 +5519,7 @@ Landed controls: default **one reveal**, load **108.87**; 1.728× text **one rev
 
 ### Counts and reruns
 
-**171 unique requested checks eventually passed.** [Validation data](2026-10-26-qt-flake-r9-validation.json) retains each hold’s cases, initial failures, loads and probe results.
+**171 unique requested checks eventually passed.** [Validation data](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-26-qt-flake-r9-validation.json) retains each hold’s cases, initial failures, loads and probe results.
 
 | File | Unique passes |
 | --- | ---: |
@@ -5598,7 +5598,7 @@ At `ac8145646`, `regrow-natural` passed (25 pt, load 39.43). `stale-glide` passe
 
 ### Probe counts on the fix
 
-Ten fresh native runs per scene, each judged by the tests' own order and behavioral assertions. Loads were taken before each run, in run order. [The validation record](2026-10-26-qt-flake-r10-validation.json) keeps every native run in this section and in decision 2.
+Ten fresh native runs per scene, each judged by the tests' own order and behavioral assertions. Loads were taken before each run, in run order. [The validation record](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-26-qt-flake-r10-validation.json) keeps every native run in this section and in decision 2.
 
 | Scene | Passes | Loads | Result |
 | --- | ---: | --- | --- |

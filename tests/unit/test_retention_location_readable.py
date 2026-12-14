@@ -22,14 +22,13 @@ from tests.unit.test_retention_location_inputs import (
 from tests.unit.test_retention_location_spelling import SPELLING_INPUTS, build_spelling_input
 from tests.unit.test_retention_locations import routine_input
 
-DATA = (Path(__file__).resolve().parents[2] / "docs" / "reports" /
-        "2026-10-31-retention-pins-fix-r11-data")
+DATA = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "retention"
 
 
 def r10_reader():
     module = types.ModuleType("subfleet.r11_input_head")
     module.__package__ = "subfleet"
-    exec(compile((DATA / "ced-dependencies.py.txt").read_text(),
+    exec(compile((DATA / "r11-ced-dependencies.py.txt").read_text(),
                  "ced02912b:subfleet/dependencies.py", "exec"), module.__dict__)
     return module
 

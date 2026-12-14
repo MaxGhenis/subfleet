@@ -5,7 +5,7 @@ Attempts a1 and a2 (2026-11-04 to 2026-11-06) wrote the hook change, the TRUST p
 tests and the mutation harness; a3 committed a2's last two edits, ran every check below and wrote
 this report. Base: `release/217` at `a8624a489`. Every test here ran at `2d73365a0`, the last commit
 that touches code. The data behind each table is in
-[`2026-11-05-search-rel-parser-data/`](2026-11-05-search-rel-parser-data/).
+[`2026-11-05-search-rel-parser-data/`](https://github.com/MaxGhenis/subfleet/tree/review-data-2026-12-14/docs/reports/2026-11-05-search-rel-parser-data).
 
 ## Summary
 

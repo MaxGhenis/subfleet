@@ -1,3 +1,0 @@
-{"nodeid": "tests/unit/test_retention_shared_folders.py::test_early_fences_equal_reservation_before_and_after_quarantine", "when": "setup", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/unit/test_retention_shared_folders.py::test_early_fences_equal_reservation_before_and_after_quarantine", "when": "call", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/unit/test_retention_shared_folders.py::test_early_fences_equal_reservation_before_and_after_quarantine", "when": "teardown", "outcome": "passed", "xfail": null}

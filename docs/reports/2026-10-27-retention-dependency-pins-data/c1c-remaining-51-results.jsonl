@@ -1,9 +1,0 @@
-{"nodeid": "tests/fake/test_admission_ramp.py::test_generated_R1_arbitrary_clocks_at_check_and_commit", "when": "setup", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/fake/test_admission_ramp.py::test_generated_R1_arbitrary_clocks_at_check_and_commit", "when": "call", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/fake/test_admission_ramp.py::test_generated_R1_arbitrary_clocks_at_check_and_commit", "when": "teardown", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/unit/test_retention_case_alias.py::test_a_folded_fence_holds_exactly_the_turns_whose_job_keeps_the_tree", "when": "setup", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/unit/test_retention_case_alias.py::test_a_folded_fence_holds_exactly_the_turns_whose_job_keeps_the_tree", "when": "call", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/unit/test_retention_case_alias.py::test_a_folded_fence_holds_exactly_the_turns_whose_job_keeps_the_tree", "when": "teardown", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/unit/test_retention_shared_folders.py::test_the_turn_folder_pin_is_exactly_an_owned_tree_a_turn_is_in", "when": "setup", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/unit/test_retention_shared_folders.py::test_the_turn_folder_pin_is_exactly_an_owned_tree_a_turn_is_in", "when": "call", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/unit/test_retention_shared_folders.py::test_the_turn_folder_pin_is_exactly_an_owned_tree_a_turn_is_in", "when": "teardown", "outcome": "passed", "xfail": null}

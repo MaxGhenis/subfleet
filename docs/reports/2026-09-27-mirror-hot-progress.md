@@ -74,7 +74,7 @@ The shared machine was heavily loaded and samples varied widely. These are
 observed medians, not a production speedup or latency guarantee. The warm path
 still needs one metadata query per swept file; its timing change is especially
 sensitive to scheduling. Raw samples, platform and commands are in
-[`2026-09-27-mirror-inventory-contention.json`](2026-09-27-mirror-inventory-contention.json).
+[`2026-09-27-mirror-inventory-contention.json`](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-09-27-mirror-inventory-contention.json).
 Reproduce with `.venv/bin/python tools/measure_mirror_inventory.py
 [--revision 03de432df957] --entries 200 --rounds 5 --busy-threads 3 --scratch .`.
 The harness measures `_scan` directly and never touches the installed store.
@@ -129,7 +129,7 @@ Validation uses the requested production interpreter and `UV_CACHE_DIR=.uv-cache
 - `uv run pytest -q --ignore=tests/live`: **6,326 passed, 121 skipped,
   136 failed, 44 errors in 4,784.96 seconds (1:19:44), exit code 1**.
   The exact failure list is retained in
-  [`2026-09-27-mirror-full-suite.txt`](2026-09-27-mirror-full-suite.txt).
+  [`2026-09-27-mirror-full-suite.txt`](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-09-27-mirror-full-suite.txt).
   This broad run began before the final cache-coherence refinement; the
   complete 251-test mirror/flag run above validates the final implementation.
 

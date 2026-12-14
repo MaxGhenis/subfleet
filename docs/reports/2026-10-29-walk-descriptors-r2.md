@@ -73,7 +73,7 @@ Times below are 2026-10-30 UTC; loads are 1/5/15-minute averages at the first
 test in each file. Durations cover the whole hold. R2 = review r2 file,
 Q = review r1 file, W = original descriptor file, C = new cleanup file.
 P/F mean passed/failed. The complete arguments and failing node IDs are in
-[the evidence JSON](2026-10-29-walk-descriptors-r2-evidence.json).
+[the evidence JSON](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-29-walk-descriptors-r2-evidence.json).
 
 | Hold (Python) | File under tests/ or scratch selection | First test UTC | Load | Result | Seconds |
 | --- | --- | --- | --- | --- | ---: |

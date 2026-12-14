@@ -1,7 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 20:44:16Z slot B load 
-START retention_shared_folders-2 2026-10-29T20:44:22.309489+00:00 load=(70.4248046875, 40.11572265625, 32.0458984375)
-............                                                             [100%]
-12 passed in 40.97s

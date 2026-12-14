@@ -16,8 +16,8 @@ from tests.unit.test_retention_location_inputs import git
 def baseline_reader():
     module = types.ModuleType('subfleet.review_r11_baseline')
     module.__package__ = 'subfleet'
-    snapshot = (Path(__file__).resolve().parents[2] / 'docs' / 'reports' /
-                '2026-10-31-retention-pins-fix-r10-data' / 'base-dependencies.py.txt')
+    snapshot = (Path(__file__).resolve().parents[2] / 'tests' / 'fixtures' / 'retention' /
+                'r10-base-dependencies.py.txt')
     exec(compile(snapshot.read_text(), '475f63278:subfleet/dependencies.py', 'exec'), module.__dict__)
     return module
 

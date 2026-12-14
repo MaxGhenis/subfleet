@@ -6,7 +6,7 @@ The fast path now refuses ambiguous config values and unsupported packed files, 
 
 ## Validation
 
-Tests run serially without `-n`, using `UV_CACHE_DIR=$TMPDIR/uv-cache`, under Git 2.55.0 and Python 3.14.7. Results are in [the r2 data directory](2026-11-02-retention-repo-walk-r2-data/).
+Tests run serially without `-n`, using `UV_CACHE_DIR=$TMPDIR/uv-cache`, under Git 2.55.0 and Python 3.14.7. Results are in [the r2 data directory](https://github.com/MaxGhenis/subfleet/tree/review-data-2026-12-14/docs/reports/2026-11-02-retention-repo-walk-r2-data).
 
 | Requested file | Passed | Seconds |
 | --- | ---: | ---: |

@@ -1,8 +1,0 @@
-[
-  [
-    "final-shared-property-1",
-    [
-      "tests/unit/test_retention_shared_folders.py::test_early_fences_equal_reservation_before_and_after_quarantine"
-    ]
-  ]
-]

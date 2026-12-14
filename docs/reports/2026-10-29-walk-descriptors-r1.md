@@ -114,7 +114,7 @@ four hours of job start. No test bound or example count was changed.
 Archive selections partition the named functions before line 858 and the
 remaining functions, with `-m 'not real_lsof'` in both. The sweep examples
 and schedule property phases ran in separate holds. The
-[machine-readable record](2026-10-29-walk-descriptors-r1-evidence.json) retains
+[machine-readable record](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-29-walk-descriptors-r1-evidence.json) retains
 each invocation's exact test arguments, per-file first-test start and load,
 counts, and failing node IDs.
 

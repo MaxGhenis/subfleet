@@ -1,8 +1,0 @@
-{
-  "queued": "2026-10-31T07:34:19.175732+00:00",
-  "args": [
-    "tests/fake/test_turn_retention_quarantine.py"
-  ],
-  "tmpdir": "/private/tmp/sf-fix272r8/real-tmp/test_turn_retention_quarantine",
-  "linked": false
-}

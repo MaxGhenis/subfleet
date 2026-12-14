@@ -5,7 +5,7 @@
 The narrative classification report referenced by revision 5 of
 [`retention-archive.md`](../desktop/retention-archive.md) was absent from the
 checkout supplied for the continuation. This report summarizes the committed
-evidence in [`2026-10-01-retention-81-notes/`](2026-10-01-retention-81-notes/)
+evidence in [`2026-10-01-retention-81-notes/`](https://github.com/MaxGhenis/subfleet/tree/review-data-2026-12-14/docs/reports/2026-10-01-retention-81-notes)
 and documents the remaining defect 2 fix. Historical results below are
 attributed to those artifacts; they are not new runs of the old experiments.
 
@@ -22,7 +22,7 @@ invariant or prevent a finished job from ever reaching safe retirement.
 | 3: unrecorded allocation | `_workspace` created `worktrees/<job id>` before `jobs.worktree` was recorded. A job cancelled in between retired without removing or owning that tree. | Treat the daemon's allocation as the job's tree even when the row is NULL; retain its expected path when a writable git job's tree is temporarily absent. |
 | 4: missing workdir/source | Looking up a registration through a missing workdir found no repository. A job without salvage retired without its private history; one with salvage could be deferred forever despite an available repository. | Discover the source through an existing ancestor, known job repositories, or verified salvage refs. Keep the rows when no source can be discovered; verify inferred salvage commits against their recorded digests. |
 
-[`baseline-tests.txt`](2026-10-01-retention-81-notes/baseline-tests.txt)
+[`baseline-tests.txt`](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-01-retention-81-notes/baseline-tests.txt)
 identifies its baseline as **52520723**, not 43f09ea4. Its real-git probes
 record note 2 in three forms: a tree kept away for the whole pass returned
 without an owning row; a tree returned before quarantine was removed with
@@ -30,12 +30,12 @@ its private commit absent from the bundle and subsequently absent after
 prune/gc; and a tree moved away after `begin` retained a gitfile pointing at
 the deleted admin directory. The same artifact records four expected pytest
 failures for the original notes. The baseline observations are also in
-[`observed-at-52520723.txt`](2026-10-01-retention-81-notes/observed-at-52520723.txt).
+[`observed-at-52520723.txt`](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-01-retention-81-notes/observed-at-52520723.txt).
 
-[`observed-at-6921884e.txt`](2026-10-01-retention-81-notes/observed-at-6921884e.txt)
+[`observed-at-6921884e.txt`](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-01-retention-81-notes/observed-at-6921884e.txt)
 records the earlier protections preserving the tree or rewritten bytes in
 the probed schedules. The historical
-[`final-mutation-results.txt`](2026-10-01-retention-81-notes/final-mutation-results.txt)
+[`final-mutation-results.txt`](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-01-retention-81-notes/final-mutation-results.txt)
 reports 25 valid mutants killed (M1–M24 and M7b), with explicit assertion
 failures rather than collection failures or timeouts. Those results cover
 the original note fixes and their completion cases; they do not establish
