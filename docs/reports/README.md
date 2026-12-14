@@ -2,20 +2,37 @@
 
 This folder keeps review and investigation reports as markdown only. On
 2026-12-14 the evidence that sat beside them moved out of the tree: JSON,
-logs, images, test output, scripts and the `*-data` folders, 7,890
-files and 183 MB. Every checkout carried them, including
-each Subfleet job worktree, which drops from about 0.25 GB to about 0.04 GB.
+logs, images, test output, scripts and the non-markdown contents of the
+`*-data` folders, 7,890 files and 183 MB. Every checkout carried them,
+including each Subfleet job worktree, which drops from about 0.25 GB to
+about 0.04 GB.
 
-The evidence is unchanged at the tag `review-data-2026-12-14`, and the links in these
-reports point there. To bring a folder back into a checkout:
+The evidence is unchanged at the tag `review-data-2026-12-14`, and the links
+in these reports point there. The tag names release/217 commit
+`1a3c05d3a16cd47025fabbe180482d807bf7dd13`, which stays in release/217's
+history, so the files can be read from that commit even if the tag moves.
+
+To read a folder's evidence, extract it outside the checkout:
 
     git fetch origin tag review-data-2026-12-14
-    git restore --source review-data-2026-12-14 -- docs/reports/<folder>
+    mkdir -p ../evidence
+    git archive review-data-2026-12-14 docs/reports/<folder> | tar -x -C ../evidence
+
+To put it back beside the reports instead, restore everything but the
+markdown, whose links have changed since the tag:
+
+    git restore --source review-data-2026-12-14 -- docs/reports/<folder> ':(exclude,icase,glob)docs/reports/**/*.md'
+
+The restored files are untracked; don't commit them.
 
 New evidence belongs in the pull request, or in a branch or tag that the
 report links to, not in this folder. `tests/unit/test_reports_markdown_only.py`
-checks that only markdown is tracked here.
+checks that only regular markdown files are tracked here.
 
 Some older one-off scripts under `tools/` still read or write evidence paths
-here (mutation runs, replays and the tree-thrash fixture patch). Restore the
-folder from the tag before running one, and don't commit what it writes here.
+here (mutation runs and replays). Restore the folder as above before running
+one, and don't commit what it writes. `tools/tree_thrash_mutations.py` runs
+only in a git archive copy, so take its fixture patch from the source
+checkout and apply it inside that copy:
+
+    git show review-data-2026-12-14:docs/reports/2026-11-06-tree-thrash-fixture-template.patch > ../tree-thrash-fixture-template.patch

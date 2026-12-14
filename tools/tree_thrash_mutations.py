@@ -18,9 +18,9 @@ and full failing-run logs. Healthy controls batch the selected mutants'
 regressions and explicit ``--control-test`` additions into one collection.
 ``--junit-dir`` preserves individual testcase timings for each collection.
 On a loaded host an archive-only repository
-fixture overlay is preserved in
-``docs/reports/2026-11-06-tree-thrash-fixture-template.patch``; apply that patch
-inside the archive and set ``SUBFLEET_TREE_THRASH_REPO_TEMPLATE`` to a clean,
+fixture overlay is preserved at the tag ``review-data-2026-12-14`` as
+``docs/reports/2026-11-06-tree-thrash-fixture-template.patch`` (docs/reports/README.md
+shows how to extract it); apply that patch inside the archive and set ``SUBFLEET_TREE_THRASH_REPO_TEMPLATE`` to a clean,
 real committed fixture repository to copy it afresh for each test. The
 normal checkout fixture is unchanged. The JSON records that fixture's hash.
 """
