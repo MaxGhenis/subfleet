@@ -7847,9 +7847,12 @@ class Daemon:
         again with those lanes left out (only those it could use, `_probe_reach`), and
         goes to the first lane `evaluate` then ranks, of the same model only (a model
         the chain promotes to is never taken this way); a lane that needs no probe
-        there is taken as it is. With no such lane it waits for the older job's turn;
-        with none ahead of it, a lane that said nothing starts the round again, and a
-        busy one is left for the next look. A lane pin has no other lane to go to.
+        there is taken as it is. With no such lane, the lanes that said nothing start
+        the round again, whether or not an older job's turn is ahead (an older job can
+        hold the top lane indefinitely), still passing over older jobs' turns and busy
+        probes (C-11.4: when no other lane of the model would take the job, the round
+        starts again). With none of those either it waits for the older job's turn, and
+        a busy one is left for the next look. A lane pin has no other lane to go to.
 
         The decision and basis to go on with, and the older job whose turn the
         probe is, or None."""
@@ -7861,26 +7864,40 @@ class Daemon:
         ahead = scheduler.probe_turn(self._probe_line, decision.chosen_lane, model)
         if ahead is None and decision.chosen_lane not in skip:
             return decision, basis, None
+
+        def new_probe_round():
+            if not read_only:
+                misses = dict(self._probe_misses.get(job["job_id"], {}))
+                misses.pop(model, None)
+                self._probe_misses[job["job_id"]] = misses
+
         taken = scheduler.probe_lanes_taken(self._probe_line, model)
         if not decision_job.get("pinned_lane") and taken is not None:
             roster = self._pin_roster()
             reach = self._probe_reach(roster, decision_job, model,
                                       scheduler.demand_lanes(roster, decision_job, self.policy), exclusions)
-            others = tuple(sorted((skip | taken) & reach | {decision.chosen_lane}))
-            rotated: dict = {}
-            other = self._route(decision_job, extra_exclusions=(*exclusions, *others), desktop=desktop,
-                                basis=rotated)
-            if other.chosen_lane and other.chosen_model == model:
-                # Carried to the reservation, whose check leaves the same lanes out (C-6.3).
-                rotated["rotation"] = others
-                return other, rotated, None
+            blocked = (busy | taken) & reach | {decision.chosen_lane}
+            avoid = blocked | (missed & reach)
+            # An older job can own the top lane indefinitely. Once every
+            # other usable lane has missed, start a fresh round on those
+            # lanes, still leaving out busy probes and every older turn.
+            rounds = (avoid, blocked) if ahead is not None and avoid != blocked else (avoid,)
+            for restart, omitted in enumerate(rounds):
+                others = tuple(sorted(omitted))
+                rotated: dict = {}
+                other = self._route(decision_job, extra_exclusions=(*exclusions, *others), desktop=desktop,
+                                    basis=rotated)
+                if other.chosen_lane and other.chosen_model == model:
+                    if restart:
+                        new_probe_round()
+                    # Carried to the reservation, whose check leaves the same lanes out (C-6.3).
+                    rotated["rotation"] = others
+                    return other, rotated, None
         if ahead is not None:
             return decision, basis, ahead
-        if not read_only and decision.chosen_lane in missed and decision.chosen_lane not in busy:
+        if decision.chosen_lane in missed and decision.chosen_lane not in busy:
             # Every lane that would take it said nothing this round: another round.
-            misses = dict(self._probe_misses.get(job["job_id"], {}))
-            misses.pop(model, None)
-            self._probe_misses[job["job_id"]] = misses
+            new_probe_round()
         return decision, basis, None
 
     def _prepare_route(self, job: dict, decision_job: dict, exclusions: tuple[str, ...]):
@@ -8643,7 +8660,7 @@ class Daemon:
             watch_route(decision, basis, evaluated=evaluated, until=until)
 
         def start_ahead(lane_id, task_holds_now, reservation):
-            # One transaction, one clock. Equivalent ordinary refusals need
+            # In this transaction, equivalent ordinary refusals need
             # only one negative answer here. Never share a job's deadlines,
             # parent count, probe turn or successful selection with another.
             refused = set()
@@ -9569,10 +9586,9 @@ class Daemon:
                             self._task_held(job, task_hold, holds, tx=tx)
                             status = "held"
                             break
-                        # Share the candidate's reads with its predecessors
-                        # only for this reservation, never across a Git gap.
-                        reservation = ({"reservation_reads": {}, "reservation_time": datetime.now(timezone.utc)}
-                                       if waiting_routes else {})
+                        # Share only the rows locked by this transaction. Each
+                        # check ages its readings at the instant it runs.
+                        reservation = {"reservation_reads": {}} if waiting_routes else {}
                         why, judged, standing = self._route_stands({**basis, **reservation} if reservation else basis,
                                                                    decision)
                         if why is not None:
@@ -10212,7 +10228,7 @@ class Daemon:
         and readings the snapshot held that are gone (`_route_rows`)."""
         if not basis or basis.get("policy") is not self.policy:
             return "moved", 0, None
-        now = basis.get("reservation_time") or datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
         if now < basis["instant"]:
             return "old", 0, None                  # a clock that stepped back
         try:
