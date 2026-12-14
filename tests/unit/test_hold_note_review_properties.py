@@ -157,7 +157,13 @@ def test_legacy_acknowledgement_kept_requires_the_preexisting_applied_row(
             rc = cli.main(["lanes", "hold", "codex-1", "--until", asked]
                           + (["--note", note] if note else []) + (["--json"] if json_flag else []))
         if normalized <= iso(NOW):
-            assert rc == 2 and not out.getvalue()
+            # C-17.4: a refused --json command writes exactly one object to stdout; text writes none.
+            assert rc == 2
+            if json_flag:
+                [line] = out.getvalue().splitlines()
+                assert json.loads(line)["ok"] is False
+            else:
+                assert not out.getvalue()
             return
         assert rc == 0, err.getvalue()
         [row] = store.list_closures()
