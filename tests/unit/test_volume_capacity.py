@@ -1,10 +1,10 @@
 """C-6.17a. Synthetic observations only, including the two disk budgets in #408."""
 
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from hypothesis import given, strategies as st
+from hypothesis import given, settings, strategies as st
 
 from subfleet.capacity import (
     Booking, Commitment, Dropped, Observation, Request, Reservation, Verdict, evaluate,
@@ -20,19 +20,24 @@ ATTEMPT = Reservation("fake-attempt", "fake-build", 4 * GB, 0)
 REQUEST = Request("fake-next", "fake-caller", 4 * GB)
 
 
-@pytest.mark.parametrize("extra", [0, 1, GB])
-def test_exact_fit_and_shortfalls(extra):
-    request = replace(REQUEST, peak_bytes=4 * GB + extra)
+@pytest.mark.parametrize("peak, decision, shortfall", [
+    (3 * GB, "fit", 0),
+    (4 * GB, "fit", 0),
+    (4 * GB + 1, "shortfall", 1),
+    (5 * GB, "shortfall", GB),
+])
+def test_fits_and_shortfalls(peak, decision, shortfall):
+    request = replace(REQUEST, peak_bytes=peak)
     result = evaluate(replace(VOLUME, bookings=(BUILD,)), request)
     assert isinstance(result, Verdict)
     assert result.coverage == "complete"
-    assert result.decision == ("shortfall" if extra else "fit")
+    assert result.decision == decision
     assert result.counted == (Commitment(BUILD, BUILD.owner, 3 * GB),)
     assert result.counted[0].outstanding_gb == result.outstanding_gb == 3
     assert result.headroom_bytes == 4 * GB
     assert result.request == request
     assert result.additional_bytes == request.peak_bytes
-    assert result.shortfall_bytes == extra
+    assert result.shortfall_bytes == shortfall
 
 
 def test_margin_can_put_headroom_below_zero():
@@ -82,6 +87,20 @@ def test_booking_wins_a_tie_or_a_smaller_reservation(realized):
     assert [item.source for item in result.dropped] == [attempt]
 
 
+@pytest.mark.parametrize("winner, loser, outstanding", [
+    ((4, 1), (5, 2), 3 * GB),  # Equal outstanding, lower peak wins.
+    ((4, 6), (5, 5), 0),       # Both clamped to zero, peak still comes first.
+    ((4, 4), (4, 5), 0),       # Equal peak too, lower realized wins.
+])
+def test_same_attempt_ties_are_resolved_in_both_orders(winner, loser, outstanding):
+    first = replace(ATTEMPT, peak_bytes=winner[0] * GB, realized_bytes=winner[1] * GB)
+    second = replace(ATTEMPT, peak_bytes=loser[0] * GB, realized_bytes=loser[1] * GB)
+    for rows in ((first, second), (second, first)):
+        result = evaluate(replace(VOLUME, reservations=rows), REQUEST)
+        assert result.counted == (Commitment(first, "daemon", outstanding),)
+        assert [item.source for item in result.dropped] == [second]
+
+
 def test_replay_keeps_its_remaining_commitment_without_a_second_charge():
     request = Request(BUILD.request_id, BUILD.owner, BUILD.peak_bytes)
     volume = replace(VOLUME, free_bytes=45 * GB, bookings=(BUILD,))
@@ -89,6 +108,27 @@ def test_replay_keeps_its_remaining_commitment_without_a_second_charge():
     assert result.outstanding_bytes == 3 * GB
     assert result.headroom_bytes == result.additional_bytes == result.shortfall_bytes == 0
     assert result.decision == "fit"
+
+
+def test_replay_charges_growth_above_the_booked_peak():
+    volume = replace(VOLUME, free_bytes=45 * GB, bookings=(BUILD,))
+    result = evaluate(volume, Request(BUILD.request_id, BUILD.owner, 6 * GB))
+    assert result.outstanding_bytes == 3 * GB
+    assert result.headroom_bytes == 0
+    assert result.additional_bytes == result.shortfall_bytes == GB
+    assert result.decision == "shortfall"
+
+
+def test_replay_uses_the_largest_eligible_peak_even_when_another_row_wins():
+    expired = replace(BUILD, booking_id="fake-expired", peak_bytes=9 * GB,
+                      expires_at=NOW, writer_alive=False)
+    attempt = replace(ATTEMPT, peak_bytes=6 * GB, realized_bytes=4 * GB)
+    volume = replace(VOLUME, bookings=(BUILD, expired), reservations=(attempt,))
+    request = Request(BUILD.request_id, BUILD.owner, 7 * GB)
+    result = evaluate(volume, request)
+    assert result.counted == (Commitment(BUILD, BUILD.owner, 3 * GB),)
+    assert result.additional_bytes == GB
+    assert evaluate(volume, replace(request, peak_bytes=4 * GB)).additional_bytes == 0
 
 
 def test_matching_attempts_and_replayed_request_share_one_charge():
@@ -166,10 +206,48 @@ def test_restart_reconstructs_the_same_explanation():
     assert evaluate(rebuilt, replace(REQUEST)) == before
 
 
-@pytest.mark.parametrize("invalid", [-1, 0.5, True])
-def test_rejects_invalid_byte_counts(invalid):
+@pytest.mark.parametrize("record, field", [
+    (BUILD, "peak_bytes"),
+    (BUILD, "realized_bytes"),
+    (ATTEMPT, "peak_bytes"),
+    (ATTEMPT, "realized_bytes"),
+    (VOLUME, "free_bytes"),
+    (VOLUME, "floor_bytes"),
+    (VOLUME, "margin_bytes"),
+    (REQUEST, "peak_bytes"),
+])
+@pytest.mark.parametrize("invalid", [-1, True, 0.5, 2**63])
+def test_rejects_invalid_byte_counts(record, field, invalid):
     with pytest.raises(ValueError):
-        replace(REQUEST, peak_bytes=invalid)
+        replace(record, **{field: invalid})
+
+
+def test_largest_byte_count_is_valid_for_display():
+    peak = 2**63 - 1
+    result = evaluate(replace(VOLUME, free_bytes=peak), replace(REQUEST, peak_bytes=peak))
+    assert result.free_gb == result.peak_gb == peak / GB
+    assert result.shortfall_bytes == VOLUME.floor_bytes
+
+
+@pytest.mark.parametrize("invalid", [NOW.replace(tzinfo=None), NOW.astimezone(timezone(TICK)), None])
+def test_timestamps_require_aware_utc_at_construction(invalid):
+    with pytest.raises(ValueError, match="now"):
+        replace(VOLUME, now=invalid)
+    with pytest.raises(ValueError, match="expires_at") as error:
+        replace(BUILD, expires_at=invalid)
+    assert BUILD.booking_id in str(error.value)
+
+
+def test_named_zero_offset_is_utc():
+    now = NOW.astimezone(timezone(timedelta(0), "UTC+00"))
+    booking = replace(BUILD, expires_at=now, writer_alive=False)
+    assert evaluate(replace(VOLUME, now=now, bookings=(booking,)), REQUEST).counted == ()
+
+
+@pytest.mark.parametrize("invalid", [0, 1, "false"])
+def test_writer_status_requires_bool_or_none_at_construction(invalid):
+    with pytest.raises(ValueError, match="writer_alive"):
+        replace(BUILD, writer_alive=invalid)
 
 
 # Small ID pools deliberately generate replays, ties and conflicting observations.
@@ -189,6 +267,9 @@ volumes = st.builds(
 requests = st.builds(Request, ids, st.just("fake-caller"), sizes)
 
 
+# Hypothesis also uses the deadline to budget input generation. The first
+# volume draws can take several seconds on a shared build host.
+@settings(deadline=timedelta(seconds=2))
 @given(volumes, requests, st.data())
 def test_input_order_does_not_change_the_entire_verdict(volume, request, data):
     shuffled = replace(volume, bookings=tuple(data.draw(st.permutations(volume.bookings))),

@@ -7,7 +7,8 @@ All arithmetic is in bytes. Only the display properties convert to decimal GB.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from itertools import chain
 from typing import Literal
 
 _GB = 1_000_000_000
@@ -15,8 +16,13 @@ _GB = 1_000_000_000
 
 def _check_bytes(*amounts: int) -> None:
     for amount in amounts:
-        if type(amount) is not int or amount < 0:
-            raise ValueError("byte counts must be nonnegative integers")
+        if type(amount) is not int or not 0 <= amount < 2**63:
+            raise ValueError("byte counts must be integers from 0 through 2**63 - 1")
+
+
+def _check_utc(value: datetime, field: str) -> None:
+    if not isinstance(value, datetime) or value.utcoffset() != timedelta(0):
+        raise ValueError(f"{field} must be a timezone-aware UTC datetime")
 
 
 @dataclass(frozen=True)
@@ -31,6 +37,9 @@ class Booking:
 
     def __post_init__(self) -> None:
         _check_bytes(self.peak_bytes, self.realized_bytes)
+        _check_utc(self.expires_at, f"Booking.expires_at for {self.booking_id!r}")
+        if self.writer_alive is not None and type(self.writer_alive) is not bool:
+            raise ValueError(f"Booking.writer_alive for {self.booking_id!r} must be True, False or None")
 
 
 @dataclass(frozen=True)
@@ -57,6 +66,7 @@ class Observation:
 
     def __post_init__(self) -> None:
         _check_bytes(self.free_bytes, self.floor_bytes, self.margin_bytes)
+        _check_utc(self.now, "Observation.now")
 
 
 @dataclass(frozen=True)
@@ -162,12 +172,13 @@ def _order(row: Booking | Reservation) -> tuple:
 def evaluate(observation: Observation, request: Request) -> Verdict:
     """Explain whether this request fits, without reserving anything.
 
-    Identical copies are a single observation, even in the explanation. A
-    replay's remaining writes are already in outstanding, so it adds zero.
+    Identical copies are a single observation, even in the explanation.
+    A replay adds only growth above its largest eligible declared peak.
     """
-    rows = set(observation.bookings) | set(observation.reservations)
+    rows = dict.fromkeys(chain(observation.bookings, observation.reservations))
     largest: dict[str, Booking | Reservation] = {}
     owners: dict[str, str] = {}
+    previous_peak = 0
     dropped = []
     for row in sorted(rows, key=_order):
         if isinstance(row, Booking):
@@ -175,6 +186,9 @@ def evaluate(observation: Observation, request: Request) -> Verdict:
                 dropped.append(Dropped(row, "expired and writer confirmed dead"))
                 continue
             owners.setdefault(row.request_id, row.owner)
+        # The largest declared peak and largest outstanding can come from different rows.
+        if row.request_id == request.request_id:
+            previous_peak = max(previous_peak, row.peak_bytes)
         if row.request_id in largest:
             dropped.append(Dropped(row, "same request counted at its largest outstanding amount"))
         else:
@@ -189,7 +203,7 @@ def evaluate(observation: Observation, request: Request) -> Verdict:
     )
     outstanding = sum(item.outstanding_bytes for item in counted)
     headroom = observation.free_bytes - observation.floor_bytes - observation.margin_bytes - outstanding
-    additional = 0 if request.request_id in largest else request.peak_bytes
+    additional = max(request.peak_bytes - previous_peak, 0)
     shortfall = max(additional - headroom, 0)
     if observation.stop:
         decision = "stop"
