@@ -339,18 +339,38 @@ def explain_launch_qos(decision: Mapping[str, Any]) -> tuple[str, str]:
     return qos, f"qos default requested; {why}; provider {outcome}"
 
 
+def recorded_launch_qos(raw: str | None) -> dict[str, Any] | None:
+    """Only explain a decision a launch could have recorded, including the old priority rule."""
+    if not isinstance(raw, str) or '"launch_qos"' not in raw:
+        return None
+    try:
+        evidence = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    decision = evidence.get("launch_qos") if isinstance(evidence, dict) else None
+    if not isinstance(decision, dict):
+        return None
+    qos, rule = decision.get("provider_qos"), decision.get("rule")
+    if qos == "inherit":
+        return decision if rule in ("admission.priority_callers", "admission.normal_qos") else None
+    if qos != "utility":
+        return None
+    if rule in ("utility", "turn", "no-priority", "unlisted"):
+        return decision
+    if rule == "admission.normal_qos":
+        used, limit, ahead = decision.get("in_use"), decision.get("max_running"), decision.get("ahead", 0)
+        if (type(used) is int and used >= 0 and type(limit) is int and limit > 0
+                and type(ahead) is int and ahead >= 0 and used + ahead >= limit):
+            return decision
+    return None
+
+
 def show_attempt_qos(attempt: dict[str, Any]) -> dict[str, Any]:
     """Expose the recorded decision in online and offline `runs show` metadata."""
-    raw = attempt.get("evidence_json")
-    if isinstance(raw, str) and '"launch_qos"' in raw:
-        try:
-            evidence = json.loads(raw)
-            decision = evidence.get("launch_qos") if isinstance(evidence, dict) else None
-            if isinstance(decision, dict):
-                _, reason = explain_launch_qos(decision)
-                attempt["qos"] = {**decision, "reason": reason}
-        except (ValueError, KeyError):
-            pass  # Keep the raw evidence readable even when a decision is incomplete.
+    decision = recorded_launch_qos(attempt.get("evidence_json"))
+    if decision:
+        _, reason = explain_launch_qos(decision)
+        attempt["qos"] = {**decision, "reason": reason}
     return attempt
 
 

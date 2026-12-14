@@ -203,14 +203,28 @@ STATUS_JOBS = (
 #: but still counts, since its writers are being contained and may be quarantined next.
 #: The live states are spelled as in `attempts_live` and quarantine has its own branch,
 #: so that each branch uses its partial index (C-17.4).
-NORMAL_QOS_IN_USE = (
-    "SELECT count(*) AS n FROM ("
-    "SELECT evidence_json FROM attempts WHERE state IN ('reserved','starting','running','finalizing') "
+NORMAL_QOS_ACTIVE = (
+    "SELECT attempt_id,job_id,seq,state,evidence_json FROM attempts "
+    "WHERE state IN ('reserved','starting','running','finalizing') "
     "AND (finished_at IS NULL OR state='finalizing') "
-    "UNION ALL SELECT evidence_json FROM attempts WHERE state='quarantined') "
-    "WHERE CASE WHEN json_valid(evidence_json) THEN "
-    "json_extract(evidence_json,'$.launch_qos.rule')='admission.normal_qos' "
+    "UNION ALL SELECT attempt_id,job_id,seq,state,evidence_json FROM attempts WHERE state='quarantined'")
+NORMAL_QOS_UNRECORDED = (
+    "state!='reserved' AND (evidence_json IS NULL OR CASE WHEN json_valid(evidence_json) THEN "
+    "json_type(evidence_json)='object' AND json_type(evidence_json,'$.launch_qos') IS NULL END)")
+NORMAL_QOS_IN_USE = (
+    f"SELECT count(*) AS n FROM ({NORMAL_QOS_ACTIVE}) "
+    f"WHERE (attempt_id IN (SELECT value FROM json_each(?)) AND {NORMAL_QOS_UNRECORDED}) "
+    "OR CASE WHEN json_valid(evidence_json) THEN "
+    "json_extract(evidence_json,'$.launch_qos.rule') IN ('admission.normal_qos','admission.priority_callers') "
     "AND json_extract(evidence_json,'$.launch_qos.provider_qos')='inherit' END")
+#: A queued preview has no attempt yet, so every pending reservation precedes it.
+NORMAL_QOS_AHEAD = (
+    "SELECT a.attempt_id,j.job_id,j.kind,j.provider_qos,j.caller_session,j.parent_job_id "
+    "FROM attempts a JOIN jobs j USING(job_id) "
+    "WHERE a.state IN ('reserved','starting','running','finalizing') AND a.state='reserved' "
+    "AND (?1 IS NULL OR a.rowid < (SELECT rowid FROM attempts WHERE attempt_id=?1)) "
+    "AND j.provider_qos='default' AND j.kind!='turn' AND j.cancel_requested_at IS NULL "
+    "AND CASE WHEN json_valid(a.evidence_json) THEN json_extract(a.evidence_json,'$.launch_qos') END IS NULL")
 #: D-RT1: retain containment evidence without expanding ordinary pool counts.
 PROVIDER_QUARANTINES = (
     "SELECT attempt_id,job_id,seq,lane_id,model_requested,state,reserved_at,quarantine_reason "
@@ -444,7 +458,7 @@ def _evidence_key(evidence_json: str | None, key: str) -> Any:
     """`key` of an attempt's evidence, or None when there is none or it does not parse."""
     try:
         evidence = json.loads(evidence_json or "{}")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     return evidence.get(key) if isinstance(evidence, dict) else None
 
@@ -2834,30 +2848,39 @@ class Daemon:
                         pending.add(row["parent_job_id"])
         return family
 
-    def _normal_qos_in_use(self) -> int:
-        """C-5.1: how many attempts hold a `normal_qos` grant now."""
-        return self.store.one(NORMAL_QOS_IN_USE)["n"]
+    def _inherited_starts(self) -> list[str]:
+        """Read receipts outside the writer for survivors launched without a grant policy."""
+        inherited = []
+        for row in self.store.query(f"SELECT attempt_id,job_id,seq FROM ({NORMAL_QOS_ACTIVE}) "
+                                    f"WHERE {NORMAL_QOS_UNRECORDED}"):
+            try:
+                start = self._read_json(attempt_dir(self.root, row["job_id"], row["seq"]) / "start.json")
+            except (OSError, ValueError, RecursionError):
+                continue
+            if isinstance(start, dict) and start.get("provider_qos") == INHERIT:
+                inherited.append(row["attempt_id"])
+        return inherited
 
-    def _normal_qos_ahead(self, aid: str) -> int:
-        """Earlier eligible launches still preparing, in the same writer snapshot as the count.
+    def _normal_qos_in_use(self, inherited: list[str] | None = None) -> int:
+        """C-5.1: how many attempts hold a `normal_qos` grant now."""
+        # Recheck liveness and the absence of a decision at the point of the claim.
+        if inherited is None:
+            inherited = self._inherited_starts()
+        return self.store.one(NORMAL_QOS_IN_USE, (json.dumps(inherited),))["n"]
+
+    def _normal_qos_ahead(self, aid: str | None, others: set[str]) -> int:
+        """Earlier eligible launches still preparing in the same snapshot as the count.
 
         Admission inserts attempts in order. A faster worker must leave room for
         earlier launches, without claiming for them or waiting for them to start.
         Only this daemon's pending launches compete, never abandoned reservations.
         """
-        others = self._pending_launches - {aid}
         if not others:
             return 0
-        # The live-state predicate lets SQLite use the attempts_live partial index.
-        earlier = self.store.query(
-            "SELECT a.attempt_id,j.job_id,j.kind,j.provider_qos,j.caller_session,j.parent_job_id "
-            "FROM attempts a JOIN jobs j USING(job_id) "
-            "WHERE a.state IN ('reserved','starting','running','finalizing') AND a.state='reserved' "
-            "AND a.rowid < (SELECT rowid FROM attempts WHERE attempt_id=?) "
-            "AND j.provider_qos='default' AND j.kind!='turn' AND j.cancel_requested_at IS NULL "
-            "AND CASE WHEN json_valid(a.evidence_json) THEN json_extract(a.evidence_json,'$.launch_qos') END IS NULL",
-            (aid,))
+        earlier = self.store.query(NORMAL_QOS_AHEAD, (aid,))
         pending = [row for row in earlier if row["attempt_id"] in others]
+        if admission_settings(self.policy)["normal_qos"]["callers"] == "*":
+            return len(pending)
         family = self._caller_jobs(pending)
         return sum(scheduler.launch_qos_decision(row, policy=self.policy, jobs=family,
                                                  normal_in_use=0)["provider_qos"] == "inherit"
@@ -2874,17 +2897,26 @@ class Daemon:
         # Read ancestors for the grant only here, never in admission's priority pass.
         family = (self._caller_jobs([job]) if normal["callers"] and normal["callers"] != "*"
                   else self._priority_jobs([job]))
+
+        def decide(aid: str | None, inherited: list[str] | None = None) -> dict:
+            # Copy membership before the first count. A worker finishing during a
+            # preview may leave the set while still reserved in the read snapshot.
+            others = self._pending_launches - {aid}
+            in_use = self._normal_qos_in_use(inherited)
+            ahead = self._normal_qos_ahead(aid, others) if in_use < normal["max_running"] else 0
+            return scheduler.launch_qos_decision(job, policy=self.policy, jobs=family,
+                                                 normal_in_use=in_use, ahead=ahead)
+
         if attempt is None:
-            return scheduler.launch_qos(job, policy=self.policy, jobs=family, normal_in_use=self._normal_qos_in_use())
+            with self.store.snapshot():
+                return scheduler.explain_launch_qos(decide(None))
 
         # Launch workers can run together. The store writer serializes the live
         # count and the claim, without holding the lock over spawn or file I/O.
         aid = attempt["attempt_id"]
+        inherited = self._inherited_starts()
         with self.store.transaction("attempt.qos", job_id=job["job_id"], attempt_id=aid) as tx:
-            in_use = self._normal_qos_in_use()
-            ahead = self._normal_qos_ahead(aid) if in_use < normal["max_running"] else 0
-            decision = scheduler.launch_qos_decision(job, policy=self.policy, jobs=family,
-                                                     normal_in_use=in_use, ahead=ahead)
+            decision = decide(aid, inherited)
             row = tx.execute("UPDATE attempts SET evidence_json=json_set(coalesce(evidence_json,'{}'),"
                              "'$.launch_qos',json(?)) WHERE attempt_id=? AND state='reserved' RETURNING evidence_json",
                              (json.dumps(decision), aid)).fetchone()
@@ -2903,7 +2935,7 @@ class Daemon:
                  or {}).get("provider_qos") if last else None
         started = {"seq": last["seq"], "provider_qos": given} if given in PROVIDER_QOS_CHOICES else None
         pending = job["state"] in ("queued", "waiting")
-        decision = _evidence_key(last["evidence_json"], "launch_qos") if last and not pending else None
+        decision = scheduler.recorded_launch_qos(last["evidence_json"]) if last and not pending else None
         if decision:
             qos, reason = scheduler.explain_launch_qos(decision)
         elif (pending or requested != "default" or job["kind"] == "turn"
@@ -5208,9 +5240,10 @@ class Daemon:
             lines.append("No decision recorded.")
         # D-SHUT1: the routing walk alone cannot explain an rc-0 cut-off turn.
         # Read the latest attempt's recorded verdict, without reclassifying it.
-        classification = json.loads(last["evidence_json"] or "{}").get("classification", {}) if last else {}
+        classification = _evidence_key(last["evidence_json"], "classification") if last else None
         attempt_explanation = None
-        if classification.get("turn_completed") is False and classification.get("rc") == 0:
+        if (isinstance(classification, dict) and classification.get("turn_completed") is False
+                and classification.get("rc") == 0):
             event_type = classification.get("last_event_type") or "none read"
             attempt_explanation = f"Last attempt a{last['seq']}: {last['outcome_detail']} (last event: {event_type})"
             lines.append(attempt_explanation)
