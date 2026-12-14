@@ -13,16 +13,18 @@ from .quota_projection import instant
 from .state_files import open_no_links
 
 TAIL_BYTES = 64 * 1024
+LIVE_STATES = ("starting", "running", "finalizing")
 
 # Restrict fleet reads to the partial attempts_live index. Never fetch the
 # ledger's evidence blobs or widen the capacity snapshot used by admission.
 _ATTEMPTS = (
     "SELECT a.attempt_id,a.job_id,a.seq,a.state,a.guardian_pid,a.child_pid,a.pgid,"
-    "a.transcript_path,l.provider FROM attempts a LEFT JOIN lanes l USING(lane_id) ")
-RUNNING = (_ATTEMPTS + "WHERE a.state IN ('reserved','starting','running','finalizing') "
-           "AND a.state='running'")
+    "a.started_at,a.finished_at,a.native_session_id,a.transcript_path,l.provider,l.home AS lane_home "
+    "FROM attempts a LEFT JOIN lanes l USING(lane_id) ")
+LIVE = (_ATTEMPTS + "WHERE a.state IN ('reserved','starting','running','finalizing') "
+        "AND a.state<>'reserved'")
 FOR_JOB = _ATTEMPTS + "WHERE a.job_id=? ORDER BY a.seq"
-SHOW = ("SELECT a.*,l.provider FROM attempts a LEFT JOIN lanes l USING(lane_id) "
+SHOW = ("SELECT a.*,l.provider,l.home AS lane_home FROM attempts a LEFT JOIN lanes l USING(lane_id) "
         "WHERE a.job_id=? ORDER BY a.seq")
 
 
@@ -59,10 +61,16 @@ def _codex(directory: Path) -> datetime:
         tail = stream.read(info.st_size - start)
     if start:
         tail = tail.partition(b"\n")[2]  # discard a potentially split event
+    failures = 0
     for line in reversed(tail.splitlines()):
+        if not line.startswith(b"{"):
+            continue
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
+            failures += 1
+            if failures == 64:
+                break
             continue
         if isinstance(event, dict):
             stamp = _event_time(event)
@@ -73,10 +81,13 @@ def _codex(directory: Path) -> datetime:
 
 
 def _claude(directory: Path, attempt: dict) -> datetime | None:
-    # The store learns the transcript path at finalization. During a run
-    # the launch record is the one file we read. The transcript needs stat only.
+    # Only the store can identify the lane home and native session. The
+    # launch record supplies a candidate path, never its own trust boundary.
+    home = attempt.get("lane_home")
+    session = attempt.get("native_session_id")
+    if not home or not Path(home).is_absolute() or not session:
+        return None
     path = attempt.get("transcript_path")
-    offset = 0
     if not path:
         with open_no_links(directory / "launch.json") as launch:
             if os.fstat(launch.fileno()).st_size > TAIL_BYTES:
@@ -86,25 +97,37 @@ def _claude(directory: Path, attempt: dict) -> datetime | None:
         if not isinstance(notes, dict):
             return None
         path = notes.get("transcript_path")
-        offset = notes.get("transcript_offset", 0)
-    if not isinstance(path, str) or not Path(path).is_absolute():
+    if not isinstance(path, str):
         return None
-    with open_no_links(Path(path)) as transcript:
+    candidate = Path(path)
+    if (not candidate.is_relative_to(Path(home) / "projects") or ".." in candidate.parts
+            or candidate.suffix != ".jsonl" or candidate.stem != session):
+        return None
+    with open_no_links(candidate) as transcript:
         info = os.fstat(transcript.fileno())
-    if isinstance(offset, int) and offset > 0 and info.st_size == offset:
-        return None  # a resumed conversation has not written anything yet
     return datetime.fromtimestamp(info.st_mtime, timezone.utc)
 
 
 def _last_activity(root: Path, attempt: dict) -> tuple[datetime | None, str]:
     directory = attempt_dir(root, attempt["job_id"], attempt["seq"])
     try:
+        # A guardian may have exited before the store caught up. Check only
+        # for the receipt's presence, without reading its contents.
+        try:
+            with open_no_links(directory / "exit.json"):
+                return None, "ended"
+        except FileNotFoundError:
+            pass
         if attempt["provider"] == "codex":
-            return _codex(directory), "codex-stream"
-        if attempt["provider"] == "claude":
-            stamp = _claude(directory, attempt)
-            if stamp is not None:
-                return stamp, "claude-transcript"
+            stamp, source = _codex(directory), "codex-stream"
+        elif attempt["provider"] == "claude":
+            stamp, source = _claude(directory, attempt), "claude-transcript"
+        else:
+            return None, "none"
+        if stamp is not None:
+            if attempt.get("started_at"):
+                stamp = max(stamp, instant(attempt["started_at"]))
+            return stamp, source
     except (OSError, ValueError, OverflowError, RecursionError):
         pass  # a missing, pruned or unreadable file says nothing about progress
     return None, "none"
@@ -130,7 +153,12 @@ def observations(root: Path, attempts: list[dict], threshold: int | None, *,
     now = now or datetime.now(timezone.utc)
     result, quiet = {}, []
     for attempt in attempts:
-        stamp, source = _last_activity(root, attempt)
+        if attempt.get("finished_at") or "exit" in attempt.get("receipts", {}):
+            stamp, source = None, "ended"
+        elif attempt["state"] not in LIVE_STATES:
+            stamp, source = None, "none" if attempt["state"] == "reserved" else "ended"
+        else:
+            stamp, source = _last_activity(root, attempt)
         result[attempt["attempt_id"]] = {
             "last_activity_at": stamp.isoformat().replace("+00:00", "Z") if stamp else None,
             "last_activity_source": source, "stalled": False,
@@ -148,11 +176,14 @@ def observations(root: Path, attempts: list[dict], threshold: int | None, *,
     return result
 
 
-def annotate_jobs(root: Path, jobs: list[dict], running: list[dict], threshold: int | None) -> None:
+def annotate_jobs(root: Path, jobs: list[dict], live: list[dict], threshold: int | None) -> None:
     """Enrich only the returned job copies, skipping attempts outside this page."""
     by_job = {job["job_id"]: job for job in jobs if job["state"] == "running"}
-    selected = [row for row in running if row["job_id"] in by_job
-                and by_job[row["job_id"]].get("attempt_id", row["attempt_id"]) == row["attempt_id"]]
+    selected = []
+    for row in live:
+        job = by_job.get(row["job_id"])
+        if job and job.get("attempt_id", row["attempt_id"]) == row["attempt_id"]:
+            selected.append({**row, "receipts": job.get("receipts", {})})
     readings = observations(root, selected, threshold)
     for job in jobs:
         job["stalled"] = False
@@ -171,4 +202,5 @@ def annotate_show(root: Path, attempts: list[dict], threshold: int | None) -> No
     readings = observations(root, attempts, threshold)
     for row in attempts:
         del row["provider"]  # joined for this read only
+        del row["lane_home"]
         row.update(readings[row["attempt_id"]])

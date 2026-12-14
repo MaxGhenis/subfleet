@@ -99,9 +99,12 @@ explains the defaults and the simulation's limits.
 mark quiet attempts `stalled` under `admission.stall_notice_s`. The notice
 has no effect on the job or admission. In `runs show --json` and `why --json`,
 each attempt has `last_activity_at`, `last_activity_source` and `stalled`.
-Codex activity comes from its event stream and Claude activity from its
-transcript's modification time. A missing source gives a null time and
-`none`, so the attempt stays unflagged.
+Codex activity comes from its event stream and Claude activity from a
+matching session transcript under the lane home's `projects/` directory.
+Activity cannot predate the attempt's start. Finished attempts and attempts
+with an exit receipt report a null time and source `ended`. A missing or
+untrusted source gives a null time and `none`. Neither case triggers a
+notice, and an unreadable process group also suppresses it.
 
 An operator closes a lane with `subfleet lanes hold <lane> --until <iso> --note
 <why>` (the note is optional: one line of at most 160 printable characters, and

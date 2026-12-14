@@ -11,7 +11,6 @@ from .policy import full_access_permitted, job_needs_shell, resolve_sandbox, rou
 
 import argparse
 import contextlib
-import contextvars
 import ctypes
 import dataclasses
 import errno
@@ -123,24 +122,6 @@ def _helper_environment(function):
         with helper_policy(getattr(self, "policy", {}), withheld=self._helper_withheld):
             return function(self, *args, **kwargs)
     return scoped
-
-
-# Operator reads validate just the registry's named pids. Reserve full
-# process listings for C-6.25's quiet attempts, without changing admission's
-# own registry refresh or imposing the operator mode on another thread.
-_operator_read = contextvars.ContextVar("operator_read", default=None)
-
-
-def _operator_scope(function):
-    @functools.wraps(function)
-    def scoped(self, op, *args, **kwargs):
-        token = _operator_read.set({} if op in ("why", "daemon.status") else None)
-        try:
-            return function(self, op, *args, **kwargs)
-        finally:
-            _operator_read.reset(token)
-    return scoped
-
 
 #: "not asked yet", distinct from "asked, and there was no answer".
 _UNSET = object()
@@ -2641,16 +2622,11 @@ class Daemon:
         slow read never replaces a newer one, whatever either found (review of
         PR #72: with two caches, an older idle answer could be published after
         a newer read that found the registry unreadable)."""
-        operator = _operator_read.get()
-        if operator is not None and "registry" in operator:
-            return operator["registry"]
         read_at, reading = self._registry
         # Reused for `REGISTRY_READ_TTL_S` after it finished, so a slow read (a
         # slow `ps`) is reused like any other; it is still aged from when it
         # began (`_desktop_answer`). Review of PR #72.
         if reading is not None and time.monotonic() - reading["finished"] < REGISTRY_READ_TTL_S:
-            if operator is not None:
-                operator["registry"] = (read_at, reading)
             return read_at, reading
         started = time.monotonic()
         listed = registry.listing()
@@ -2660,11 +2636,7 @@ class Daemon:
             found = {"rows": [], "unreadable": [], "groups": {}}      # nothing to validate: no `ps`
         else:
             try:
-                if operator is not None:
-                    pids = {row.pid for row in listed.rows if row.pid} | set(listed.unreadable)
-                    table = procs.operator_processes(pids=pids)
-                else:
-                    table = procs.snapshot()
+                table = procs.snapshot()
                 starts = {pid: row[3] for pid, row in table.rows.items() if table.live(pid)}
                 rows = registry.validated(listed.rows, starts)
                 unreadable = [pid for pid in listed.unreadable if pid in starts]
@@ -2684,9 +2656,6 @@ class Daemon:
                 recent_s=admission_settings(self.policy)["desktop_recent_s"],
                 owned_pids=owned_pids, owned_sessions=owned_sessions, unreadable=len(found["unreadable"]))
         reading = {"found": found, "in_use": in_use, "evidence": evidence, "finished": time.monotonic()}
-        if operator is not None:
-            operator["registry"] = (started, reading)
-            return started, reading  # never publish a partial table to admission
         with self._desktop_use_lock:
             if started >= self._registry[0]:
                 self._registry = (started, reading)         # replaced whole: other threads read it
@@ -4596,7 +4565,6 @@ class Daemon:
         return record
 
     @_helper_environment
-    @_operator_scope
     def dispatch(self, op: str, args: dict, arrived: float | None = None, *,
                  client_gone: Callable[[], bool] | None = None, peer: AuditToken | None = None) -> dict:
         """Answer one op (C-16.2). `arrived` is when its request was read off the
@@ -4658,8 +4626,9 @@ class Daemon:
             for job in jobs:
                 job["review"] = stored_review_result(job, job.pop("_review_evidence_json"))
             batches = self._batches([row["job_id"] for row in jobs])
-            activity.annotate_jobs(self.root, jobs, self.store.query(activity.RUNNING),
-                                   admission_settings(self.policy)["stall_notice_s"])
+            if args.get("activity") is True:
+                activity.annotate_jobs(self.root, jobs, self.store.query(activity.LIVE),
+                                       admission_settings(self.policy)["stall_notice_s"])
             return {"jobs": [public_job({**row, "batch": batches[row["job_id"]]} if row["job_id"] in batches else row)
                              for row in jobs]}
         if op == "show":
@@ -4675,8 +4644,11 @@ class Daemon:
             mcp = ((self._read_json(self.root / "jobs" / a.job_id / "manifest.json") or {}).get("mcp")
                    if job.get("mcp_servers") not in (None, "[]") else None)
             submitted = self._submitted(a.job_id)
-            attempts = [shell_flags(row) for row in self.store.query(activity.SHOW, (a.job_id,))]
-            activity.annotate_show(self.root, attempts, admission_settings(self.policy)["stall_notice_s"])
+            with_activity = args.get("activity") is True
+            query = activity.SHOW if with_activity else "SELECT * FROM attempts WHERE job_id=? ORDER BY seq"
+            attempts = [shell_flags(row) for row in self.store.query(query, (a.job_id,))]
+            if with_activity:
+                activity.annotate_show(self.root, attempts, admission_settings(self.policy)["stall_notice_s"])
             accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
             job["review"] = stored_review_result(job, accepted["evidence_json"] if accepted else None)
             return {"job": public_job(job), "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
@@ -4727,7 +4699,13 @@ class Daemon:
         if op == "why":
             a = protocol.coerce_args(protocol.WhyArgs, args)
             if a.job_id:
-                return self._why_job(self._job(a.job_id))
+                answer = self._why_job(self._job(a.job_id))
+                if args.get("activity") is True:
+                    answer["attempts"] = activity.describe_attempts(
+                        self.root, self.store.query(activity.FOR_JOB, (a.job_id,)),
+                        admission_settings(self.policy)["stall_notice_s"])
+                    answer["text"] = "\n".join([answer["text"], *render.attempt_activity(answer["attempts"])])
+                return answer
             if a.caller_family is not None and (type(a.caller_family) is not str
                                                or a.caller_family not in ("claude", "codex")):
                 raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["caller-family"][0], reason="caller-family")
@@ -4837,12 +4815,14 @@ class Daemon:
         if op == "daemon.status":
             # D-STATUS-SRC1: each closure says what it is (`kind`) and, for a hold, why (`note`).
             view = closure_rows(self._capacity_view(self._desktop_identity()))
-            # A retry may have started since the capacity snapshot. Do not
-            # display its activity next to the preceding attempt's id.
-            live = {row["attempt_id"] for row in view["attempts"] if row["state"] == "running"}
-            running = [row for row in self.store.query(activity.RUNNING) if row["attempt_id"] in live] if live else []
-            activity.annotate_jobs(self.root, view["jobs"], running,
-                                   admission_settings(self.policy)["stall_notice_s"])
+            if args.get("activity") is True:
+                # Don't display a retry started since the capacity snapshot
+                # next to the preceding attempt's id.
+                live_ids = {row["attempt_id"] for row in view["attempts"] if row["state"] in activity.LIVE_STATES}
+                live = ([row for row in self.store.query(activity.LIVE) if row["attempt_id"] in live_ids]
+                        if live_ids else [])
+                activity.annotate_jobs(self.root, view["jobs"], live,
+                                       admission_settings(self.policy)["stall_notice_s"])
             view["disk"] = self._disk_status()
             from .store import RESTRICTED_RUNS_SQL, restricted_window
             view["restricted_runs_24h"] = [row["job_id"] for row in self.store.query(
@@ -5045,12 +5025,7 @@ class Daemon:
         disk_reading = self._disk_status() if job["kind"] != "turn" and self._disk.snapshot["enabled"] else None
         if disk_reading is not None and (hold or {}).get("reason") != "disk":
             lines.append(render.disk_line(disk_reading))
-        attempts = activity.describe_attempts(
-            self.root, self.store.query(activity.FOR_JOB, (job["job_id"],)),
-            admission_settings(self.policy)["stall_notice_s"])
-        lines.extend(render.attempt_activity(attempts))
         return {"decision": decision, "decision_source": source, "job": standing, "queue": queue,
-                "attempts": attempts,
                 "route_error": route_error, "refused": refused, "attempt_explanation": attempt_explanation,
                 "text": "\n".join(lines),
                 **({"disk": disk_reading} if disk_reading is not None else {})}

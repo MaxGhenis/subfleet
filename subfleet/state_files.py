@@ -36,9 +36,9 @@ def open_no_links(path: Path):
     parent = os.open(path.anchor or ".", flags)
     try:
         for part in path.parent.relative_to(path.anchor or ".").parts:
-            child = os.open(part, flags, dir_fd=parent)
-            os.close(parent)
-            parent = child
+            previous = parent
+            parent = os.open(part, flags, dir_fd=previous)
+            os.close(previous)
         return open(path.name, "rb", buffering=0, opener=lambda name, _: _state_fd(name, dir_fd=parent))
     finally:
         os.close(parent)

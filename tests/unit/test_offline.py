@@ -473,8 +473,20 @@ def test_a_started_but_unfinished_attempt_shows_its_start_receipt(store, capsys)
     assert meta["attempts"][-1]["receipts"]["start"]["pgid"] == 999999
 
 
-def test_offline_kill_will_not_signal_an_attempt_that_already_exited(store, capsys):
+def test_offline_kill_will_not_signal_an_attempt_that_already_exited(store, capsys, monkeypatch):
     """C-17.5 a finish receipt means there is nothing left to signal."""
+    from subfleet import activity, procs
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("an exited cancel target needs only its recorded state and receipt")
+
+    monkeypatch.setattr(Offline, "show_job", unexpected)
+    monkeypatch.setattr(offline, "load_policy", unexpected)
+    monkeypatch.setattr(activity, "observations", unexpected)
+    monkeypatch.setattr(procs, "operator_processes", unexpected)
+    monkeypatch.setattr(offline, "same_process", unexpected)
+    monkeypatch.setattr(os, "kill", unexpected)
+    monkeypatch.setattr(os, "killpg", unexpected)
     _write_receipt(store, JOB, 1, "exit", {"rc": 4, "finished_at": NOW})
     assert cli.main(["kill", JOB]) == 0
     captured = capsys.readouterr()

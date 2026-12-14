@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import ctypes
+import errno
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -10,18 +12,21 @@ from types import SimpleNamespace
 
 import pytest
 
-from subfleet import activity, cli, procs, protocol, render
+from subfleet import activity, cli, doctor, procs, protocol, render, state_files
 from subfleet.contracts import attempt_dir
 from subfleet.procs import operator_processes
 from subfleet.sessions import registry
 from subfleet.offline import Offline
 from subfleet.policy import DEFAULT_POLICY_PATH, PolicyError, admission_settings, load_policy
 from tests.fake.test_state_contract import state_daemon  # noqa: F401
+from tests.fake_kernel import FakeKernel
 
 NOW = datetime(2001, 12, 1, 17, tzinfo=timezone.utc)
 JOB = "nonexistent-notice-429"
 GROUP = 987651
 OLD = "2001-12-01T16:00:00Z"
+SESSION = "nonexistent-session"
+ENDED = {"last_activity_at": None, "last_activity_source": "ended", "stalled": False}
 
 
 def attempt(**changes):
@@ -52,11 +57,15 @@ def listing(monkeypatch):
     table = procs.ProcessTable({GROUP: (1, GROUP, "S", "guardian"),
                                 GROUP + 1: (GROUP, GROUP, "S", "provider")})
 
-    def read(*, groups=None, pids=None):
-        assert pids is None, "these fixtures have no registry entries"
+    def read(*, groups):
         calls.append(groups)
         return table
 
+    def no_signal(*args):
+        pytest.fail("an activity observation must never signal")
+
+    monkeypatch.setattr(os, "kill", no_signal)
+    monkeypatch.setattr(os, "killpg", no_signal)
     monkeypatch.setattr(procs, "operator_processes", read)
     return table, calls
 
@@ -104,6 +113,22 @@ def test_app_server_tail_is_bounded_and_partial_last_record_is_ignored(tmp_path,
     assert reads == [(stream.stat().st_size - 65536, 65536)]
 
 
+def test_tail_skips_non_objects_and_bounds_failed_decodes(tmp_path, directory, monkeypatch):
+    stream = directory / "stdout"
+    stream.write_text(event(OLD) + "{broken\n" * 100 + "\n \n[]\nnoise\n" * 1000)
+    os.utime(stream, (NOW.timestamp(), NOW.timestamp()))
+    decode = json.loads
+    calls = []
+
+    def counted(line):
+        calls.append(line)
+        return decode(line)
+
+    monkeypatch.setattr(activity.json, "loads", counted)
+    assert observe(tmp_path)["last_activity_at"] == "2001-12-01T17:00:00Z"
+    assert calls == [b"{broken"] * 64
+
+
 def test_untimed_latest_event_uses_mtime_and_threshold_is_strict(tmp_path, directory, listing):
     stream = directory / "stdout"
     stream.write_text(event(OLD) + '{"type":"item.started"}\n')
@@ -120,11 +145,17 @@ def test_untimed_latest_event_uses_mtime_and_threshold_is_strict(tmp_path, direc
     assert listing[1] == [{GROUP}]
 
 
+@pytest.fixture
+def transcript(tmp_path):
+    path = tmp_path / "projects" / "nonexistent-project" / f"{SESSION}.jsonl"
+    path.parent.mkdir(parents=True)
+    return path
+
+
 @pytest.mark.parametrize("recorded", [True, False])
-def test_claude_transcript_write_with_stored_or_launch_path(tmp_path, directory, recorded):
-    transcript = tmp_path / "nonexistent-session.jsonl"
+def test_claude_transcript_write_with_stored_or_launch_path(tmp_path, directory, transcript, recorded):
     transcript.write_text(event(OLD))
-    row = attempt(provider="claude")
+    row = attempt(provider="claude", lane_home=str(tmp_path), native_session_id=SESSION)
     if recorded:
         row["transcript_path"] = str(transcript)
     else:
@@ -139,6 +170,62 @@ def test_claude_transcript_write_with_stored_or_launch_path(tmp_path, directory,
     transcript.symlink_to(directory / "stdout")
     (directory / "stdout").write_text(event(OLD))
     assert observe(tmp_path, row)["last_activity_source"] == "none"
+
+
+@pytest.mark.parametrize("kind", ["other-home", "sibling", "session", "parent-link", "unknown-home", "unknown-id"])
+def test_claude_rejects_untrusted_launch_path(tmp_path, directory, transcript, kind, listing):
+    row = attempt(provider="claude", lane_home=str(tmp_path), native_session_id=SESSION)
+    if kind == "other-home":
+        row["lane_home"] = str(tmp_path / "nonexistent-other-home")
+    elif kind == "sibling":
+        transcript = tmp_path / "projects-copy" / transcript.name
+        transcript.parent.mkdir()
+    elif kind == "session":
+        row["native_session_id"] = "nonexistent-other-session"
+    elif kind == "parent-link":
+        link = tmp_path / "projects" / "link"
+        link.symlink_to(transcript.parent, target_is_directory=True)
+        transcript = link / transcript.name
+    elif kind == "unknown-home":
+        row["lane_home"] = None
+    else:
+        row["native_session_id"] = None
+    transcript.write_text(event(OLD))
+    notes = {"transcript_path": str(transcript), "projects_dir": str(transcript.parent.parent),
+             "session_id": transcript.stem}
+    (directory / "launch.json").write_text(json.dumps({"notes": notes}))
+    assert observe(tmp_path, row) == {"last_activity_at": None, "last_activity_source": "none", "stalled": False}
+    assert not listing[1]
+
+
+@pytest.mark.parametrize("provider,contents", [("claude", ""), ("claude", "earlier turn"),
+                                               ("codex", ""), ("codex", event(OLD))])
+def test_stale_file_never_predates_attempt_start(tmp_path, directory, transcript, provider, contents, listing):
+    start = "2001-12-01T16:50:00Z"
+    row = attempt(provider=provider, started_at=start, lane_home=str(tmp_path), native_session_id=SESSION)
+    if provider == "claude":
+        source, path = "claude-transcript", transcript
+        notes = {"transcript_path": str(path), "transcript_offset": len(contents)}
+        (directory / "launch.json").write_text(json.dumps({"notes": notes}))
+    else:
+        source, path = "codex-stream", directory / "stdout"
+    path.write_text(contents)
+    os.utime(path, (1, 1))
+    assert observe(tmp_path, row) == {"last_activity_at": start, "last_activity_source": source, "stalled": False}
+    assert not listing[1]
+    assert observe(tmp_path, row, threshold=599)["stalled"]
+
+
+def test_ended_attempt_never_opens_shared_transcript_or_stream(tmp_path, transcript, monkeypatch):
+    transcript.write_text("nonexistent-new-turn")
+    current = attempt(provider="claude", lane_home=str(tmp_path), native_session_id=SESSION,
+                      transcript_path=str(transcript), seq=2, attempt_id=f"{JOB}/a2")
+    assert observe(tmp_path, current)["last_activity_source"] == "claude-transcript"
+    monkeypatch.setattr(activity, "open_no_links", lambda path: pytest.fail(f"read ended attempt {path}"))
+    assert observe(tmp_path, {**current, "seq": 1, "attempt_id": f"{JOB}/a1", "state": "failed"}) == ENDED
+    assert observe(tmp_path, attempt(state="succeeded")) == ENDED
+    assert observe(tmp_path, attempt(finished_at=OLD)) == ENDED
+    assert observe(tmp_path, attempt(state="reserved"))["last_activity_source"] == "none"
 
 
 @pytest.mark.parametrize("kind", ["missing", "symlink", "parent", "fifo"])
@@ -157,6 +244,35 @@ def test_no_follow_and_no_invented_activity(tmp_path, directory, listing, kind):
         os.mkfifo(stream)
     assert observe(tmp_path) == {"last_activity_at": None, "last_activity_source": "none", "stalled": False}
     assert not listing[1]
+
+
+def test_new_directory_fd_is_closed_when_closing_previous_fd_fails(monkeypatch, directory):
+    opened, closed = [], []
+
+    def fake_open(*args, **kwargs):
+        fd = 987650 + len(opened)
+        opened.append(fd)
+        return fd
+
+    def close(fd):
+        closed.append(fd)
+        if len(closed) == 1:
+            raise OSError("close failed")
+
+    monkeypatch.setattr(state_files, "os", SimpleNamespace(
+        open=fake_open, close=close, O_RDONLY=os.O_RDONLY, O_DIRECTORY=os.O_DIRECTORY,
+        O_NOFOLLOW=os.O_NOFOLLOW, O_CLOEXEC=os.O_CLOEXEC))
+    with pytest.raises(OSError, match="close failed"):
+        state_files.open_no_links(directory / "stdout")
+    assert len(opened) == 2 and closed == opened
+
+
+def test_recorded_provider_does_not_require_direct_parentage(listing):
+    table, _ = listing
+    table.rows[GROUP + 1] = (1, GROUP, "S", "reparented provider")
+    assert activity._alone(table, attempt(child_pid=GROUP + 1))
+    assert not activity._alone(table, attempt())
+    assert not activity._alone(table, attempt(child_pid=GROUP + 2))
 
 
 @pytest.mark.parametrize("recorded", [None, GROUP + 1])
@@ -265,17 +381,17 @@ def test_inspection_never_acts_and_runs_json_lines_keep_the_job_fields(state_dae
         assert cli.main([verb]) == 0
         text = capsys.readouterr().out
         assert "RUNNING" in text and "stalled" in text and "last activity" in text
-    status = service.dispatch("daemon.status", {})
+    status = service.dispatch("daemon.status", {"activity": True})
     assert status["jobs"][0]["stalled"] and "stalled" in status["status"]
     offline = Offline(service.root)
-    assert offline.show_job(JOB)["attempts"][0]["stalled"]
-    assert offline.status()["running"][0]["stalled"]
+    assert offline.show_job(JOB, activity=True)["attempts"][0]["stalled"]
+    assert offline.status(activity=True)["running"][0]["stalled"]
     assert state() == before
 
 
 def test_one_process_lookup_and_only_running_attempts_on_the_returned_page(state_daemon, monkeypatch, listing):
     service, _ = state_daemon
-    plan = service.store.query("EXPLAIN QUERY PLAN " + activity.RUNNING)
+    plan = service.store.query("EXPLAIN QUERY PLAN " + activity.LIVE)
     assert any("attempts_live" in row["detail"] for row in plan), plan
     _, calls = listing
     for i in range(10):
@@ -289,14 +405,15 @@ def test_one_process_lookup_and_only_running_attempts_on_the_returned_page(state
         return original(root, row)
 
     monkeypatch.setattr(activity, "_last_activity", read)
-    service.dispatch("list", {})
+    service.dispatch("list", {"activity": True})
     assert sorted(inspected) == [JOB + "-0", JOB + "-1"]
     assert calls == [{GROUP, GROUP + 10}]
     calls.clear()
     inspected.clear()
-    service.dispatch("list", {"request_id": "nonexistent-" + JOB + "-0"})
+    service.dispatch("list", {"request_id": "nonexistent-" + JOB + "-0", "activity": True})
     assert inspected == [JOB + "-0"] and calls == [{GROUP}]
-    for reader in (lambda: service.dispatch("daemon.status", {}), Offline(service.root).status):
+    for reader in (lambda: service.dispatch("daemon.status", {"activity": True}),
+                   lambda: Offline(service.root).status(activity=True)):
         calls.clear()
         inspected.clear()
         reader()
@@ -304,43 +421,176 @@ def test_one_process_lookup_and_only_running_attempts_on_the_returned_page(state
         assert calls == [{GROUP, GROUP + 10, GROUP + 200}]
     calls.clear()
     service.policy["admission"]["stall_notice_s"] = None
-    rows = service.dispatch("list", {})["jobs"]
+    rows = service.dispatch("list", {"activity": True})["jobs"]
     assert not any(row["stalled"] for row in rows) and not calls
 
 
-def test_offline_waiting_retry_keeps_receipt_field_without_reading_old_files(state_daemon, monkeypatch, listing):
+def test_offline_waiting_retry_keeps_receipts_without_reading_old_output(state_daemon, monkeypatch, listing):
     service, _ = state_daemon
     seed(service, JOB, GROUP, state="failed")
     service.store.update_job(JOB, state="waiting")
     offline = Offline(service.root)
-    monkeypatch.setattr(offline, "receipts", lambda *args: pytest.fail("read old receipts"))
+    (attempt_dir(service.root, JOB, 1) / "exit.json").write_text('{"rc": 1}')
     monkeypatch.setattr(activity, "_last_activity", lambda *args: pytest.fail("read old stream"))
-    [job] = offline.list_jobs()
-    assert job["receipts"] == {} and job["attempt_state"] == "failed"
+    [job] = offline.list_jobs(activity=True)
+    assert job["receipts"] == {"exit": {"rc": 1}} and job["attempt_state"] == "failed"
     assert not job["stalled"] and not listing[1]
 
 
-def test_registry_lookup_does_not_list_processes_and_groups_share_one_listing(monkeypatch):
-    seen = []
+def test_wait_poll_and_cancel_lookup_do_not_request_activity(state_daemon, monkeypatch, listing):
+    service, _ = state_daemon
+    seed(service, JOB, GROUP)
+    offline = Offline(service.root)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("internal lookup read activity, policy or processes")
+
+    monkeypatch.setattr(activity, "observations", unexpected)
+    monkeypatch.setattr(procs, "snapshot", unexpected)
+    monkeypatch.setattr(procs, "operator_processes", unexpected)
+    monkeypatch.setattr(offline, "_stall_notice_s", unexpected)
+    assert service.dispatch("wait", {"last": True, "deadline_s": 0})["timeout"]
+    assert "stalled" not in service.dispatch("list", {"activity": "true"})["jobs"][0]
+    assert "stalled" not in service.dispatch("show", {"job_id": JOB})["attempts"][0]
+    assert "attempts" not in service.dispatch("why", {"job_id": JOB})
+    assert "stalled" not in service.dispatch("daemon.status", {})["jobs"][0]
+    assert "stalled" not in offline.status()["running"][0]
+    assert "stalled" not in offline.list_jobs(running=True, include_turns=True)[0]
+    assert "stalled" not in offline.show_job(JOB)["attempts"][0]
+    monkeypatch.setattr(offline, "show_job", unexpected)
+    monkeypatch.setattr("subfleet.offline.load_policy", unexpected)
+    state, target = offline._cancel_target(JOB)
+    assert (state, target["attempt_id"], target["guardian_pid"]) == ("running", f"{JOB}/a1", GROUP)
+    assert not listing[1]
+
+
+def test_doctor_and_reap_use_plain_status_and_ledger(state_daemon, monkeypatch, listing):
+    service, _ = state_daemon
+    seed(service, JOB, GROUP)
+    offline = Offline(service.root)
+
+    def call(op, args=None):
+        assert op == "daemon.status" and "activity" not in (args or {})
+        return service.dispatch(op, args or {})
+
+    client = SimpleNamespace(call=call)
+    monkeypatch.setattr(doctor, "Client", lambda *a, **kw: client)
+    monkeypatch.setattr(cli, "_client", lambda args: client)
+    monkeypatch.setattr(cli, "_offline", lambda args: offline)
+    monkeypatch.setattr(procs, "liveness", lambda *args: "alive")
+    monkeypatch.setattr(activity, "observations", lambda *a: pytest.fail("unexpected activity"))
+    monkeypatch.setattr(offline, "_stall_notice_s", lambda: pytest.fail("unexpected policy read"))
+    for check in (doctor.check_daemon_environment, doctor.check_daemon_lane_credentials, doctor.check_descriptors_live):
+        check(service.root)
+    assert cli.main(["runs", "reap", "--json"]) == 0
+    assert not listing[1]
+
+
+def test_offline_cli_views_opt_in(state_daemon, monkeypatch, capsys, listing):
+    service, _ = state_daemon
+    seed(service, JOB, GROUP)
+
+    def down(*args):
+        raise cli.DaemonUnavailable("nonexistent daemon")
+
+    monkeypatch.setattr(cli, "_client", down)
+    monkeypatch.setattr(cli, "_offline", lambda args: Offline(service.root))
+    for command, key in ((["runs"], None), (["runs", "show", JOB], "attempts"), (["status"], "running")):
+        assert cli.main([*command, "--json"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert (result[key][0] if key else result)["stalled"]
+    assert listing[1] == [{GROUP}] * 3
+
+
+@pytest.mark.parametrize("state", ["starting", "running", "finalizing"])
+def test_exit_receipt_ends_activity_before_store_catches_up(state_daemon, state, monkeypatch, listing):
+    service, _ = state_daemon
+    seed(service, JOB, GROUP)
+    service.store.update_attempt(f"{JOB}/a1", state=state)
+    offline = Offline(service.root)
+    args = {"job_id": JOB, "activity": True}
+    before = service.dispatch("show", args)["attempts"][0]
+    assert before["last_activity_at"] == OLD
+    assert before["stalled"] is (state == "running")
+    listing[1].clear()
+    receipt = {"rc": 0, "child_pid": GROUP + 1}
+    (attempt_dir(service.root, JOB, 1) / "exit.json").write_text(json.dumps(receipt))
+    monkeypatch.setattr(activity, "_codex", lambda *_: pytest.fail("read output after exit"))
+    for row in (service.dispatch("show", args)["attempts"][0], service.dispatch("why", args)["attempts"][0],
+                service.dispatch("list", {"activity": True})["jobs"][0],
+                service.dispatch("daemon.status", {"activity": True})["jobs"][0],
+                offline.show_job(JOB, activity=True)["attempts"][0]):
+        assert {k: row[k] for k in ENDED} == ENDED
+    jobs, status = offline.list_jobs(activity=True), offline.status(activity=True)
+    for row in (jobs[0], status["running"][0]):
+        assert row["receipts"]["exit"] == receipt
+        assert {k: row[k] for k in ENDED} == ENDED
+    for text in (cli.format_runs(jobs), cli.format_status(status)):
+        assert "EXITED" in text and "stalled" not in text
+    assert not listing[1]
+
+
+def test_ledger_binds_claude_path_and_start_to_attempt(state_daemon, listing):
+    service, _ = state_daemon
+    seed(service, JOB, GROUP)
+    home = service.root / "nonexistent-lane"
+    transcript = home / "projects" / "nonexistent-project" / f"{SESSION}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.touch()
+    os.utime(transcript, (1, 1))
+    with service.store.transaction("test.lane") as conn:
+        conn.execute("UPDATE lanes SET provider='claude', home=? WHERE lane_id='codex-1'", (str(home),))
+    service.store.update_attempt(f"{JOB}/a1", native_session_id=SESSION, started_at=OLD)
+    launch = attempt_dir(service.root, JOB, 1) / "launch.json"
+    launch.write_text(json.dumps({"notes": {"transcript_path": str(transcript)}}))
+    args = {"job_id": JOB, "activity": True}
+    for row in (service.dispatch("show", args)["attempts"][0], service.dispatch("why", args)["attempts"][0],
+                service.dispatch("list", {"activity": True})["jobs"][0],
+                Offline(service.root).show_job(JOB, activity=True)["attempts"][0]):
+        assert row["last_activity_at"] == OLD and row["last_activity_source"] == "claude-transcript"
+        assert "lane_home" not in row
+    service.store.update_attempt(f"{JOB}/a1", native_session_id="nonexistent-different")
+    assert service.dispatch("show", args)["attempts"][0]["last_activity_source"] == "none"
+
+
+def test_quiet_groups_share_one_listing(monkeypatch):
     members = {GROUP: GROUP, GROUP + 1: GROUP, GROUP + 2: GROUP + 2, GROUP + 3: GROUP + 3}
-
-    def inspect(pid):
-        return procs.KernelProcess(pid, False, 1, "synthetic", ppid=GROUP)
-
-    kernel = SimpleNamespace(pids=lambda: seen.append("list") or members.keys(), process=inspect)
+    kernel = FakeKernel(dict.fromkeys(members), others={GROUP + 3})
     monkeypatch.setattr(procs, "kernel", kernel)
     monkeypatch.setattr(procs.os, "getpgid", members.__getitem__)
     monkeypatch.setattr(procs, "_read", lambda *a: pytest.fail("unexpected subprocess"))
-    assert operator_processes(pids={GROUP}).group(GROUP) == {GROUP}
-    assert not seen
     table = operator_processes(groups={GROUP, GROUP + 2})
     assert table.group(GROUP) == {GROUP, GROUP + 1}
     assert table.group(GROUP + 2) == {GROUP + 2}
     assert not table.group(GROUP + 3)
-    assert seen == ["list"]
+    assert kernel.calls.count(("pids",)) == 1
+    assert ("process", GROUP + 3) not in kernel.calls
+    with pytest.raises(procs.InspectionError):
+        operator_processes(groups={GROUP + 3})
 
 
-def test_status_and_why_validate_only_registry_pids_when_no_quiet_attempt(state_daemon, monkeypatch):
+@pytest.mark.parametrize("failure", [errno.EPERM, errno.EACCES, errno.ESRCH])
+def test_denied_group_member_is_not_a_vanished_process(tmp_path, directory, monkeypatch, failure):
+    (directory / "stdout").write_text(event(OLD))
+    kernel = procs.Darwin()
+
+    def denied(pid, *args):
+        assert pid == GROUP + 2
+        ctypes.set_errno(failure)
+        return 0
+
+    monkeypatch.setattr(kernel, "readable", True)
+    monkeypatch.setattr(kernel, "_pidinfo", denied)
+    monkeypatch.setattr(kernel, "pids", lambda: [GROUP + 2])
+    monkeypatch.setattr(procs, "kernel", kernel)
+    monkeypatch.setattr(procs.os, "getpgid", lambda pid: GROUP)
+    monkeypatch.setattr(procs, "operator_processes", operator_processes)
+    if failure == errno.EPERM:
+        assert kernel.process(GROUP + 2) is None  # the census still skips other users
+    assert observe(tmp_path)["stalled"] is (failure == errno.ESRCH)
+
+
+def test_status_and_why_reuse_the_shared_registry(state_daemon, monkeypatch, listing):
     service, _ = state_daemon
     seed(service, JOB, GROUP)
     service.policy["admission"]["stall_notice_s"] = None
@@ -348,24 +598,21 @@ def test_status_and_why_validate_only_registry_pids_when_no_quiet_attempt(state_
     service.policy["admission"]["priority_callers"] = ["nonexistent-caller"]
     service._registry = (0, None)
     seen = []
-    monkeypatch.setattr(registry, "listing", lambda: registry.Listing((), (GROUP + 99,)))
-    monkeypatch.setattr(procs, "snapshot", lambda: pytest.fail("unexpected process listing"))
-    monkeypatch.setattr(procs, "operator_processes", lambda *, pids: seen.append(pids) or procs.ProcessTable({}))
-    assert not service.dispatch("daemon.status", {})["jobs"][0]["stalled"]
-    assert not service.dispatch("why", {"job_id": JOB})["attempts"][0]["stalled"]
-    assert seen == [{GROUP + 99}, {GROUP + 99}]
-    assert service._registry == (0, None)
+    monkeypatch.setattr(registry, "listing", lambda: seen.append("registry") or registry.Listing((), (GROUP + 99,)))
+    monkeypatch.setattr(procs, "snapshot", lambda: seen.append("snapshot") or procs.ProcessTable({}))
+    for _ in range(2):
+        assert not service.dispatch("daemon.status", {"activity": True})["jobs"][0]["stalled"]
+    assert not service.dispatch("why", {"job_id": JOB, "activity": True})["attempts"][0]["stalled"]
+    assert seen == ["registry", "snapshot"]
+    assert service._registry[1] is not None
+    assert not listing[1]
 
 
-def test_oversized_launch_or_unchanged_resumed_transcript_is_unknown(tmp_path, directory, listing):
-    transcript = tmp_path / "nonexistent-resume.jsonl"
+def test_oversized_launch_is_unknown(tmp_path, directory, transcript, listing):
     transcript.write_text(event(OLD))
-    row = attempt(provider="claude")
+    row = attempt(provider="claude", lane_home=str(tmp_path), native_session_id=SESSION)
     launch = directory / "launch.json"
-    notes = {"transcript_path": str(transcript), "transcript_offset": transcript.stat().st_size}
-    launch.write_text(json.dumps({"notes": notes}))
-    assert observe(tmp_path, row)["last_activity_source"] == "none"
-    notes["transcript_offset"] = 0
+    notes = {"transcript_path": str(transcript)}
     launch.write_text(json.dumps({"notes": notes}) + " " * 65536)
     assert observe(tmp_path, row)["last_activity_source"] == "none"
     assert not listing[1]
@@ -383,15 +630,16 @@ def test_retries_keep_separate_clocks_and_offline_policy_can_disable_notices(sta
     newer = "2001-12-01T16:20:00Z"
     (second / "stdout").write_text(event(newer))
     for op in ("show", "why"):
-        rows = service.dispatch(op, {"job_id": JOB})["attempts"]
-        assert [(row["last_activity_at"], row["stalled"]) for row in rows] == [(OLD, False), (newer, True)]
+        rows = service.dispatch(op, {"job_id": JOB, "activity": True})["attempts"]
+        assert [(row["last_activity_at"], row["stalled"]) for row in rows] == [(None, False), (newer, True)]
+        assert rows[0]["last_activity_source"] == "ended"
     path = service.root / "policy.json"
     policy = json.loads(path.read_text())
     policy["admission"]["stall_notice_s"] = None
     path.write_text(json.dumps(policy))
     listing[1].clear()
     offline = Offline(service.root)
-    assert not offline.list_jobs()[0]["stalled"]
-    assert not offline.show_job(JOB)["attempts"][1]["stalled"]
-    assert not offline.status()["running"][0]["stalled"]
+    assert not offline.list_jobs(activity=True)[0]["stalled"]
+    assert not offline.show_job(JOB, activity=True)["attempts"][1]["stalled"]
+    assert not offline.status(activity=True)["running"][0]["stalled"]
     assert not listing[1]

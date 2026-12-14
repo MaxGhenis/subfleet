@@ -733,7 +733,7 @@ def test_runs_renders_the_table_and_json_lines(daemon, capsys):
     # C-26.12: no turns unless asked; C-25.1: the fields only because `jobs.kind.v1` was advertised.
     # `request_id` is C-16.3's settling filter; `runs` never sets it.
     assert server.args("list") == {"mine": None, "running": True, "last": 5,
-                                   "kind": None, "include_turns": False, "request_id": None}
+                                   "kind": None, "include_turns": False, "request_id": None, "activity": True}
     assert run_cli(["jobs", "--json"]) == 0
     lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert len(lines) == 2 and json.loads(lines[0])["job_id"] == JOB
@@ -758,7 +758,7 @@ def test_runs_show_prints_metadata_and_out(daemon, root, capsys):
     server = daemon({"show": lambda request: job})
     assert run_cli(["show", JOB]) == 0
     assert JOB in capsys.readouterr().out
-    assert server.args("show") == {"job_id": JOB}
+    assert server.args("show") == {"job_id": JOB, "activity": True}
     assert run_cli(["runs", "show", JOB, "--out"]) == 0
     assert capsys.readouterr().out == "# the answer\n"
     assert run_cli(["runs", "show", JOB, "--json"]) == 0

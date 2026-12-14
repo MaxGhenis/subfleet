@@ -78,9 +78,9 @@ class FakeKernel:
             raise procs.InspectionError("process listing unavailable")
         return frozenset(self.processes) | frozenset(self.others)
 
-    def process(self, pid: int) -> procs.KernelProcess | None:
+    def process(self, pid: int, *, require_access: bool = False) -> procs.KernelProcess | None:
         self.calls.append(("process", pid))
-        if ("process", pid) in self.fail:
+        if ("process", pid) in self.fail or (require_access and pid in self.others):
             raise procs.InspectionError(f"process inspection of pid {pid} unavailable")
         if pid not in self.processes or pid in self.others:
             return None

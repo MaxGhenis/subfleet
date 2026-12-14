@@ -635,10 +635,10 @@ class Darwin:
                 return frozenset(pid for pid in listed[:got // ctypes.sizeof(ctypes.c_int)] if pid > 0)
         raise InspectionError("process listing unavailable")
 
-    def process(self, pid: int) -> KernelProcess | None:
-        """`pid`'s state, or None when there is no live process there to read: it is
-        gone or a zombie (ESRCH), or another user's (EPERM, which `ps -E` meets too
-        and skips). Any other failure is `InspectionError`."""
+    def process(self, pid: int, *, require_access: bool = False) -> KernelProcess | None:
+        """Return None for a vanished process or zombie. By default the census
+        also skips another user's process (EPERM), like `ps -E`. A caller that
+        needs complete group membership must require access to every member."""
         if not self.readable:
             raise InspectionError("process inspection unavailable")
         info = ctypes.create_string_buffer(_BSDINFO_WITH_UNIQID_SIZE)
@@ -666,7 +666,7 @@ class Darwin:
                                  struct.unpack_from("=Q", info.raw, _UNIQUEID_OFFSET)[0], started,
                                  struct.unpack_from("=I", info.raw, _UID_OFFSET)[0],
                                  struct.unpack_from("=I", info.raw, _PPID_OFFSET)[0])
-        if got <= 0 and failure in (errno.ESRCH, errno.EPERM):
+        if got <= 0 and (failure == errno.ESRCH or (failure == errno.EPERM and not require_access)):
             return None
         raise InspectionError(f"process inspection of pid {pid} unavailable")
 
@@ -749,25 +749,25 @@ kernel = Darwin()
 RESPONSIBILITY_ROUNDS = 8
 
 
-def operator_processes(*, pids: set[int] | None = None, groups: set[int] | None = None) -> ProcessTable:
+def operator_processes(*, groups: set[int]) -> ProcessTable:
     """C-6.25: in-process observations only, never authority to signal.
 
-    Registry validation names individual pids and needs no listing. For a
-    batch of quiet groups enumerate once, inspecting only matching members.
+    Enumerate once for the quiet groups. An incomplete read must never be
+    mistaken for a provider with no other live work.
     """
     rows = {}
-    for pid in kernel.pids() if pids is None else pids:
+    for pid in kernel.pids():
         if not 0 < pid < 2**31:
-            continue
+            raise InspectionError("invalid pid in process listing")
         try:
             pgid = os.getpgid(pid)
+            if pgid not in groups:
+                continue
+            process = kernel.process(pid, require_access=True)
         except ProcessLookupError:
             continue
         except OSError as exc:
             raise InspectionError("process group unavailable") from exc
-        if groups is not None and pgid not in groups:
-            continue
-        process = kernel.process(pid)
         if process is not None:
             rows[pid] = (process.ppid or 0, pgid, "S", process.proc_start or "")
     return ProcessTable(rows)
