@@ -288,25 +288,30 @@ def launch_qos(job: Any, *, policy: Mapping[str, Any],
 
 
 def launch_qos_decision(job: Any, *, policy: Mapping[str, Any],
-                        jobs: Mapping[str, Any] | None, normal_in_use: int) -> dict[str, Any]:
-    """C-5.1: decide once per launch. Priority always wins and uses no grant."""
+                        jobs: Mapping[str, Any] | None, normal_in_use: int, ahead: int = 0) -> dict[str, Any]:
+    """C-5.1: priority bypasses the clamp only when there is no grant policy."""
     job = _row(job)
     if requested_qos(job) != "default":
         return {"provider_qos": "utility", "rule": "utility"}
     if job.get("kind") == "turn":
         return {"provider_qos": "utility", "rule": "turn"}
     settings = admission_settings(policy)
-    if _caller_matches(job, settings["priority_callers"], jobs):
-        return {"provider_qos": "inherit", "rule": "admission.priority_callers"}
+    priority = _caller_matches(job, settings["priority_callers"], jobs)
     normal = settings["normal_qos"]
-    if not normal:
+    if normal is None:
+        if priority:
+            return {"provider_qos": "inherit", "rule": "admission.priority_callers"}
         return {"provider_qos": "utility", "rule": "no-priority"}
-    if normal["callers"] != "*" and not _caller_matches(job, normal["callers"], jobs):
+    if not priority and normal["callers"] != "*" and not _caller_matches(job, normal["callers"], jobs):
         return {"provider_qos": "utility", "rule": "unlisted"}
-    if normal_in_use >= normal["max_running"]:
-        return {"provider_qos": "utility", "rule": "admission.normal_qos",
-                "in_use": normal_in_use, "max_running": normal["max_running"]}
-    return {"provider_qos": "inherit", "rule": "admission.normal_qos"}
+    decision: dict[str, Any] = {"rule": "admission.normal_qos", "provider_qos": "inherit"}
+    if priority:
+        decision["class"] = "priority"
+    if normal_in_use + ahead >= normal["max_running"]:
+        decision.update(provider_qos="utility", in_use=normal_in_use, max_running=normal["max_running"])
+        if ahead:
+            decision["ahead"] = ahead
+    return decision
 
 
 def explain_launch_qos(decision: Mapping[str, Any]) -> tuple[str, str]:
@@ -325,10 +330,28 @@ def explain_launch_qos(decision: Mapping[str, Any]) -> tuple[str, str]:
     elif qos == "inherit":
         why = "admission.normal_qos granted"
     else:
-        why = (f"admission.normal_qos full ({decision['in_use']} of {decision['max_running']} "
-               "normal-priority starts are in use)")
+        earlier = f", {decision['ahead']} ahead in admission order" if decision.get("ahead") else ""
+        why = (f"no normal-priority grant free ({decision['in_use']} of {decision['max_running']} "
+               f"in use{earlier})")
+    if decision.get("class") == "priority":
+        why = f"class priority; {why}"
     outcome = "starts unclamped" if qos == "inherit" else "clamped to utility"
     return qos, f"qos default requested; {why}; provider {outcome}"
+
+
+def show_attempt_qos(attempt: dict[str, Any]) -> dict[str, Any]:
+    """Expose the recorded decision in online and offline `runs show` metadata."""
+    raw = attempt.get("evidence_json")
+    if isinstance(raw, str) and '"launch_qos"' in raw:
+        try:
+            evidence = json.loads(raw)
+            decision = evidence.get("launch_qos") if isinstance(evidence, dict) else None
+            if isinstance(decision, dict):
+                _, reason = explain_launch_qos(decision)
+                attempt["qos"] = {**decision, "reason": reason}
+        except (ValueError, KeyError):
+            pass  # Keep the raw evidence readable even when a decision is incomplete.
+    return attempt
 
 
 def ordered_jobs(policy: Mapping[str, Any], jobs: Iterable[Any], live: Liveness | None = None, *,

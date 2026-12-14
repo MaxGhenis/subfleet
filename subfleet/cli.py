@@ -4053,8 +4053,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="allow launches without command execution")
     p_run.add_argument("--qos", choices=protocol.PROVIDER_QOS_REQUESTS,
                        help="the provider's QoS (normally utility, C-5.1). Request default to start "
-                            "unclamped through admission.priority_callers or an available "
-                            "admission.normal_qos grant for this caller or an ancestor. See `why` for the decision")
+                            "unclamped for admission.priority_callers. When admission.normal_qos is set, "
+                            "priority and other eligible callers share its limit. See `why` for the decision")
     p_run.add_argument("-x", "--exclude", action="append", default=[], metavar="EMAIL",
                        help="never pick this account (repeatable)")
     p_run.add_argument("--allow-desktop", action="store_true",

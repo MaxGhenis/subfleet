@@ -2838,6 +2838,31 @@ class Daemon:
         """C-5.1: how many attempts hold a `normal_qos` grant now."""
         return self.store.one(NORMAL_QOS_IN_USE)["n"]
 
+    def _normal_qos_ahead(self, aid: str) -> int:
+        """Earlier eligible launches still preparing, in the same writer snapshot as the count.
+
+        Admission inserts attempts in order. A faster worker must leave room for
+        earlier launches, without claiming for them or waiting for them to start.
+        Only this daemon's pending launches compete, never abandoned reservations.
+        """
+        others = self._pending_launches - {aid}
+        if not others:
+            return 0
+        # The live-state predicate lets SQLite use the attempts_live partial index.
+        earlier = self.store.query(
+            "SELECT a.attempt_id,j.job_id,j.kind,j.provider_qos,j.caller_session,j.parent_job_id "
+            "FROM attempts a JOIN jobs j USING(job_id) "
+            "WHERE a.state IN ('reserved','starting','running','finalizing') AND a.state='reserved' "
+            "AND a.rowid < (SELECT rowid FROM attempts WHERE attempt_id=?) "
+            "AND j.provider_qos='default' AND j.kind!='turn' AND j.cancel_requested_at IS NULL "
+            "AND CASE WHEN json_valid(a.evidence_json) THEN json_extract(a.evidence_json,'$.launch_qos') END IS NULL",
+            (aid,))
+        pending = [row for row in earlier if row["attempt_id"] in others]
+        family = self._caller_jobs(pending)
+        return sum(scheduler.launch_qos_decision(row, policy=self.policy, jobs=family,
+                                                 normal_in_use=0)["provider_qos"] == "inherit"
+                   for row in pending)
+
     def _launch_qos(self, job: dict, attempt: dict | None = None) -> tuple[str, str]:
         """C-5.1: preview for why, or choose and record the grant before opening the gate."""
         requested = scheduler.requested_qos(job) == "default"
@@ -2856,8 +2881,10 @@ class Daemon:
         # count and the claim, without holding the lock over spawn or file I/O.
         aid = attempt["attempt_id"]
         with self.store.transaction("attempt.qos", job_id=job["job_id"], attempt_id=aid) as tx:
+            in_use = self._normal_qos_in_use()
+            ahead = self._normal_qos_ahead(aid) if in_use < normal["max_running"] else 0
             decision = scheduler.launch_qos_decision(job, policy=self.policy, jobs=family,
-                                                     normal_in_use=self._normal_qos_in_use())
+                                                     normal_in_use=in_use, ahead=ahead)
             row = tx.execute("UPDATE attempts SET evidence_json=json_set(coalesce(evidence_json,'{}'),"
                              "'$.launch_qos',json(?)) WHERE attempt_id=? AND state='reserved' RETURNING evidence_json",
                              (json.dumps(decision), aid)).fetchone()
@@ -4824,7 +4851,7 @@ class Daemon:
             mcp = ((self._read_json(self.root / "jobs" / a.job_id / "manifest.json") or {}).get("mcp")
                    if job.get("mcp_servers") not in (None, "[]") else None)
             submitted = self._submitted(a.job_id)
-            attempts = [shell_flags(row) for row in self.store.query(
+            attempts = [scheduler.show_attempt_qos(shell_flags(row)) for row in self.store.query(
                 "SELECT * FROM attempts WHERE job_id=? ORDER BY seq", (a.job_id,))]
             accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
             job["review"] = stored_review_result(job, accepted["evidence_json"] if accepted else None)
@@ -11019,8 +11046,14 @@ class Daemon:
         return True
 
     def _launch(self, a: dict) -> None:
+        # Keep our place in admission order until we decide QoS or abandon the launch.
+        try:
+            self._launch_attempt(a)
+        finally:
+            self._pending_launches.discard(a["attempt_id"])
+
+    def _launch_attempt(self, a: dict) -> None:
         job = self._job(a["job_id"])
-        self._pending_launches.discard(a["attempt_id"])
         if job["cancel_requested_at"]:
             self._unlaunched(a, "cancelled-before-launch")
             return

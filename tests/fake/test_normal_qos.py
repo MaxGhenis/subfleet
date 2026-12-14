@@ -10,6 +10,7 @@ import pytest
 
 from subfleet import cli, daemon, scheduler
 from subfleet.contracts import AttemptState
+from subfleet.offline import Offline
 from tests.fake.test_admission_latency import fleet_daemon, measure
 from tests.fake.test_admission_priority import BUSY, QUIET
 from tests.fake.test_admission_ramp import fake_clock, finish, save_policy, snapshot, stamp
@@ -81,7 +82,7 @@ def test_launch_paths(service, callers, caller, requested, kind, granted):
         assert ("admission.normal_qos granted" if granted else "provider clamped to utility") in text
 
 
-def test_finished_ancestor_and_priority_precedence(service):
+def test_finished_ancestor_shares_the_cap_even_after_becoming_priority(service):
     root = job(service, "nonexistent-root", state="succeeded")
     parent = job(service, "nonexistent-parent", caller=OTHER, state="succeeded", parent_job_id=root)
     child = job(service, "nonexistent-child", caller=OTHER, parent_job_id=parent)
@@ -93,11 +94,110 @@ def test_finished_ancestor_and_priority_precedence(service):
     service.policy["admission"]["priority_callers"] = [CHOSEN]
     priority = job(service, "nonexistent-priority", caller=OTHER, parent_job_id=parent)
     service._admit()
-    assert launch(service, priority) == INHERIT
+    assert launch(service, priority) == []
     assert "class priority" in service.dispatch("why", {"job_id": priority})["text"]
     assert service._normal_qos_in_use() == 1
     service.store.update_attempt(service.store.list_attempts(child)[0]["attempt_id"], state="lost")
     assert service._normal_qos_in_use() == 0
+
+
+def test_priority_only_grant_is_reused_after_the_first_launch_ends(service):
+    service.policy["admission"].update(priority_callers=[CHOSEN], normal_qos={"callers": [], "max_running": 1})
+    first, second = (job(service, f"nonexistent-priority-{n}") for n in (1, 2))
+    service._admit()
+    assert service._normal_qos_in_use() == 0
+    assert launch(service, first) == INHERIT
+    attempt = service.store.list_attempts(first)[0]
+    assert json.loads(attempt["evidence_json"])["launch_qos"]["rule"] == "admission.normal_qos"
+    assert service._normal_qos_in_use() == 1
+    assert launch(service, second) == []
+    assert service.store.get_job(second)["state"] == "running"
+    finish(service, attempt, stamp(1))
+    assert service._normal_qos_in_use() == 0
+    third = job(service, "nonexistent-priority-3")
+    service._admit()
+    assert launch(service, third) == INHERIT
+    assert service._normal_qos_in_use() == 1
+
+
+@pytest.mark.parametrize("callers", [[OTHER], "*"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "faster-second-worker"])
+def test_priority_gets_the_shared_grant_in_admission_order(service, callers, reverse):
+    service.policy["admission"].update(priority_callers=[CHOSEN], normal_qos={"callers": callers, "max_running": 1})
+    ordinary = job(service, "nonexistent-earlier-submission", caller=OTHER)
+    priority = job(service, "nonexistent-later-priority")
+    service._admit()
+    admitted = service.store.query("SELECT job_id FROM attempts ORDER BY rowid")
+    assert [row["job_id"] for row in admitted] == [priority, ordinary]
+    if reverse:
+        assert launch(service, ordinary) == []
+        assert service._normal_qos_in_use() == 0  # Only the earlier worker can take its grant.
+        why = service.dispatch("why", {"job_id": ordinary})
+        assert "0 of 1 in use, 1 ahead in admission order" in why["text"]
+    assert launch(service, priority) == INHERIT
+    if not reverse:
+        assert launch(service, ordinary) == []
+    assert service._normal_qos_in_use() == 1
+    assert all(service.store.get_job(name)["state"] == "running" for name in (ordinary, priority))
+    finish(service, service.store.list_attempts(priority)[0], stamp(1))
+    next_job = job(service, "nonexistent-next-ordinary", caller=OTHER)
+    service._admit()
+    assert launch(service, next_job) == INHERIT
+    assert service._normal_qos_in_use() == 1
+
+
+def test_priority_cap_explained_in_why_and_show_even_after_release(service):
+    settings = service.policy["admission"]
+    settings.update(priority_callers=[CHOSEN], normal_qos={"callers": [], "max_running": 1})
+    first = job(service, "nonexistent-held")
+    service._admit()
+    assert launch(service, first) == INHERIT
+    second = job(service, "nonexistent-clamped")
+    reason = ("qos default requested; class priority; no normal-priority grant free (1 of 1 in use); "
+              "provider clamped to utility")
+    assert reason in service.dispatch("why", {"job_id": second})["text"].splitlines()
+    service._admit()
+    assert launch(service, second) == []
+    finish(service, service.store.list_attempts(first)[0], stamp(1))
+    settings["priority_callers"] = []
+    why = service.dispatch("why", {"job_id": second})
+    assert reason in why["text"].splitlines()
+    assert why["job"]["qos"] == {"requested": "default", "provider_qos": "utility", "reason": reason,
+                                 "started": None}
+    shown = service.dispatch("show", {"job_id": second})
+    assert shown["attempts"][0]["qos"]["reason"] == reason
+    assert Offline(service.root).show_job(second)["attempts"][0]["qos"] == shown["attempts"][0]["qos"]
+
+
+def test_priority_retry_keeps_one_grant_through_finalizing(service):
+    service.policy["admission"].update(priority_callers=[CHOSEN], normal_qos={"callers": [], "max_running": 1})
+    name = job(service, "nonexistent-retry")
+    service._admit()
+    assert launch(service, name) == INHERIT
+    first = service.store.list_attempts(name)[0]
+    service.store.update_attempt(first["attempt_id"], state="running")
+    service._begin_finalizing(first, {"rc": 1, "finished_at": stamp(1)})
+    assert service._normal_qos_in_use() == 1
+    other = job(service, "nonexistent-contender")
+    service._admit()
+    assert launch(service, other) == []
+    finish(service, first, stamp(2), retry=True)
+    assert service._normal_qos_in_use() == 0
+    service._admit()
+    assert len(service.store.list_attempts(name)) == 2
+    assert launch(service, name) == INHERIT
+    assert service._normal_qos_in_use() == 1
+
+
+def test_null_policy_leaves_priority_unclamped_without_a_grant(service):
+    service.policy["admission"].update(priority_callers=[CHOSEN], normal_qos=None)
+    name = job(service, "nonexistent-uncapped")
+    service._admit()
+    assert launch(service, name) == INHERIT
+    assert service._normal_qos_in_use() == 0
+    assert "launch_qos" not in json.loads(service.store.list_attempts(name)[0]["evidence_json"])
+    reason = "qos default requested; class priority (admission.priority_callers); provider starts unclamped"
+    assert service.dispatch("why", {"job_id": name})["job"]["qos"]["reason"] == reason
 
 
 def test_three_grants_and_a_full_limit_do_not_delay_any_start(service):
@@ -107,9 +207,8 @@ def test_three_grants_and_a_full_limit_do_not_delay_any_start(service):
     assert service._normal_qos_in_use() == 0
     service._admit()
     assert [launch(service, name) for name in names] == [INHERIT, INHERIT, INHERIT, []]
-    full = "3 of 3 normal-priority starts are in use"
-    assert full in service.dispatch("why", {"job_id": names[-1]})["text"]
-    assert full in cli.format_status(service.dispatch("daemon.status", {}))
+    assert "no normal-priority grant free (3 of 3 in use)" in service.dispatch("why", {"job_id": names[-1]})["text"]
+    assert "3 of 3 normal-priority starts are in use" in cli.format_status(service.dispatch("daemon.status", {}))
     assert all(service.store.get_job(name)["state"] == "running" for name in names)
 
 
@@ -130,8 +229,8 @@ def test_workers_share_last_grant_and_why_keeps_the_actual_rule(service, monkeyp
     with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as workers:
         patch.setattr(service, "_normal_qos_in_use", locked_count)
         results = list(workers.map(race, names))
-    assert sorted(results) == [[], INHERIT]
-    winner, other = names[results.index(INHERIT)], names[results.index([])]
+    assert results == [INHERIT, []]
+    winner, other = names
     assert "admission.normal_qos granted" in service.dispatch("why", {"job_id": winner})["text"]
     full = "1 of 1 normal-priority starts are in use"
     status = service.dispatch("daemon.status", {})
@@ -139,7 +238,7 @@ def test_workers_share_last_grant_and_why_keeps_the_actual_rule(service, monkeyp
     assert full in status["status"] and full in cli.format_status(status)
     service.store.update_attempt(service.store.list_attempts(winner)[0]["attempt_id"], state="succeeded")
     why = service.dispatch("why", {"job_id": other})
-    assert full in why["text"] and "clamped to utility" in why["text"]
+    assert "no normal-priority grant free" in why["text"] and "clamped to utility" in why["text"]
     assert service._normal_qos_in_use() == 0
 
 
