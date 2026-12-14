@@ -265,6 +265,7 @@ def test_a_daemon_that_is_older_than_the_op_says_so(monkeypatch, tmp_path):
     monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
     code, out, err = run(["sessions", "list"], monkeypatch, _sessions=unsupported)
     assert code == int(Exit.DAEMON_UNAVAILABLE) == 69
+    assert out == ""
     assert "older than the sessions kit" in err or "does not answer" in err
     assert "daemon stop" in err
 
@@ -761,8 +762,15 @@ def test_a_daemon_older_than_the_conversation_fence_is_refused_not_trusted(
     code, out, err = run(argv, monkeypatch)
     assert code == int(Exit.DAEMON_UNAVAILABLE) == 69, (out, err)
     assert "conversation_sessions" in err and "C-26.13" in err
-    assert "fix: subfleet daemon stop && subfleet daemon start" in err
-    assert out == ""
+    restart = "subfleet daemon stop && subfleet daemon start"
+    assert f"fix: {restart}" in err
+    if "--json" in argv:
+        result = json.loads(out)
+        assert result["ok"] is False and result["code"] == code
+        assert "conversation_sessions" in result["message"] and result["message"] in err
+        assert result["fix"] == restart
+    else:
+        assert out == ""
     assert daemon.submits == [] and daemon.pings == [] and daemon.records == []
     assert daemon.revives == {} and daemon.state_calls, "the reply was read, then refused"
 

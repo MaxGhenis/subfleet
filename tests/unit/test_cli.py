@@ -1428,7 +1428,8 @@ def test_show_json_with_out_is_a_usage_error(daemon, capsys):
     assert run_cli(["runs", "show", JOB, "--out", "--json"]) == 2
     captured = capsys.readouterr()
     result = json.loads(captured.out)
-    assert result["ok"] is False and result["code"] == 2 and result["fix"] is None
+    assert result["ok"] is False and result["code"] == 2
+    assert result["fix"] == "run them separately: `runs show <id> --json` and `runs show <id> --out`"
     assert "cannot also stream" in result["message"] and result["message"] in captured.err
 
 
