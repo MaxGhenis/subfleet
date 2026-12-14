@@ -662,7 +662,8 @@ class Suggestions:
 
     def add(self, *, request_id: str, words: dict, origin: str | None, origin_message: str | None,
             creator_session: str | None, creator_job: str | None, workspace: str | None, worktree: bool,
-            provider: str, model: str | None, workspace_kind: str = IN_PLACE, repository: str | None = None,
+            provider: str, model: str | None, routed_model: str | None = None,
+            workspace_kind: str = IN_PLACE, repository: str | None = None,
             per_origin: int = PER_ORIGIN_OPEN, open_max: int = OPEN_MAX) -> tuple[dict, bool]:
         """Record a suggestion; idempotent by request id and what it stands for. The
         bounds are counted in the transaction that would add one, so concurrent
@@ -672,6 +673,9 @@ class Suggestions:
             raise ValueError("invalid suggestion workspace plan")
         stands_for = digest(words=words, origin=origin, creator_session=creator_session, workspace=workspace,
                             worktree=worktree, provider=provider, model=model)
+        # The digest binds the original hint. The card carries its selected model.
+        if routed_model is not None:
+            model = routed_model
         with self.store.transaction() as tx:
             existing = tx.execute("SELECT * FROM suggestions WHERE request_id=?", (request_id,)).fetchone()
             if existing:

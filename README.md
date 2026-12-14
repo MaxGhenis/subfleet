@@ -8,6 +8,11 @@ v1 records remain available without delegating commands to the old installation.
 
 - Plan of record: `docs/plan.md` (plan B revision 4 as amended by the grafts from plan A and the round-2 reviews).
 - Binding contract for implementation: `docs/acceptance-contract.md`. Every module is built against it; every acceptance test names the clause it proves.
+  Edit the affected clause in place and cite its number in the tests. Give the
+  reason in the commit, and in a note under `docs/decisions/` when a later reader
+  will need it. Add nothing to the list under "Changes in version 3": it is closed,
+  because every open branch used to edit its first line. When two branches change
+  the same clause, settle them together and keep one definition.
 - Inputs: `docs/plan-a.md`, `docs/plan-b-rev4.md`, `docs/comparison.md`, `docs/reports/`.
 
 Native exact-revision agreement gates: [usage and integration notes](docs/gates.md).
@@ -46,6 +51,10 @@ require explicit opt-in. GitHub Actions runs the suite on macOS with Python 3.12
 and 3.14; process containment is tested on the same operating system as deployment.
 `bin/sf2` uses this checkout's environment and ignores inherited Python paths from
 v1. Keep it separate from the installed `subfleet` command during validation.
+
+When installing over an older release, start the new daemon once to upgrade
+the store. Only then stop it and close other store connections for optional
+offline compaction. See the [store upgrade procedure](docs/migration.md#store-upgrade-v2-to-v2).
 
 The tracked `bin/codex` PATH shim uses the installed native entrypoint at
 `~/.local/share/subfleet/current/venv/bin/subfleet`. After installing and verifying

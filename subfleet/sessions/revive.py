@@ -344,7 +344,7 @@ def model_for(candidate: Candidate, policy: dict[str, Any],
     if override:
         return override, f"operator substituted {override} for {candidate.model or 'unknown'}"
     if not candidate.model:
-        return None, "the session records no model; routing picks its own"
+        return None, "the session model could not be read"
     # Send the recorded ID intact, even when fresh work treats it as retired.
     return candidate.model, "the session's own recorded model"
 
@@ -425,6 +425,9 @@ def revive(sessions, policy: dict[str, Any], session_id: str, *,
                        task=task, tier=tier)
     result = sessions.submit(args, minted=request_id is None if minted is None else minted)
     job_id = result.get("job_id")
+    # The daemon can see a different projects directory from the CLI.
+    if result.get("revive_reason"):
+        pinned, why = result["revive_model"], result["revive_reason"]
     # Record only accepted submissions; refused requests did not change models.
     sessions.record_revive(
         session_id, dedupe_key=candidate.state.dedupe_key,

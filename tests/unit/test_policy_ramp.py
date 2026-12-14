@@ -20,8 +20,9 @@ def test_shipped_policy_preserves_raw_hash_and_disabled_ramp_defaults():
     # D-PROBE-DEADLINE1 adds the admission deadline to the shipped bytes,
     # D-WAKE-CALLER1 adds three session keys, D-FABLE52-1 updates the Fable
     # model and effort, and D-REVIEW-FAMILY1 updates the shipped reviewer
-    # choices. Loading ramp defaults still changes no bytes.
-    before = "3c6e7182cc665eddb0a49ff15367d0890cece65f628942bb46698ce73a938c8f"
+    # choices. C-11.11 adds fable51_resume for existing Fable 5.1 sessions.
+    # Loading ramp defaults still changes no bytes.
+    before = "7922349498fe6394124a175f1956ecaa06d1ef1e52c30a5ffdeb7d14f7a83754"
     assert "ramp" not in json.loads(DEFAULT_POLICY_PATH.read_bytes())["admission"]
     assert policy_hash(DEFAULT_POLICY_PATH) == before
     loaded = load_policy(DEFAULT_POLICY_PATH)

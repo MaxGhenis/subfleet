@@ -426,7 +426,10 @@ def _model_ids(policy: Mapping[str, Any]) -> dict[str, str]:
         index[short.lower()] = identifier
         index[identifier.lower()] = identifier
         if model.get("scope"):
-            index[str(model["scope"]).lower()] = identifier
+            # A shared quota scope belongs to the ordinary model when present.
+            scope = str(model["scope"]).lower()
+            if not model.get("resume_only") or scope not in index:
+                index[scope] = identifier
     for alias, short in (policy.get("retired") or {}).items():
         if short.lower() in index:
             index[alias.lower()] = index[short.lower()]

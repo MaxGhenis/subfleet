@@ -51,6 +51,8 @@ uv run python -c 'from pathlib import Path; from subfleet.doctor import check_gu
 ```
 
 Use the normal backed-up release installation and controlled daemon restart.
+Let the new daemon start once to migrate the store before stopping it again
+for [offline compaction](migration.md#store-upgrade-v2-to-v2).
 Preserve its configured state root, HOME/PATH, guard timeout/cache/TRUST
 overrides, and provider CLI wrappers (including `current/bin/codex` when the
 front-door shim points there). Staging at the state-root default requires no new

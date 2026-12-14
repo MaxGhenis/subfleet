@@ -74,6 +74,9 @@ def test_model_identity_for_small_policies(entries, alias):
     for pin in {*models, *retired, *(entry["id"] for entry in models.values())}:
         short = resolve_model(policy, pin, note=False)
         assert policy_model(policy, "claude", pin + "[1m]") == short
+        stored = policy_model(policy, "claude", pin + "[1m]", continuation=True)
+        matches = [name for name in models if models[name]["id"] == pin]
+        assert stored == next((name for name in matches if name in ordinary), matches[0] if matches else short)
         expected = (pin if pin in models else retired.get(pin)
                     or next((name for name in ordinary if models[name]["id"] == pin), None))
         try:
