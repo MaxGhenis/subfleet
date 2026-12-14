@@ -8149,7 +8149,10 @@ class Daemon:
                     # Capacity appeared between two jobs. Rebuild the queues
                     # in order under this pass's lock. Bound churn just as a
                     # moved route is bounded: further changes keep their wake.
-                    holds.clear()
+                    # Keep workspace failures already settled on this pass.
+                    holds = {job_id: hold for job_id, hold in holds.items()
+                             if hold["reason"] == "workspace" and "error_type" in hold}
+                    self._pass_holds[kind] = holds
                     self._admit_pass(holds, tally, kind=kind)
             except BaseException:
                 with self._admission_lock:
@@ -8502,10 +8505,10 @@ class Daemon:
         # keeps none and leaves the detached pass's alone.
         probe_line: list[tuple[str, str, frozenset[str] | None]] = []
         ramp_hold: dict | None = None
-        workspace_skips: set[str] = set()
+        workspace_skips = set(holds)  # Only finished workspace errors carry over on a repeat.
         if kind == "detached":
             self._push_preparation_offered = False
-            workspace_skips = self._reap_push_workspaces(holds)
+            workspace_skips.update(self._reap_push_workspaces(holds))
             self._disk.begin_pass(self.policy, self._disk_rows() if disk_settings(self.policy)["enabled"] else (), utcnow())
             self._save_disk_floor()
             self._save_disk_latch()
@@ -8687,7 +8690,7 @@ class Daemon:
                 return older
             return None
 
-        def check_opening():
+        def check_opening(job, routed_job, retry, extra_exclusions):
             """A route only. No workspace, probe, retry count or verdict write."""
             selected = (retry if retry and self._retry_waits_on_a_slot(retry, extra_exclusions, desktop_account)
                         else routed_job)
@@ -8713,7 +8716,8 @@ class Daemon:
             if until <= utcnow():
                 return
             try:
-                candidate, check = check_opening()
+                previous, exclusions, retry = self._retry_pin(row)
+                candidate, check = check_opening(row, self._route_job(row, previous), retry, exclusions)
             except Unroutable:
                 return  # The due look owns the error and its retry count.
             watch_route(candidate, check, until=until)
@@ -8786,7 +8790,13 @@ class Daemon:
                     self._capacity_news[job["job_id"]] = True
             else:
                 self._capacity_news.pop(job["job_id"], None)
-            if job["job_id"] in workspace_skips and job["wait_reason"] != "workspace":
+            tier = scheduler.waiter_class(job, job["tier"] or default_tier)
+            klass = (scheduler.priority_class(job, liveness, policy=self.policy, jobs=priority_jobs)
+                     if job["kind"] != "turn" else "attended")
+            if job["job_id"] in workspace_skips:
+                # The reaper already decided this job. Only watch its start:
+                # even a missing pin must not replace the error or its clock.
+                keep_workspace_start(job)
                 continue
             if task_hold_read[0] != self._task_hold_epoch:
                 task_hold_read = [self._task_hold_epoch]
@@ -8809,10 +8819,6 @@ class Daemon:
                 job = self._task_hold_ended(job, holds=holds)
                 if job is None:
                     continue                    # C-11.10: held again since the door's read
-            tier = job["tier"] or default_tier
-            tier = scheduler.waiter_class(job, tier)     # C-26.9: turns queue apart from detached jobs
-            klass = (scheduler.priority_class(job, liveness, policy=self.policy, jobs=priority_jobs)
-                     if job["kind"] != "turn" else "attended")
             if job["wait_reason"] == "route" and job["next_check_at"] and job["next_check_at"] > utcnow():
                 # C-6.12: not a capacity wait, so it holds nobody back (C-6.9) and
                 # no released lease brings it forward. It says what it met.
@@ -8850,6 +8856,19 @@ class Daemon:
                 if hold:
                     holds[job["job_id"]] = hold
                     continue
+            if job["wait_reason"] == "workspace" and job["next_check_at"] and job["next_check_at"] > utcnow():
+                # C-6.8: neither a pin nor an all-lanes refusal can replace
+                # the deferral before its retry. Keep the last error visible.
+                self._capacity_waits.pop(job["job_id"], None)
+                last = self._holds_by_kind[kind].get(job["job_id"], {})
+                hold = {"reason": "workspace"}
+                if last.get("reason") == "workspace" and "error_type" in last:
+                    hold.update(last)
+                if not saturated.get(kind):
+                    hold["next_check_at"] = job["next_check_at"]
+                holds[job["job_id"]] = hold
+                keep_workspace_start(job)
+                continue
             if job["pinned_lane"] and job["wait_reason"] not in ("approval", "uncertain"):
                 # C-11.8: a job pinned to a lane that can never admit it is held here,
                 # every pass, before it could wait behind or ahead of anyone (C-6.9):
@@ -8883,13 +8902,11 @@ class Daemon:
                 if job is None:
                     continue                    # C-11.10: held since the door's look
             due = not (job["next_check_at"] and job["next_check_at"] > utcnow())
-            if (job["kind"] != "turn" and job["wait_reason"] not in ("approval", "uncertain")
-                    and (due or job["wait_reason"] != "workspace")):
+            if job["kind"] != "turn" and job["wait_reason"] not in ("approval", "uncertain"):
                 # C-6.13: at the door, before any git: a saturated machine holds the
                 # detached jobs of the classes its guard names. Never a turn or
                 # priority job. A due workspace retry is held too, before its git
-                # (review of PR #72); one whose clock runs still reports `workspace`
-                # (C-6.11).
+                # (review of PR #72).
                 busy = self._disk_hold(klass) or scheduler.machine_hold(self.policy, reading, klass)
                 if not busy and job["kind"] != "turn" and ramp_config["enabled"]:
                     # Once full, ordinary placements stop for this whole pass.
@@ -8911,9 +8928,6 @@ class Daemon:
             # C-6.9, C-9.5: FIFO must see the same live steer as routing,
             # including when a backed-off waiter is not due for evaluation.
             routed_job = self._route_job(job, previous)
-            if job["job_id"] in workspace_skips:
-                keep_workspace_start(job)
-                continue
             models = scheduler.demand_models(self.policy, routed_job if let_go else retry or routed_job)
             if routed_job.get("capacity_steer"):
                 original = scheduler.demand_models(self.policy, job)
@@ -9077,7 +9091,7 @@ class Daemon:
                          # Another clock can become due after the census.
                          or (own_probe and (freed or index + 1 < len(ordered))))):
                 try:
-                    candidate, check = check_opening()
+                    candidate, check = check_opening(job, routed_job, retry, extra_exclusions)
                     if candidate.chosen_lane:
                         hurried = not own_probe or not self._needs_probe(candidate, job)
                     if own_probe and not hurried:
@@ -9087,7 +9101,6 @@ class Daemon:
                 except Unroutable:
                     pass  # Keep the clock. Route errors are counted only at a look.
             if job["next_check_at"] and job["next_check_at"] > utcnow() and not hurried:
-                keep_workspace_start(job)
                 # C-11.8: a job every lane refuses now for a reason no wait ends waits
                 # for nothing another job could take, however its clock was set (a
                 # transient retry's 60 s, or lanes that turned since its last look).

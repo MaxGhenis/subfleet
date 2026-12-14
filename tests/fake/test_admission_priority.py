@@ -10,10 +10,12 @@ its machine reading and its registry reads, with fake providers and no process.
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import os
 import tempfile
 import time
+from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
@@ -894,6 +896,63 @@ def test_open_lane_probe_free_look_cannot_spend_the_provider_clock(opening, monk
     measured(service, "codex-1")
     service._admit()
     assert probes.jobs() == [head] and reservation_order(service) == [head]
+
+
+@pytest.mark.parametrize("caller", ["fixture-first", LIVE_SESSION, "fixture-away"],
+                         ids=["priority", "session", "background"])
+@pytest.mark.parametrize("tier", ["trivial", "easy", "standard", "hard"])
+def test_finished_workspace_error_precedes_pin_until_retry(opening, tmp_path, monkeypatch, caller, tier):
+    service, harness, advance = opening
+    live_session(tmp_path, monkeypatch)
+    job = submit(service, harness, "fixture-failed-build", tier=tier, caller_session=caller,
+                 pinned_lane="codex-1")
+    finished = Future()
+    finished.set_exception(OSError(errno.ENOSPC, "fixture storage full"))
+    service._push_workspaces[job] = finished
+    service.store.update_job(job, state="waiting", wait_reason="workspace", pinned_lane="fixture-missing")
+
+    deadline = after(5)
+    for elapsed in (0, 4):
+        advance(elapsed)
+        service._admit()
+        row = service.store.get_job(job)
+        assert (row["state"], row["wait_reason"], row["next_check_at"]) == ("waiting", "workspace", deadline)
+        assert service._holds[job]["reason"] == "workspace"
+        assert service._holds[job]["error_type"] == "OSError"
+        assert service._workspace_deferrals[job] == 1
+        assert job not in service._push_workspaces and job not in service._pin_episodes
+
+    advance(1)
+    service._admit()
+    assert service._holds[job]["reason"] == "pin-unadmittable"
+    assert not service.store.list_attempts(job)
+
+
+def test_open_lane_revisit_keeps_another_jobs_workspace_error(opening, monkeypatch):
+    service, harness, _ = opening
+    measured(service, "codex-1")
+    closed = service.store.add_closure(Closure("codex-1", "account", after(120),
+                                              ClosureReason.OPERATOR_HOLD, ClockSource.REPORTED, "fixture"))
+    head = submit(service, harness, "fixture-waiter", caller_session="fixture-first")
+    failed = submit(service, harness, "fixture-deferred")
+    later = submit(service, harness, "fixture-later")
+    prepare = service._workspace
+
+    def open_on_later(row):
+        if row["job_id"] == failed:
+            raise OSError(errno.ENOSPC, "fixture storage full")
+        if row["job_id"] == later:
+            release(service, closed)
+            service.store.update_job(failed, pinned_lane="fixture-missing")
+            monkeypatch.setattr(service, "_workspace", prepare)
+        return prepare(row)
+
+    monkeypatch.setattr(service, "_workspace", open_on_later)
+    service._admit()
+    assert reservation_order(service) == [head]  # The opening caused a repeat.
+    assert service.store.get_job(failed)["wait_reason"] == "workspace"
+    assert service._holds[failed]["error_type"] == "OSError"
+    assert service._workspace_deferrals[failed] == 1
 
 
 def test_open_lane_long_workspace_clock_releases_the_start_at_thirty_seconds(opening, monkeypatch):
