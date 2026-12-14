@@ -1,8 +1,8 @@
 """Settled retention archives on another volume and back (C-8.8, D-ARCHIVE-OFFLOAD1).
 
-Every archive here is a real one: a `retention_world.World` job retired by
-`retention.maintenance`, so manifests, summaries, stored-file names and bundles
-are the retention builder's own. Stand-in volumes are folders in the test's
+Each archive starts as a `retention_world.World` job retired by
+`retention.maintenance`. For jobs without a worktree the fixture also records
+the World's source repository in the manifest. Stand-in volumes are folders in the test's
 temporary directory, behind the one seam for volume identity,
 `retention_volume.volumes` (`Volumes` below). Crashes are injected through
 `retention_offload.HOOK`, which the code calls at each named step.
@@ -35,6 +35,7 @@ The brief's invariants, each with what holds it:
 """
 from __future__ import annotations
 
+import binascii
 import ctypes
 import hashlib
 import json
@@ -108,7 +109,8 @@ class Volumes:
 DIRS = ["", "d", "d/e", "ö", "日本"]
 NAMES = ["a", "b.txt", "é", "sp ace", "empty"]
 rel_path = st.tuples(st.sampled_from(DIRS), st.sampled_from(NAMES)).map(lambda t: f"{t[0]}/{t[1]}" if t[0] else t[1])
-content = st.binary(max_size=3000) | st.just(b"")
+# Arbitrary leading bytes can identify an opaque container or a loose Git object.
+content = st.binary(max_size=1500).map(binascii.hexlify) | st.just(b"")
 files = st.lists(st.tuples(rel_path, content), max_size=5, unique_by=lambda f: f[0])
 SHAPES = st.fixed_dictionaries({
     "job": files,                     # the job directory's files
@@ -153,6 +155,18 @@ class Archives:
                                        holders=lambda watches, **_: {}, clock=Clock())
         assert result["pruned"] == [job_id], result
         archive = w.root / "archive" / job_id
+        if wt is None:
+            # A job-only archive normally has no recorded repository and must
+            # stay local. Give this no-bundle fixture its actual source.
+            manifest = archive / "manifest.json"
+            doc = json.loads(manifest.read_bytes())
+            doc["git"]["common"] = str((w.repo / ".git").resolve())
+            raw = rarch._canonical(doc)
+            manifest.write_bytes(raw)
+            summary = archive / "summary.json"
+            totals = json.loads(summary.read_bytes())
+            totals["manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+            summary.write_bytes(rarch._canonical(totals))
         self.cache[key] = archive
         return archive
 
@@ -463,7 +477,7 @@ def test_dry_run_writes_nothing(archives, volumes, tmp_path, shapes, keep, limit
 # --- example tests ------------------------------------------------------------------------------------
 
 RICH = {"job": [("a", b"alpha\n"), ("d/e/b.txt", b"nested\n"), ("ö/é", "ünïcödé".encode()), ("empty", b""),
-                ("d/sp ace", os.urandom(5000))],
+                ("d/sp ace", bytes(range(250)) * 20)],
         "worktree": True, "tree": [("b.txt", b"untracked\n"), ("日本/a", b"\x00\x01binary")],
         "commit": True, "hardlink": True}
 PLAIN = {"job": [("a", b"only the job directory\n")], "worktree": False, "tree": [], "commit": False,

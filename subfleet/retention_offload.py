@@ -106,6 +106,7 @@ _GROUP_BYTES = 64 << 20
 _RECALL = ".recall."
 _STUB_TEMP = re.compile(r"^\.offload\.json\.[0-9]+\.tmp$")
 _SUFFIX = re.compile(r"^(.+)\.([0-9]+)$")
+_MANIFEST_MISMATCH = "manifest.json is not the one summary.json recorded"
 _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 
 #: Crash injection: tests set a function that raises at a named step.
@@ -350,7 +351,7 @@ def plan(root: Path, name: str, *, for_offload: bool = False) -> Plan:
         os.close(folder_fd)
     digest = hashlib.sha256(raw).hexdigest()
     if summary.get("manifest_sha256") and summary["manifest_sha256"] != digest:
-        raise ValueError("manifest.json is not the one summary.json recorded")
+        raise ValueError(_MANIFEST_MISMATCH)
     try:
         manifest = screen.decode(raw) if for_offload else json.loads(raw)
         stores: dict[str, tuple[int, str]] = {}
@@ -1326,8 +1327,10 @@ def offload(root: Path, to: Path, *, cleared: Path | None = None,
             continue
         except Exception as exc:
             # Parser errors can contain the excluded path or record itself.
-            reason = "manifest.json is not the one summary.json recorded"
-            _held(report, name, "unreadable", reason if str(exc) == reason else "manifest.json unreadable")
+            reason = "manifest.json unreadable"
+            if str(exc) == _MANIFEST_MISMATCH:
+                reason += f": {_MANIFEST_MISMATCH}"
+            _held(report, name, "unreadable", reason)
             continue
         if item is None:
             report["skipped"].append({"archive": name, "reason": "no stored files and no bundle: nothing to move"})
@@ -1343,8 +1346,9 @@ def offload(root: Path, to: Path, *, cleared: Path | None = None,
         refused.append(f"volume {where.volume.name!r} has {where.volume.free} bytes free; the batch needs "
                        f"{allocated} bytes for data blocks and file records plus 10% ({need})")
     report["refused"] = refused
-    if refused or dry_run or not batch:
+    if refused or dry_run:
         return report
+    # A crash after the final stub write leaves a lock but no work to select.
     sweep_stale_locks(root)
     for item in batch:
         result = _offload_locked(root, item, where, keep_internal, max_files, policy)
@@ -1365,7 +1369,10 @@ def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: 
                 try:
                     found = plan(root, name, for_offload=True)
                 except Exception:
-                    raise screen.Hold("unreadable") from None
+                    # Losing a selected archive under lock is a failed recheck.
+                    # Keep the path and any parser details out of the report.
+                    return {**result, "outcome": "failed", "rule": "unreadable",
+                            "error": screen.REASONS["unreadable"]}
                 if found.manifest_sha256 != item.manifest_sha256:
                     raise Failed("manifest.json changed after planning")
                 if max_files is not None and len(found.stores) > max_files:

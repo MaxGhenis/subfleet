@@ -256,6 +256,42 @@ class _Scan:
                 self.container(path, data)
         _require(required is None)
 
+    def payload(self, plan: Plan, payload: int, job: dict, bundle_sha256: str | None,
+                fallback: Callable[[], int] | None = None) -> str | None:
+        if plan.stores:
+            try:
+                folder = rfs.open_dir("files", dir_fd=payload)
+            except FileNotFoundError:
+                raise Hold("integrity") from None
+            try:
+                self.stored(plan, folder, job)
+            finally:
+                os.close(folder)
+        else:
+            self.stored(plan, payload, job)
+        digest = None
+        if plan.bundle:
+            try:
+                self.tick(plan.bundle_bytes)
+                try:
+                    data = _payload(payload, plan.bundle, plan.bundle_bytes, bundle_sha256)
+                except Hold as error:
+                    # A copying stub may already have an intact external bundle.
+                    if error.rule != "integrity" or not fallback:
+                        raise
+                    try:
+                        data = _payload(fallback(), plan.bundle, plan.bundle_bytes, bundle_sha256)
+                    except Exception:
+                        raise error from None
+                digest = hashlib.sha256(data).hexdigest()
+                _Bundle(self, plan.manifest["git"]).check(data)
+            except Hold:
+                raise
+            except Exception:
+                raise Hold("git") from None
+        self.tick()
+        return digest
+
     def index(self, data: bytes, fmt: str) -> None:
         """Read ordinary, unsplit Git indexes. Compressed paths stay here."""
         _require(fmt in ("sha1", "sha256"), "git")
@@ -626,37 +662,15 @@ def check(policy: Policy, plan: Plan, archive: int, payload: int,
         jobs = rows["rows"]["jobs"]
         _require(isinstance(jobs, list) and len(jobs) == 1 and jobs[0]["job_id"] == plan.job_id)
         scan.strings(rows, "records")
-        job = jobs[0]
-        if plan.stores:
-            folder = rfs.open_dir("files", dir_fd=payload)
-            try:
-                scan.stored(plan, folder, job)
-            finally:
-                os.close(folder)
-        else:
-            scan.stored(plan, payload, job)
-        digest = None
-        if plan.bundle:
-            try:
-                scan.tick(plan.bundle_bytes)
-                try:
-                    data = _payload(payload, plan.bundle, plan.bundle_bytes, bundle_sha256)
-                except Hold as error:
-                    # A copying stub may already have an intact external bundle.
-                    if error.rule != "integrity" or not fallback:
-                        raise
-                    try:
-                        data = _payload(fallback(), plan.bundle, plan.bundle_bytes, bundle_sha256)
-                    except Exception:
-                        raise error from None
-                digest = hashlib.sha256(data).hexdigest()
-                _Bundle(scan, plan.manifest["git"]).check(data)
-            except Hold:
+        try:
+            return scan.payload(plan, payload, jobs[0], bundle_sha256, fallback)
+        except Hold as error:
+            if payload == archive or error.rule != "integrity":
                 raise
-            except Exception:
-                raise Hold("git") from None
-        scan.tick()
-        return digest
+        # Removal may have been marked before the first unlink. Repair a
+        # damaged external copy only from a complete, independently screened
+        # internal copy, within the same budget and without a bundle fallback.
+        return scan.payload(plan, archive, jobs[0], bundle_sha256)
     except Hold:
         raise
     except Exception:

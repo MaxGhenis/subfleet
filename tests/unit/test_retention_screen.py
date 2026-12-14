@@ -302,20 +302,23 @@ def test_recheck_under_lock_before_copy(synthetic, monkeypatch, change):
     assert not a.external.exists() and not (a.internal / off.STUB).exists()
 
 
-def test_interrupted_copy_rescreens_and_refreshes_proof(synthetic, monkeypatch):
-    a = synthetic(2, bundle=False)
-
+def interrupt_at(a: Archive, monkeypatch, step: str) -> None:
     class Interrupted(BaseException):
         pass
 
-    def interrupt(step):
-        if step == "copy-file":
+    def interrupt(current):
+        if current == step:
             raise Interrupted
 
     with monkeypatch.context() as patch:
         patch.setattr(off, "HOOK", interrupt)
         with pytest.raises(Interrupted):
             a.offload()
+
+
+def test_interrupted_copy_rescreens_and_refreshes_proof(synthetic, monkeypatch):
+    a = synthetic(2, bundle=False)
+    interrupt_at(a, monkeypatch, "copy-file")
     before = off.read_stub(a.root, a.name)
     assert before["state"] == "copying"
     assert before["screen"]["cleared_sha256"] == hashlib.sha256(a.cleared.read_bytes()).hexdigest()
@@ -331,6 +334,25 @@ def test_interrupted_copy_rescreens_and_refreshes_proof(synthetic, monkeypatch):
     stub = off.read_stub(a.root, a.name)
     assert stub["screen"] == {"result": "cleared", "manifest_sha256": stub["manifest_sha256"],
                               "cleared_sha256": hashlib.sha256(a.cleared.read_bytes()).hexdigest()}
+
+
+def test_repair_screens_the_complete_internal_copy_against_the_current_policy(synthetic, monkeypatch):
+    a = synthetic(1, bundle=False)
+    stored(a, "prompt.md", b"nonexistent-private-input")
+    interrupt_at(a, monkeypatch, "removing")
+    before = off.read_stub(a.root, a.name)
+    assert off.external_authoritative(before)
+    external = next((a.external / "files").iterdir())
+    external.write_bytes(b"damaged")
+    policy = json.loads(a.cleared.read_bytes())
+    a.cleared.write_text(json.dumps({**policy, "patterns": ["nonexistent-private-input"]}))
+
+    result = a.offload()
+
+    assert result["rule"] == "records" and "private-input" not in json.dumps(result)
+    assert off.read_stub(a.root, a.name) == before
+    assert external.read_bytes() == b"damaged"
+    assert next((a.internal / "files").iterdir()).read_bytes() == b"nonexistent-private-input"
 
 
 def test_unexpected_error_and_deadline_are_holds(synthetic, monkeypatch):
