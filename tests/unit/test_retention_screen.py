@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import struct
 import tarfile
 import zipfile
@@ -141,6 +142,19 @@ def test_job_record_contents_in_a_cleared_repository(synthetic, name, data):
     a = synthetic(1, bundle=False)
     stored(a, name, data)
     held(a, "records", "frs")
+
+
+@pytest.mark.parametrize("leaf", ["stdout", "stream.jsonl", "stream.frozen-nonexistent.jsonl"])
+def test_provider_streams_require_decoded_json_lines(synthetic, leaf):
+    a = synthetic(1, bundle=False)
+    path = f"attempt/{leaf}"
+    first = b'{"type":"nonexistent"}\n'
+    stored(a, path, first)
+    assert dry(a)["batch_archives"] == 1
+    stored(a, path, first + br'{"item":{"type":"command_execution","command":"nonexistent F\u0052S.csv"}}')
+    held(a, "records", "nonexistent F")
+    stored(a, path, first + b'{"item":')
+    held(a, "unreadable")
 
 
 def nested_zip(path: str) -> bytes:
@@ -316,6 +330,46 @@ def interrupt_at(a: Archive, monkeypatch, step: str) -> None:
             a.offload()
 
 
+def observe_writes(monkeypatch):
+    # Inspect actual writes, including temporaries removed on failure.
+    written = bytearray()
+    write = os.write
+
+    def observe(fd, data):
+        count = write(fd, data)
+        written.extend(data[:count])
+        return count
+
+    monkeypatch.setattr(os, "write", observe)
+    return written
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_rejected_bytes_never_reach_a_staging_write(synthetic, monkeypatch, resume):
+    a = synthetic(1, bundle=resume)
+    relative = BUNDLE if resume else next(iter(a.payloads))
+    changed = b"!" * len(a.payloads[relative])
+    source = a.internal / relative
+    if resume:
+        interrupt_at(a, monkeypatch, "copy-bundle")
+        source.write_bytes(changed)
+        # Screening can still read and verify the external bundle. A later
+        # failed comparison must not stage the rejected internal version.
+        digest = off._digest_at
+        monkeypatch.setattr(off, "_digest_at", lambda fd, name, size:
+                            None if name == BUNDLE else digest(fd, name, size))
+    else:
+        def change(step):
+            if step == "stub-copying":
+                source.write_bytes(changed)
+        monkeypatch.setattr(off, "HOOK", change)
+
+    written = observe_writes(monkeypatch)
+    assert a.offload()["outcome"] == "failed"
+    assert changed not in written
+    assert source.read_bytes() == changed
+
+
 def test_interrupted_copy_rescreens_and_refreshes_proof(synthetic, monkeypatch):
     a = synthetic(2, bundle=False)
     interrupt_at(a, monkeypatch, "copy-file")
@@ -421,6 +475,80 @@ def test_referenced_prompt_must_be_readable_even_under_another_name(synthetic):
     held(a, "records")
 
 
+@pytest.mark.parametrize("original", [None, "/nonexistent-elsewhere", "/nonexistent-job"])
+def test_prompt_reference_requires_one_matching_job_file(synthetic, original):
+    a = synthetic(1, bundle=False)
+    stored(a, "notes", b"nonexistent SPI input" if original is None else b"neutral")
+    doc = manifest(a)
+    job = doc["trees"]["job"]
+    if original:
+        job["original"] = original
+    if original == "/nonexistent-job":
+        job["entries"].append(dict(job["entries"][0]))
+    update(a, doc)
+    (a.internal / "rows.json").write_text(json.dumps(a.rows(prompt_path="/nonexistent-job/notes")))
+    held(a, "unreadable")
+
+
+@pytest.mark.parametrize("gap", ["end", "before-directory", "between-members"])
+def test_zip_must_account_for_all_bytes(synthetic, gap):
+    a = synthetic(1, bundle=False)
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("nonexistent.txt", b"neutral")
+        archive.writestr("nonexistent-two.txt", b"neutral")
+        archive.comment = b"neutral"
+    data = bytearray(stream.getvalue())
+    stored(a, "neutral", data)
+    assert dry(a)["batch_archives"] == 1
+    extra = b"7z\xbc\xaf\x27\x1c"
+    end = data.index(b"PK\x05\x06")
+    directory = data.index(b"PK\x01\x02")
+    if gap != "end":
+        struct.pack_into("<I", data, end + 16, directory + len(extra))
+        position = directory
+        if gap == "between-members":
+            position = data.index(b"PK\x03\x04", 1)
+            second = data.index(b"PK\x01\x02", directory + 1)
+            struct.pack_into("<I", data, second + 42, position + len(extra))
+        data[position:position] = extra
+    else:
+        data.extend(extra)
+    stored(a, "neutral", data)
+    held(a, "opaque")
+
+
+@pytest.mark.parametrize("checksum", [b"000000\0 ", b"broken\0 "])
+def test_damaged_old_tar_with_no_magic_is_opaque(synthetic, checksum):
+    a = synthetic(1, bundle=False)
+    header = bytearray(tarfile.TarInfo("nonexistent.txt").tobuf())
+    header[257:] = bytes(512 - 257)
+    header[148:156] = checksum
+    stored(a, "neutral", header + bytes(1024))
+    held(a, "opaque")
+
+
+@pytest.mark.parametrize("step", ["repairing", "stage-entry"])
+def test_clearance_revoked_immediately_before_payload_write(synthetic, monkeypatch, step):
+    a = synthetic(1, bundle=False)
+    relative, data = next(iter(a.payloads.items()))
+    assert a.offload(keep_internal=True)["outcome"] == "verified"
+    target = a.external / relative
+    target.write_bytes(b"damaged")
+    written = observe_writes(monkeypatch)
+
+    def revoke(current):
+        if current == step:
+            a.cleared.write_text('{"repositories":[]}')
+
+    monkeypatch.setattr(off, "HOOK", revoke)
+    report = off.offload(a.root, a.target, cleared=a.cleared)
+    assert data not in written
+    assert report["screen"]["changed"]["count"] == 1
+    assert target.read_bytes() == b"damaged"
+    assert (a.internal / relative).read_bytes() == data
+
+
 def test_policy_changes_after_stub_still_stop_before_external_access(synthetic, monkeypatch):
     a = synthetic(1, bundle=False)
 
@@ -429,9 +557,166 @@ def test_policy_changes_after_stub_still_stop_before_external_access(synthetic, 
             a.cleared.write_text('{"repositories":[]}')
 
     monkeypatch.setattr(off, "HOOK", change)
-    assert a.offload()["rule"] == "changed"
+    report = off.offload(a.root, a.target, cleared=a.cleared)
+    assert report["refused"] == [screen.REASONS["changed"]]
+    assert report["results"][0]["rule"] == "changed"
     assert not list(a.target.iterdir())
     assert off.read_stub(a.root, a.name)["state"] == "copying"
+
+
+def on_lock(monkeypatch, change):
+    enter = off.ArchiveLock.__enter__
+
+    def changed(lock):
+        result = enter(lock)
+        change(lock.name)
+        return result
+
+    monkeypatch.setattr(off.ArchiveLock, "__enter__", changed)
+
+
+@pytest.mark.parametrize("input_name", ["rows.json", BUNDLE])
+def test_selected_bytes_must_match_even_when_both_versions_clear(synthetic, monkeypatch, input_name):
+    a = synthetic()
+    path = a.internal / input_name
+    if input_name == BUNDLE:
+        doc = manifest(a)
+        head = doc["git"]["bundle_heads"][REF].encode()
+        raw = path.read_bytes().replace(b"\n\n", b"\n" + head + b" refs/tags/nonexistent-old\n\n", 1)
+        doc["git"]["bundle_bytes"] = len(raw)
+        update(a, doc)
+    else:
+        raw = json.dumps(a.rows(prompt="nonexistent-old")).encode()
+    path.write_bytes(raw)
+    on_lock(monkeypatch, lambda _: path.write_bytes(raw.replace(b"nonexistent-old", b"nonexistent-new")))
+    result = a.offload()
+    assert result["outcome"] == "failed" and "changed after planning" in result["error"]
+    assert not a.external.exists()
+
+
+@pytest.mark.parametrize("damage", ["rows", "payload", "stub", "uuid"])
+def test_selected_unreadable_input_fails_generically(synthetic, monkeypatch, damage):
+    a = synthetic(1, bundle=False)
+
+    def change(_):
+        if damage == "rows":
+            (a.internal / "rows.json").write_bytes(b"{")
+        elif damage == "payload":
+            next((a.internal / "files").iterdir()).unlink()
+        elif damage == "stub":
+            (a.internal / off.STUB).write_bytes(b"{")
+        else:
+            (a.internal / off.STUB).write_text(json.dumps({
+                "archive": a.name, "format": off.FORMAT, "state": "copying",
+                "volume": {"name": "nonexistent", "uuid": 42}, "path": "nonexistent"}))
+
+    on_lock(monkeypatch, change)
+    result = a.offload()
+    assert result["outcome"] == "failed" and result["error"] == screen.REASONS["unreadable"]
+    assert not a.external.exists()
+
+
+@pytest.mark.parametrize("source", ["target", "unlisted", "snapshot", "journal"])
+def test_locked_report_and_log_redact_unchecked_details(synthetic, monkeypatch, source):
+    a = synthetic(1, bundle=False)
+    secret = "nonexistent-FRS-path"
+    if source == "target":
+        stub = {"archive": a.name, "format": off.FORMAT, "state": "copying",
+                "volume": {"uuid": "nonexistent", "name": "nonexistent"}, "path": secret}
+        on_lock(monkeypatch, lambda _: (a.internal / off.STUB).write_text(json.dumps(stub)))
+    elif source == "unlisted":
+        (a.internal / "files" / secret).write_bytes(b"neutral")
+    else:
+        interrupt_at(a, monkeypatch, "copied")
+        marker = a.external / off.OWNER
+        if source == "snapshot":
+            marker.write_bytes(b"{")
+        else:
+            with marker.open("ab") as stream:
+                stream.write(hashlib.sha256(b"{").hexdigest().encode() + b" {\n")
+
+    report = off.offload(a.root, a.target, cleared=a.cleared)
+    result = report["results"][0]
+    if source == "unlisted":
+        assert result["outcome"] == "offloaded" and result["left_internal"]
+        assert (a.internal / "files" / secret).exists()
+    elif source == "target":
+        assert result["outcome"] == "skipped"
+    else:
+        assert result["outcome"] == "failed" and off.OWNER in result["error"]
+    log = a.internal.parent / off.LOG
+    output = json.dumps(report) + (log.read_text() if log.exists() else "")
+    assert secret not in output and "Expecting property" not in output and "line 1 column" not in output
+
+
+def test_bundle_fallback_charges_both_read_attempts(synthetic, monkeypatch):
+    a = synthetic(0)
+    interrupt_at(a, monkeypatch, "copy-bundle")
+    size = len(a.payloads[BUNDLE])
+    (a.internal / BUNDLE).write_bytes(bytes(size))
+    assert dry(a)["batch_archives"] == 1
+    init = screen._Scan.__init__
+
+    def one_read(scan, policy):
+        init(scan, policy)
+        scan.remaining = size
+
+    monkeypatch.setattr(screen._Scan, "__init__", one_read)
+    report = dry(a)
+    assert not report["batch"] and report["screen"]["limit"]["count"] == 1
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("replacement", [None, b"{", b'{"repositories":[]}'])
+def test_selection_policy_loss_refuses_the_run(synthetic, monkeypatch, dry_run, replacement):
+    a = synthetic(1, bundle=False)
+    select = off._select
+
+    def revoke(*args):
+        selected = select(*args)
+        if replacement is None:
+            a.cleared.unlink()
+        else:
+            a.cleared.write_bytes(replacement)
+        return selected
+
+    monkeypatch.setattr(off, "_select", revoke)
+    report = off.offload(a.root, a.target, cleared=a.cleared, dry_run=dry_run)
+    assert report["refused"] == [screen.REASONS["changed"]]
+    assert not report["results"] and not a.external.exists()
+
+
+def test_revocation_after_verification_stops_removal_and_later_archives(synthetic, monkeypatch):
+    a = synthetic(2, bundle=False)
+    b = synthetic(1, bundle=False, beside=a)
+
+    def revoke(step):
+        if step == "verified":
+            a.cleared.unlink(missing_ok=True)
+
+    monkeypatch.setattr(off, "HOOK", revoke)
+    report = off.offload(a.root, a.target, cleared=a.cleared)
+    assert report["refused"] == [screen.REASONS["changed"]]
+    assert len(list((a.internal / "files").iterdir())) == 2
+    assert len(report["results"]) == 1 and not b.external.exists()
+
+
+def test_planning_and_locked_skips_share_one_display_limit(synthetic, monkeypatch):
+    a = synthetic(1, bundle=False)
+    for _ in range(101):
+        synthetic(1, bundle=False, beside=a)
+
+    def exclude(name):
+        rows = {"schema": manifest(a)["schema"], "job_id": name,
+                "rows": {"jobs": [{"job_id": name, "prompt": "nonexistent FRS"}]}}
+        (a.internal.parent / name / "rows.json").write_text(json.dumps(rows))
+
+    exclude(a.name)
+    on_lock(monkeypatch, exclude)
+    report = off.offload(a.root, a.target, cleared=a.cleared)
+    assert report["batch_archives"] == 101 and report["screen"]["records"]["count"] == 102
+    assert len(report["skipped"]) + len(report["results"]) == 100
+    assert report["screen_omitted"] == 2
 
 
 def test_truncated_pack_and_object_limit_are_holds(synthetic, monkeypatch):

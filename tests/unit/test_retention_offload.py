@@ -136,8 +136,10 @@ class Archives:
         self.count += 1
         job_id = f"job-{self.count}"
         w = self.world
-        job_files = {p: data for p, data in shape["job"]} or None
+        job_files = dict(shape["job"]) or {"prompt.md": b"nonexistent prompt"}
         wt = w.job(job_id, worktree=shape["worktree"], files=job_files)
+        # The shared World's placeholder /prompt is outside the archived job.
+        w.store.update_job(job_id, prompt_path=str(w.root / "jobs" / job_id / next(iter(job_files))))
         if wt is not None:
             for p, data in shape["tree"]:
                 (wt / p).parent.mkdir(parents=True, exist_ok=True)

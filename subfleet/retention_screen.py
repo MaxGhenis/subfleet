@@ -20,11 +20,13 @@ import zipfile
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import retention_archive as rarch
 from . import retention_fs as rfs
+from .adapters.base import FROZEN_STREAM_NAME, RAW_STREAM_NAME, STDOUT_NAME
 
 if TYPE_CHECKING:
     from .retention_offload import Plan
@@ -201,8 +203,10 @@ class _Scan:
         original = job_tree.get("original")
         prompt = job.get("prompt_path")
         required = None
-        if original and prompt and prompt.startswith(original + "/"):
+        if prompt is not None:
+            _require(_absolute(original) and _absolute(prompt) and prompt.startswith(original + "/"))
             required = prompt[len(original) + 1:]
+        resolved = False
         for label, tree in plan.manifest["trees"].items():
             for entry in tree["entries"]:
                 self.tick()
@@ -215,11 +219,14 @@ class _Scan:
                     _require(isinstance(entry.get("link"), str))
                 if kind == "f":
                     _require(store or entry.get("regen") or entry.get("blob"))
-                record = label == "job" and _RECORD.search(path.rsplit("/", 1)[-1])
+                leaf = path.rsplit("/", 1)[-1].lower()
+                stream = label == "job" and (leaf in (STDOUT_NAME, RAW_STREAM_NAME)
+                                             or fnmatchcase(leaf, FROZEN_STREAM_NAME.format("*")))
+                record = stream or label == "job" and _RECORD.search(leaf)
                 if label == "job" and path == required:
-                    record, required = True, None
-                    _require(store)
-                if record and kind != "d":
+                    _require(not resolved and store and kind in (None, "f"))
+                    record = resolved = True
+                if stream or record and kind != "d":
                     _require(store and "link" not in entry)
                 # The worktree's root gitfile is a pointer to the recorded
                 # registration. Any other .git may be a separate repository.
@@ -251,10 +258,14 @@ class _Scan:
                 if record:
                     _require(size <= _RECORD_LIMIT, "limit")
                     self.policy.check(data.decode(), "records")
-                    if path.lower().endswith(".json"):
+                    if stream:
+                        for line in data.splitlines():
+                            self.tick()
+                            self.strings(decode(line), "records")
+                    elif leaf.endswith(".json"):
                         self.strings(decode(data), "records")
                 self.container(path, data)
-        _require(required is None)
+        _require(required is None or resolved)
 
     def payload(self, plan: Plan, payload: int, job: dict, bundle_sha256: str | None,
                 fallback: Callable[[], int] | None = None) -> str | None:
@@ -279,6 +290,7 @@ class _Scan:
                     # A copying stub may already have an intact external bundle.
                     if error.rule != "integrity" or not fallback:
                         raise
+                    self.tick(plan.bundle_bytes)
                     try:
                         data = _payload(fallback(), plan.bundle, plan.bundle_bytes, bundle_sha256)
                     except Exception:
@@ -364,9 +376,21 @@ class _Scan:
                 # ignore local entries absent from the central directory.
                 _require(data.startswith((b"PK\x03\x04", b"PK\x05\x06"))
                          and data.count(b"PK\x05\x06") == 1, "opaque")
+                end = data.index(b"PK\x05\x06")
+                disk, first, here, count, size, directory, comment = struct.unpack_from("<4H2IH", data, end + 4)
+                _require(disk == first == 0 and here == count and directory + size == end
+                         and end + 22 + comment == len(data), "opaque")
                 with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                    _require(data.count(b"PK\x03\x04") == len(archive.infolist()), "opaque")
-                    for item in archive.infolist():
+                    _require(data.count(b"PK\x03\x04") == len(archive.infolist()) == count
+                             and archive.start_dir == directory, "opaque")
+                    # Require contiguous local records. Hold data descriptors
+                    # and ZIP64 sizes whose boundaries we cannot prove here.
+                    pos = 0
+                    for item in sorted(archive.infolist(), key=lambda i: i.header_offset):
+                        _require(item.header_offset == pos and not item.flag_bits & 8, "opaque")
+                        crc, compressed, raw, name_len, extra = struct.unpack_from("<IIIHH", data, pos + 14)
+                        _require((crc, compressed, raw) == (item.CRC, item.compress_size, item.file_size), "opaque")
+                        pos += 30 + name_len + extra + compressed
                         self.member(item.orig_filename, item.file_size)
                         _require(item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
                                  and not item.flag_bits & 1 and item.filename == item.orig_filename
@@ -375,6 +399,7 @@ class _Scan:
                             payload = stream.read(item.file_size + 1)
                         _require(len(payload) == item.file_size, "opaque")
                         self.container(item.filename, payload, depth + 1)
+                    _require(pos == directory, "opaque")
             elif tar:
                 if data.startswith(b"\x1f\x8b"):
                     # Gzip headers may also carry names. Refuse optional fields.
@@ -414,11 +439,18 @@ _OPAQUE_MAGIC = (b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07", b"BZh", b"\xfd7zXZ\0", 
 
 def _tar_header(data: bytes) -> bool:
     # Old tar headers have no magic.
-    if len(data) < 512 or not data[148:156].strip(b"\0 ").isdigit():
+    if len(data) < 512:
+        return False
+    # A corrupt checksum can itself be nonnumeric. Look for the padded
+    # mode, uid, gid, size and mtime fields independently of the checksum.
+    plausible = all(data[start:end].strip(b"\0 ").isdigit() and data[end - 1] in (0, 32)
+                    for start, end in ((100, 108), (108, 116), (116, 124), (124, 136), (136, 148)))
+    if not plausible and not data[148:156].strip(b"\0 ").isdigit():
         return False
     try:
         tarfile.TarInfo.frombuf(data[:512], "utf-8", "surrogateescape")
     except tarfile.HeaderError:
+        _require(not plausible, "opaque")
         return False
     return True
 
@@ -652,25 +684,27 @@ class _Bundle:
 
 
 def check(policy: Policy, plan: Plan, archive: int, payload: int,
-          bundle_sha256: str | None, fallback: Callable[[], int] | None = None) -> str | None:
-    """Return the SHA-256 of the inspected bundle. Every other exit is a hold."""
+          bundle_sha256: str | None, fallback: Callable[[], int] | None = None) -> tuple[str | None, str]:
+    """Return the digests of the inspected bundle and job rows, or hold."""
     try:
         scan = _Scan(policy)
         scan.manifest(plan)
-        rows = decode(_read(archive, "rows.json", _RECORD_LIMIT))
+        raw = _read(archive, "rows.json", _RECORD_LIMIT)
+        rows = decode(raw)
         _require(rows["schema"] == rarch.SCHEMA and rows["job_id"] == plan.job_id)
         jobs = rows["rows"]["jobs"]
         _require(isinstance(jobs, list) and len(jobs) == 1 and jobs[0]["job_id"] == plan.job_id)
         scan.strings(rows, "records")
         try:
-            return scan.payload(plan, payload, jobs[0], bundle_sha256, fallback)
+            digest = scan.payload(plan, payload, jobs[0], bundle_sha256, fallback)
         except Hold as error:
             if payload == archive or error.rule != "integrity":
                 raise
-        # Removal may have been marked before the first unlink. Repair a
-        # damaged external copy only from a complete, independently screened
-        # internal copy, within the same budget and without a bundle fallback.
-        return scan.payload(plan, archive, jobs[0], bundle_sha256)
+            # Removal may have been marked before the first unlink. Repair a
+            # damaged external copy only from a complete, independently screened
+            # internal copy, within the same budget and without a bundle fallback.
+            digest = scan.payload(plan, archive, jobs[0], bundle_sha256)
+        return digest, hashlib.sha256(raw).hexdigest()
     except Hold:
         raise
     except Exception:

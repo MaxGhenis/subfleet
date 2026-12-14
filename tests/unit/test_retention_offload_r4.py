@@ -558,10 +558,10 @@ def test_payload_flush_precedes_claims_and_exclusive_renames(synthetic, monkeypa
             elif inode == marker.stat().st_ino:
                 events.append("claims flushed")
 
-    def write(fd, data):
+    def write(fd, data, **kwargs):
         if handed and os.fstat(fd).st_ino == marker.stat().st_ino:
             events.append("claims")
-        original_write(fd, data)
+        original_write(fd, data, **kwargs)
 
     def rename(src, temporary, dst, final, flags):
         if final != b"files":
