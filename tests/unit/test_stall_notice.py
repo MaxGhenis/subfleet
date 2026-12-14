@@ -1,4 +1,4 @@
-"""C-6.25: synthetic streams, transcript files, process groups and store only."""
+"""C-6.25: synthetic streams, transcript files, process trees and store only."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import pytest
 
 from subfleet import activity, cli, doctor, procs, protocol, render, state_files
 from subfleet.contracts import attempt_dir
-from subfleet.procs import operator_processes
 from subfleet.sessions import registry
 from subfleet.offline import Offline
 from subfleet.policy import DEFAULT_POLICY_PATH, PolicyError, admission_settings, load_policy
@@ -24,6 +23,10 @@ from tests.fake_kernel import FakeKernel
 NOW = datetime(2001, 12, 1, 17, tzinfo=timezone.utc)
 JOB = "nonexistent-notice-429"
 GROUP = 987651
+PROVIDER, HELPER, TOOL = GROUP + 1, GROUP + 2, GROUP + 3
+START = "Sat Dec  1 15:59:00 2001"
+EARLY = "Sat Dec  1 15:59:12 2001"
+LATE = "Sat Dec  1 16:00:01 2001"
 OLD = "2001-12-01T16:00:00Z"
 SESSION = "nonexistent-session"
 ENDED = {"last_activity_at": None, "last_activity_source": "ended", "stalled": False}
@@ -57,16 +60,26 @@ def listing(monkeypatch):
     table = procs.ProcessTable({GROUP: (1, GROUP, "S", "guardian"),
                                 GROUP + 1: (GROUP, GROUP, "S", "provider")})
 
-    def read(*, groups):
-        calls.append(groups)
-        return table
+    def pids():
+        calls.append("pids")
+        return frozenset(table.rows)
+
+    def process(pid, *, require_access):
+        assert require_access
+        parent, _, _, start = table.rows[pid]
+        if table.live(pid):
+            return procs.KernelProcess(pid, False, pid, start, ppid=parent)
 
     def no_signal(*args):
         pytest.fail("an activity observation must never signal")
 
     monkeypatch.setattr(os, "kill", no_signal)
     monkeypatch.setattr(os, "killpg", no_signal)
-    monkeypatch.setattr(procs, "operator_processes", read)
+    kernel = FakeKernel()
+    monkeypatch.setattr(kernel, "pids", pids)
+    monkeypatch.setattr(kernel, "process", process)
+    monkeypatch.setattr(procs, "kernel", kernel)
+    monkeypatch.setattr(procs.os, "getpgid", lambda pid: table.rows[pid][1])
     return table, calls
 
 
@@ -142,7 +155,7 @@ def test_untimed_latest_event_uses_mtime_and_threshold_is_strict(tmp_path, direc
     with stream.open("a") as output:
         output.write(event("2001-12-01T16:59:59Z"))
     assert not observe(tmp_path)["stalled"]
-    assert listing[1] == [{GROUP}]
+    assert listing[1] == ["pids"]
 
 
 @pytest.fixture
@@ -267,12 +280,13 @@ def test_new_directory_fd_is_closed_when_closing_previous_fd_fails(monkeypatch, 
     assert len(opened) == 2 and closed == opened
 
 
-def test_recorded_provider_does_not_require_direct_parentage(listing):
+def test_recorded_provider_does_not_require_direct_parentage(tmp_path, directory, listing):
+    (directory / "stdout").write_text(event(OLD))
     table, _ = listing
     table.rows[GROUP + 1] = (1, GROUP, "S", "reparented provider")
-    assert activity._alone(table, attempt(child_pid=GROUP + 1))
-    assert not activity._alone(table, attempt())
-    assert not activity._alone(table, attempt(child_pid=GROUP + 2))
+    assert observe(tmp_path, attempt(child_pid=PROVIDER))["stalled"]
+    assert not observe(tmp_path)["stalled"]
+    assert not observe(tmp_path, attempt(child_pid=GROUP + 2))["stalled"]
 
 
 @pytest.mark.parametrize("recorded", [None, GROUP + 1])
@@ -285,17 +299,95 @@ def test_live_child_prevents_notice_zombie_does_not(tmp_path, directory, listing
     assert observe(tmp_path, attempt(child_pid=recorded))["stalled"]
 
 
-def test_disabled_terminal_and_unknown_membership(tmp_path, directory, listing, monkeypatch):
+@pytest.fixture
+def quiet_tree(directory, listing):
+    (directory / "stdout").write_text(event(OLD))
+    table, _ = listing
+    table.rows[PROVIDER] = (GROUP, GROUP, "S", START)
+    table.rows[HELPER] = (PROVIDER, HELPER, "S", EARLY)
+    return table.rows
+
+
+@pytest.mark.parametrize("started", [EARLY, "Sat Dec  1 16:00:00 2001"])
+def test_quiet_tree_with_only_the_persistent_helper_is_stalled(tmp_path, quiet_tree, started):
+    quiet_tree[HELPER] = (PROVIDER, HELPER, "S", started)
+    assert observe(tmp_path)["stalled"]
+    # A common group neither turns the helper into work nor makes a stranger a descendant.
+    quiet_tree[HELPER] = (PROVIDER, GROUP, "S", started)
+    quiet_tree[TOOL] = (1, GROUP, "S", LATE)
+    assert observe(tmp_path)["stalled"]
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+@pytest.mark.parametrize("recorded", [None, PROVIDER])
+def test_quiet_tree_with_long_command_in_its_own_group(tmp_path, quiet_tree, transcript, provider, recorded):
+    transcript.touch()
+    os.utime(transcript, (1, 1))
+    row = attempt(provider=provider, child_pid=recorded, lane_home=str(tmp_path),
+                  native_session_id=SESSION, transcript_path=str(transcript))
+    assert observe(tmp_path, row)["stalled"]
+    # time -> sh -> gfortran -> zsh -> clang, all in the first tool's group.
+    for pid in range(TOOL, TOOL + 5):
+        quiet_tree[pid] = (PROVIDER if pid == TOOL else pid - 1, TOOL, "S", LATE)
+    assert not observe(tmp_path, row)["stalled"]
+
+
+def test_quiet_tree_with_nested_groups_below_an_early_child(tmp_path, quiet_tree):
+    # Even a helper-shaped child can have work below it in other groups.
+    quiet_tree[TOOL] = (HELPER, TOOL, "S", EARLY)
+    quiet_tree[TOOL + 1] = (TOOL, TOOL, "S", EARLY)
+    quiet_tree[TOOL + 2] = (TOOL + 1, TOOL + 2, "S", LATE)
+    assert not observe(tmp_path)["stalled"]
+
+
+def test_quiet_tree_with_a_second_early_leaf_is_working(tmp_path, quiet_tree):
+    quiet_tree[TOOL] = (PROVIDER, TOOL, "S", EARLY)
+    assert not observe(tmp_path)["stalled"]
+
+
+@pytest.mark.parametrize("started", [LATE, "Sat Dec  1 15:58:59 2001", "", "unreadable"])
+def test_quiet_tree_never_discounts_a_late_or_unknown_leaf(tmp_path, quiet_tree, started):
+    del quiet_tree[HELPER]
+    quiet_tree[TOOL] = (PROVIDER, TOOL, "S", started)
+    assert not observe(tmp_path)["stalled"]
+
+
+@pytest.mark.parametrize("failure", ["denied", "unknown-parent"])
+def test_quiet_tree_with_an_unreadable_descendant_in_another_group(tmp_path, quiet_tree, monkeypatch, failure):
+    quiet_tree[TOOL] = (HELPER, TOOL, "S", LATE)
+    original = procs.kernel.process
+
+    def process(pid, *, require_access):
+        if pid == TOOL:
+            assert require_access
+            if failure == "unknown-parent":
+                return procs.KernelProcess(pid, False, pid, LATE, ppid=None)
+            raise procs.InspectionError("denied")
+        return original(pid, require_access=require_access)
+
+    monkeypatch.setattr(procs.kernel, "process", process)
+    assert not observe(tmp_path)["stalled"]
+
+
+def test_quiet_tree_with_helper_and_finished_command_is_stalled(tmp_path, quiet_tree):
+    quiet_tree[TOOL] = (PROVIDER, TOOL, "Z", LATE)
+    assert observe(tmp_path)["stalled"]
+    del quiet_tree[TOOL]
+    assert observe(tmp_path)["stalled"]
+
+
+@pytest.mark.parametrize("error", [procs.InspectionError, PermissionError])
+def test_disabled_terminal_and_unknown_membership(tmp_path, directory, listing, monkeypatch, error):
     (directory / "stdout").write_text(event(OLD))
     assert not observe(tmp_path, threshold=None)["stalled"]
     assert not observe(tmp_path, attempt(state="succeeded"))["stalled"]
     assert not observe(tmp_path, attempt(pgid=None))["stalled"]
     assert not listing[1]
 
-    def unavailable(**kwargs):
-        raise procs.InspectionError("unavailable")
+    def unavailable():
+        raise error("unavailable")
 
-    monkeypatch.setattr(procs, "operator_processes", unavailable)
+    monkeypatch.setattr(procs.kernel, "pids", unavailable)
     assert not observe(tmp_path)["stalled"]
 
 
@@ -407,18 +499,18 @@ def test_one_process_lookup_and_only_running_attempts_on_the_returned_page(state
     monkeypatch.setattr(activity, "_last_activity", read)
     service.dispatch("list", {"activity": True})
     assert sorted(inspected) == [JOB + "-0", JOB + "-1"]
-    assert calls == [{GROUP, GROUP + 10}]
+    assert calls == ["pids"]
     calls.clear()
     inspected.clear()
     service.dispatch("list", {"request_id": "nonexistent-" + JOB + "-0", "activity": True})
-    assert inspected == [JOB + "-0"] and calls == [{GROUP}]
+    assert inspected == [JOB + "-0"] and calls == ["pids"]
     for reader in (lambda: service.dispatch("daemon.status", {"activity": True}),
                    lambda: Offline(service.root).status(activity=True)):
         calls.clear()
         inspected.clear()
         reader()
         assert sorted(inspected) == [JOB + "-0", JOB + "-1", JOB + "-turn"]
-        assert calls == [{GROUP, GROUP + 10, GROUP + 200}]
+        assert calls == ["pids"]
     calls.clear()
     service.policy["admission"]["stall_notice_s"] = None
     rows = service.dispatch("list", {"activity": True})["jobs"]
@@ -499,7 +591,7 @@ def test_offline_cli_views_opt_in(state_daemon, monkeypatch, capsys, listing):
         assert cli.main([*command, "--json"]) == 0
         result = json.loads(capsys.readouterr().out)
         assert (result[key][0] if key else result)["stalled"]
-    assert listing[1] == [{GROUP}] * 3
+    assert listing[1] == ["pids"] * 3
 
 
 @pytest.mark.parametrize("state", ["starting", "running", "finalizing"])
@@ -553,40 +645,45 @@ def test_ledger_binds_claude_path_and_start_to_attempt(state_daemon, listing):
     assert service.dispatch("show", args)["attempts"][0]["last_activity_source"] == "none"
 
 
-def test_quiet_groups_share_one_listing(monkeypatch):
-    members = {GROUP: GROUP, GROUP + 1: GROUP, GROUP + 2: GROUP + 2, GROUP + 3: GROUP + 3}
-    kernel = FakeKernel(dict.fromkeys(members), others={GROUP + 3})
-    monkeypatch.setattr(procs, "kernel", kernel)
-    monkeypatch.setattr(procs.os, "getpgid", members.__getitem__)
+def test_quiet_groups_share_one_listing(tmp_path, directory, listing, monkeypatch):
+    (directory / "stdout").write_text(event(OLD))
+    table, calls = listing
+    other = GROUP + 10
+    table.rows[other] = (1, other, "S", START)
+    table.rows[other + 1] = (other, other, "S", START)
+    table.rows[TOOL] = (other + 1, TOOL, "S", LATE)
     monkeypatch.setattr(procs, "_read", lambda *a: pytest.fail("unexpected subprocess"))
-    table = operator_processes(groups={GROUP, GROUP + 2})
-    assert table.group(GROUP) == {GROUP, GROUP + 1}
-    assert table.group(GROUP + 2) == {GROUP + 2}
-    assert not table.group(GROUP + 3)
-    assert kernel.calls.count(("pids",)) == 1
-    assert ("process", GROUP + 3) not in kernel.calls
-    with pytest.raises(procs.InspectionError):
-        operator_processes(groups={GROUP + 3})
+    second = attempt_dir(tmp_path, JOB, 2)
+    second.mkdir()
+    (second / "stdout").write_text(event(OLD))
+    rows = [attempt(), attempt(seq=2, attempt_id=f"{JOB}/a2", pgid=other, guardian_pid=other)]
+    idle, working = activity.observations(tmp_path, rows, 1800, now=NOW).values()
+    assert idle["stalled"] and not working["stalled"]
+    assert calls == ["pids"]
 
 
 @pytest.mark.parametrize("failure", [errno.EPERM, errno.EACCES, errno.ESRCH])
-def test_denied_group_member_is_not_a_vanished_process(tmp_path, directory, monkeypatch, failure):
-    (directory / "stdout").write_text(event(OLD))
+def test_denied_descendant_is_not_a_vanished_process(tmp_path, quiet_tree, monkeypatch, failure):
+    quiet_tree[TOOL] = (PROVIDER, TOOL, "S", LATE)
     kernel = procs.Darwin()
 
     def denied(pid, *args):
-        assert pid == GROUP + 2
+        assert pid == TOOL
         ctypes.set_errno(failure)
         return 0
 
+    original = procs.kernel.process
+
+    def process(pid, *, require_access):
+        if pid == TOOL:
+            return kernel.process(pid, require_access=require_access)
+        return original(pid, require_access=require_access)
+
     monkeypatch.setattr(kernel, "readable", True)
     monkeypatch.setattr(kernel, "_pidinfo", denied)
-    monkeypatch.setattr(kernel, "pids", lambda: [GROUP + 2])
-    monkeypatch.setattr(procs, "kernel", kernel)
-    monkeypatch.setattr(procs.os, "getpgid", lambda pid: GROUP)
-    monkeypatch.setattr(procs, "operator_processes", operator_processes)
+    monkeypatch.setattr(procs.kernel, "process", process)
     if failure == errno.EPERM:
-        assert kernel.process(GROUP + 2) is None  # the census still skips other users
+        assert kernel.process(TOOL) is None  # the census still skips other users
     assert observe(tmp_path)["stalled"] is (failure == errno.ESRCH)
 
 

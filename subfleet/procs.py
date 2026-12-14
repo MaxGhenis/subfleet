@@ -749,28 +749,32 @@ kernel = Darwin()
 RESPONSIBILITY_ROUNDS = 8
 
 
-def operator_processes(*, groups: set[int]) -> ProcessTable:
+@dataclass(frozen=True)
+class OperatorProcesses:
+    """Live processes from one listing, indexed by pid and parent pid."""
+    rows: dict[int, KernelProcess]
+    children: dict[int, list[KernelProcess]]
+
+
+def operator_processes() -> OperatorProcesses:
     """C-6.25: in-process observations only, never authority to signal.
 
-    Enumerate once for the quiet groups. An incomplete read must never be
-    mistaken for a provider with no other live work.
+    A tool may lead its own group. Until we know a pid's parent we cannot
+    rule it out as a descendant, so only a vanished pid or zombie may be
+    omitted from the listing.
     """
     rows = {}
+    children: dict[int, list[KernelProcess]] = {}
     for pid in kernel.pids():
         if not 0 < pid < 2**31:
             raise InspectionError("invalid pid in process listing")
-        try:
-            pgid = os.getpgid(pid)
-            if pgid not in groups:
-                continue
-            process = kernel.process(pid, require_access=True)
-        except ProcessLookupError:
-            continue
-        except OSError as exc:
-            raise InspectionError("process group unavailable") from exc
+        process = kernel.process(pid, require_access=True)
         if process is not None:
-            rows[pid] = (process.ppid or 0, pgid, "S", process.proc_start or "")
-    return ProcessTable(rows)
+            if process.ppid is None:
+                raise InspectionError(f"parent of pid {pid} unavailable")
+            rows[pid] = process
+            children.setdefault(process.ppid, []).append(process)
+    return OperatorProcesses(rows, children)
 
 
 def responsible_for(root: int) -> frozenset[int]:

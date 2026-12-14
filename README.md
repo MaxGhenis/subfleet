@@ -85,7 +85,7 @@ do not exclude lanes or queue work:
 | `weekly_reserve` | `0.02` | Prefer lanes with at least 2% weekly headroom. |
 | `five_hour_reserve` | `0.10` | Then prefer lanes with at least 10% five-hour headroom. |
 | `lane_spread` | `2` | Rank by `in_flight // 2` before usage; `null` removes bands. |
-| `stall_notice_s` | `1800` | Flag a running attempt after this many quiet seconds if the provider has no other live work in its process group. Set a positive whole number of seconds. `null` disables the notice. |
+| `stall_notice_s` | `1800` | Flag a running attempt after this many quiet seconds if the provider has no live work among its descendants. Set a positive whole number of seconds. `null` disables the notice. |
 
 The two reserves are finite fractions in [0, 1]. After them, rank by earliest
 weekly reset, greater weekly headroom, fewer in-flight attempts, then lane id.
@@ -104,7 +104,10 @@ matching session transcript under the lane home's `projects/` directory.
 Activity cannot predate the attempt's start. Finished attempts and attempts
 with an exit receipt report a null time and source `ended`. A missing or
 untrusted source gives a null time and `none`. Neither case triggers a
-notice, and an unreadable process group also suppresses it.
+notice. For both providers, the check follows parent links across process
+groups. It treats the provider's sole live child as a persistent helper
+if it started within 60 seconds of the provider and has no live children.
+An incomplete listing or an unreadable descendant suppresses the notice.
 
 An operator closes a lane with `subfleet lanes hold <lane> --until <iso> --note
 <why>` (the note is optional: one line of at most 160 printable characters, and

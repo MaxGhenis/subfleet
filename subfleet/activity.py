@@ -133,23 +133,46 @@ def _last_activity(root: Path, attempt: dict) -> tuple[datetime | None, str]:
     return None, "none"
 
 
-def _alone(table: procs.ProcessTable, attempt: dict) -> bool:
-    members = table.group(attempt["pgid"])
-    guardian = attempt["guardian_pid"]
-    provider = attempt["child_pid"]
-    if provider:
-        return not (members - {guardian, provider})
-    if not guardian:
-        return not (members - {attempt["pgid"]})
-    # The guardian is the group leader. Only exit.json records child_pid,
-    # so while running identify the provider as the guardian's direct child.
-    others = members - {guardian}
-    return not others or (len(others) == 1 and table.rows[next(iter(others))][0] == guardian)
+def _only_persistent_helper(table: procs.OperatorProcesses, provider: procs.KernelProcess) -> bool:
+    # The kernel wrapper has no executable name. Codex's code-mode host
+    # starts with the provider and stays for the turn. Only discount a
+    # direct, early leaf: even that helper can have tools below it.
+    direct = table.children[provider.pid]
+    if len(direct) != 1:
+        return False
+    child = direct[0]
+    if child.pid in table.children:
+        return False
+    if not provider.proc_start or not child.proc_start:
+        return False
+    fmt = "%a %b %d %H:%M:%S %Y"  # Darwin.process renders both in UTC
+    try:
+        delay = datetime.strptime(child.proc_start, fmt) - datetime.strptime(provider.proc_start, fmt)
+    except ValueError:
+        return False
+    return 0 <= delay.total_seconds() <= 60
+
+
+def _alone(table: procs.OperatorProcesses, attempt: dict) -> bool:
+    if attempt["child_pid"]:
+        provider = table.rows.get(attempt["child_pid"])
+        if provider is None:
+            return False
+    else:
+        # The guardian records child_pid in exit.json, normally too late
+        # for this read. Both providers are its sole direct child at launch.
+        candidates = table.children.get(attempt["guardian_pid"], ())
+        if len(candidates) != 1:
+            return False
+        provider = candidates[0]
+    # A deeper live descendant necessarily makes its first ancestor below
+    # the provider a non-leaf. No traversal below that point is needed.
+    return provider.pid not in table.children or _only_persistent_helper(table, provider)
 
 
 def observations(root: Path, attempts: list[dict], threshold: int | None, *,
                  now: datetime | None = None) -> dict[str, dict]:
-    """One independent observation per attempt, with one lazy group lookup."""
+    """Share one lazy process listing and parent index across quiet attempts."""
     now = now or datetime.now(timezone.utc)
     result, quiet = {}, []
     for attempt in attempts:
@@ -168,8 +191,8 @@ def observations(root: Path, attempts: list[dict], threshold: int | None, *,
             quiet.append(attempt)
     if quiet:
         try:
-            table = procs.operator_processes(groups={row["pgid"] for row in quiet})
-        except procs.InspectionError:
+            table = procs.operator_processes()
+        except (procs.InspectionError, OSError, OverflowError):
             return result
         for row in quiet:
             result[row["attempt_id"]]["stalled"] = _alone(table, row)
