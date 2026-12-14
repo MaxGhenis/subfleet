@@ -156,26 +156,33 @@ ENDINGS = {"daemon-error": (lambda: DaemonError(int(Exit.OPERATIONAL), "store re
                         int(Exit.OPERATIONAL), "subfleet: malformed answer")}
 
 
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
 @pytest.mark.parametrize("ending", sorted(ENDINGS))
 @pytest.mark.parametrize("skip", sorted(SKIPS))
-def test_c15_10_an_error_exit_still_says_what_it_skipped(scripted_cli, capsys, skip, ending):
+def test_c15_10_an_error_exit_still_says_what_it_skipped(scripted_cli, capsys, skip, ending, json_flag):
     """C-15.10, C-17.4 (review r1 of #287, P2) a wait that skipped a retired job and then ends on
     an error keeps the error's exit code and stdout's form, and still prints the skipped line,
     before the error's own line."""
     make_error, code, line = ENDINGS[ending]
     scripted_cli["client"] = Scripted(SKIPS[skip](), make_error())
-    assert run_cli(["wait", "--mine", "--json"]) == code
+    assert run_cli(["wait", "--mine", *json_flag]) == code
     captured = capsys.readouterr()
-    result = json.loads(captured.out)
-    assert result["ok"] is False and result["code"] == code
-    assert result["message"] in captured.err and "fix" in result
+    fix = "subfleet daemon start" if ending == "daemon-gone" else None
+    if json_flag:
+        assert json.loads(captured.out) == {
+            "ok": False, "code": code, "message": line.removeprefix("subfleet: "), "fix": fix}
+    else:
+        assert captured.out == ""
+    assert [s for s in captured.err.splitlines() if s.startswith("  fix:")] == ([f"  fix: {fix}"] if fix else [])
     err = captured.err.splitlines()
     (skipped,) = skipped_lines(captured.err)
     assert skipped.endswith(OLD)
     assert line in err and err.index(skipped) < err.index(line)
 
 
-def test_c15_10_a_socket_the_client_cannot_make_still_says_what_it_skipped(daemon, session, monkeypatch, capsys):
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_c15_10_a_socket_the_client_cannot_make_still_says_what_it_skipped(
+        daemon, session, monkeypatch, capsys, json_flag):
     """C-15.10 the real client can raise a socket creation error after a successful poll."""
     server = daemon({"wait": lambda request: {"timeout": True, "retired": [OLD]}})
     calls = 0
@@ -191,11 +198,15 @@ def test_c15_10_a_socket_the_client_cannot_make_still_says_what_it_skipped(daemo
         AF_UNIX=socket.AF_UNIX, SOCK_STREAM=socket.SOCK_STREAM, socket=make_socket))
     monkeypatch.setattr(cli, "time", types.SimpleNamespace(monotonic=cli.time.monotonic, time=cli.time.time,
                                                            sleep=lambda seconds: None))
-    assert run_cli(["wait", "--mine", "--json"]) == int(Exit.OPERATIONAL)
+    assert run_cli(["wait", "--mine", *json_flag]) == int(Exit.OPERATIONAL)
     captured = capsys.readouterr()
-    result = json.loads(captured.out)
-    assert result["ok"] is False and result["code"] == int(Exit.OPERATIONAL)
-    assert result["message"] in captured.err and "fix" in result
+    if json_flag:
+        assert json.loads(captured.out) == {
+            "ok": False, "code": 1, "fix": None,
+            "message": f"[Errno {errno.EMFILE}] {os.strerror(errno.EMFILE)}"}
+    else:
+        assert captured.out == ""
+    assert "  fix:" not in captured.err
     err = captured.err.splitlines()
     (skipped,) = skipped_lines(captured.err)
     assert skipped.endswith(OLD)

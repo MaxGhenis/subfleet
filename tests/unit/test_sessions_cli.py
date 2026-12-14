@@ -216,6 +216,21 @@ def test_an_admitted_revive_puts_only_the_job_id_on_stdout(monkeypatch):
     assert "continues 3f9c1a2e" in err
 
 
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_mirror_pass_error_keeps_the_report_and_operational_exit(monkeypatch, tmp_path, json_flag):
+    from subfleet.sessions import mirror
+    result = mirror.Pass("nonexistent-time", state="error", error="nonexistent folder", dry_run=True)
+    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
+    monkeypatch.setattr(mirror.Mirror, "run_once", lambda self, options: result)
+    code, output, errors = run(["sessions", "mirror", "--dry-run", *json_flag], monkeypatch)
+    assert code == 1
+    if json_flag:
+        assert json.loads(output) == {**result.to_dict(), "ok": False, "code": 1,
+                                      "message": result.error, "fix": None}
+    else:
+        assert result.error in errors
+
+
 def test_json_emits_objects_only(monkeypatch, tmp_path):
     """C-17.4: `--json` prints JSON objects and nothing else."""
     from subfleet.sessions import mirror as mirror_module

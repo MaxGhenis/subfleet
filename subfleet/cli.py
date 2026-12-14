@@ -45,6 +45,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -75,6 +76,7 @@ from .contracts import (FULL_ACCESS, GIT_LOCATION_ENV, GIT_PATHSPEC_ENV, HOLD_NO
 from .offline import (KNOWN_SCHEMA_VERSION, Offline, OfflineUnavailable,
                       SchemaTooNew, age_adjusted_label)
 from .protocol import ProtocolError
+from .refusals import refusal
 from .credentials import refused_rows, startup_lanes
 from .launch_env import build_environment, refused_reference
 from .policy import LANE_REFERENCE_FIX, PolicyError, check_lane_credentials, load_policy, startup_notes
@@ -136,7 +138,9 @@ def emit(obj: Any) -> None:
 
 # A single invocation can reach fail() through local checks, the daemon or
 # an offline reader. Keep its output mode local even when main is called again.
-_json_errors = ContextVar("json_errors", default=False)
+# None means text. A JSON invocation can add context for a later refusal
+# after it has already acknowledged a successful submission.
+_json_errors: ContextVar[dict[str, Any] | None] = ContextVar("json_errors", default=None)
 
 
 def json_requested(argv: Sequence[str]) -> bool:
@@ -149,13 +153,10 @@ def json_requested(argv: Sequence[str]) -> bool:
     return False
 
 
-def refusal(code: Exit | int, message: str, fix: str | None = None) -> dict[str, Any]:
-    return {"ok": False, "code": int(code), "message": message, "fix": fix}
-
-
 def fail(code: Exit | int, message: str, fix: str | None = None, **fields: Any) -> int:
-    if _json_errors.get():
-        emit({**fields, **refusal(code, message, fix)})
+    context = _json_errors.get()
+    if context is not None:
+        emit({**context, **fields, **refusal(code, message, fix)})
     return _report_error(code, message, fix)
 
 
@@ -289,8 +290,12 @@ def cmd_wake(args: argparse.Namespace) -> int:
             "session_id": session, "request_id": args.request_id or str(uuid.uuid4()),
             "calling_job": os.environ.get("SUBFLEET_TURN_JOB"),
             "runs": args.runs, "prs": args.pr, "at": args.at, "note": args.note})
-    except (DaemonError, DaemonUnavailable) as exc:
-        return fail(getattr(exc, "code", Exit.OPERATIONAL), str(exc))
+    except DaemonUnavailable as exc:
+        return _daemon_down(exc)
+    except DaemonError as exc:
+        return _daemon_error(exc)
+    except ProtocolError as exc:
+        return _protocol_failure(exc)
     emit(result) if args.json else out("Wake recorded: " + result["request_id"])
     return 0
 
@@ -825,7 +830,7 @@ def _daemon_error(exc: DaemonError) -> int:
     if exc.code == Exit.INVALID_INPUT and f"'{protocol.POLICY_SANDBOX}' is not a valid Sandbox" in str(exc):
         # A daemon older than this CLI (d261): it reads no `policy` sandbox.
         return fail(Exit.DAEMON_UNAVAILABLE, "the daemon predates task-chosen sandboxes; it is older than this CLI",
-                    f"restart the daemon ({PROG} daemon restart), or pass -s read-only or -s workspace-write")
+                    RESTART_DAEMON)
     return fail(exc.code, str(exc), exc.fix)
 
 
@@ -927,7 +932,7 @@ def _apply_deprecations(args: argparse.Namespace) -> None:
     if legacy:
         note(f"{PROG} run: -t {legacy} is deprecated; use --task/--tier "
              f"(accepted through milestone 8)")
-        if legacy in LEGACY_MODEL_CLASSES and not args.m:
+        if legacy in LEGACY_MODEL_CLASSES and args.m is None:
             args.m = LEGACY_MODEL_CLASSES[legacy]
         elif legacy in LEGACY_TASK_CLASSES and not args.task:
             args.task = LEGACY_TASK_CLASSES[legacy]
@@ -935,10 +940,16 @@ def _apply_deprecations(args: argparse.Namespace) -> None:
     if getattr(args, "overflow", False):
         note(f"{PROG} run: --overflow is deprecated and ignored; the daemon "
              f"walks the chain upward on its own")
-    if args.m in RETIRED_MODELS:
-        replacement = RETIRED_MODELS[args.m]
-        note(f"{PROG} run: -m {args.m} is retired; dispatching {replacement}")
-        args.m = replacement
+    args.m = _normalize_pin(args.m, "run")
+
+
+def _normalize_pin(pin: str | None, verb: str) -> str | None:
+    """Apply only the CLI's legacy aliases. The daemon checks even an empty pin."""
+    if pin in RETIRED_MODELS:
+        replacement = RETIRED_MODELS[pin]
+        note(f"{PROG} {verb}: -m {pin} is retired; using {replacement}")
+        return replacement
+    return pin
 
 
 INBOX_KEEP_S = 7 * 24 * 3600
@@ -1010,7 +1021,7 @@ def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
         return None, fail(Exit.INVALID_INPUT, "run: --tier is required with --task")
     if args.tier and not args.task:
         return None, fail(Exit.INVALID_INPUT, "run: --tier requires --task")
-    if not (args.task or args.m or args.a or args.H):
+    if not (args.task or args.m is not None or args.a or args.H):
         return None, fail(Exit.INVALID_INPUT,
                           "run: name the work or pin the lane",
                           "--task <task> --tier <tier>, or -m <model>, or -a/-H")
@@ -1087,7 +1098,7 @@ def _prepare_submit(args: argparse.Namespace,
     # requires the operator to name both the lane and the model explicitly.
     reserve_reason = args.unmeasured_reserve_reason
     if reserve_reason is not None:
-        if not args.m or not (args.a or args.H):
+        if args.m is None or not (args.a or args.H):
             return None, fail(Exit.INVALID_INPUT,
                               "run: --allow-unmeasured-reserve requires explicit -m and -a/-H")
         if not reserve_reason.strip() or len(reserve_reason) > 2000:
@@ -1262,6 +1273,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     except ProtocolError as exc:
         return _protocol_failure(exc)
 
+    return _run_result(args, submit, result, root, minted=minted)
+
+
+def _run_result(args: argparse.Namespace, submit: protocol.SubmitArgs, result: dict[str, Any],
+                root: Path, *, minted: bool) -> int:
+    request_id = submit.request_id
     if submit.dry_run:
         decision = result.get("decision", result)
         if args.json:
@@ -1314,6 +1331,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.json and args.no_wait_queue and result.get("state") == JobState.QUEUED.value:
             return int(Exit.QUEUED)
         return int(Exit.OK)
+    if _json_errors.get() is not None:
+        _json_errors.set({"stage": "wait", "job_id": job_id, "request_id": request_id})
     return wait_jobs(args, [job_id], timeout=None, quiet=args.json)
 
 
@@ -1358,14 +1377,17 @@ def _batch_values(where: str, table: Any, base: Path) -> dict[str, Any]:
         elif kind == "list":
             if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
                 raise BatchError(f"{where}: {key} must be a list of strings")
-        elif not isinstance(value, str) or not value:
+        elif not isinstance(value, str) or (not value and key != "model"):
             raise BatchError(f"{where}: {key} must be a non-empty string")
         if key in BATCH_CHOICES and value not in BATCH_CHOICES[key]:
             raise BatchError(f"{where}: {key} must be one of {', '.join(BATCH_CHOICES[key])}")
         if kind == "path":
             # Relative to the manifest, so a folder of briefs can be moved whole.
-            value = str((base / Path(value).expanduser()).resolve() if not Path(value).expanduser().is_absolute()
-                        else Path(value).expanduser())
+            try:
+                path = Path(value).expanduser()
+                value = str(path if path.is_absolute() else (base / path).resolve())
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise BatchError(f"{where}: {key}: {exc}") from exc
         values[attr] = value
     return values
 
@@ -1377,11 +1399,11 @@ def load_batch(path: str | Path) -> tuple[str, dict[str, Any], list[dict[str, An
     package takes no dependencies. Shape: an optional `label`, an optional
     `defaults` table, and `jobs`, a list of tables. A bare JSON list is `jobs`.
     """
-    source = Path(path).expanduser()
     try:
+        source = Path(path).expanduser()
         raw = source.read_bytes()
-    except OSError as exc:
-        raise BatchError(f"cannot read {source}: {exc}") from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise BatchError(f"cannot read {path}: {exc}") from exc
     try:
         if source.suffix.lower() == ".toml":
             import tomllib
@@ -1467,21 +1489,16 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
     client, root = _client(args), _root(args)
     try:
         _require_review_capability(client, *(submit for _, submit in prepared))
+        if any(submit.push_branch is not None for _, submit in prepared):
+            refused = _push_unsupported(client, "run --batch")
+            if refused is not None:
+                return refused
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
     except DaemonError as exc:
         return _daemon_error(exc)
     except ProtocolError as exc:
         return _protocol_failure(exc)
-    if any(submit.push_branch is not None for _, submit in prepared):
-        try:
-            refused = _push_unsupported(client, "run --batch")
-        except DaemonUnavailable as exc:
-            return _daemon_down(exc)
-        except DaemonError as exc:
-            return _daemon_error(exc)
-        if refused is not None:
-            return refused
     minted = not args.request_id
     # C-17.7: the same manifest under the same batch id sends every entry again,
     # and an entry the daemon already holds comes back as its job (C-6.2).
@@ -1816,11 +1833,6 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     pause = min(pause, left)
                 time.sleep(pause)
                 continue
-            except OSError as exc:
-                # The client lets some transport errors out raw (e.g. creating the
-                # socket in _call_once). Add the skipped line before main reports it.
-                _note_retired_before_error(retired, retired_in_answers, exc)
-                raise
             if timeout is not None and time.monotonic() - started > timeout:
                 timed_out = True
                 break
@@ -1866,6 +1878,9 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
     except ProtocolError as exc:
         _note_retired_before_error(retired, retired_in_answers, exc)
         return _protocol_failure(exc)
+    except OSError as exc:
+        _note_retired_before_error(retired, retired_in_answers, exc)
+        return fail(Exit.OPERATIONAL, str(exc))
 
     worst = int(Exit.OK)
     as_json = quiet or bool(getattr(args, "json", False))
@@ -2232,7 +2247,7 @@ def _offer_waited(client: Client, jobs: Iterable[dict[str, Any]]) -> None:
         client.call("notice.mark", _asdict(protocol.NoticeMarkArgs(
             session_id=session, notice_ids=ids, state="offered", transport="wait")),
             timeout=DEFAULT_TIMEOUT_S)
-    except (DaemonUnavailable, DaemonError, ProtocolError):
+    except (DaemonUnavailable, DaemonError, ProtocolError, OSError):
         pass
 
 
@@ -2741,6 +2756,18 @@ def cmd_lanes(args: argparse.Namespace) -> int:
         return _daemon_error(exc)
     except ProtocolError as exc:
         return _protocol_failure(exc)
+    return _lanes_result(args, result, note=note)
+
+
+def _lanes_result(args: argparse.Namespace, result: dict[str, Any], *, note: str | None = None) -> int:
+    action = args.lanes_command or "list"
+    limits = bool(getattr(args, "limits", False))
+    if action == "enroll" and not result.get("enrolled"):
+        return fail(Exit.DAEMON_UNAVAILABLE, "the daemon did not enroll the lane; it is older than this CLI",
+                    RESTART_DAEMON)
+    if action == "release" and not result.get("released"):
+        return fail(Exit.DAEMON_UNAVAILABLE, "the daemon did not release the lane; it is older than this CLI",
+                    RESTART_DAEMON)
     if action == "transfer" and not isinstance(result.get("transfer"), dict):
         # C-16.2 ignores unknown request fields, so a daemon older than this verb
         # answers the `lanes` op with the roster and no transfer at all. Printing
@@ -2779,17 +2806,11 @@ def cmd_lanes(args: argparse.Namespace) -> int:
         out(_format_transfer(result["transfer"]))
         return int(Exit.OK)
     if action == "enroll":
-        row = result.get("enrolled") or {}
-        if not row:
-            return fail(Exit.DAEMON_UNAVAILABLE, "the daemon did not enroll the lane; it is older than this CLI",
-                        RESTART_DAEMON)
+        row = result["enrolled"]
         out(f"{row.get('lane_id')}  {row.get('provider')}  {row.get('account_key')}  owner={row.get('owner')}"
             f"  label={row.get('label') or '-'}  home={row.get('home') or '-'}")
         return int(Exit.OK)
     if action in ("hold", "release"):
-        if not (result.get("held") or result.get("released")):
-            return fail(Exit.DAEMON_UNAVAILABLE, f"the daemon did not {action} the lane; it is older than this CLI",
-                        RESTART_DAEMON)
         if action == "hold":
             lane = next((row for row in result.get("lanes", ()) if row.get("lane_id") == args.lane), closure)
             out(render.closure_text(closure, home=render.lane_home(lane)))
@@ -2917,7 +2938,7 @@ def cmd_why(args: argparse.Namespace) -> int:
     except ProtocolError as exc:
         return _protocol_failure(exc)
     why = protocol.WhyArgs(job_id=args.id, task=args.task, tier=args.tier,
-                           pinned_model=args.m, exclusions=list(args.exclude or []),
+                           pinned_model=_normalize_pin(args.m, "why"), exclusions=list(args.exclude or []),
                            allow_desktop=bool(args.allow_desktop), caller_family=family,
                            allow_same_family=bool(getattr(args, "allow_same_family", False)))
     try:
@@ -3340,6 +3361,18 @@ def _daemon_alive(client: Client, *, timeout: float = 3.0) -> bool:
     return True
 
 
+def _daemon_success(args: argparse.Namespace, **fields: Any) -> int:
+    if getattr(args, "json", False):
+        emit({"ok": True, **fields})
+    return int(Exit.OK)
+
+
+def _daemon_start_failure(root: Path, message: str) -> int:
+    code = fail(Exit.DAEMON_UNAVAILABLE, message, f"{PROG} daemon logs")
+    note(_log_tail(root / LOG_NAME))
+    return code
+
+
 def cmd_daemon_start(args: argparse.Namespace) -> int:
     root = _root(args)
     if getattr(args, "check", False):
@@ -3352,7 +3385,7 @@ def cmd_daemon_start(args: argparse.Namespace) -> int:
         info = client.lock_info() or {}
         note(f"{PROG} daemon: already running"
              + (f" (pid {info.get('pid')})" if info.get("pid") else ""))
-        return int(Exit.OK)
+        return _daemon_success(args, pid=info.get("pid"), already_running=True)
     try:
         root.mkdir(parents=True, exist_ok=True)
         os.chmod(root, 0o700)
@@ -3388,18 +3421,18 @@ def cmd_daemon_start(args: argparse.Namespace) -> int:
     while time.monotonic() < deadline:
         if _daemon_alive(Client(root), timeout=min(3.0, max(0.0, deadline - time.monotonic()))):
             info = Client(root).lock_info() or {}
-            out(str(info.get("pid") or child.pid))
-            note(f"{PROG} daemon: started (pid {info.get('pid') or child.pid}), "
-                 f"socket {root / SOCKET_NAME}")
-            return int(Exit.OK)
+            pid = info.get("pid") or child.pid
+            if not getattr(args, "json", False):
+                out(str(pid))
+            note(f"{PROG} daemon: started (pid {pid}), socket {root / SOCKET_NAME}")
+            return _daemon_success(args, pid=pid, already_running=False)
         if child.poll() not in (None, 0):
             break                        # a real failure; a double fork exits 0
         time.sleep(0.05)
-    note(f"{PROG} daemon start: {root / SOCKET_NAME} did not appear within 10s"
-         + (f"; {' '.join(argv)} exited {child.returncode}"
-            if child.poll() not in (None, 0) else ""))
-    note(_log_tail(log_path))
-    return int(Exit.DAEMON_UNAVAILABLE)
+    message = f"daemon start: {root / SOCKET_NAME} did not appear within 10s"
+    if child.poll() not in (None, 0):
+        message += f"; {' '.join(argv)} exited {child.returncode}"
+    return _daemon_start_failure(root, message)
 
 
 def cmd_daemon_stop(args: argparse.Namespace) -> int:
@@ -3409,7 +3442,7 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
     info = client.lock_info()
     if info is None:
         note(f"{PROG} daemon: not running (no {client.lock_path})")
-        return int(Exit.OK)
+        return _daemon_success(args, stopped=True)
     pid = info.get("pid")
     try:
         pid = int(pid)
@@ -3421,7 +3454,7 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
     alive = same_process(pid, info.get("boot_id"), info.get("proc_start"))
     if alive is False:
         note(f"{PROG} daemon: not running (stale lock for pid {pid})")
-        return int(Exit.OK)
+        return _daemon_success(args, stopped=True)
     if alive is None:
         return fail(Exit.OPERATIONAL,
                     f"daemon stop: cannot verify that pid {pid} is the recorded "
@@ -3437,7 +3470,7 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
     # handles the signal, so wait past that before deciding it never will.
     if _wait_for_exit(pid, info, DAEMON_STOP_WAIT_S):
         note(f"{PROG} daemon: stopped")
-        return int(Exit.OK)
+        return _daemon_success(args, stopped=True)
     # Still the process we signalled, so its own bound did not end it: it never
     # armed (a thread held the GIL through the signal), it could not run, or the
     # daemon predates C-5.8a. End it as launchd's ExitTimeOut would, after
@@ -3445,7 +3478,7 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
     alive = same_process(pid, info.get("boot_id"), info.get("proc_start"))
     if alive is False:
         note(f"{PROG} daemon: stopped")
-        return int(Exit.OK)
+        return _daemon_success(args, stopped=True)
     if alive is None:
         return fail(Exit.OPERATIONAL,
                     f"daemon stop: pid {pid} is still running {DAEMON_STOP_WAIT_S:g}s after "
@@ -3456,11 +3489,14 @@ def cmd_daemon_stop(args: argparse.Namespace) -> int:
         return fail(Exit.OPERATIONAL, f"daemon stop: SIGKILL to {pid} failed: {exc}")
     note(f"{PROG} daemon: pid {pid} was still running {DAEMON_STOP_WAIT_S:g}s after SIGTERM; "
          f"its own stop bound (C-5.8a) did not end it, so sent SIGKILL")
-    if _wait_for_exit(pid, info, DAEMON_KILL_WAIT_S):
-        note(f"{PROG} daemon: stopped")
-        return int(Exit.OK)
-    note(f"{PROG} daemon: pid {pid} has not exited even after SIGKILL")
-    return int(Exit.OPERATIONAL)
+    return _daemon_stop_result(args, pid, _wait_for_exit(pid, info, DAEMON_KILL_WAIT_S))
+
+
+def _daemon_stop_result(args: argparse.Namespace, pid: int, stopped: bool) -> int:
+    if not stopped:
+        return fail(Exit.OPERATIONAL, f"daemon: pid {pid} has not exited even after SIGKILL")
+    note(f"{PROG} daemon: stopped")
+    return _daemon_success(args, stopped=True)
 
 
 #: C-5.8a: how long `daemon stop` waits for a daemon to end itself, and then for
@@ -3584,6 +3620,8 @@ def cmd_daemon_status(args: argparse.Namespace) -> int:
                "ping_ms": round(elapsed_ms, 1), "detail": detail or None,
                "descriptors": budget}
     if args.json:
+        if not reachable:
+            payload.update(refusal(Exit.DAEMON_UNAVAILABLE, detail or "daemon unavailable", payload["fix"]))
         emit(payload)
         return int(Exit.OK) if reachable else int(Exit.DAEMON_UNAVAILABLE)
     out(f"state root  {root}")
@@ -3693,7 +3731,22 @@ def cmd_daemon_install_hooks(args: argparse.Namespace) -> int:
     changes it silently, and v1's entries are reported but never rewritten.
     """
     from . import hooks
-    report = hooks.plan()
+    outcome = _daemon_hooks_preview(args, hooks.plan())
+    if outcome is not None:
+        return outcome
+    written = hooks.apply()
+    if not written.get("written"):
+        return fail(Exit.OPERATIONAL,
+                    f"daemon install --hooks: {written.get('error', 'nothing written')}")
+    if not getattr(args, "json", False):
+        out(written["path"])
+    note(f"{PROG} daemon install --hooks: wrote {written['path']}"
+         + (f" (backup {written['backup']})" if written.get("backup") else ""))
+    return _daemon_success(args, path=written["path"], changed=True)
+
+
+def _daemon_hooks_preview(args: argparse.Namespace, report: dict) -> int | None:
+    """Show the plan before any write. Only a pending install needs another result."""
     if not report.get("ok"):
         return fail(Exit.OPERATIONAL,
                     f"daemon install --hooks: {report['path']}: {report['error']}",
@@ -3706,8 +3759,8 @@ def cmd_daemon_install_hooks(args: argparse.Namespace) -> int:
     if not report["changed_events"]:
         note(f"{PROG} daemon install --hooks: {report['path']} already matches; "
              f"nothing to write")
-        return int(Exit.OK)
-    sys.stdout.write(report["diff"])
+        return _daemon_success(args, path=report["path"], changed=False)
+    (sys.stderr if getattr(args, "json", False) else sys.stdout).write(report["diff"])
     if args.dry_run:
         drift = report.get("drift") or {}
         # The same `Event (reason)` list `doctor` prints (C-23.25).
@@ -3715,15 +3768,8 @@ def cmd_daemon_install_hooks(args: argparse.Namespace) -> int:
                            for event in report["changed_events"])
         note(f"{PROG} daemon install --hooks --dry-run: would write "
              f"{report['path']}: {events}")
-        return int(Exit.OK)
-    written = hooks.apply()
-    if not written.get("written"):
-        return fail(Exit.OPERATIONAL,
-                    f"daemon install --hooks: {written.get('error', 'nothing written')}")
-    out(written["path"])
-    note(f"{PROG} daemon install --hooks: wrote {written['path']}"
-         + (f" (backup {written['backup']})" if written.get("backup") else ""))
-    return int(Exit.OK)
+        return _daemon_success(args, path=report["path"], dry_run=True, diff=report["diff"])
+    return None
 
 
 def launchd_plist_path() -> Path:
@@ -3739,19 +3785,29 @@ def cmd_daemon_install(args: argparse.Namespace) -> int:
     plist = _plist(root)
     target = launchd_plist_path()
     if args.dry_run:
-        sys.stdout.write(plist.decode())
+        if not getattr(args, "json", False):
+            sys.stdout.write(plist.decode())
         note(f"{PROG} daemon install --dry-run: would write {target} and load it")
-        return int(Exit.OK)
+        return _daemon_success(args, path=str(target), dry_run=True, plist=plist.decode())
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(plist)
     except OSError as exc:
         return fail(Exit.OPERATIONAL, f"daemon install: cannot write {target}: {exc}")
-    out(str(target))
-    subprocess.run(["launchctl", "unload", str(target)],
-                   capture_output=True, text=True, check=False, env=build_environment())
-    loaded = subprocess.run(["launchctl", "load", "-w", str(target)],
-                            capture_output=True, text=True, check=False, env=build_environment())
+    if not getattr(args, "json", False):
+        out(str(target))
+    try:
+        subprocess.run(["launchctl", "unload", str(target)],
+                       capture_output=True, text=True, check=False, env=build_environment())
+        loaded = subprocess.run(["launchctl", "load", "-w", str(target)],
+                                capture_output=True, text=True, check=False, env=build_environment())
+    except OSError as exc:
+        return fail(Exit.OPERATIONAL, f"daemon install: cannot run launchctl: {exc}")
+    return _daemon_install_result(args, root, target, loaded, already_running=already_running)
+
+
+def _daemon_install_result(args: argparse.Namespace, root: Path, target: Path,
+                           loaded: subprocess.CompletedProcess, *, already_running: bool) -> int:
     if loaded.returncode != 0:
         return fail(Exit.OPERATIONAL,
                     f"daemon install: launchctl load failed: "
@@ -3760,17 +3816,15 @@ def cmd_daemon_install(args: argparse.Namespace) -> int:
     if already_running:
         note(f"  a daemon was already running; launchd owns the next one — "
              f"`{PROG} daemon stop` when you want it to take over")
-        return int(Exit.OK)
+        return _daemon_success(args, path=str(target))
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         if _daemon_alive(Client(root), timeout=min(3.0, max(0.0, deadline - time.monotonic()))):
             note(f"  socket {root / SOCKET_NAME} is up")
-            return int(Exit.OK)
+            return _daemon_success(args, path=str(target))
         time.sleep(0.05)
-    note(f"{PROG} daemon install: {PLIST_LABEL} is loaded but "
-         f"{root / SOCKET_NAME} did not appear within 10s")
-    note(_log_tail(root / LOG_NAME))
-    return int(Exit.DAEMON_UNAVAILABLE)
+    return _daemon_start_failure(root, f"daemon install: {PLIST_LABEL} is loaded but "
+                                 f"{root / SOCKET_NAME} did not appear within 10s")
 
 
 def cmd_daemon(args: argparse.Namespace) -> int:
@@ -3978,6 +4032,13 @@ class ArgumentParser(argparse.ArgumentParser):
         super().error(message)
 
 
+def _finite_timeout(value: str) -> float:
+    timeout = float(value)
+    if not math.isfinite(timeout):
+        raise argparse.ArgumentTypeError("--timeout must be finite")
+    return timeout
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = ArgumentParser(
         prog=PROG, description=__doc__,
@@ -4173,7 +4234,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("ids", nargs="*")
     p_wait.add_argument("--mine", action="store_true", help="this session's jobs")
     p_wait.add_argument("--last", action="store_true", help="the most recent job")
-    p_wait.add_argument("--timeout", type=float, default=None,
+    p_wait.add_argument("--timeout", type=_finite_timeout, default=None,
                         help="seconds before giving up (exit 124)")
     _add_json(p_wait)
     p_wait.set_defaults(handler=cmd_wait)
@@ -4181,7 +4242,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_kill = sub.add_parser("kill", help="cancel a job and contain its process tree")
     p_kill.add_argument("ids", nargs="+")
     p_kill.add_argument("--wait", action="store_true", help="block until terminal")
-    p_kill.add_argument("--timeout", type=float, default=None)
+    p_kill.add_argument("--timeout", type=_finite_timeout, default=None)
     resolution = p_kill.add_mutually_exclusive_group()
     resolution.add_argument("--confirm-dead", action="store_true",
                             help="re-run containment and release on verified empty (C-5.7)")
@@ -4309,7 +4370,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="list each env-kind lanes.json row whose variable some launch inherits, "
                               "reading lanes.json alone, and start nothing")
     _add_json(d_start, nested=True)
-    daemon_sub.add_parser("stop")
+    _add_json(daemon_sub.add_parser("stop"), nested=True)
     d_status = daemon_sub.add_parser("status")
     _add_json(d_status, nested=True)
     d_logs = daemon_sub.add_parser("logs")
@@ -4320,6 +4381,7 @@ def build_parser() -> argparse.ArgumentParser:
     d_stacks.add_argument("--wait", type=float, default=5.0,
                           help="seconds to wait for the dump (default 5)")
     d_install = daemon_sub.add_parser("install")
+    _add_json(d_install, nested=True)
     d_install.add_argument("--dry-run", action="store_true",
                            help="print instead of writing (the plist, or with "
                                 "--hooks the settings diff)")
@@ -4407,13 +4469,20 @@ def rewrite_aliases(argv: Sequence[str]) -> list[str]:
 
 def invoke(args: argparse.Namespace, handler: Callable[[argparse.Namespace], int]) -> int:
     """Use the parsed output mode for all refusals of this command (C-17.4)."""
-    token = _json_errors.set(getattr(args, "json", False))
+    token = _json_errors.set({} if getattr(args, "json", False) else None)
     try:
         return int(handler(args))
-    except BrokenPipeError:
-        raise
-    except OSError as exc:
-        return fail(Exit.OPERATIONAL, str(exc))
+    except Exception as exc:
+        if _json_errors.get() is None:
+            if isinstance(exc, BrokenPipeError):
+                raise
+            if isinstance(exc, OSError):
+                return fail(Exit.OPERATIONAL, str(exc))
+            raise
+        # Last resort only. Expected errors belong to the handler, with their
+        # specific exit and repair. Keep the traceback off the JSON stream.
+        traceback.print_exc(file=sys.stderr)
+        return fail(Exit.OPERATIONAL, f"{type(exc).__name__}: {exc}")
     finally:
         _json_errors.reset(token)
 
@@ -4450,4 +4519,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":                              # pragma: no cover
-    raise SystemExit(main())
+    # Hand off to the same module that the verb implementations import.
+    from .compat import dispatch
+    raise SystemExit(dispatch())

@@ -49,6 +49,7 @@ would be worse than ignoring them.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -425,10 +426,20 @@ def scan_flags(argv: Sequence[str]) -> tuple[list[str], list[str], list[str]]:
             kept.append(token)
             continue
         flag = flags[name]
-        spelled = "" if "=" in token else (
-            f" {argv[index + 1]}" if flag.takes_value and index + 1 < len(argv) else "")
-        if flag.takes_value and "=" not in token:
-            skip = index + 1 < len(argv)
+        spelled = ""
+        if flag.takes_value:
+            _, attached, value = token.partition("=")
+            if not attached:
+                value = argv[index + 1] if index + 1 < len(argv) else ""
+                # As in argparse, a negative number is a value, not an option.
+                if value.startswith("-") and value != "-" and not re.fullmatch(r"-(?:\d+|\d*\.\d+)", value):
+                    value = ""
+            if not value:
+                refusals.append(f"{PROG} {key}: {name} requires a value")
+                continue
+            if not attached:
+                spelled = f" {value}"
+                skip = True
         line = f"{PROG} {key}: {name} {flag.why}"
         if flag.action == "refuse":
             refusals.append(line)

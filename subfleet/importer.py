@@ -76,7 +76,7 @@ from .conversations.store import ConversationError, ConversationStore
 from .contracts import READING_TTL_S, WINDOW_KEYS
 from .home_paths import home_path
 from .policy import DEFAULT_POLICY_PATH
-from .store import Store, utc_now
+from .store import SchemaVersionError, Store, utc_now
 
 # --- where v1 lives (migration.md, "Import manifest": S and D) ----------------
 
@@ -2339,15 +2339,20 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: $SUBFLEET_CLAUDE_DIR or ~/.claude)")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
-    if args.state_root is None:
-        from .home_paths import home_path
-        args.state_root = home_path("SUBFLEET_HOME", lambda: "~/.subfleet")
-    projects = Path(args.claude_dir).expanduser() / "projects" if args.claude_dir else None
     if args.cockpit_retired and not args.legacy_cockpit:
         message = "--cockpit-retired goes with --legacy-cockpit"
         if args.json:
             cli.emit(cli.refusal(2, message))
         parser.error(message)
+    return cli.invoke(args, _run_import)
+
+
+def _run_import(args) -> int:
+    from . import cli
+    if args.state_root is None:
+        from .home_paths import home_path
+        args.state_root = home_path("SUBFLEET_HOME", lambda: "~/.subfleet")
+    projects = Path(args.claude_dir).expanduser() / "projects" if args.claude_dir else None
     try:
         if args.legacy_cockpit:
             report = import_legacy_cockpit(args.state_root, v1_state=args.v1_state,
@@ -2359,6 +2364,8 @@ def main(argv: list[str] | None = None) -> int:
                                home=args.home, dry_run=args.dry_run, milestone=args.milestone,
                                runs_limit=args.runs_limit, claude_projects=projects,
                                v1_reset_hold=args.v1_reset_hold)
+    except SchemaVersionError as exc:
+        return cli.fail(exc.code, f"import: {exc}", "run the import from the build that wrote the store")
     except (ImportRefused, ConversationError) as exc:
         message = f"{exc.reason}: {exc}" if isinstance(exc, ConversationError) else str(exc)
         if args.json:

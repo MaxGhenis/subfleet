@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -90,7 +91,6 @@ def cmd_retention(args: argparse.Namespace) -> int:
     root = state_root()
     if command == "outcomes":
         from .retention_notices import OutcomesLookupError, archived_outcomes
-        import sqlite3
         try:
             result = archived_outcomes(root, args.session)
         except (OutcomesLookupError, OSError, ValueError, sqlite3.Error) as exc:
@@ -140,22 +140,25 @@ def cmd_retention(args: argparse.Namespace) -> int:
         else:
             out(json.dumps(result, indent=2, default=str))
         return int(Exit.OK) if result.get("ok", True) else int(Exit.OPERATIONAL)
-    if command == "survey" and getattr(args, "sample", None):
-        from .retention_survey import sample
-        result = sample(root, args.sample)
-        if as_json:
-            emit(result)
-        else:
-            out(json.dumps({k: v for k, v in result.items() if k != "jobs"}, indent=2, default=str))
-        return int(Exit.OK)
     if command == "survey":
-        from .retention_survey import survey
-        result = survey(root, sizes=not args.no_sizes, holders=not args.no_holders)
+        from .retention_survey import sample, survey
+        from .store import SchemaVersionError
+        try:
+            if getattr(args, "sample", None):
+                result = sample(root, args.sample)
+                omit = ("jobs",)
+            else:
+                result = survey(root, sizes=not args.no_sizes, holders=not args.no_holders)
+                omit = ("candidates", "kept_detail")
+        except SchemaVersionError as exc:
+            return fail(exc.code, f"retention survey: {exc}", "run the survey from the build that wrote the store")
+        except (sqlite3.Error, OSError) as exc:
+            return fail(Exit.OPERATIONAL, f"retention survey: {root / 'state.sqlite3'}: {exc}",
+                        "check SUBFLEET_HOME and that the store is readable")
         if as_json:
             emit(result)
         else:
-            brief = {k: v for k, v in result.items() if k not in ("candidates", "kept_detail")}
-            out(json.dumps(brief, indent=2, default=str))
+            out(json.dumps({k: v for k, v in result.items() if k not in omit}, indent=2, default=str))
         return int(Exit.OK)
     if command == "offload":
         return _offload(root, args, as_json)

@@ -604,8 +604,11 @@ def cmd_mirror(args: argparse.Namespace) -> int:
         archive=getattr(args, "archive", None))
     result = engine.run_once(options)
     if args.json:
-        emit(result.to_dict())
-        return int(Exit.OK)
+        report = result.to_dict()
+        if result.state == "error":
+            report.update(cli.refusal(Exit.OPERATIONAL, result.error or "mirror pass failed"))
+        emit(report)
+        return int(Exit.OPERATIONAL if result.state == "error" else Exit.OK)
     changed = result.changed
     if getattr(args, "quiet", False):
         # v1's launchd cadence: silent on a no-op pass, which is exactly why

@@ -58,7 +58,12 @@ def configure(parser: argparse.ArgumentParser) -> None:
 
 def _emit(result: dict, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(result, sort_keys=True))
+        from ..cli import emit, refusal
+        if result.get("code"):
+            # Older daemons return ordinary results even for a failed operation.
+            message = result.get("message") or result.get("status") or "gate failed"
+            result = {**result, **refusal(result["code"], message, result.get("fix"))}
+        emit(result)
     else:
         print(f"subfleet gate: {result.get('gate_id', '')} · {result['status']}"
               + (f" — {result['message']}" if result.get("message") else ""))
@@ -150,14 +155,14 @@ def run(args, *, client=None, runner=subprocess.run, root: Path | None = None,
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    from ..cli import ArgumentParser
+    from ..cli import ArgumentParser, invoke
     parser = ArgumentParser(prog="subfleet-gate")
     configure(parser)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code or 0)
-    return run(args)
+    return invoke(args, run)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,8 @@ from pathlib import Path
 import pytest
 from hypothesis import HealthCheck, example, given, settings, strategies as st
 
-from subfleet import cli, daemon as daemon_module, protocol, refusals
+from subfleet import daemon as daemon_module, protocol, refusals
+from subfleet.cli import PROG, Exit, note
 from subfleet.client import DaemonError
 from subfleet.adapters.base import AdapterError
 from subfleet.lanes_transfer import TransferError
@@ -269,8 +270,21 @@ def model_policy():
                        "mock-old": {"id": "nonexistent-v0", "resume_only": True}}}
 
 
+# Frozen from release/217 1a3c05d3a, subfleet/cli.py. In particular there is no code check.
+def _release_217_daemon_error(exc: DaemonError) -> int:
+    if f"'{protocol.POLICY_SANDBOX}' is not a valid Sandbox" in str(exc):
+        # A daemon older than this CLI (d261): it reads no `policy` sandbox.
+        note(f"{PROG}: the daemon predates task-chosen sandboxes; it is older than this CLI")
+        note(f"  fix: restart the daemon ({PROG} daemon restart), or pass -s read-only or -s workspace-write")
+        return int(Exit.DAEMON_UNAVAILABLE)
+    note(f"{PROG}: {exc}")
+    if exc.fix:
+        note(f"  fix: {exc.fix}")
+    return int(exc.code)
+
+
 @pytest.mark.parametrize("pin", [" mock-orbit", "mock-orbit  ", "\tmock-orbit\n", "mock-absent", "",
-                                 "'policy' is not a valid Sandbox"])
+                                 "'policy' is not a valid Sandbox", "unknown op"])
 def test_unknown_pin_and_why_give_the_same_checked_legacy_error(pin, capsys):
     """C-17.2. A v1 client reads just the original error fields, without any policy."""
     daemon = object.__new__(daemon_module.Daemon)
@@ -282,20 +296,50 @@ def test_unknown_pin_and_why_give_the_same_checked_legacy_error(pin, capsys):
     assert why.value.reason == direct.value.reason == "unknown-pinned-model"
     message = (f"unknown pinned model {pin!r}; policy models: "
                "mock-orbit (nonexistent-v1), mock-cloud (nonexistent-v2)")
+    message = message.replace("valid Sandbox", r"valid \x53andbox").replace("unknown op", r"unknown \x6fp")
     fix = ("did you mean 'mock-orbit'?" if pin.strip() == "mock-orbit"
            else "pin a model from the live policy")
     for error in (direct.value, why.value):
         reply = json.loads(protocol.encode(protocol.refuse("nonexistent-request", error)))
         assert reply["ok"] is False
         assert reply["error"] == {"code": 7, "message": message, "fix": fix}
-        assert cli._daemon_error(DaemonError(**reply["error"])) == 7
+        assert _release_217_daemon_error(DaemonError(**reply["error"])) == 7
         captured = capsys.readouterr()
         assert captured.out == "" and captured.err == f"subfleet: {message}\n  fix: {fix}\n"
+
+
+@pytest.mark.parametrize("marker", ["'policy' is not a valid Sandbox", "unknown op"])
+def test_legacy_client_cannot_mistake_a_policy_name_or_id_for_a_protocol_error(marker, capsys):
+    error = AdapterError("private", code=7, reason="unknown-pinned-model",
+                         details={"pin": "mock-absent", "models": {marker: "mock-id", "mock-name": marker}})
+    reply = json.loads(protocol.encode(protocol.refuse("nonexistent-request", error)))
+    assert _release_217_daemon_error(DaemonError(**reply["error"])) == 7
+    shown = capsys.readouterr().err
+    assert marker not in shown and "mock-id" in shown and "mock-name" in shown
+
+
+def test_checked_model_names_and_ids_keep_their_policy_spelling_and_suggestion():
+    message, fix = refusals.render("unknown-pinned-model", {
+        "pin": " _orbit", "models": {"_orbit": "nonexistent[1m]", "mock name": "mock\nid",
+                                     " ": "not-shown", "bad-id": None}})
+    assert message == ("unknown pinned model ' _orbit'; policy models: "
+                       "_orbit (nonexistent[1m]), 'mock name' ('mock\\nid')")
+    assert fix == "did you mean '_orbit'?"
+
+
+def test_credential_shaped_pin_and_either_side_of_a_choice_stay_private():
+    secret = "ghp_" + "a" * 36
+    error = AdapterError("private", code=7, reason="unknown-pinned-model",
+                         details={"pin": " " + secret, "models": {secret: "mock-id", "mock-name": secret}})
+    assert wire_reply(op="why", error=error)["error"] == {
+        "message": "unknown pinned model", "code": 7, "fix": "pin a model from the live policy"}
 
 
 @pytest.mark.parametrize("fields, reason, code", [
     ({"task": "missing-task"}, "why-task", 2),
     ({"tier": "missing-tier"}, "why-tier", 2),
+    ({"task": "review", "caller_family": "codex", "pinned_model": "mock-orbit",
+      "tier": "missing-tier"}, "why-tier", 2),
     ({"task": "review", "caller_family": "codex", "pinned_model": "mock-orbit"},
      "review-same-family", 7),
 ])
@@ -312,8 +356,6 @@ def test_why_refuses_invalid_routes_before_capacity_lookup(fields, reason, code)
 
 def test_pin_choices_are_checked_and_resume_repair_is_preserved():
     policy = model_policy()
-    policy["models"]["mock-invalid"] = {"id": "bad\nextra-line"}
-    policy["models"]["not a name"] = {"id": "not-shown"}
     with pytest.raises(AdapterError) as error:
         daemon_module._pinned_model(policy, " mock-old")
     message, fix = protocol.refusal_text(error.value)

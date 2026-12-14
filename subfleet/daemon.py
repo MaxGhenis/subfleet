@@ -4700,16 +4700,17 @@ class Daemon:
                 raise protocol.ProtocolError("allow_same_family must be true or false", reason="invalid-args")
             if a.pinned_model is not None:
                 a.pinned_model = _pinned_model(self.policy, a.pinned_model)
-                if (a.task == "review" and a.caller_family is not None and not a.allow_same_family
-                        and self.policy["models"][a.pinned_model]["provider"] == a.caller_family):
-                    message, fix = refusals.HANDLER_MESSAGES["review-same-family"]
-                    raise AdapterError(message, code=7, fix=fix, reason="review-same-family")
             if a.task is not None and a.task not in self.policy["chains"]:
                 message, fix = refusals.HANDLER_MESSAGES["why-task"]
                 raise protocol.ProtocolError(message, fix=fix, reason="why-task")
             if a.tier is not None and a.tier not in self.policy["tiers"]:
                 message, fix = refusals.HANDLER_MESSAGES["why-tier"]
                 raise protocol.ProtocolError(message, fix=fix, reason="why-tier")
+            if (a.pinned_model is not None and a.task == "review" and a.caller_family is not None
+                    and not a.allow_same_family
+                    and self.policy["models"][a.pinned_model]["provider"] == a.caller_family):
+                message, fix = refusals.HANDLER_MESSAGES["review-same-family"]
+                raise AdapterError(message, code=7, fix=fix, reason="review-same-family")
             # C-9.6 (review r2 of #263, P3-2): a hold's source as every reader shows it.
             decision = decision_rows(dataclasses.asdict(self._pick(dataclasses.asdict(a),
                                                                    desktop=self._desktop_identity())))

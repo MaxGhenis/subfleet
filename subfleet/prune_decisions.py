@@ -1332,7 +1332,7 @@ def _show(report: PruneReport, as_json: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """`python -m subfleet.prune_decisions`; the CLI keeps its own verbs."""
-    from .cli import ArgumentParser
+    from .cli import ArgumentParser, invoke
     parser = ArgumentParser(
         prog="subfleet.prune_decisions",
         description="delete the redundant decisions rows a waiting job accumulated "
@@ -1352,7 +1352,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-report", dest="report", action="store_false",
                         help="print the report without saving it")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
-    args = parser.parse_args(argv)
+    return invoke(parser.parse_args(argv), _run_prune)
+
+
+def _run_prune(args) -> int:
     if args.state_root is None:
         # D-ST3: the default is the person's live store, which a pytest process refuses.
         args.state_root = home_path("SUBFLEET_HOME", lambda: "~/.subfleet")
@@ -1361,8 +1364,14 @@ def main(argv: list[str] | None = None) -> int:
                                         "confirmed",
                      "re-run with --apply --i-understand-this-deletes-decisions", as_json=args.json)
     try:
-        report = prune(args.state_root, apply=args.apply, confirm=args.confirm,
-                       backup_dir=args.backup_dir, vacuum=args.vacuum, write_report=args.report)
+        root = str(Path(args.state_root).expanduser())
+        backup = str(Path(args.backup_dir).expanduser()) if args.backup_dir else None
+    except (RuntimeError, ValueError, OSError) as exc:
+        return _fail(2, f"prune decisions: {exc}", "pass a resolvable --state-root and --backup-dir",
+                     as_json=args.json)
+    try:
+        report = prune(root, apply=args.apply, confirm=args.confirm,
+                       backup_dir=backup, vacuum=args.vacuum, write_report=args.report)
     except PruneError as stop:
         # Every refusal, failed proof, unhandled stop and unsaved report
         # arrives in one shape. A pass that finished still prints its report

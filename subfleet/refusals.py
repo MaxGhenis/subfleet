@@ -513,7 +513,7 @@ _BY_POLICY_FIX = "pass -s read-only"
 RESUME_PIN = "resume_pin"
 RESUME_PIN_FIX = "submit a fresh job: a resume always runs on its source's model"
 
-_MODEL_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:/@-]{0,199}\Z")
+_MODEL_TOKEN = re.compile(r"[A-Za-z0-9._+:/@\[\]-]+")
 
 _SHAPES = {
     # Only rendered with !r. A malformed pin can include surrounding whitespace.
@@ -646,8 +646,13 @@ def _model_choices(models: Any) -> dict[str, str]:
     if type(models) is not dict:
         return {}
     return {name: model_id for name, model_id in models.items()
-            if all(type(v) is str and _MODEL_TOKEN.fullmatch(v) and not ids.holds_credential(v)
+            if all(type(v) is str and v.strip() and not ids.holds_credential(v)
                    for v in (name, model_id))}
+
+
+def _model_text(value: str) -> str:
+    """Keep ordinary identifiers bare. Quote whitespace, delimiters and controls."""
+    return value if _MODEL_TOKEN.fullmatch(value) else repr(value)
 
 
 def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
@@ -680,7 +685,12 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
     if reason == "unknown-pinned-model":
         choices = _model_choices(details.get("models"))
         if choices:
-            message += "; policy models: " + ", ".join(f"{name} ({mid})" for name, mid in choices.items())
+            message += "; policy models: " + ", ".join(
+                f"{_model_text(name)} ({_model_text(mid)})" for name, mid in choices.items())
+        # release/217 classifies these substrings before consulting the code.
+        # Escape one character inside each marker, even in a policy name or ID.
+        message = message.replace("'policy' is not a valid Sandbox", r"'policy' is not a valid \x53andbox")
+        message = message.replace("unknown op", r"unknown \x6fp")
         pin = values.get("pin", "")
         trimmed = pin.strip()
         if details.get(RESUME_PIN) is True:
@@ -695,6 +705,10 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
         message = f"{message} ({task} jobs write by policy)"
         fix = (fix + "; or " if fix else "") + _BY_POLICY_FIX
     return message, fix
+
+
+def refusal(code: int, message: str, fix: str | None = None) -> dict[str, Any]:
+    return {"ok": False, "code": int(code), "message": message, "fix": fix}
 
 
 def handler_refusal(error: BaseException) -> tuple[str, str | None]:

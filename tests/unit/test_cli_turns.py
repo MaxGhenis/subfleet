@@ -114,15 +114,20 @@ def test_c26_12_include_turns_needs_no_field_from_an_older_daemon(older_daemon, 
 
 
 @pytest.mark.parametrize("kind", ["turn", "dispatch"])
-def test_c25_1_runs_kind_refuses_a_daemon_that_would_ignore_it(older_daemon, capsys, kind):
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_c25_1_runs_kind_refuses_a_daemon_that_would_ignore_it(older_daemon, capsys, kind, json_flag):
     """C-25.1, C-26.12, C-17.3 `--kind` against a daemon without `jobs.kind.v1` would list every job as
     that kind; it exits 69 naming the capability and the restart, and never asks for the list."""
-    assert cli.main(["runs", "--kind", kind, "--json"]) == 69
+    assert cli.main(["runs", "--kind", kind, *json_flag]) == 69
     captured = capsys.readouterr()
-    result = json.loads(captured.out)
-    assert result["ok"] is False and result["code"] == 69
-    assert "jobs.kind.v1" in result["message"] and result["fix"] in captured.err
-    assert "jobs.kind.v1" in captured.err and "fix: subfleet daemon stop && subfleet daemon start" in captured.err
+    fix = "subfleet daemon stop && subfleet daemon start"
+    if json_flag:
+        result = json.loads(captured.out)
+        assert result["ok"] is False and result["code"] == 69
+        assert "jobs.kind.v1" in result["message"] and result["fix"] == fix
+    else:
+        assert captured.out == ""
+    assert "jobs.kind.v1" in captured.err and f"  fix: {fix}" in captured.err.splitlines()
     assert "list" not in older_daemon.ops()
 
 
