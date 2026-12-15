@@ -237,7 +237,7 @@ SESSION_DEFAULTS: dict[str, Any] = {
     "mirror_hot_interval_s": 2,      # C-23.28: spread before the app's next load
     "mirror_stall_min": 10,
     "mirror_hang_min": 30,           # C-23.28's in-flight tolerance
-    "mirror_ultracode_default": True,
+    "mirror_ultracode_default": False,
 }
 
 #: `conversations.*` (C-24 to C-30): the desktop workspace's timings.
@@ -987,7 +987,10 @@ def load_policy(path: str | Path) -> dict[str, Any]:
                                        if k != "handoff_caps"}}
     for key, default in SESSION_DEFAULTS.items():
         item = settings[key]
-        if isinstance(default, bool):
+        if key == "mirror_ultracode_default":
+            if not isinstance(item, bool) and item != "off":
+                fail(f"sessions.{key}", 'must be true, false, or "off"')
+        elif isinstance(default, bool):
             if not isinstance(item, bool):
                 fail(f"sessions.{key}", "must be a boolean")
         elif (not isinstance(item, (int, float)) or isinstance(item, bool)

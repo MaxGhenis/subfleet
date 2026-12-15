@@ -21,9 +21,9 @@ def test_shipped_policy_preserves_raw_hash_and_disabled_ramp_defaults():
     # D-WAKE-CALLER1 adds three session keys, D-FABLE52-1 updates the Fable
     # model and effort, and D-REVIEW-FAMILY1 updates the shipped reviewer
     # choices. C-11.11 adds fable51_resume for existing Fable 5.1 sessions and
-    # C-6.27 adds the stall notice interval.
+    # C-6.27 adds the stall notice interval; #432 turns the mirror's Ultracode default off.
     # Loading ramp defaults still changes no bytes.
-    before = "a888e21f7c875a328578a936e852b8f1a0c027dc190614e315f0ec0c08cdb21b"
+    before = "dfe1ddb921af62915e3523086e609db0a9fbe59ee59e6b63af3e229bec7d8577"
     assert "ramp" not in json.loads(DEFAULT_POLICY_PATH.read_bytes())["admission"]
     assert policy_hash(DEFAULT_POLICY_PATH) == before
     loaded = load_policy(DEFAULT_POLICY_PATH)

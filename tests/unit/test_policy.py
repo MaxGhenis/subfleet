@@ -129,6 +129,25 @@ def test_resume_only_cannot_be_a_route(tmp_path, policy_data, key):
     assert error.value.key == key
 
 
+def test_mirror_ultracode_default_is_opt_in(tmp_path, policy_data):
+    """C-23.28: shipped and omitted settings both leave sessions alone."""
+    key = "mirror_ultracode_default"
+    assert policy_data["sessions"].pop(key) is False
+    assert load_policy(write_policy(tmp_path, policy_data))["sessions"][key] is False
+    for mode in (True, False, "off"):
+        policy_data["sessions"][key] = mode
+        assert load_policy(write_policy(tmp_path, policy_data))["sessions"][key] == mode
+
+
+@pytest.mark.parametrize("value", ["on", "false", 0, 1, None, [], {}])
+def test_invalid_mirror_ultracode_default_names_key_and_choices(tmp_path, policy_data, value):
+    """C-23.28: only booleans and the literal string "off" are valid."""
+    policy_data["sessions"]["mirror_ultracode_default"] = value
+    with pytest.raises(PolicyError, match='must be true, false, or "off"') as caught:
+        load_policy(write_policy(tmp_path, policy_data))
+    assert caught.value.key == "sessions.mirror_ultracode_default"
+
+
 #: D-PROBE-DEADLINE1 r2: what the loader says for every refused `probe_deadline_s`.
 WHOLE_SECONDS = "must be a whole number of seconds from 1 to 900"
 
