@@ -837,7 +837,7 @@ class OperatorProcesses:
 
 
 def operator_processes() -> OperatorProcesses:
-    """C-6.25: in-process observations only, never authority to signal."""
+    """C-6.27: in-process observations only, never authority to signal."""
     parents = kernel.parent_pids()
     children: dict[int, list[int]] = {}
     for pid, parent in parents.items():

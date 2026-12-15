@@ -1,4 +1,4 @@
-"""C-6.25: per-read provider activity and advisory stall qualifiers."""
+"""C-6.27: per-read provider activity and advisory stall qualifiers."""
 
 from __future__ import annotations
 

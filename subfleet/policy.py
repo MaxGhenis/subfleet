@@ -324,7 +324,7 @@ def lane_slot_cap(caps: Mapping[str, Any] | None, measured: bool) -> int | None:
 #: `desktop_recent_s` is how recently a Claude Code session on the desktop login
 #: must have been active for that login to count as in use (C-10.3).
 #: `stall_notice_s` is the quiet interval for the read-only stall notice
-#: (C-6.25). Null disables the notice. Admission never acts on it.
+#: (C-6.27). Null disables the notice. Admission never acts on it.
 #: `priority_callers` names Claude Code caller session ids whose detached work,
 #: including descendants, goes first in FIFO order (C-6.16); null is no override.
 #: `bump_callers` names sessions allowed to bump or clear one job (C-6.25).

@@ -1,4 +1,4 @@
-"""C-6.25: synthetic activity and process trees, plus one marked Darwin listing."""
+"""C-6.27: synthetic activity and process trees, plus one marked Darwin listing."""
 
 from __future__ import annotations
 
