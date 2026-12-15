@@ -417,7 +417,14 @@ def status(view: Mapping[str, Any]) -> str:
     running_rows = live_rows(False)
     lines.extend(["", "Running jobs", _table(["Job", "Attempt", "Lane", "Model", "State"], running_rows)
                   if running_rows else "none"])
-    waiting = [[job_id, _label(job.get("wait_reason", "unknown")), job.get("next_check_at") or "unknown"]
+    def next_check(job: Mapping[str, Any]) -> str:
+        """C-6.11: a clock already past is due, so the next admission pass looks."""
+        at = job.get("next_check_at")
+        if not at:
+            return "unknown"
+        return "next pass" if instant(at) <= instant(snapshot["now"]) else at
+
+    waiting = [[job_id, _label(job.get("wait_reason", "unknown")), next_check(job)]
                for job_id, job in jobs.items() if job.get("state") == "waiting" and job_id not in turn_ids]
     if waiting:
         lines.extend(["", "Waiting jobs", _table(["Job", "Reason", "Next check"], waiting)])
@@ -431,6 +438,10 @@ def status(view: Mapping[str, Any]) -> str:
         lines.extend(["", "Conversation turns", _table(["Job", "Attempt", "Lane", "Model", "State"], turn_rows)])
     return "\n".join(lines)
 
+
+#: C-6.11: holds tested at the door on every admission pass, before the job's lanes
+#: (C-6.13, C-6.17, C-6.18). The job's clock and rechecks are then of its last lane check.
+_DOOR_HOLDS = frozenset({"machine-busy", "disk", "ramp"})
 
 #: C-6.11: one line per reason admission can leave a job unplaced.
 _HOLD_TEXT = {
@@ -808,10 +819,13 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
                          + ", ".join(dict.fromkeys(reasons)) + "); it holds no other job back (C-11.8)")
     else:
         lines.append("Held: no admission pass has reached this job yet")
+    door = bool(hold) and hold.get("reason") in _DOOR_HOLDS
     if recheck:
-        lines.append(f"Rechecks: same verdict {recheck['rechecks'] + 1} times since {recheck['since']}, "
-                     f"last {recheck['checked_at']}")
-    if standing.get("next_check_at"):
+        lines.append(f"{'Last lane check' if door else 'Rechecks'}: same verdict {recheck['rechecks'] + 1} times "
+                     f"since {recheck['since']}, last {recheck['checked_at']}")
+    if door:
+        lines.append("Next check: every admission pass tests this hold; the job's lanes are checked again once it lifts")
+    elif standing.get("next_check_at"):
         lines.append(f"Next check: {standing['next_check_at']}")
     if standing.get("decision_source") == "evaluated-now":
         lines.append("Decision: none recorded; evaluated now for this answer, not by admission")

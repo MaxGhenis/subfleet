@@ -7,7 +7,7 @@ import pytest
 
 from subfleet.capacity import build_view
 from subfleet.contracts import Decision
-from subfleet.render import reading_text, status, why
+from subfleet.render import reading_text, status, why, why_queue
 
 NOW = "2026-09-05T10:33:00Z"
 
@@ -96,6 +96,39 @@ def test_status_waiting_job_shows_capacity_reason_and_next_check():
                          "wait_reason": "capacity", "next_check_at": "2026-09-05T10:34:00Z"}], now=NOW))
     assert "Waiting jobs" in result
     assert "capacity" in result and "2026-09-05T10:34:00Z" in result
+
+
+def test_status_waiting_job_whose_check_is_due_says_next_pass():
+    """C-6.11: a clock at or before now is due, so the table never shows a time already past."""
+    jobs = [{"job_id": name, "state": "waiting", "wait_reason": "capacity", "next_check_at": at}
+            for name, at in (("past", "2026-09-05T00:00:00Z"), ("now", NOW), ("none", None))]
+    rows = {line.split()[0]: line for line in status(build_view([lane()], jobs=jobs, now=NOW)).splitlines()
+            if line.split() and line.split()[0] in ("past", "now", "none")}
+    assert rows["past"].rstrip().endswith("next pass") and rows["now"].rstrip().endswith("next pass")
+    assert rows["none"].rstrip().endswith("unknown") and "2026-09-05T00:00:00Z" not in rows["past"]
+
+
+@pytest.mark.parametrize("hold, door", [
+    ({"reason": "machine-busy", "class": "background", "load_per_cpu": 6.4, "load_threshold": 6.0}, True),
+    ({"reason": "disk", "free_gb": 50.0, "reserved_gb": 1.5, "floor_gb": 57.0, "resume_margin_gb": 3.0,
+      "placement_reserve_gb": 1.5}, True),
+    ({"reason": "ramp", "used": 2, "limit": 2, "window_s": 60, "next_slot_at": "2026-12-15T05:50:30Z"}, True),
+    ({"reason": "closed:account"}, False),
+    (None, False),
+])
+def test_why_labels_the_last_lane_check_under_a_hold_at_the_door(hold, door):
+    """C-6.11 (#457): the guard, the disk floor and the ramp are tested on every pass, before the job's lanes."""
+    lines = why_queue({"job_id": "fake-job", "kind": "run", "state": "waiting", "wait_reason": "capacity",
+                       "hold": hold, "next_check_at": "2026-12-15T05:49:59Z",
+                       "recheck": {"rechecks": 1, "since": "2026-12-15T05:49:30Z", "checked_at": "2026-12-15T05:49:57Z"}})
+    checks = [line for line in lines if "same verdict 2 times" in line]
+    clock = [line for line in lines if line.startswith("Next check: ")]
+    assert len(checks) == len(clock) == 1
+    if door:
+        assert checks[0].startswith("Last lane check: ") and "every admission pass" in clock[0]
+        assert not any("05:49:59Z" in line for line in lines)
+    else:
+        assert checks[0].startswith("Rechecks: ") and clock == ["Next check: 2026-12-15T05:49:59Z"]
 
 
 def test_why_prints_recorded_promotion_and_every_rejection():
