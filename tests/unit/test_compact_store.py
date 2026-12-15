@@ -334,7 +334,7 @@ def test_compact_after_daemon_upgrades_release_store(tmp_path, monkeypatch):
     assert _pragma(database, "auto_vacuum") == [(2,)]
 
 
-def test_compact_after_store_migrates_through_12_13_and_14(tmp_path, monkeypatch):
+def test_compact_after_store_migrates_through_every_slot_from_12(tmp_path, monkeypatch):
     """#306: exercise the actual ADD COLUMN paths, including the shared slots."""
     from subfleet import store
     from test_store_migration_2 import _schema_before_migration
@@ -349,7 +349,7 @@ def test_compact_after_store_migrates_through_12_13_and_14(tmp_path, monkeypatch
         conn.execute("INSERT INTO jobs(job_id,request_id,payload_digest,kind,state,workdir,prompt_path,sandbox,created_at) "
                      "VALUES ('nonexistent-job','nonexistent-request','digest','dispatch','queued',"
                      "'/nonexistent-work','/nonexistent-prompt','read-only','now')")
-    for version in (12, 13, 14):
+    for version in range(12, SCHEMA_VERSION + 1):
         with monkeypatch.context() as patch:
             patch.setattr(store, "SCHEMA_VERSION", version)
             with Store(database) as upgraded:
@@ -358,6 +358,7 @@ def test_compact_after_store_migrates_through_12_13_and_14(tmp_path, monkeypatch
                 assert {"isolated_review", "review_root", "round_lease", "review_round"} <= columns
                 assert ("allow_same_family" in columns) == (version >= 13)
                 assert ("full_access" in columns) == (version >= 14)
+                assert ("waiting_session" in columns) == (version >= 15)
     before = _contents(database)
     compact_store.compact(tmp_path, apply=True)
     assert _contents(database) == before
