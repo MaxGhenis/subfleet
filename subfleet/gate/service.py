@@ -55,9 +55,15 @@ def resolve_peer(policy: dict, peer: str) -> str:
         resolved = resolve_model(policy, peer, key="peer", note=False)
     except PolicyError as exc:
         raise GateError(f"{exc}. {allowed}") from exc
-    if resolved not in choices:
-        raise GateError(f"{allowed} (got {resolved!r})")
-    return resolved
+    if resolved in choices:
+        return resolved
+    # A policy may give one model two short names (`astra` and `astra63`, with
+    # `sol` retired to the second). The gate's own name for that model is the peer.
+    models = policy["models"]
+    for choice in choices:
+        if choice in models and models[choice]["id"] == models[resolved]["id"]:
+            return choice
+    raise GateError(f"{allowed} (got {resolved!r})")
 
 
 def routing(args, peer: str) -> tuple[str | None, tuple[str, ...]]:

@@ -131,8 +131,13 @@ def test_the_fixed_choice_lists_reach_gpt63_through_astra(policy, tmp_path):
     assert resolve_peer(policy, "astra") == "astra"
     assert resolve_peer(policy, "gpt-6.3-astra") == "astra"
     assert resolve_peer(policy, "sol") == "sol62"
-    with pytest.raises(GateError, match="fable, sol62, astra"):
-        resolve_peer(policy, "astra63")
+    # The second name of a gate peer's model is that peer, so `--peer sol` keeps
+    # working under a policy that retires `sol` to astra63. Any other model is refused.
+    assert resolve_peer(policy, "astra63") == "astra"
+    assert resolve_peer({**policy, "retired": {**policy["retired"], "sol": "astra63"}}, "sol") == "astra"
+    for other in ("terra61", "opus"):
+        with pytest.raises(GateError, match="fable, sol62, astra"):
+            resolve_peer(policy, other)
     assert "astra" in HANDOFF_TARGETS
 
 
