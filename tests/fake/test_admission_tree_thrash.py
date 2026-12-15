@@ -20,7 +20,7 @@ import subprocess
 import types
 
 import pytest
-from hypothesis import HealthCheck, event, given, settings, strategies as st
+from hypothesis import HealthCheck, event, example, given, settings, strategies as st
 
 from subfleet import daemon as daemon_module, folders, scheduler
 from subfleet.adapters.base import AdapterError
@@ -645,6 +645,8 @@ SCENARIOS = st.tuples(st.integers(1, 3), st.integers(0, 3), st.one_of(st.none(),
 
 
 @settings(max_examples=24, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+# One open slot and three equal jobs: the third look repeats a verdict, so its walk is kept.
+@example(scenario=(1, 0, None, [("astra", None, False)] * 3))
 @given(scenario=SCENARIOS)
 def test_i2_i5_generated_reservations_holds_and_capacity_clocks_equal_the_base(
         fleet_factory, repo, monkeypatch, immutable_source, scenario):  # noqa: F811
