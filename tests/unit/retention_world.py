@@ -48,6 +48,33 @@ class Clock:
         self.now += seconds
 
 
+class ListingWorld:
+    """Local job files and a temporary store, without Git or a live process table."""
+
+    def __init__(self, base: Path):
+        self.root = base / "state"
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / "worktrees").mkdir()
+        self.clock = Clock()
+        self.repo = base / "missing-repository"
+        self.store = Store(self.root / "state.sqlite3")
+
+    def job(self, job_id: str, *, worktree: bool = True, created: str | None = None):
+        path = self.root / "worktrees" / job_id if worktree else None
+        if path:
+            path.mkdir()
+        self.store.add_job(job_id=job_id, request_id="req-" + job_id, payload_digest="d", kind="dispatch",
+                           workdir=str(self.repo), workdir_head="a" * 40, worktree=str(path) if path else None,
+                           prompt_path="/prompt", sandbox="workspace-write" if path else "read-only",
+                           state="succeeded", **({"created_at": created} if created else {}))
+        directory = self.root / "jobs" / job_id
+        directory.mkdir()
+        (directory / "stdout").write_bytes(b"synthetic output")
+
+    def close(self):
+        self.store.close()
+
+
 def snapshot(root: Path) -> dict[str, tuple]:
     """rel path -> (type, mode, content or target, mtime_ns), without following links."""
     out: dict[str, tuple] = {}

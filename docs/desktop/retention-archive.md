@@ -189,7 +189,7 @@ anchored) is left as it is: the remnant's repository has lost its `HEAD` and
 | Opus 3, r4 finding 2: the locked registration did not keep `refs/worktree`, `refs/bisect`, `ORIG_HEAD`, `MERGE_HEAD`, `FETCH_HEAD` or reflog-only commits | Lock the registration for ever | Anchor every object the admin directory names (a token scan of its files, per-worktree refs and HEAD's reflog through git, the index), bundle it, archive the directory, and remove the registration |
 | Opus 5: thousands of locked registrations slow everyday git | Accumulate | Registrations are removed after archiving; none accumulate |
 | r4 finding 1: a write after the final check was deleted | Signatures checked before deletion | Every entry is re-validated right before its unlink; new or changed entries go to `retention-conflicts/<job>/`; admin files that changed keep the registration (locked) and a late anchor ref |
-| Opus 4, Astra 8, r4 finding 3: slow checks, 1-hour cycles, livelock | One job at a time, two `lsof` listings each, a 30-minute cap | A batch of jobs shares two listings; each job archives in a time slice and is parked with its progress (resumable across passes and restarts); busy or failing jobs are deferred; catch-up passes 5 s apart |
+| Opus 4, Astra 8, r4 finding 3: slow checks, 1-hour cycles, livelock | One job at a time, two `lsof` listings each, a 30-minute cap | A batch of jobs shares two listings; each job archives in a time slice and is parked with its progress (resumable across passes and restarts); busy or failing jobs are deferred; catch-up passes at least 5 s apart, subject to the listing floor |
 | Opus 6, Astra 6: archives not durable on macOS; rows written unverified | `fsync` | `F_FULLFSYNC` for every archive file, journal and directory; `rows.json` is read back before the commit transaction, which compares it with the rows it deletes |
 | Opus 7: no free-space guard | none | Archiving is by clones (no new space); a byte copy or a bundle never takes free space below 2 GiB |
 | Opus 8: an interrupted deletion became a permanent conflict | Full signatures | Directories match on (type, device, inode); a file that had other links matches without its ctime |
@@ -306,7 +306,15 @@ the directory), so a crash anywhere is resumed or undone by the next pass.
      the anchor and a pack's own overhead) is dropped, the job put back, and
      its size kept in the idle journal for the next check; a bundle an
      earlier attempt made and kept is held to the limit as it stands when it
-     is used. A job whose baseline a network remote holds is not limited: its
+     is used. Both checks save a fingerprint of the network remote-tracking
+     refs in the idle journal, even if the first check stopped the job before
+     it built an archive. At recovery each pass reads those refs once per
+     common directory with deferred jobs. A changed fingerprint clears
+     `defer_until` and the in-memory wait before selection, including after a
+     restart. Unchanged refs or a failed read leave the wait in place. A job
+     still over the limit starts another day on the new fingerprint. Other
+     deferrals keep their own clocks. A held baseline takes precedence over
+     a saved `history_bytes` measurement. In that case the job's
      bundle carries what its heads reach beyond the held refs, its own
      commits and any unpushed history it merged or checked out.
 3. **Lock** the registration with `locked` (text `subfleet retention: <job>`),
@@ -408,7 +416,10 @@ or a selection that died before its journal). This priority survives an interrup
 pass in `RetentionState.leftovers`; pins and archive verification still apply. A
 journal in `committing` is resolved by whether the rows exist; everything
 committed is published and reclaimed; everything before commit continues; an
-idle journal's deferral is recalled once per daemon.
+idle journal's deferral is recalled once per daemon. Each pass compares the
+saved network ref fingerprint for active `remote-less-history` deferrals.
+An older journal without a fingerprint gets one fresh check when its refs
+can be read.
 
 ## 5. What the archive covers
 
@@ -573,9 +584,17 @@ about 50. The per-file rules keep the relief the whole-entry rule gave.
 
 One listing (`lsof -n -P -w -F pcftaDin`) a pass at most, for the whole batch,
 after the pass's quarantines and none when no job needs a check
-(D-HOLDERS-LSOF1). It serves check 1 for the jobs quarantined before it and check
-2 for the jobs archived in an earlier pass; a job archived in this pass waits for
-the next pass's listing. A listing serves a check only if it started after the
+(D-HOLDERS-LSOF1). The daemon spaces starts by at least 60 seconds or the
+last listing's duration, whichever is longer. A failed listing counts too.
+After preparing the watches the pass checks both this floor and whether the
+remaining window can fit the last measured duration. If either check fails,
+the jobs wait in their journals. A listing can take longer than a whole
+window. When even a full window would be too short, the blocked pass waits
+an hour. The estimate expires after an hour without a scan.
+The next listing serves all waiting check 1
+jobs and all check 2 jobs archived in earlier passes together. A job archived
+in this pass waits for the next listing. A listing serves a check only if
+it started after the
 check's event (the quarantine; the end of the archive): each event's stamp is
 saved in the job's journal (`quarantined_stamp`, `archived_stamp`), and the
 listing takes its own stamp before its cwd scan. Stamps are nanoseconds, each
@@ -884,26 +903,29 @@ until they expire.
   instead of queueing behind the first.
 - **Deadlines.** The jobs whose check 2 the pass's listing passed finish
   committing, even past the deadline. Slow pre-selection work still permits the
-  first job (unless only jobs archived earlier are in flight) and at least one
-  archive slice; subsequent starts and slices remain bounded.
+  first job to start. Its archive slice can begin once check 1 passes, which
+  may take another window. Subsequent starts and slices remain bounded.
 - **Deferral.** A busy, changed or failing job is put back and skipped until its
-  deferral ends, so the queue never waits on it.
+  deferral ends or a change to the network tracking refs wakes a job kept for
+  `remote-less-history` (section 4).
 - **Pacing.** The daemon runs a pass hourly. While a batch reports more waiting
   (a parked job, a full batch, undecided sizes, a job archived and waiting for
-  its check 2, which also counts as advancement) and advances, the next runs 5 s
-  later ("retention catch-up: ..." in the daemon log). A newly cached size,
+  its check 2, which also counts as advancement) and advances, the next runs
+  at the later of 5 s after completion and the next permitted listing start
+  (section 8). A newly cached size,
   archive work, publication, deferral or verified deletion is advancement, even
   before the first prune or while a committed journal has a blocked remnant.
-  A deadline after advancement warns and raises `TimeoutError`, so C-5.10 retries
-  it (0.5 s, doubling to 60 s); interrupted results retain `progressed` and
-  committed `pruned` jobs. A deadline with no advancement marks `TimeoutError`,
+  A deadline after advancement uses this same catch-up clock and returns
+  successfully. The catch-up log gives `listing_share`, the fraction of elapsed
+  window time spent listing, with both durations in seconds. A pass that raises
+  still follows C-5.10. A deadline with no advancement marks `TimeoutError`,
   warns once with the job count, rearms the hour and returns. Cancellation takes
   precedence, marks `CancelledError` and rearms the hour. A completed or
   non-advancing batch also waits the hour. A failed batch holder scan marks
   `ScanFailed` and waits the hour even after quarantine or rollback, since another
   batch would need the same unavailable listing, unless a job archived in that
   pass waits for its check 2 (a scan failed for another job, or the listing failed
-  before a parked job archived): then the next pass comes 5 s later, still marked
+  before a parked job archived). Then the next pass uses the same delay, still marked
   `ScanFailed`, so that job takes the next listing; if that listing fails too, it
   puts the job back and the hour applies (review r1, finding 1). Status is marked before the hour is
   rearmed; failed bookkeeping leaves retention due. The service-notice prune

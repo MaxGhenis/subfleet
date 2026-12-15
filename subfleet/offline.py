@@ -22,7 +22,9 @@ from typing import Any
 from .alerts import LATCH_QUERY, active_alerts, load_latches
 from .client import same_process
 from .contracts import READING_TTL_S, Exit, JobState
-from . import task_holds
+from . import activity as job_activity
+from . import bumps, task_holds
+from .policy import PolicyError, admission_settings, load_policy
 from .protocol import CALLER_ATTRIBUTION_KEYS
 from .quota_projection import weekly_projections
 from .review_record import stored_review_result
@@ -215,9 +217,31 @@ class Offline:
                 AND j.task = 'review'
     """
 
+    def _stall_notice_s(self) -> int | None:
+        path = self.root / "policy.json"
+        try:
+            policy = load_policy(path) if path.exists() else {}
+        except (PolicyError, OSError, RecursionError):
+            return None  # an unreadable policy might have disabled notices
+        return admission_settings(policy)["stall_notice_s"]
+
+    def _annotate_jobs(self, jobs: list[dict]) -> None:
+        with self.reading() as conn:
+            live = [dict(row) for row in conn.execute(job_activity.LIVE)]
+        job_activity.annotate_jobs(self.root, jobs, live, self._stall_notice_s() if live else None)
+
     def list_jobs(self, *, session: str | None = None, running: bool = False,
                   last: int = 20, kind: str | None = None, include_turns: bool = False,
-                  request_id: str | None = None) -> list[dict[str, Any]]:
+                  request_id: str | None = None, activity: bool = False) -> list[dict[str, Any]]:
+        jobs = self._ledger(session=session, running=running, last=last, kind=kind,
+                            include_turns=include_turns, request_id=request_id)
+        if activity:
+            self._annotate_jobs(jobs)
+        return jobs
+
+    def _ledger(self, *, session: str | None = None, running: bool = False,
+                last: int = 20, kind: str | None = None, include_turns: bool = False,
+                request_id: str | None = None) -> list[dict[str, Any]]:
         """The ledger as the daemon's `list` op answers it (C-17.5, C-26.12, C-16.3):
         turn jobs only when `kind` names them or `include_turns` is set; with
         `request_id`, only the job carrying it, whatever its kind."""
@@ -252,7 +276,7 @@ class Offline:
                 job["receipts"] = self.receipts(job["job_id"], job["attempt_seq"])
         return jobs
 
-    def show_job(self, job_id: str) -> dict[str, Any]:
+    def show_job(self, job_id: str, *, activity: bool = False) -> dict[str, Any]:
         with self.reading() as conn:
             row = conn.execute(self._JOB_SELECT + " WHERE j.job_id = ?",
                                (job_id,)).fetchone()
@@ -264,8 +288,8 @@ class Offline:
                                   "FROM events WHERE job_id=? AND kind='job.wall_cancel_superseded'),0) "
                                   "ORDER BY event_id DESC LIMIT 1", (job_id, job_id)).fetchone()
             job["cancel"] = cancel_info(cancel["ts"], cancel["data_json"]) if cancel and job["cancel_requested_at"] else None
-            job["attempts"] = [shell_flags(item) for item in conn.execute(
-                "SELECT * FROM attempts WHERE job_id = ? ORDER BY seq", (job_id,))]
+            query = job_activity.SHOW if activity else "SELECT * FROM attempts WHERE job_id=? ORDER BY seq"
+            job["attempts"] = [shell_flags(item) for item in conn.execute(query, (job_id,))]
             ids = [attempt["attempt_id"] for attempt in job["attempts"]]
             job["artifacts"] = []
             if ids:
@@ -307,8 +331,10 @@ class Offline:
                 job["decision"] = None
         for attempt in job["attempts"]:
             attempt["receipts"] = self.receipts(job_id, attempt.get("seq"))
-        if job.get("attempt_seq"):
-            job["receipts"] = self.receipts(job_id, job["attempt_seq"])
+            if attempt["attempt_id"] == job["attempt_id"]:
+                job["receipts"] = attempt["receipts"]
+        if activity:
+            job_activity.annotate_show(self.root, job["attempts"], self._stall_notice_s())
         # A deliverable the daemon wrote but has not yet recorded as an artifact
         # is still on disk; C-17.5 says offline mode reads the receipts too.
         if job["attempts"]:
@@ -352,7 +378,7 @@ class Offline:
             return [dict(row) for row in conn.execute(
                 "SELECT * FROM lanes ORDER BY lane_id")]
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, activity: bool = False) -> dict[str, Any]:
         at = datetime.now(timezone.utc)
         with self.reading() as conn:
             tables = self._tables(conn)
@@ -401,6 +427,8 @@ class Offline:
             # below shows 50, and a count read from it would stop there (C-17.4).
             held_jobs = (task_holds.waiting_counts(conn.execute(task_holds.WAITING_SQL).fetchall())
                          if holds and "jobs" in tables else {})
+            live_bumps = (bumps.listing(conn.execute, at.isoformat(timespec="seconds").replace("+00:00", "Z"))
+                          if {"leases", "jobs", "events"} <= tables else [])
         for lane in lanes:
             lane["in_flight"] = in_flight.get(lane.get("lane_id"), 0)
         for reading in readings:
@@ -410,6 +438,10 @@ class Offline:
             lane["weekly_projections"] = weekly_projections(
                 {**lane, "readings": [row for row in readings if row["lane_id"] == lane["lane_id"]]},
                 now=at, samples=weekly_samples)
+        running = self._ledger(running=True, last=50)
+        turns = self._ledger(running=True, last=50, kind="turn")
+        if activity:
+            self._annotate_jobs(running + turns)
         return {
             "offline": True,
             "now": at.isoformat().replace("+00:00", "Z"),
@@ -420,17 +452,17 @@ class Offline:
             "readings": readings,
             "weekly_samples": weekly_samples,
             "closures": closures,
-            "running": self.list_jobs(running=True, last=50),
+            "running": running,
             # C-26.12: conversations' turns, counted apart from detached work.
-            "turns": self.list_jobs(running=True, last=50, kind="turn"),
+            "turns": turns,
             "alerts": active_alerts(latches),
             "claude_cards": self._cards_view(),     # C-9.10: the last snapshot the daemon wrote
             "task_holds": task_holds.listing(holds, waiting=held_jobs),
+            "bumps": live_bumps,
         }
 
     def _cards_view(self) -> dict[str, Any]:
         from . import claude_cards
-        from .policy import PolicyError, load_policy
         try:
             policy = load_policy(self.root / "policy.json")
         except (PolicyError, OSError):
@@ -450,6 +482,22 @@ class Offline:
 
     # --- kill (C-17.5, C-5.3, C-5.4) ----------------------------------------
 
+    def _cancel_target(self, job_id: str) -> tuple[str, dict | None]:
+        """Read only the job state and latest live identity in one snapshot."""
+        with self.reading() as conn:
+            version = self.schema_version(conn)
+            if isinstance(version, int) and version > KNOWN_SCHEMA_VERSION:
+                raise SchemaTooNew(version)
+            job = conn.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if job is None:
+                raise LookupError(f"no job {job_id!r} in {self.store_path}")
+            marks = ",".join("?" for _ in LIVE_ATTEMPT_STATES)
+            attempt = conn.execute(
+                "SELECT attempt_id,seq,pgid,guardian_pid,boot_id,proc_start FROM attempts "
+                f"WHERE job_id=? AND state IN ({marks}) ORDER BY seq DESC LIMIT 1",
+                (job_id, *LIVE_ATTEMPT_STATES)).fetchone()
+        return job["state"], dict(attempt) if attempt else None
+
     def kill(self, job_id: str, *, sig: int = signal.SIGTERM) -> dict[str, Any]:
         """Signal the recorded pgid, but only on a verified identity.
 
@@ -457,21 +505,13 @@ class Offline:
         touched a process; everything else is a refusal that names its reason,
         because the store is read-only here and a recycled pid cannot be undone.
         """
-        with self.reading() as conn:
-            version = self.schema_version(conn)
-        if isinstance(version, int) and version > KNOWN_SCHEMA_VERSION:
-            raise SchemaTooNew(version)
-        job = self.show_job(job_id)
-        state = job.get("state")
+        state, attempt = self._cancel_target(job_id)
         if state in {s.value for s in JobState if s.terminal}:
             return {"job_id": job_id, "action": "already-finished", "state": state,
                     "reason": f"job is {state}"}
-        live = [a for a in job.get("attempts", [])
-                if a.get("state") in LIVE_ATTEMPT_STATES]
-        if not live:
+        if not attempt:
             return {"job_id": job_id, "action": "refused", "state": state,
                     "reason": "no live attempt is recorded for this job"}
-        attempt = live[-1]
         receipt = self.receipts(job_id, attempt.get("seq")).get("exit")
         if receipt is not None:
             return {"job_id": job_id, "action": "already-exited", "state": state,

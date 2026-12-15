@@ -57,6 +57,10 @@ TASKS_IF_NOTE_PREFIX_V2_CAPABILITY = "tasks.if_note_prefix.v2"
 #: sends a sandbox target only to a daemon that lists this.
 TASKS_SANDBOX_CAPABILITY = "tasks.sandbox.v1"
 
+#: C-11.10 (D-SANDBOX-HOLD-ALL1): sandbox holds include writable conversation
+#: turns and detached jobs with no task, including full-access jobs.
+TASKS_SANDBOX_V2_CAPABILITY = "tasks.sandbox.v2"
+
 #: C-6.21/22: `submit` retains caller family, review subject and review round.
 #: Older daemons ignore these fields, so callers discover support before sending them.
 REVIEW_SUBJECT_CAPABILITY = "review.subject.v1"
@@ -65,7 +69,7 @@ REVIEW_SUBJECT_CAPABILITY = "review.subject.v1"
 REVIEW_FAMILY_CAPABILITY = "review.family.v1"
 
 OPS = (
-    "submit", "list", "show", "wait", "kill", "lanes", "readings", "why",
+    "submit", "list", "show", "wait", "kill", "bump", "lanes", "readings", "why",
     "notice.pending", "notice.ack", "notice.mark", "notice.list", "notice.withdraw", "ping", "daemon.status",
     "gate.start", "gate.poll", "gate.continue",
     "sessions", "pick", "operations", "tasks", "retention.delete",
@@ -302,6 +306,14 @@ class WaitArgs:
     mine: str | None = None
     last: bool = False
     deadline_s: int = 60            # server-side cap is WAIT_POLL_MAX_S (C-15.4)
+
+
+@dataclass
+class BumpArgs:
+    job_id: str
+    clear: bool = False
+    reason: str | None = None
+    caller_session: str | None = None
 
 
 @dataclass
@@ -650,7 +662,7 @@ def refuse(req_id: str, error: BaseException, *, reason: str = "invalid-args") -
     if type(code) not in (int, Exit) or code not in tuple(Exit):
         code = Exit.INVALID_INPUT
     # `details` is not a generic reflection channel. Only a checked hold can
-    # cross it. Review and full-access refusals carry their fixed public
+    # cross it. Review, bump and full-access refusals carry their fixed public
     # reasons without details; exception prose and every other detail remain
     # excluded.
     from .refusals import PUBLIC_REVIEW_REFUSALS, task_hold_condition_details
@@ -659,6 +671,7 @@ def refuse(req_id: str, error: BaseException, *, reason: str = "invalid-args") -
     hold_details = task_hold_condition_details(getattr(error, "details", None)) if condition else None
     public_reason = "task-hold-condition" if condition else None
     if type(error_reason) is str and (error_reason in PUBLIC_REVIEW_REFUSALS or error_reason in (
+            "bump-not-allowed", "bump-unknown-job", "bump-not-waiting", "bump-cap",
             "full-access-kind", "full-access-isolated", "full-access-review",
             "full-access-policy", "full-access-resume")):
         public_reason = error_reason

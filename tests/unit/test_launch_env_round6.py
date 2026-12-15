@@ -500,7 +500,8 @@ def test_daemon_start_check_json_names_lane_and_variable_only(tmp_path, monkeypa
     code, seen, _ = isolated_check(monkeypatch, root, ["--json"])
     out, _ = capsys.readouterr()
     assert code == int(Exit.INVALID_INPUT)
-    assert json.loads(out) == {"lanes_json": str(root / "lanes.json"),
+    assert json.loads(out) == {"lanes_json": str(root / "lanes.json"), "ok": False, "code": 2,
+                               "message": "daemon start --check: refused lane variables", "fix": cli.LANE_REFERENCE_FIX,
                                "refused": [{"lane_id": "claude-9", "variable": "SUBFLEET_FAKE_LANE_NINE"}]}
 
 

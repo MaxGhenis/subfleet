@@ -457,19 +457,23 @@ def test_a_backup_that_is_already_there_is_refused_rather_than_overwritten(seede
     assert snapshot(root) == before
 
 
-def test_a_schema_newer_than_this_build_is_refused(seeded, capsys):
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_a_schema_newer_than_this_build_is_refused(seeded, capsys, json_flag):
     """C-3.5: the store is newer than this build, so the pass exits 1 naming both versions."""
     store, root = seeded
     store.connection.execute("INSERT INTO schema_version VALUES (?,?)",
                              (99, "2026-09-20T10:00:00Z"))
     with pytest.raises(SchemaVersionError):
         prune(root, write_report=False)
-    assert prune_decisions.main(["--state-root", str(root), "--no-report"]) == 1
+    assert prune_decisions.main(["--state-root", str(root), "--no-report", *json_flag]) == 1
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert (f"subfleet: prune decisions: store schema 99 is newer than supported schema "
-            f"{SCHEMA_VERSION}") in captured.err
-    assert "  fix: " in captured.err
+    message = f"prune decisions: store schema 99 is newer than supported schema {SCHEMA_VERSION}"
+    fix = "run this pass from the build that wrote the store"
+    if json_flag:
+        assert json.loads(captured.out) == {"ok": False, "code": 1, "message": message, "fix": fix}
+    else:
+        assert captured.out == ""
+    assert f"subfleet: {message}" in captured.err and f"  fix: {fix}" in captured.err
     assert len(decision_ids(root)) == 12
 
 
@@ -498,6 +502,51 @@ def test_a_schema_behind_this_build_is_refused_before_a_write_can_migrate_it(see
     assert report.schema == {"store": SCHEMA_VERSION - 1, "build": SCHEMA_VERSION}
     assert report.decisions["delete"] == 5
     assert snapshot(root) == before
+
+
+@pytest.mark.parametrize("option", ["--state-root", "--backup-dir"])
+@pytest.mark.parametrize("error", [RuntimeError, ValueError, OSError])
+def test_unresolvable_prune_path_is_invalid_input(seeded, monkeypatch, capsys, option, error):
+    _, root = seeded  # The store must exist before prune needs the backup directory.
+    original = Path.expanduser
+
+    def expand(path):
+        if str(path).startswith("~nonexistent-user"):
+            raise error("nonexistent home")
+        return original(path)
+
+    monkeypatch.setattr(Path, "expanduser", expand)
+    argv = ["--state-root", str(root)] if option == "--backup-dir" else []
+    argv += [option, "~nonexistent-user/dir", "--no-report", "--json"]
+    assert prune_decisions.main(argv) == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False, "code": 2, "message": "prune decisions: nonexistent home",
+        "fix": "pass a resolvable --state-root and --backup-dir"}
+
+
+def test_prune_receives_both_paths_verbatim_and_checks_the_store_first(tmp_path, monkeypatch, capsys):
+    """D-ST3: only the pass expands paths, and a missing store needs no backup directory."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    original = Path.expanduser
+    seen = []
+
+    def expand(path):
+        if str(path) == "~/unused-backup":
+            pytest.fail("expanded the backup directory before finding a store")
+        return original(path)
+
+    def record(root, **options):
+        seen.append((root, options["backup_dir"]))
+        return prune(root, **options)
+
+    monkeypatch.setattr(Path, "expanduser", expand)
+    monkeypatch.setattr(prune_decisions, "prune", record)
+    argv = ["--state-root", "~/missing-store", "--backup-dir", "~/unused-backup", "--no-report", "--json"]
+    assert prune_decisions.main(argv) == 7
+    assert seen == [("~/missing-store", "~/unused-backup")]
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False and result["code"] == 7
+    assert "no store at" in result["message"]
 
 
 def test_a_missing_store_is_refused(tmp_path):
@@ -1171,7 +1220,12 @@ def test_a_report_that_cannot_be_saved_changes_nothing_but_where_it_is(template,
             if stopped or unsaved:
                 assert printed_report(s_err) == {**oracle, "errors": errors}
         # A finished pass prints what it prints with a working save, the report's line aside.
-        if stopped:
+        if stopped and as_json:
+            result = json.loads(s_out)
+            assert result == json.loads(c_out)
+            assert result["ok"] is False and result["code"] == s_code
+            assert prune_decisions._one_line(result["message"]) in head and "fix" in result
+        elif stopped:
             assert s_out == c_out == ""
         elif as_json:
             assert json.loads(s_out) == {**json.loads(c_out), "errors": errors}

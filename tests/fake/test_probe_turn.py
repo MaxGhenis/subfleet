@@ -49,7 +49,7 @@ import sys
 import tempfile
 import time
 
-from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 import pytest
 
 from subfleet import daemon as daemon_module, procs, scheduler
@@ -89,12 +89,12 @@ def moment(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
-def stand_still(patch) -> datetime:
+def stand_still(patch, *, advance=0) -> datetime:
     """The daemon's clock (`utcnow`, `after`) held at one whole second, which this returns.
 
     D-PROBE-TEST-CLOCK1: a test that bounds a clock the pass wrote by one it reads itself reads
     both here, so a pass that takes seconds on a loaded host moves neither."""
-    instant = datetime.now(timezone.utc).replace(microsecond=0)
+    instant = moment(daemon_module.after(advance)) if advance else datetime.now(timezone.utc).replace(microsecond=0)
 
     def stamp(value):
         return value.isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -293,7 +293,8 @@ def test_a_vehicle_whose_clock_runs_keeps_its_place(routing_state, monkeypatch):
         service._admit()
         assert service._holds[later]["behind"] == oldest
     assert probes.jobs() == [oldest] and started(service) == []
-    make_due(service, oldest)
+    # The provider deadline is independent of the job's recheck clock.
+    stand_still(monkeypatch, advance=PROBE_RETRY_S)
     service._admit()
     assert started(service) == [oldest, later]
 
@@ -745,7 +746,7 @@ def test_a_limited_probe_closes_the_lane_and_frees_the_line(routing_state, monke
     probes = Probes(service, monkeypatch, [(CUT, 1), limited])
     service._admit()
     assert service._holds[later]["behind"] == oldest
-    make_due(service)
+    stand_still(monkeypatch, advance=PROBE_RETRY_S)
     service._admit()
     assert probes.jobs() == [oldest, oldest] and service._probe_line == []
     assert all(service._holds[job_id]["reason"].startswith("closed:") for job_id in (oldest, later))
@@ -891,9 +892,9 @@ def fleet():
 
     Its clock stands still (D-PROBE-TEST-CLOCK1): the daemon's `utcnow` and `after`, which write
     and read every clock I3 compares, and the helpers above that read them, see one instant for
-    the whole example. On the host's clock a pass that wrote a vehicle's clock at its start was
+    each pass. On the host's clock a pass that wrote a vehicle's clock at its start was
     checked against the time at its end: seconds later at load 39 to 61, (180, 183) for a clock
-    that was right. Nothing the property checks waits for time to pass; `make_due` and the
+    that was right. Nothing the property checks waits for time to pass. Virtual ticks and the
     probes' own lengths move the clocks it is about.
     """
     with tempfile.TemporaryDirectory(prefix="probe-turn-") as tmp, pytest.MonkeyPatch.context() as patch:
@@ -934,6 +935,7 @@ def could_use(job: tuple, lane_id: str, model: str) -> bool:
           suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
 @given(jobs=JOBS, outcomes=st.lists(st.one_of(st.just(OK), SAYS_NOTHING), max_size=14), steps=STEPS,
        bad=st.sets(st.sampled_from(["codex-1", "codex-2"]), max_size=1))
+@example(jobs=[("astra", "codex-1"), ("astra", None)], outcomes=[(CUT, 0)], steps=[("due", 0)], bad={"codex-1"})
 def test_no_sequence_of_probe_outcomes_lets_a_later_job_take_a_waiters_probe(jobs, outcomes, steps, bad):
     """I1 to I6 over generated jobs (two models, pinned to either lane or to none), probe outcomes that
     say nothing (cut at the deadline, transient, unknown, a content filter; of any length), clocks, and
@@ -944,6 +946,12 @@ def test_no_sequence_of_probe_outcomes_lets_a_later_job_take_a_waiters_probe(job
         order = {job_id: index for index, job_id in enumerate(ids)}
         probes = Probes(service, patch, outcomes, bad=bad)
         killed: set[str] = set()
+
+        def advance_to_retry():
+            # The provider backoff and the waiting jobs' stored rechecks
+            # are independent. A due step must reach both.
+            stand_still(patch, advance=PROBE_RETRY_S)
+            make_due(service)
 
         def check_pass(first: int):
             for (vehicle, lane_id, model), line in zip(probes.vehicles[first:], probes.line[first:]):
@@ -984,7 +992,7 @@ def test_no_sequence_of_probe_outcomes_lets_a_later_job_take_a_waiters_probe(job
 
         for action, index in steps:
             if action == "due":
-                make_due(service)
+                advance_to_retry()
             elif action == "kill" and index < len(ids) and ids[index] not in killed | set(started(service)):
                 service.dispatch("kill", {"job_id": ids[index]})
                 killed.add(ids[index])
@@ -1004,7 +1012,7 @@ def test_no_sequence_of_probe_outcomes_lets_a_later_job_take_a_waiters_probe(job
         # a job (a probe there that says nothing, then one elsewhere).
         probes.outcomes.clear()
         for _ in range(2 * len(ids) + 2):
-            make_due(service)
+            advance_to_retry()
             first = len(probes.vehicles)
             service._admit()
             check_pass(first)
@@ -1013,7 +1021,7 @@ def test_no_sequence_of_probe_outcomes_lets_a_later_job_take_a_waiters_probe(job
         # I4: once every probe answers, the rest start too.
         probes.bad.clear()
         for _ in range(len(ids) + 1):
-            make_due(service)
+            advance_to_retry()
             first = len(probes.vehicles)
             service._admit()
             check_pass(first)

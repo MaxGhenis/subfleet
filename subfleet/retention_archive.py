@@ -253,6 +253,20 @@ class Context:
     #: C-8.4: how long an unread notice keeps its job (0: for ever), named in
     #: the outcome a retirement writes for a notice still unread.
     notice_keep_s: float = 0
+    #: A pass shares the evidence for waking deferred jobs. Bundle reuse
+    #: still verifies its prerequisites against the refs at build time.
+    history_fingerprints: dict[Path, str | None] = field(default_factory=dict)
+
+    def history_fingerprint(self, common: Path, remotes: dict[str, str] | None = None) -> str | None:
+        if common not in self.history_fingerprints:
+            try:
+                if remotes is None:
+                    remotes = rgit.network_remotes(common, cancel=self.cancel)
+                self.history_fingerprints[common] = rgit.held_state(common, remotes, cancel=self.cancel)
+            except (OSError, rgit.GitError):
+                # A failed read proves no movement. Retry the read next pass.
+                self.history_fingerprints[common] = None
+        return self.history_fingerprints[common]
 
     def check(self) -> None:
         if self.cancel is not None and self.cancel.is_set():
@@ -597,8 +611,13 @@ class Retirement:
         limit = self.ctx.remote_less_history_bytes
         if limit is None:
             return
+        fingerprint = None
         try:
-            held = rgit.held_arguments(rgit.network_remotes(common, cancel=self.ctx.cancel))
+            remotes = rgit.network_remotes(common, cancel=self.ctx.cancel)
+            # Snapshot before the reachability test. A ref that moves during
+            # the test must still wake a job kept on the old answer.
+            fingerprint = self.ctx.history_fingerprint(common, remotes)
+            held = rgit.held_arguments(remotes)
             if self.baseline_held(common, baseline, held):
                 return
             if reg is not None:
@@ -614,11 +633,20 @@ class Retirement:
                     self.ctx.history_over[str(common)] = size
             size = max(size, seen)
         except rgit.GitError as exc:
-            raise Defer("remote-less-history", DEFER_PERMANENT_S, f"size unknown: {exc}") from exc
-        if size > limit:
-            raise Defer("remote-less-history", DEFER_PERMANENT_S,
-                        f"{size} bytes of history no network remote holds, over {limit} "
-                        "(retention.remote_less_history_bytes)")
+            detail = f"size unknown: {exc}"
+        else:
+            if size <= limit:
+                return
+            detail = (f"{size} bytes of history no network remote holds, over {limit} "
+                      "(retention.remote_less_history_bytes)")
+        # This check precedes selection's journal and any moves. Give rollback
+        # an idle record even on the first attempt, preserving a cached bundle
+        # size from an earlier attempt.
+        if self.journal is None:
+            self.journal = {"schema": SCHEMA, "job_id": self.job_id, "state": "idle",
+                            "worktree": None, "job_dir": None}
+        self.journal.update(common=str(common), history_fingerprint=fingerprint)
+        raise Defer("remote-less-history", DEFER_PERMANENT_S, detail)
 
     def baseline_held(self, common: Path, baseline: str | None, held: list[str]) -> bool:
         """`rgit.baseline_held`, once a pass for each repository, baseline and held refs."""
@@ -1313,7 +1341,7 @@ class Retirement:
         with self.ctx.store.transaction("retention.rolled_back", job_id=self.job_id,
                                         data={"reason": reason, **({"conflicts": report["conflicts"]} if report["conflicts"] else {})}) as conn:
             conn.execute("DELETE FROM leases WHERE holder=?", (f"retention:{self.job_id}",))
-        if keep_cache and os.path.isdir(self.building):
+        if keep_cache and (os.path.isdir(self.building) or reason.partition(":")[0] == "remote-less-history"):
             self.save(state="idle", lock=None, check1=False, reason=reason, idle_since=time.time(),
                       failures=failures, defer_until=defer_until, rollback_pending=None,
                       **dict.fromkeys(STAMPS))
@@ -2237,7 +2265,7 @@ class _Builder:
         if limit is None or size <= limit or self.r.baseline_held(common, self.j.get("baseline"), held):
             return
         bundle.unlink()
-        self.r.save(history_bytes=size)
+        self.r.save(history_bytes=size, history_fingerprint=self.ctx.history_fingerprint(common))
         raise Defer("remote-less-history", DEFER_PERMANENT_S,
                     f"a {size}-byte bundle no network remote holds, over {limit} "
                     "(retention.remote_less_history_bytes)")

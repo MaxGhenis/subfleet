@@ -38,7 +38,9 @@ def test_real_blocking_hold_survives_daemon_socket_and_cli_json(daemon, capsys, 
         assert cli.main(argv) == 7
         captured = capsys.readouterr()
         response = json.loads(captured.out)  # Additional prose or JSON objects fail this parse.
-        assert response == {"refused": "task-hold-condition", "task_hold": blocking}
+        assert response["ok"] is False and response["code"] == 7
+        assert response["message"] in captured.err and response["fix"] is None
+        assert response["refused"] == "task-hold-condition" and response["task_hold"] == blocking
         assert set(response["task_hold"]) == {"task", "until", "note", "since"}
         assert {key: type(value) for key, value in response["task_hold"].items()} == {
             key: type(value) for key, value in blocking.items()}
@@ -79,7 +81,10 @@ def test_unshowable_blocking_row_keeps_condition_json_and_store(daemon, capsys, 
             argv.extend(["--until", stamp(1800), "--note", "battery-backoff: hot"])
         assert cli.main(argv) == 7
         captured = capsys.readouterr()
-        assert json.loads(captured.out) == {"refused": "task-hold-condition", "task_hold": None}
+        result = json.loads(captured.out)
+        assert result["ok"] is False and result["code"] == 7
+        assert result["message"] in captured.err and result["fix"] is None
+        assert result["refused"] == "task-hold-condition" and result["task_hold"] is None
         assert "task-hold-condition" in captured.err
         assert "booking-sk-" not in captured.out + captured.err
         assert "not-an-instant" not in captured.out + captured.err

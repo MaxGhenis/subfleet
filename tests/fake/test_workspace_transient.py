@@ -83,16 +83,14 @@ def test_c6_8_git_past_its_cap_requeues_and_the_next_pass_admits(state_daemon, s
     text = log_text(daemon)
     assert job_id in text and "TimeoutExpired" in text and "deferred 1/" in text
 
-    # Waiting on a workspace is this job's wait alone: it holds nothing back.
+    # Until its retry the job keeps its start on the lane it would take (C-6.9, `start_lane`):
+    # a later job that selects that lane waits behind it.
     slow_git.unlink()
     other = daemon.dispatch("submit", harness.submit_args())["job_id"]
     daemon._admit()
-    assert [a["state"] for a in daemon.store.list_attempts(other)] == ["reserved"]
-    assert daemon.store.get_job(job_id)["state"] == "waiting"
-    daemon._pending_launches.clear()
-    daemon.store.update_attempt(daemon.store.list_attempts(other)[0]["attempt_id"], state="failed")
-    daemon.store.update_job(other, state="failed")
-    daemon.store.release_leases(other)
+    hold = daemon._holds[other]
+    assert daemon.store.list_attempts(other) == [] and daemon.store.get_job(job_id)["state"] == "waiting"
+    assert (hold["reason"], hold["behind"]) == ("behind-older-job", job_id)
 
     due(daemon, job_id)
     daemon._admit()
@@ -102,6 +100,9 @@ def test_c6_8_git_past_its_cap_requeues_and_the_next_pass_admits(state_daemon, s
     assert attempt["state"] == "reserved" and attempt["baseline_tree"]
     assert events(daemon, job_id, "job.workspace_ready") == [{}]
     assert daemon._workspace_deferrals == {}
+    # It has started, so it keeps nothing: the later job starts on that lane too.
+    [later] = daemon.store.list_attempts(other)
+    assert (later["state"], later["lane_id"]) == ("reserved", hold["start_lane"])
 
 
 def failing_workspace(monkeypatch, daemon, exc):

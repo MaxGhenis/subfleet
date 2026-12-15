@@ -19,7 +19,7 @@ RELEASE_ARGV = ["tasks", "release", "--sandbox", "workspace-write"]
 
 
 #: What a daemon with sandbox holds advertises (fix r1 of #309).
-SANDBOX_CAPABLE = (protocol.TASKS_SANDBOX_CAPABILITY,)
+SANDBOX_CAPABLE = (protocol.TASKS_SANDBOX_CAPABILITY, "tasks.sandbox.v2")
 
 
 def client_for(monkeypatch, answer, *, capabilities=SANDBOX_CAPABLE):
@@ -74,10 +74,10 @@ def test_hold_success_and_both_list_targets_are_named(monkeypatch, capsys):
     assert cli.main(HOLD_ARGV) == 0
     assert capsys.readouterr().out == f"held: sandbox workspace-write until {UNTIL} ({HOLD['note']})\n"
     task_hold = {"task": "review", "until": UNTIL, "note": "manual", "since": HOLD["since"]}
-    client_for(monkeypatch, {"task_holds": [task_hold, HOLD]})
+    client_for(monkeypatch, {"task_holds": [task_hold, {**HOLD, "waiting": 2}]})
     assert cli.main(["tasks", "list"]) == 0
     assert capsys.readouterr().out.splitlines() == [f"review until {UNTIL}: manual",
-                                                  f"sandbox workspace-write until {UNTIL}: {HOLD['note']}"]
+                                                  f"sandbox workspace-write until {UNTIL} (2 waiting): {HOLD['note']}"]
 
 
 @pytest.mark.parametrize("argv", [HOLD_ARGV, RELEASE_ARGV], ids=["hold", "release"])
@@ -98,18 +98,23 @@ def test_sandbox_condition_refusal_keeps_structured_target(monkeypatch, capsys):
     client_for(monkeypatch, error, capabilities=[protocol.TASKS_IF_NOTE_PREFIX_CAPABILITY, *SANDBOX_CAPABLE])
     assert cli.main([*RELEASE_ARGV, "--if-note-prefix", "other:", "--json"]) == 7
     captured = capsys.readouterr()
-    assert json.loads(captured.out) == {"refused": "task-hold-condition", "task_hold": HOLD}
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 7
+    assert result["message"] in captured.err and result["fix"] is None
+    assert result["refused"] == "task-hold-condition" and result["task_hold"] == HOLD
     assert "task-hold-condition" in captured.err
 
 
 @pytest.mark.parametrize("argv", [["tasks", "--help"], ["tasks", "hold", "--help"],
                                   ["tasks", "release", "--help"]])
-def test_help_states_sandbox_target_and_jobs_never_held(capsys, argv):
+def test_help_states_sandbox_and_task_scope(capsys, argv):
     assert cli.main(argv) == 0
     text = " ".join(capsys.readouterr().out.split())
     assert "--sandbox workspace-write" in text
-    assert "Conversation turns and jobs with no task are never held" in text
-    assert "running attempts are never touched" in text
+    assert "writable turns and jobs with or without a task" in text
+    assert "only detached jobs with that task" in text
+    assert "Running attempts are never touched" in text
+    assert "tasks.sandbox.v2" in text
 
 
 def test_status_names_sandbox_and_counts_its_stored_sandboxes():
@@ -123,5 +128,5 @@ def test_status_names_sandbox_and_counts_its_stored_sandboxes():
                 ("dispatch", None, "workspace-write"),
             ])]
     data = {"lanes": [], "readings": [], "closures": [], "task_holds": [HOLD], "jobs": jobs}
-    assert f"sandbox workspace-write until {UNTIL} (2 waiting): {HOLD['note']}" in cli.format_status(data)
+    assert f"sandbox workspace-write until {UNTIL} (4 waiting): {HOLD['note']}" in cli.format_status(data)
     assert "(19 waiting)" in cli.format_status({**data, "task_holds": [{**HOLD, "waiting": 19}]})
