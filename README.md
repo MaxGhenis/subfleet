@@ -107,7 +107,8 @@ untrusted source gives a null time and `none`. Neither case triggers a
 notice. For both providers, the check follows parent links across process
 groups. It treats the provider's sole live child as a persistent helper
 if it started within 60 seconds of the provider and has no live children.
-An incomplete listing or an unreadable descendant suppresses the notice.
+An incomplete parent listing suppresses all notices for that read. An
+unreadable provider or descendant suppresses only that attempt's notice.
 
 An operator closes a lane with `subfleet lanes hold <lane> --until <iso> --note
 <why>` (the note is optional: one line of at most 160 printable characters, and

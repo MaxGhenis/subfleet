@@ -133,15 +133,11 @@ def _last_activity(root: Path, attempt: dict) -> tuple[datetime | None, str]:
     return None, "none"
 
 
-def _only_persistent_helper(table: procs.OperatorProcesses, provider: procs.KernelProcess) -> bool:
+def _persistent_helper(provider: procs.KernelProcess, child: procs.KernelProcess) -> bool:
     # The kernel wrapper has no executable name. Codex's code-mode host
     # starts with the provider and stays for the turn. Only discount a
     # direct, early leaf: even that helper can have tools below it.
-    direct = table.children[provider.pid]
-    if len(direct) != 1:
-        return False
-    child = direct[0]
-    if child.pid in table.children:
+    if child.ppid != provider.pid:
         return False
     if not provider.proc_start or not child.proc_start:
         return False
@@ -154,20 +150,24 @@ def _only_persistent_helper(table: procs.OperatorProcesses, provider: procs.Kern
 
 
 def _alone(table: procs.OperatorProcesses, attempt: dict) -> bool:
-    if attempt["child_pid"]:
-        provider = table.rows.get(attempt["child_pid"])
+    try:
+        if attempt["child_pid"]:
+            provider = table.live_record(attempt["child_pid"])
+        else:
+            # The guardian normally records child_pid only in exit.json.
+            candidates = [record for pid in table.children.get(attempt["guardian_pid"], ())
+                          if (record := table.live_record(pid)) is not None]
+            if len(candidates) != 1:
+                return False
+            provider = candidates[0]
         if provider is None:
             return False
-    else:
-        # The guardian records child_pid in exit.json, normally too late
-        # for this read. Both providers are its sole direct child at launch.
-        candidates = table.children.get(attempt["guardian_pid"], ())
-        if len(candidates) != 1:
-            return False
-        provider = candidates[0]
-    # A deeper live descendant necessarily makes its first ancestor below
-    # the provider a non-leaf. No traversal below that point is needed.
-    return provider.pid not in table.children or _only_persistent_helper(table, provider)
+        descendants = table.live_descendants(provider.pid)
+        first = next(descendants, None)
+        return first is None or (_persistent_helper(provider, first) and next(descendants, None) is None)
+    except (procs.InspectionError, OSError, OverflowError):
+        # A denied read says nothing about other attempts in the snapshot.
+        return False
 
 
 def observations(root: Path, attempts: list[dict], threshold: int | None, *,

@@ -1,4 +1,4 @@
-"""C-6.25: synthetic streams, transcript files, process trees and store only."""
+"""C-6.25: synthetic activity and process trees, plus one marked Darwin listing."""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ import ctypes
 import errno
 import json
 import os
+import struct
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -55,7 +58,9 @@ def directory(tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def listing(monkeypatch):
+def listing(monkeypatch, request):
+    if request.node.get_closest_marker("real_kern_proc"):
+        return
     calls = []
     table = procs.ProcessTable({GROUP: (1, GROUP, "S", "guardian"),
                                 GROUP + 1: (GROUP, GROUP, "S", "provider")})
@@ -63,6 +68,10 @@ def listing(monkeypatch):
     def pids():
         calls.append("pids")
         return frozenset(table.rows)
+
+    def parent_pids():
+        calls.append("parents")
+        return {pid: row[0] for pid, row in table.rows.items()}
 
     def process(pid, *, require_access):
         assert require_access
@@ -76,11 +85,103 @@ def listing(monkeypatch):
     monkeypatch.setattr(os, "kill", no_signal)
     monkeypatch.setattr(os, "killpg", no_signal)
     kernel = FakeKernel()
+    monkeypatch.setattr(kernel, "parent_pids", parent_pids, raising=False)
     monkeypatch.setattr(kernel, "pids", pids)
     monkeypatch.setattr(kernel, "process", process)
     monkeypatch.setattr(procs, "kernel", kernel)
     monkeypatch.setattr(procs.os, "getpgid", lambda pid: table.rows[pid][1])
     return table, calls
+
+
+@pytest.mark.real_kern_proc
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires Darwin KERN_PROC")
+def test_kernel_listing_finds_own_child():
+    child = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        assert procs.operator_processes().parents[child.pid] == os.getpid()
+    finally:
+        child.terminate()
+        child.wait()
+
+
+@pytest.mark.parametrize("case, reads", [
+    ("complete", 1), ("retry", 2), ("denied", 1), ("short", 3),
+    ("full", 3), ("partial", 1), ("wrong-size", 0), ("wrong-pid", 0),
+])
+def test_parent_listing_requires_complete_kernel_records(monkeypatch, case, reads):
+    kernel = procs.Darwin()
+    snapshots = 0
+
+    def sysctl(name, count, buffer, length, new, newlen):
+        nonlocal snapshots
+        assert new is None and newlen == 0
+        size = ctypes.cast(length, ctypes.POINTER(ctypes.c_size_t)).contents
+        if list(name[:count]) == [1, 14, 1, os.getpid()]:
+            size.value = 640 if case == "wrong-size" else 648
+            struct.pack_into("=i", buffer, 40, 0 if case == "wrong-pid" else os.getpid())
+            return 0
+        assert case not in ("wrong-size", "wrong-pid")
+        assert list(name[:count]) == [1, 14, 0]
+        if buffer is None:
+            size.value = 2 * 648
+            return 0
+        snapshots += 1
+        if case in ("denied", "short") or (case == "retry" and snapshots == 1):
+            ctypes.set_errno(errno.EPERM if case == "denied" else errno.ENOMEM)
+            return -1
+        if case != "full":
+            size.value = 2 * 648 - (case == "partial")
+            for offset, pid, parent in ((0, 1, 0), (648, PROVIDER, GROUP)):
+                struct.pack_into("=i", buffer, offset + 40, pid)
+                struct.pack_into("=i", buffer, offset + 560, parent)
+        return 0
+
+    monkeypatch.setattr(kernel, "_sysctl", sysctl)
+    if case in ("complete", "retry"):
+        assert kernel.parent_pids() == {1: 0, PROVIDER: GROUP}
+    else:
+        with pytest.raises(procs.InspectionError):
+            kernel.parent_pids()
+    assert snapshots == reads
+
+
+@pytest.mark.parametrize("gone", ["empty", "esrch", "denied", "partial"])
+def test_bulk_size_denied_uses_one_pid_list_and_checked_parent_records(monkeypatch, gone):
+    kernel = procs.Darwin()
+    listings = []
+
+    def pids():
+        listings.append("pids")
+        return frozenset((1, PROVIDER, HELPER, TOOL))
+
+    def sysctl(name, count, buffer, length, new, newlen):
+        assert new is None and newlen == 0
+        if list(name[:count]) == [1, 14, 0]:
+            assert buffer is None
+            ctypes.set_errno(errno.EPERM)
+            return -1
+        assert count == 4 and list(name[:3]) == [1, 14, 1]
+        pid = name[3]
+        size = ctypes.cast(length, ctypes.POINTER(ctypes.c_size_t)).contents
+        if pid == TOOL:
+            if gone in ("denied", "esrch"):
+                ctypes.set_errno(errno.EPERM if gone == "denied" else errno.ESRCH)
+                return -1
+            size.value = 0 if gone == "empty" else 640
+            return 0
+        parent = {os.getpid(): 1, 1: 0, PROVIDER: GROUP, HELPER: PROVIDER}[pid]
+        struct.pack_into("=i", buffer, 40, pid)
+        struct.pack_into("=i", buffer, 560, parent)
+        return 0
+
+    monkeypatch.setattr(kernel, "pids", pids)
+    monkeypatch.setattr(kernel, "_sysctl", sysctl)
+    if gone in ("denied", "partial"):
+        with pytest.raises(procs.InspectionError):
+            kernel.parent_pids()
+    else:
+        assert kernel.parent_pids() == {1: 0, PROVIDER: GROUP, HELPER: PROVIDER}
+    assert listings == ["pids"]
 
 
 @pytest.mark.parametrize("file", ["stream.jsonl", "stdout"])
@@ -155,7 +256,7 @@ def test_untimed_latest_event_uses_mtime_and_threshold_is_strict(tmp_path, direc
     with stream.open("a") as output:
         output.write(event("2001-12-01T16:59:59Z"))
     assert not observe(tmp_path)["stalled"]
-    assert listing[1] == ["pids"]
+    assert listing[1] == ["parents"]
 
 
 @pytest.fixture
@@ -308,6 +409,24 @@ def quiet_tree(directory, listing):
     return table.rows
 
 
+@pytest.mark.parametrize("recorded", [None, PROVIDER])
+def test_unrelated_denied_pid_does_not_hide_a_stall(tmp_path, quiet_tree, monkeypatch, recorded):
+    quiet_tree[1] = (0, 1, "S", START)
+    quiet_tree[TOOL] = (1, GROUP, "S", LATE)
+    original = procs.kernel.process
+    inspected = []
+
+    def process(pid, *, require_access):
+        inspected.append(pid)
+        if pid == 1:
+            raise procs.InspectionError("EPERM")
+        return original(pid, require_access=require_access)
+
+    monkeypatch.setattr(procs.kernel, "process", process)
+    assert observe(tmp_path, attempt(child_pid=recorded))["stalled"]
+    assert inspected == [PROVIDER, HELPER]
+
+
 @pytest.mark.parametrize("started", [EARLY, "Sat Dec  1 16:00:00 2001"])
 def test_quiet_tree_with_only_the_persistent_helper_is_stalled(tmp_path, quiet_tree, started):
     quiet_tree[HELPER] = (PROVIDER, HELPER, "S", started)
@@ -387,7 +506,7 @@ def test_disabled_terminal_and_unknown_membership(tmp_path, directory, listing, 
     def unavailable():
         raise error("unavailable")
 
-    monkeypatch.setattr(procs.kernel, "pids", unavailable)
+    monkeypatch.setattr(procs.kernel, "parent_pids", unavailable)
     assert not observe(tmp_path)["stalled"]
 
 
@@ -499,18 +618,18 @@ def test_one_process_lookup_and_only_running_attempts_on_the_returned_page(state
     monkeypatch.setattr(activity, "_last_activity", read)
     service.dispatch("list", {"activity": True})
     assert sorted(inspected) == [JOB + "-0", JOB + "-1"]
-    assert calls == ["pids"]
+    assert calls == ["parents"]
     calls.clear()
     inspected.clear()
     service.dispatch("list", {"request_id": "nonexistent-" + JOB + "-0", "activity": True})
-    assert inspected == [JOB + "-0"] and calls == ["pids"]
+    assert inspected == [JOB + "-0"] and calls == ["parents"]
     for reader in (lambda: service.dispatch("daemon.status", {"activity": True}),
                    lambda: Offline(service.root).status(activity=True)):
         calls.clear()
         inspected.clear()
         reader()
         assert sorted(inspected) == [JOB + "-0", JOB + "-1", JOB + "-turn"]
-        assert calls == ["pids"]
+        assert calls == ["parents"]
     calls.clear()
     service.policy["admission"]["stall_notice_s"] = None
     rows = service.dispatch("list", {"activity": True})["jobs"]
@@ -591,7 +710,7 @@ def test_offline_cli_views_opt_in(state_daemon, monkeypatch, capsys, listing):
         assert cli.main([*command, "--json"]) == 0
         result = json.loads(capsys.readouterr().out)
         assert (result[key][0] if key else result)["stalled"]
-    assert listing[1] == ["pids"] * 3
+    assert listing[1] == ["parents"] * 3
 
 
 @pytest.mark.parametrize("state", ["starting", "running", "finalizing"])
@@ -645,30 +764,39 @@ def test_ledger_binds_claude_path_and_start_to_attempt(state_daemon, listing):
     assert service.dispatch("show", args)["attempts"][0]["last_activity_source"] == "none"
 
 
-def test_quiet_groups_share_one_listing(tmp_path, directory, listing, monkeypatch):
+@pytest.fixture
+def quiet_groups(tmp_path, directory, listing):
     (directory / "stdout").write_text(event(OLD))
-    table, calls = listing
+    table, _ = listing
     other = GROUP + 10
     table.rows[other] = (1, other, "S", START)
     table.rows[other + 1] = (other, other, "S", START)
-    table.rows[TOOL] = (other + 1, TOOL, "S", LATE)
-    monkeypatch.setattr(procs, "_read", lambda *a: pytest.fail("unexpected subprocess"))
     second = attempt_dir(tmp_path, JOB, 2)
     second.mkdir()
     (second / "stdout").write_text(event(OLD))
-    rows = [attempt(), attempt(seq=2, attempt_id=f"{JOB}/a2", pgid=other, guardian_pid=other)]
-    idle, working = activity.observations(tmp_path, rows, 1800, now=NOW).values()
+    return [attempt(), attempt(seq=2, attempt_id=f"{JOB}/a2", pgid=other, guardian_pid=other)]
+
+
+def test_quiet_groups_share_one_listing(tmp_path, quiet_groups, listing, monkeypatch):
+    table, calls = listing
+    table.rows[TOOL] = (quiet_groups[1]["guardian_pid"] + 1, TOOL, "S", LATE)
+    monkeypatch.setattr(procs, "_read", lambda *a: pytest.fail("unexpected subprocess"))
+    idle, working = activity.observations(tmp_path, quiet_groups, 1800, now=NOW).values()
     assert idle["stalled"] and not working["stalled"]
-    assert calls == ["pids"]
+    assert calls == ["parents"]
 
 
 @pytest.mark.parametrize("failure", [errno.EPERM, errno.EACCES, errno.ESRCH])
-def test_denied_descendant_is_not_a_vanished_process(tmp_path, quiet_tree, monkeypatch, failure):
-    quiet_tree[TOOL] = (PROVIDER, TOOL, "S", LATE)
+@pytest.mark.parametrize("parent", [PROVIDER, HELPER])
+def test_denied_descendant_is_not_a_vanished_process(tmp_path, quiet_tree, quiet_groups, monkeypatch,
+                                                    listing, failure, parent):
+    quiet_tree[TOOL] = (parent, TOOL, "S", LATE)
     kernel = procs.Darwin()
+    inspected = []
 
     def denied(pid, *args):
         assert pid == TOOL
+        inspected.append(pid)
         ctypes.set_errno(failure)
         return 0
 
@@ -684,7 +812,25 @@ def test_denied_descendant_is_not_a_vanished_process(tmp_path, quiet_tree, monke
     monkeypatch.setattr(procs.kernel, "process", process)
     if failure == errno.EPERM:
         assert kernel.process(TOOL) is None  # the census still skips other users
-    assert observe(tmp_path)["stalled"] is (failure == errno.ESRCH)
+        inspected.clear()
+    first, idle = activity.observations(tmp_path, quiet_groups, 1800, now=NOW).values()
+    assert first["stalled"] is (failure == errno.ESRCH)
+    assert idle["stalled"]
+    assert listing[1] == ["parents"] and inspected == [TOOL]
+
+
+def test_vanished_helper_cannot_hide_its_live_descendant(tmp_path, quiet_tree, monkeypatch):
+    quiet_tree[TOOL] = (HELPER, TOOL, "S", LATE)
+    original = procs.kernel.process
+
+    def process(pid, *, require_access):
+        if pid != HELPER:
+            return original(pid, require_access=require_access)
+
+    monkeypatch.setattr(procs.kernel, "process", process)
+    assert not observe(tmp_path)["stalled"]
+    del quiet_tree[TOOL]
+    assert observe(tmp_path)["stalled"]
 
 
 def test_status_and_why_reuse_the_shared_registry(state_daemon, monkeypatch, listing):

@@ -6,7 +6,7 @@ only pid sets and start identities may become durable evidence.
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Iterator
 
 import ctypes
 import errno
@@ -476,6 +476,10 @@ def group_members(pgid: int) -> dict[int, str]:
 # vitest 19935 and 21910 on 2026-10-13. The census reads the same buffer itself,
 # through `sysctl` `KERN_PROCARGS2`, and looks at every string in it.
 _CTL_KERN, _KERN_ARGMAX, _KERN_PROCARGS2 = 1, 8, 49
+_KERN_PROC, _KERN_PROC_ALL, _KERN_PROC_PID = 14, 0, 1
+# Darwin LP64, sys/sysctl.h and sys/proc.h: struct kinfo_proc (648 bytes).
+# kp_proc.p_pid at 40, kp_eproc.e_ppid at 560 (296-byte extern_proc + 264).
+_KINFO_PROC = struct.Struct("=40xi516xi84x")
 _PROC_ALL_PIDS = 1
 #: `struct proc_bsdinfowithuniqid` (sys/proc_info.h): a 136-byte `proc_bsdinfo`
 #: (flags, status, xstatus, pid, ...), then `proc_uniqidentifierinfo`, whose
@@ -635,6 +639,61 @@ class Darwin:
                 return frozenset(pid for pid in listed[:got // ctypes.sizeof(ctypes.c_int)] if pid > 0)
         raise InspectionError("process listing unavailable")
 
+    def _parent_pid(self, pid: int) -> int | None:
+        """Read one size-checked kinfo_proc. A pid may already have gone."""
+        name = (ctypes.c_int * 4)(_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid)
+        record = ctypes.create_string_buffer(_KINFO_PROC.size)
+        size = ctypes.c_size_t(len(record))
+        ctypes.set_errno(0)
+        if self._sysctl(name, len(name), record, ctypes.byref(size), None, 0) != 0:
+            if ctypes.get_errno() == errno.ESRCH:
+                return None
+            raise InspectionError(f"kernel process record for pid {pid} unavailable")
+        if not size.value:
+            return None
+        if size.value != _KINFO_PROC.size:
+            raise InspectionError("kernel process record size unavailable")
+        shown, parent = _KINFO_PROC.unpack(record)
+        if shown != pid:
+            raise InspectionError("unexpected kernel process record layout")
+        return parent
+
+    def parent_pids(self) -> dict[int, int]:
+        """One listing, including processes libproc denies us."""
+        # A multiple of the expected size in the bulk read cannot establish
+        # the stride. Check one known process before decoding the snapshot.
+        if self._sysctl is None or self._parent_pid(os.getpid()) is None:
+            raise InspectionError("process listing unavailable")
+
+        name = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROC, _KERN_PROC_ALL)
+        for attempt in range(3):
+            size = ctypes.c_size_t()
+            ctypes.set_errno(0)
+            if self._sysctl(name, len(name), None, ctypes.byref(size), None, 0) != 0:
+                # Some sandboxes allow KERN_PROC_PID but deny even sizing
+                # KERN_PROC_ALL. No snapshot has been taken at this point.
+                if attempt == 0 and ctypes.get_errno() == errno.EPERM:
+                    return {pid: parent for pid in self.pids()
+                            if (parent := self._parent_pid(pid)) is not None}
+                break
+            if not size.value:
+                break
+            # Leave room for births between the estimate and the snapshot.
+            buffer = ctypes.create_string_buffer(size.value + 64 * _KINFO_PROC.size)
+            size = ctypes.c_size_t(len(buffer))
+            ctypes.set_errno(0)
+            if self._sysctl(name, len(name), buffer, ctypes.byref(size), None, 0) != 0:
+                if ctypes.get_errno() == errno.ENOMEM:
+                    continue
+                break
+            if size.value >= len(buffer):
+                continue
+            if not size.value or size.value % _KINFO_PROC.size:
+                break
+            records = _KINFO_PROC.iter_unpack(memoryview(buffer)[:size.value])
+            return {pid: parent for pid, parent in records if pid > 0}
+        raise InspectionError("process listing unavailable")
+
     def process(self, pid: int, *, require_access: bool = False) -> KernelProcess | None:
         """Return None for a vanished process or zombie. By default the census
         also skips another user's process (EPERM), like `ps -E`. A caller that
@@ -751,30 +810,39 @@ RESPONSIBILITY_ROUNDS = 8
 
 @dataclass(frozen=True)
 class OperatorProcesses:
-    """Live processes from one listing, indexed by pid and parent pid."""
-    rows: dict[int, KernelProcess]
-    children: dict[int, list[KernelProcess]]
+    """Parent links shared across attempts. Only a provider tree needs libproc."""
+    parents: dict[int, int]
+    children: dict[int, list[int]]
+
+    def live_record(self, pid: int) -> KernelProcess | None:
+        if pid not in self.parents:
+            return None
+        record = kernel.process(pid, require_access=True)
+        if record is not None and record.ppid != self.parents[pid]:
+            raise InspectionError(f"parent of pid {pid} changed or unavailable")
+        return record
+
+    def live_descendants(self, provider: int) -> Iterator[KernelProcess]:
+        pending = list(self.children.get(provider, ()))
+        while pending:
+            pid = pending.pop()
+            if pid == provider:
+                raise InspectionError("cycle in provider tree")
+            # A vanished intermediate process doesn't settle the status of
+            # the descendants it had at the time of the snapshot.
+            pending.extend(self.children.get(pid, ()))
+            record = self.live_record(pid)
+            if record is not None:
+                yield record
 
 
 def operator_processes() -> OperatorProcesses:
-    """C-6.25: in-process observations only, never authority to signal.
-
-    A tool may lead its own group. Until we know a pid's parent we cannot
-    rule it out as a descendant, so only a vanished pid or zombie may be
-    omitted from the listing.
-    """
-    rows = {}
-    children: dict[int, list[KernelProcess]] = {}
-    for pid in kernel.pids():
-        if not 0 < pid < 2**31:
-            raise InspectionError("invalid pid in process listing")
-        process = kernel.process(pid, require_access=True)
-        if process is not None:
-            if process.ppid is None:
-                raise InspectionError(f"parent of pid {pid} unavailable")
-            rows[pid] = process
-            children.setdefault(process.ppid, []).append(process)
-    return OperatorProcesses(rows, children)
+    """C-6.25: in-process observations only, never authority to signal."""
+    parents = kernel.parent_pids()
+    children: dict[int, list[int]] = {}
+    for pid, parent in parents.items():
+        children.setdefault(parent, []).append(pid)
+    return OperatorProcesses(parents, children)
 
 
 def responsible_for(root: int) -> frozenset[int]:
