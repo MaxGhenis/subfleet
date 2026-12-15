@@ -289,9 +289,11 @@ def test_s5_only_the_sandbox_hold_covers_writable_turns_and_jobs_without_a_task(
 @pytest.mark.parametrize("end", ["release", "expiry"])
 @pytest.mark.parametrize("kind,sandbox", [("turn", "workspace-write"), ("dispatch", "workspace-write"),
                                           ("dispatch", FULL_ACCESS)])
-def test_writable_work_submitted_during_a_sandbox_hold(monkeypatch, kind, sandbox, end):
+def test_writable_work_submitted_during_a_sandbox_hold(kind, sandbox, end):
     """The turn and detached passes both take new arrivals and clear their waits."""
-    with fleet() as (service, harness, clock, signals):
+    # `fleet` stubs `git_head` too, so this test's stubs must be undone before its are:
+    # the `monkeypatch` fixture would put `fleet`'s stub back for every later test.
+    with fleet() as (service, harness, clock, signals), pytest.MonkeyPatch.context() as patch:
         sandbox_hold(service, 100)
         notes = []
         if kind == "turn":
@@ -299,7 +301,7 @@ def test_writable_work_submitted_during_a_sandbox_hold(monkeypatch, kind, sandbo
                 notes.append(reason)
                 return True
 
-            monkeypatch.setattr(service.conversations.store, "note_wait", note_wait)
+            patch.setattr(service.conversations.store, "note_wait", note_wait)
             args = protocol.SubmitArgs(**harness.submit_args(
                 request_id="turn:message-393:0", kind="turn", name="turn-conversation-393", sandbox=sandbox,
                 in_place=True, independent=True, no_preamble=True, max_attempts=1))
@@ -307,9 +309,9 @@ def test_writable_work_submitted_during_a_sandbox_hold(monkeypatch, kind, sandbo
                                                "provider": "codex", "allow_main": True, "digest": "digest-393"})["job_id"]
         else:
             service.policy["full_access"] = {"tasks": ["*"]}
-            monkeypatch.setattr(daemon_module, "git_head", lambda *args, **kwargs: "a" * 40)
-            monkeypatch.setattr(daemon_module, "git_common_dir", lambda *args, **kwargs: None)
-            monkeypatch.setattr(daemon_module, "_git_prefix", lambda *args, **kwargs: ".")
+            patch.setattr(daemon_module, "git_head", lambda *args, **kwargs: "a" * 40)
+            patch.setattr(daemon_module, "git_common_dir", lambda *args, **kwargs: None)
+            patch.setattr(daemon_module, "_git_prefix", lambda *args, **kwargs: ".")
             ident = submit(service, harness, None, "writer-393", sandbox=sandbox)
         row = job(service, ident)
         assert not row["task"] and row["sandbox"] == "workspace-write"
