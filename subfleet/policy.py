@@ -352,10 +352,15 @@ def lane_slot_cap(caps: Mapping[str, Any] | None, measured: bool) -> int | None:
 #: a candidate sorts later, never admission floors or reasons to wait.
 #: `desktop_recent_s` is how recently a Claude Code session on the desktop login
 #: must have been active for that login to count as in use (C-10.3).
+#: `stall_notice_s` is the quiet interval for the read-only stall notice
+#: (C-6.27). Null disables the notice. Admission never acts on it.
 #: `priority_callers` names Claude Code caller session ids whose detached work,
 #: including descendants, goes first in FIFO order (C-6.16); null is no override.
+#: `bump_callers` names sessions allowed to bump or clear one job (C-6.25).
+#: Null allows nobody. The id comes from the caller's environment, so this
+#: policy guard provides no security boundary.
 #: `machine_guard` holds detached jobs of a class at the door while the machine is
-#: saturated (C-6.13). It never holds `attended` turns or `priority` jobs,
+#: saturated (C-6.13). It never holds `attended` turns or priority callers,
 #: and it is off (null) by default: Max, 2026-09-28, "remove *all* caps" and
 #: "nothing should be queued".
 #: `MACHINE_GUARD_PROPOSAL` is the setting proposed for when he turns it on.
@@ -416,10 +421,12 @@ ADMISSION_DEFAULTS: dict[str, Any] = {
     "weekly_reserve": 0.02,
     "five_hour_reserve": 0.10,
     "desktop_recent_s": 1800,
+    "stall_notice_s": 1800,
     "machine_guard": None,
     "disk": DISK_DEFAULTS,
     "ramp": RAMP_DEFAULTS,
     "priority_callers": None,
+    "bump_callers": None,
     "pin_grace_s": 1800,
     "pin_hold_far_s": 7 * 86400,
     "prove_idle_s": 900,
@@ -829,6 +836,9 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     spread = settings["lane_spread"]
     if spread is not None and (not isinstance(spread, int) or isinstance(spread, bool) or spread < 1):
         fail("admission.lane_spread", "must be a positive whole number of attempts, or null for no bands")
+    stall = settings["stall_notice_s"]
+    if stall is not None and (type(stall) is not int or stall < 1):
+        fail("admission.stall_notice_s", "must be a positive whole number of seconds, or null to disable notices")
     for key in ("weekly_reserve", "five_hour_reserve"):
         if not _fraction(settings[key]):
             fail(f"admission.{key}", "must be a finite fraction between 0 and 1")
@@ -836,11 +846,13 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     if not isinstance(recent, (int, float)) or isinstance(recent, bool) or not math.isfinite(recent) or recent < 0:
         fail("admission.desktop_recent_s", "must be a nonnegative finite number of seconds")
     guard = settings["machine_guard"]
-    callers = settings["priority_callers"]
-    if callers is not None:
+    for key in ("priority_callers", "bump_callers"):
+        callers = settings[key]
+        if callers is None:
+            continue
         if not isinstance(callers, list) or any(not isinstance(item, str) or not item.strip() for item in callers):
-            fail("admission.priority_callers", "must be a list of nonempty caller session ids, or null")
-        settings["priority_callers"] = [item.strip().lower() for item in callers]
+            fail(f"admission.{key}", "must be a list of nonempty caller session ids, or null")
+        settings[key] = [item.strip().lower() for item in callers]
     if guard is not None:
         if not isinstance(guard, dict):
             fail("admission.machine_guard", "must be an object of per-class thresholds, or null")

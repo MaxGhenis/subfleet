@@ -23,6 +23,7 @@ from .contracts import ClockSource, Closure, ClosureReason, Outcome, OutcomeClas
 from .credentials import resolve_credential, withheld_references
 from .sessions.transcripts import read_regular
 from .store import Store
+from .refusals import refusal
 
 #: `Timers._claim`'s answer for a lane with work on it: an attempt in flight or a
 #: lane lease (C-18.3).
@@ -214,11 +215,13 @@ class Timers:
                     'detail': 'claude_cards.enabled is false in the policy; nothing was read.'}
         with self._lock:
             if self.cancel.is_set():
-                return {'status': 'stopping', 'timer': name}
+                return {'status': 'stopping', 'timer': name,
+                        **refusal(1, 'Daemon is stopping; no maintenance was queued.',
+                                  'Retry this command after the daemon restarts.')}
             if not self.started:
-                return {'status': 'recovering', 'timer': name,
-                        'detail': 'Daemon recovery has not finished; no maintenance was queued.',
-                        'fix': 'Retry this command after startup recovery finishes; inspect subfleet daemon logs if it persists.'}
+                detail = 'Daemon recovery has not finished; no maintenance was queued.'
+                fix = 'Retry this command after startup recovery finishes; inspect subfleet daemon logs if it persists.'
+                return {'status': 'recovering', 'timer': name, 'detail': detail, **refusal(1, detail, fix)}
             if self._cycle_running(name):
                 return {'status': 'already-running', 'timer': name}
             self._running.add(name)

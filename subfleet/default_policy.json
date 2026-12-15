@@ -205,6 +205,7 @@
     "weekly_reserve": 0.02,
     "five_hour_reserve": 0.1,
     "desktop_recent_s": 1800,
+    "stall_notice_s": 1800,
     "machine_guard": null,
     "disk": {
       "enabled": false,

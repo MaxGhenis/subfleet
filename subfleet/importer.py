@@ -54,7 +54,6 @@ which opens no `state.sqlite3` and holds `daemon.lock` exactly as above.
 
 from __future__ import annotations
 
-import argparse
 import fcntl
 import hashlib
 import json
@@ -77,7 +76,7 @@ from .conversations.store import ConversationError, ConversationStore
 from .contracts import READING_TTL_S, WINDOW_KEYS
 from .home_paths import home_path
 from .policy import DEFAULT_POLICY_PATH
-from .store import Store, utc_now
+from .store import SchemaVersionError, Store, utc_now
 
 # --- where v1 lives (migration.md, "Import manifest": S and D) ----------------
 
@@ -2314,8 +2313,8 @@ def import_legacy_cockpit(state_root: str | Path, *, v1_state: str | Path = V1_S
 
 def main(argv: list[str] | None = None) -> int:
     """`python -m subfleet.importer [--dry-run] [--legacy-cockpit]`; the CLI keeps its own verbs."""
-    parser = argparse.ArgumentParser(prog="subfleet.importer",
-                                     description="import v1 state per docs/migration.md")
+    from . import cli
+    parser = cli.ArgumentParser(prog="subfleet.importer", description="import v1 state per docs/migration.md")
     parser.add_argument("--state-root", default=None)
     # Keep the captured Path objects so omitted arguments use the guarded
     # defaults; an explicitly supplied path keeps its historical precedence.
@@ -2343,12 +2342,20 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: $SUBFLEET_CLAUDE_DIR or ~/.claude)")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
+    if args.cockpit_retired and not args.legacy_cockpit:
+        message = "--cockpit-retired goes with --legacy-cockpit"
+        if args.json:
+            cli.emit(cli.refusal(2, message))
+        parser.error(message)
+    return cli.invoke(args, _run_import)
+
+
+def _run_import(args) -> int:
+    from . import cli
     if args.state_root is None:
         from .home_paths import home_path
         args.state_root = home_path("SUBFLEET_HOME", lambda: "~/.subfleet")
     projects = Path(args.claude_dir).expanduser() / "projects" if args.claude_dir else None
-    if args.cockpit_retired and not args.legacy_cockpit:
-        parser.error("--cockpit-retired goes with --legacy-cockpit")
     try:
         if args.legacy_cockpit:
             report = import_legacy_cockpit(args.state_root, v1_state=args.v1_state,
@@ -2360,12 +2367,14 @@ def main(argv: list[str] | None = None) -> int:
                                home=args.home, dry_run=args.dry_run, milestone=args.milestone,
                                runs_limit=args.runs_limit, claude_projects=projects,
                                v1_reset_hold=args.v1_reset_hold)
-    except ImportRefused as refusal:
-        print(f"subfleet import: {refusal}", file=sys.stderr)
-        return int(refusal.code)
-    except ConversationError as refusal:           # e.g. a conversation store newer than this build
-        print(f"subfleet import: {refusal.reason}: {refusal}", file=sys.stderr)
-        return int(refusal.code)
+    except SchemaVersionError as exc:
+        return cli.fail(exc.code, f"import: {exc}", "run the import from the build that wrote the store")
+    except (ImportRefused, ConversationError) as exc:
+        message = f"{exc.reason}: {exc}" if isinstance(exc, ConversationError) else str(exc)
+        if args.json:
+            cli.emit(cli.refusal(exc.code, message))
+        print(f"subfleet import: {message}", file=sys.stderr)
+        return int(exc.code)
     if args.json:
         print(json.dumps(report.as_dict(), sort_keys=True))
     else:

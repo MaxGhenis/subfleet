@@ -98,7 +98,9 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "turn-submit": ("conversation turns are created by the daemon, not submitted",
                     "send a message with message.submit"),
     "turn-block": ("a turn job needs its conversation's turn block", None),
-    "unknown-pinned-model": ("unknown pinned model {model}", "pin a model from the live policy"),
+    "unknown-pinned-model": ("unknown pinned model {pin!r}", "pin a model from the live policy"),
+    "why-task": ("why: unknown task", "choose a task from the live policy's chains"),
+    "why-tier": ("why: unknown tier", "choose a tier from the live policy's tiers"),
     "resume-only-model": ("the pinned model is resume-only", "use {model} for new jobs and turns"),
     "needs-shell": ("needs a shell: {model} runs {sandbox} jobs without one",
                     "pass -s workspace-write, or pin a Codex model"),
@@ -380,6 +382,10 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "release-limits-none": ("lanes release --limits: no open provider-limit or credits closures", None),
     "release-limits-reported": ("lanes release --limits: reported clock; provider clocks cannot be released by hand",
                                 None),
+    "bump-not-allowed": ("bump: this caller is not allowed by admission.bump_callers", None),
+    "bump-unknown-job": ("bump: no such job", None),
+    "bump-not-waiting": ("bump: only a queued or waiting detached job can be bumped", None),
+    "bump-cap": ("bump: two jobs already have live priority bumps", None),
     # Tasks: an operator's hold on one task at admission (C-11.10, D-TASKHOLD1).
     "unknown-task": ("tasks: unknown task {task}",
                      "name a task the policy's chains route; subfleet run --help lists them"),
@@ -463,7 +469,8 @@ LESS_SPECIFIC: dict[str, tuple[tuple[str, str | None], ...]] = {
     "guard-preflight": (("Codex guard preflight refused the writable job", "rerun subfleet doctor"),),
     "unknown-job": (("unknown job", None),),
     "different-payload": (("request id already used with a different payload", None),),
-    "unknown-pinned-model": (("unknown pinned model", HANDLER_MESSAGES["unknown-pinned-model"][1]),),
+    "unknown-pinned-model": (("unknown pinned model {model!r}", HANDLER_MESSAGES["unknown-pinned-model"][1]),
+                             ("unknown pinned model", HANDLER_MESSAGES["unknown-pinned-model"][1])),
     "resume-only-model": (("the pinned model is resume-only", "choose a model from models.list for new work"),),
     "needs-shell": (("needs a shell: the pinned launch runs without one", HANDLER_MESSAGES["needs-shell"][1]),),
     "full-access-policy": (("the policy does not allow full access for this job", FULL_ACCESS_FIX),),
@@ -530,7 +537,11 @@ _BY_POLICY_FIX = "pass -s read-only"
 RESUME_PIN = "resume_pin"
 RESUME_PIN_FIX = "submit a fresh job: a resume always runs on its source's model"
 
+_MODEL_TOKEN = re.compile(r"[A-Za-z0-9._+:/@\[\]-]+")
+
 _SHAPES = {
+    # Only rendered with !r. A malformed pin can include surrounding whitespace.
+    "pin": re.compile(r"(?s).{0,200}\Z"),
     "review_subject": re.compile(r"[^\x00-\x1f\x7f]{1,2000}\Z"),
     "job_id": re.compile(r"[0-9]{8}-[0-9]{6}-[a-z0-9-]{1," + str(JOB_ID_SLUG_MAX) + r"}\Z"),
     "lane_id": re.compile(r"(?:codex|claude)-[1-9][0-9]{0,8}\Z"),
@@ -654,6 +665,20 @@ def task_hold_condition_details(details: Any) -> dict[str, Any] | None:
     return {"task_hold": {field: task, "until": until, "note": clean, "since": since}}
 
 
+def _model_choices(models: Any) -> dict[str, str]:
+    """Check both sides of each name/ID pair before including it in public text."""
+    if type(models) is not dict:
+        return {}
+    return {name: model_id for name, model_id in models.items()
+            if all(type(v) is str and v.strip() and not ids.holds_credential(v)
+                   for v in (name, model_id))}
+
+
+def _model_text(value: str) -> str:
+    """Keep ordinary identifiers bare. Quote whitespace, delimiters and controls."""
+    return value if _MODEL_TOKEN.fullmatch(value) else repr(value)
+
+
 def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
     """The public message and fix for a handler refusal's reason and details."""
     if type(reason) is not str or reason not in HANDLER_MESSAGES:
@@ -681,8 +706,21 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
             message += "; verify hook SHA-256, TRUST and the pinned Codex version"
         # The renderer never raises: a kind admitted without a repair gets the generic one.
         fix = GUARD_REPAIRS.get(kind, HANDLER_MESSAGES["guard-preflight"][1])
-    if reason == "unknown-pinned-model" and details.get(RESUME_PIN) is True:
-        fix = RESUME_PIN_FIX
+    if reason == "unknown-pinned-model":
+        choices = _model_choices(details.get("models"))
+        if choices:
+            message += "; policy models: " + ", ".join(
+                f"{_model_text(name)} ({_model_text(mid)})" for name, mid in choices.items())
+        # release/217 classifies these substrings before consulting the code.
+        # Escape one character inside each marker, even in a policy name or ID.
+        message = message.replace("'policy' is not a valid Sandbox", r"'policy' is not a valid \x53andbox")
+        message = message.replace("unknown op", r"unknown \x6fp")
+        pin = values.get("pin", "")
+        trimmed = pin.strip()
+        if details.get(RESUME_PIN) is True:
+            fix = RESUME_PIN_FIX
+        elif trimmed != pin and trimmed in choices:
+            fix = f"did you mean {trimmed!r}?"
     if reason == "full-access-policy":
         fix = full_access_policy_fix(details)
     if details.get(BY_POLICY) is True:
@@ -703,6 +741,10 @@ def check_fresh_model(policy: dict, short: str) -> None:
         details = {"model": default_model(policy, entry["provider"])}
         message, fix = render("resume-only-model", details)
         raise AdapterError(message, code=7, fix=fix, reason="resume-only-model", details=details)
+
+
+def refusal(code: int, message: str, fix: str | None = None) -> dict[str, Any]:
+    return {"ok": False, "code": int(code), "message": message, "fix": fix}
 
 
 def handler_refusal(error: BaseException) -> tuple[str, str | None]:

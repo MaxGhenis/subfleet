@@ -137,11 +137,11 @@ def test_unknown_pin_is_daemon_refusal_listing_policy_models(shell_state, bad_mo
         service.dispatch('submit', harness.submit_args(pinned_model=bad_model, task='review', tier='hard', needs_shell=False))
     assert refused.value.code == 7
     # C-11.11: suggest every fresh pin, including those outside the chains.
-    expected = [name for name, entry in service.policy['models'].items() if not entry.get('resume_only')]
-    assert str(refused.value).partition('; policy models: ')[2].split(', ') == expected
-    named = ' absent' if bad_model == 'absent' else ''
+    choices = ", ".join(f"{name} ({entry['id']})" for name, entry in service.policy['models'].items()
+                        if not entry.get("resume_only"))
+    named = f" {bad_model!r}" if isinstance(bad_model, str) else ""
     assert protocol.refusal_text(refused.value) == (
-        f'unknown pinned model{named}', 'pin a model from the live policy',
+        f'unknown pinned model{named}; policy models: {choices}', 'pin a model from the live policy',
     )
     assert not service.store.list_jobs()
 

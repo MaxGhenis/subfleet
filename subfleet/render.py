@@ -6,6 +6,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -234,6 +235,32 @@ def restricted_runs_text(ids: list[str]) -> str:
     return f"last 24h: {len(ids)} runs with no shell or no writes; ids: {', '.join(ids) or '-'}"
 
 
+def activity_text(row: Mapping[str, Any], *, now: datetime | None = None) -> str:
+    """Append to the row, preserving the ledger's bare state/rc column."""
+    parts = ["stalled"] if row.get("stalled") else []
+    if stamp := row.get("last_activity_at"):
+        try:
+            seconds = max(0, int(((now or datetime.now(timezone.utc)) - instant(stamp)).total_seconds()))
+        except (ValueError, OverflowError, TypeError, AttributeError):
+            pass
+        else:
+            for scale, unit in ((86400, "d"), (3600, "h"), (60, "m"), (1, "s")):
+                if seconds >= scale or scale == 1:
+                    parts.append(f"last activity {seconds // scale}{unit} ago")
+                    break
+    return " · " + " · ".join(parts) if parts else ""
+
+
+def attempt_activity(attempts: list[dict]) -> list[str]:
+    return [f"Attempt a{row.get('seq')}{label}" for row in attempts if (label := activity_text(row))]
+
+
+def bump_line(bump: Mapping[str, Any]) -> str:
+    """One status line, even for a multiline reason."""
+    reason = " ".join((bump.get("reason") or "").splitlines())
+    return f"bump {bump['job_id']} until {bump['expires_at']}" + (f" ({reason})" if reason else "")
+
+
 def status(view: Mapping[str, Any]) -> str:
     """C-9.1, C-11.3: show evidence and attempts in the Codex reset waterfall."""
     # Rebuild only from supplied rows, for the same time, so offline and online
@@ -246,6 +273,7 @@ def status(view: Mapping[str, Any]) -> str:
                           weekly_samples=view.get("weekly_samples"))
     lines = [f"Capacity at {snapshot['now']}", "Codex order: weekly reset ascending, then lane id; unmeasured last."]
     lines.extend(provider_cap_text(row) for row in view.get("provider_caps", ()))
+    lines.extend(bump_line(row) for row in view.get("bumps", ()))
     if "restricted_runs_24h" in view:
         lines.append(restricted_runs_text(view["restricted_runs_24h"]))
     if view.get("disk") is not None:
@@ -293,7 +321,9 @@ def status(view: Mapping[str, Any]) -> str:
     def live_rows(turns: bool) -> list[list[str]]:
         selected = [row for row in attempts if (row.get("job_id") in turn_ids) == turns]
         rows = [[row.get("job_id", "unknown"), row.get("attempt_id", "unknown"), row["lane_id"],
-                 row.get("model_requested", "unknown"), _label(row["state"])] for row in selected]
+                 row.get("model_requested", "unknown"), _label(row["state"])
+                 + activity_text(jobs.get(row.get("job_id"), {}), now=instant(snapshot["now"]))]
+                for row in selected]
         represented = {row.get("job_id") for row in selected}
         rows.extend([job_id, "unknown", "unknown", "unknown", "running"]
                     for job_id, job in jobs.items() if job.get("state") == "running"
@@ -360,7 +390,8 @@ _HOLD_TEXT = {
 def task_hold_line(hold: Mapping[str, Any]) -> str:
     """C-11.10: one hold in force, as both status views show it."""
     target = f"sandbox {hold['sandbox']}" if "sandbox" in hold else hold.get("task")
-    return f"{target} until {hold.get('until')}: {hold.get('note')}"
+    count = f" ({hold['waiting']} waiting)" if "waiting" in hold else ""
+    return f"{target} until {hold.get('until')}{count}: {hold.get('note')}"
 
 
 def provider_cap_text(row: Mapping[str, Any]) -> str:
@@ -562,7 +593,10 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
                  "Its outcome goes to the conversation, not to a notice or a deliverable (C-26.12)"]
     else:
         lines = [f"Job: {standing.get('job_id')} is {state}{reason}"]
-    if standing.get("class") == "priority":
+    if bump := standing.get("bump"):
+        lines.append(f"class priority (bumped {bump['bumped_at']} by {bump['caller_session']}, "
+                     f"expires {bump['expires_at']})")
+    elif standing.get("class") == "priority":
         lines.append("class priority (admission.priority_callers)")
     qos = standing.get("qos") or {}
     if qos.get("requested") == "default" and qos.get("reason"):

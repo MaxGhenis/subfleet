@@ -18,6 +18,7 @@ from pathlib import Path
 from ..policy import DEFAULT_POLICY_PATH, PolicyError, load_policy, resolve_model
 from ..sessions.transcripts import TooLarge, read_regular
 from ..store import utc_now
+from ..refusals import refusal
 from ..launch_env import helper_policy
 from ..protocol import SubmitArgs, GateStartArgs, GateContinueArgs, coerce_args, ProtocolError
 from .certificate import certificate, load_state, private_dir, write_bytes, write_json
@@ -511,7 +512,8 @@ def dispatch(daemon, op: str, args: dict) -> dict:
 def _dispatch(daemon, op: str, args: dict) -> dict:
     recovery = getattr(daemon, "_recovery_complete", None)
     if recovery is not None and not recovery.is_set():
-        return {"code": 1, "status": "error", "message": "daemon recovery is in progress; retry the gate command"}
+        return {"status": "error", **refusal(1, "daemon recovery is in progress; retry the gate command",
+                                             "retry the gate command after recovery finishes")}
     with _INIT_LOCK:
         if not hasattr(daemon, "_gate_service"):
             daemon._gate_service = GateService(daemon)
@@ -531,4 +533,4 @@ def _dispatch(daemon, op: str, args: dict) -> dict:
             return service.continue_gate(request)
         raise GateError("unknown gate operation")
     except (GateError, ProtocolError) as exc:
-        return {"code": int(exc.code), "status": "error", "message": str(exc)}
+        return {"status": "error", **refusal(exc.code, str(exc), getattr(exc, "fix", None))}

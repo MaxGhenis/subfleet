@@ -157,7 +157,7 @@ def test_a_second_hold_replaces_the_first(held):
     assert answer["replaced"] == {"task": "build", "until": stamp(86400), "note": "first booking",
                                   "since": stamp(0)}
     assert held_now(service) == [{"task": "build", "until": stamp(300), "note": "second booking",
-                                  "since": stamp(0)}]
+                                  "since": stamp(0), "waiting": 1}]
     rows = service.store.query(task_holds.ROWS_SQL, task_holds.ROWS_PARAMS)
     assert [(row["holder"], row["expires_at"]) for row in rows] == [("operator: second booking", stamp(300))]
     assert job(service, build)["next_check_at"] == stamp(300)      # re-clocked to the new end
@@ -169,7 +169,7 @@ def test_a_second_hold_replaces_the_first(held):
 
 
 def test_a_turn_of_a_held_task_is_placed(held):
-    """C-26.9: a conversation turn is a person waiting; it is never held."""
+    """C-26.9: a task hold never covers a conversation turn."""
     service, harness, clock = held
     hold(service, "build", stamp(3600))
     turn_job = turn(service, harness, 1, task="build")

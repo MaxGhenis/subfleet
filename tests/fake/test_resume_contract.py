@@ -224,6 +224,10 @@ def test_resume_only_is_refused_for_fresh_pins_and_omitted_from_choices(state_da
         daemon.dispatch("submit", harness.submit_args(pinned_model=pin))
     error = raised.value
     assert error.code == 7 and daemon.store.list_jobs() == []
+    # C-17.2: a prospective why answers for a fresh job, so it refuses the pin the same way.
+    with pytest.raises(AdapterError) as why:
+        daemon.dispatch("why", {"task": "build", "tier": "hard", "pinned_model": pin})
+    assert (why.value.reason, protocol.refusal_text(why.value)) == (error.reason, protocol.refusal_text(error))
     if pin == "nonexistent-unknown":
         assert error.reason == "unknown-pinned-model"
         assert "nonexistent-normal" in str(error) and "nonexistent-legacy" not in str(error)
@@ -372,6 +376,36 @@ def test_person_hold_precedes_resume_identity_check(state_daemon, reason):
     assert daemon.store.get_job(job_id)["state"] == "waiting"
     assert daemon._holds[job_id]["reason"] == reason
     assert not daemon.store.list_attempts(job_id)
+
+
+def test_a_workspace_deferral_outlives_its_model_without_stopping_the_pass(state_daemon, monkeypatch):
+    """C-6.8, C-11.11: until its retry a deferred resume keeps its wait and other jobs start,
+    even when no policy entry holds its model any longer. The retry then refuses it."""
+    daemon, harness = state_daemon
+    name, old_id = "nonexistent-source", "nonexistent-previous-id"
+    daemon.policy["models"][name] = {"provider": "codex", "id": old_id}
+    reload_policy(daemon)
+    source, _ = finished_source(daemon, harness, pinned_model=name)
+    resumed, first, adir = reserve(daemon, harness, kind="resume", parent_job_id=source)
+    monkeypatch.setattr(FakeAdapter, "classify", lambda *_: Outcome(OutcomeClass.TRANSIENT, "fixture"))
+    daemon._finalize(receipt_fixture(daemon, first, adir, rc=1))
+    with daemon.store.transaction("job.workspace_deferred", job_id=resumed) as tx:
+        tx.execute("UPDATE jobs SET state='waiting',wait_reason='workspace',next_check_at=? WHERE job_id=?",
+                   (after(20), resumed))
+    daemon.policy["models"][name]["id"] = "nonexistent-next-id"
+    reload_policy(daemon)
+    other = daemon.dispatch("submit", harness.submit_args())["job_id"]
+    daemon._admit()
+    assert daemon.store.get_job(resumed)["state"] == "waiting"
+    assert daemon._holds[resumed]["reason"] == "workspace"
+    assert [attempt["state"] for attempt in daemon.store.list_attempts(other)] == ["reserved"]
+
+    daemon.store.update_job(resumed, next_check_at=None)
+    daemon._admit()
+    job = daemon.store.get_job(resumed)
+    assert (job["rc"], len(daemon.store.list_attempts(resumed))) == (7, 1)
+    notice = daemon.store.one("SELECT text FROM notices WHERE job_id=?", (resumed,))["text"]
+    assert old_id in notice
 
 
 def queue_codex_turn(daemon, harness, value):

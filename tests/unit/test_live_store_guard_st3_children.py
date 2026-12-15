@@ -229,6 +229,9 @@ DIFFERENTIAL = textwrap.dedent('''
         if module_name == "subfleet.home_paths":
             return base_paths.__dict__[qualname]
         namespace = module.__dict__.copy()
+        # Release's prune_decisions imported argparse at module level for its own main;
+        # #435 moved that CLI onto the shared JSON-refusal parser and dropped the import.
+        namespace.setdefault("argparse", importlib.import_module("argparse"))
         for name, value in list(namespace.items()):
             if getattr(home_paths, name, None) is value and name in base_paths.__dict__:
                 namespace[name] = base_paths.__dict__[name]

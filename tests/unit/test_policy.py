@@ -623,6 +623,24 @@ def test_priority_callers_reject_invalid_values(tmp_path, policy_data, callers):
     assert caught.value.key == "admission.priority_callers"
 
 
+def test_bump_callers_default_to_null_and_normalize_like_priority_callers(tmp_path, policy_data):
+    from subfleet.policy import admission_settings
+
+    assert admission_settings({})["bump_callers"] is None
+    for callers, expected in [(None, None), ([], []), (["  Fixture-A ", "B"], ["fixture-a", "b"])]:
+        policy_data["admission"] = {"bump_callers": callers, "priority_callers": callers}
+        settings = load_policy(write_policy(tmp_path, policy_data))["admission"]
+        assert settings["bump_callers"] == settings["priority_callers"] == expected
+
+
+@pytest.mark.parametrize("callers", ["session", {}, True, 12, [""], [" "], [None], [1], [True], [[], "ok"]])
+def test_bump_callers_reject_invalid_values_with_the_policy_key_and_message(tmp_path, policy_data, callers):
+    policy_data["admission"] = {"bump_callers": callers}
+    with pytest.raises(PolicyError, match="must be a list of nonempty caller session ids, or null") as caught:
+        load_policy(write_policy(tmp_path, policy_data))
+    assert caught.value.key == "admission.bump_callers"
+
+
 def test_admission_settings_default_and_validate(tmp_path, policy_data):
     """C-6.13, C-10.3, C-11.3: the `admission` section's defaults, and what it keeps."""
     from subfleet.policy import ADMISSION_DEFAULTS, DISK_DEFAULTS, admission_settings
@@ -644,8 +662,8 @@ def test_admission_settings_default_and_validate(tmp_path, policy_data):
     assert loaded["admission"] == {"lane_spread": None, "machine_guard": None, "desktop_recent_s": 0,
                                    "pin_grace_s": None, "pin_hold_far_s": 3600, "prove_idle_s": None,
                                    "prove_wait_s": None, "weekly_reserve": .02, "five_hour_reserve": .10,
-                                   "probe_deadline_s": 180,
-                                   "priority_callers": None, "disk": DISK_DEFAULTS,
+                                   "probe_deadline_s": 180, "stall_notice_s": 1800,
+                                   "priority_callers": None, "bump_callers": None, "disk": DISK_DEFAULTS,
                                    "ramp": {"enabled": False, "per_minute": 12, "window_s": 60}}
     policy_data["admission"] = {"prove_idle_s": 0.5, "prove_wait_s": 0.25}     # C-6.14: any positive spans
     loaded = load_policy(write_policy(tmp_path, policy_data))["admission"]

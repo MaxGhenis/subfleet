@@ -359,7 +359,7 @@ def catch_up(real):
 
     One listing a pass (D-HOLDERS-LSOF1) means a job archived in a pass takes
     its holder check 2 and finishes in the next pass, which the daemon starts
-    `RETENTION_CATCH_UP_S` later because the pass reports the job waiting. A
+    after the catch-up delay and the listing floor have both elapsed. A
     test written when one pass did both calls `maintenance` once and expects
     the retirement: under `retention_catch_up`, that call runs the follow-up
     passes too (at most three), with one `RetentionState` between them, while
@@ -372,11 +372,19 @@ def catch_up(real):
     def maintenance(*args, **kwargs):
         if kwargs.get("state") is None:
             kwargs["state"] = retention.RetentionState()
-        result = real(*args, **kwargs)
+
+        def next_pass():
+            # Simulate the gap between fake scans without sleeping or changing
+            # the test clock used for job deferrals and archive slices.
+            state = kwargs["state"]
+            state.listing_started -= max(retention.LISTING_FLOOR_S, state.listing_s)
+            return real(*args, **kwargs)
+
+        result = next_pass()
         for _ in range(3):
             if not result.get("awaiting_check2") or result.get("interrupted"):
                 break
-            result = _merged_passes(result, real(*args, **kwargs))
+            result = _merged_passes(result, next_pass())
         return result
     maintenance.real = real          # one pass, for a test about what a single pass leaves
     return maintenance
@@ -386,7 +394,7 @@ def catch_up(real):
 def retention_catch_up(request, monkeypatch):
     """A module or test marked `retention_catch_up` gets `catch_up` as retention's
     `maintenance`, wherever it is called from (the daemon imports it by name)."""
-    if not request.node.get_closest_marker("retention_catch_up"):
+    if not request.node.get_closest_marker("retention_catch_up") or request.node.get_closest_marker("real_lsof"):
         return
     from subfleet import daemon as daemon_module, retention
     real = retention.maintenance

@@ -601,6 +601,23 @@ class Store:
             self._admission_watch = callback
             self.connection.create_function(
                 "subfleet_admission_changed", 1, self._admission_pending.add)
+            # C-6.25. Jobs can end through several raw SQL paths, including
+            # acceptance before export releases the job's other leases. Clear
+            # and audit the bump in that same commit, with no persistent trigger.
+            self.connection.execute("""
+                CREATE TEMP TRIGGER IF NOT EXISTS admission_bump_ended AFTER UPDATE OF state ON main.jobs
+                WHEN NEW.state IN ('succeeded','failed','cancelled','lost')
+                  AND EXISTS (SELECT 1 FROM leases WHERE lease_key='bump:' || NEW.job_id)
+                BEGIN
+                    INSERT INTO events(ts,kind,job_id,data_json)
+                    SELECT coalesce(NEW.finished_at, strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+                           'job.bump_cleared', NEW.job_id,
+                           json_object('cause', CASE WHEN expires_at <= coalesce(NEW.finished_at,
+                               strftime('%Y-%m-%dT%H:%M:%SZ','now')) THEN 'expired' ELSE 'terminal' END)
+                    FROM leases WHERE lease_key='bump:' || NEW.job_id;
+                    DELETE FROM leases WHERE lease_key='bump:' || NEW.job_id;
+                END
+            """)
             triggers = [
                 ("jobs_insert", "INSERT", "jobs", "NEW.state IN ('queued','waiting')", "jobs"),
                 ("jobs_update", "UPDATE", "jobs",

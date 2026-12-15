@@ -153,6 +153,7 @@ def test_p3_2_an_unreadable_top_folder_is_removed_by_the_sweep(routing_state, mo
             os.chmod(folder, 0o700)
 
 
+@pytest.mark.retention_catch_up
 def test_p3_2_retiring_a_job_whose_scratch_will_not_go_names_the_folder(routing_state, monkeypatch, caplog):
     """Review r2 P3-2 (r2h5): removal kept failing (EPERM, as a `chflags uchg` file
     gives), the marker was gone, the record got `cleared_at` and no `removed_at`,

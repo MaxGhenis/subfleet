@@ -72,6 +72,8 @@ _TERMINAL = {"succeeded", "failed", "cancelled", "lost"}
 
 #: Jobs one pass takes into its batch (in flight included).
 BATCH = 32
+#: Minimum seconds between starts of whole-machine holder listings.
+LISTING_FLOOR_S = 60.0
 #: Seconds of archiving a job gets per pass before it is parked.
 SLICE_S = 120.0
 #: A measured size is trusted this long; stale sizes are never a safety input.
@@ -398,7 +400,7 @@ FREED_KEYS = ("freed_bytes", "freed_disk_bytes", "archived_bytes", "added_bytes"
 
 @dataclass
 class RetentionState:
-    """What a daemon remembers between passes: deferrals and measured sizes.
+    """What a daemon remembers between passes: deferrals, sizes and listing times.
 
     Losing it (a restart) is harmless: a deferred job is tried again, a size is
     measured again. In-flight retirements live in their journals, not here.
@@ -422,6 +424,13 @@ class RetentionState:
     #: The latest holder-check stamp given (`rarch.Context.stamp`): every later
     #: one is later still, even after the journal that recorded it is gone.
     stamp_floor: int = 0
+    #: Monotonic time, separate from the journal stamps that order checks.
+    listing_started: float = float("-inf")
+    listing_s: float = 0.0
+
+    @property
+    def listing_due(self) -> float:
+        return self.listing_started + max(LISTING_FLOOR_S, self.listing_s)
 
     def defer(self, job_id: str, seconds: float, reason: str, now: float) -> None:
         self.deferred[job_id] = (now + seconds, reason)
@@ -805,17 +814,20 @@ class _Pass:
                         self.progress["in_flight"].append(job_id)
                     else:
                         self.acted += 1
+                        self._recheck_history(retirement)
                     continue
                 if state == "idle":
                     row = self.store.get_job(job_id)
                     if row is None or now - float(journal.get("idle_since") or 0) > rarch.CACHE_KEEP_S:
                         retirement.drop_cache()
-                    elif job_id not in self.state.recalled:
+                        continue
+                    if job_id not in self.state.recalled:
                         # A restart forgot the deferral; the idle journal kept it (N8).
                         self.state.recalled.add(job_id)
                         if float(journal.get("defer_until") or 0) > now:
                             self.state.defer(job_id, float(journal["defer_until"]) - now,
                                              str(journal.get("reason") or "deferred"), self.clock())
+                    self._recheck_history(retirement)
                     continue
                 if state == "committing":
                     retirement.save(state="archived" if self.store.get_job(job_id) else "committed")
@@ -843,6 +855,21 @@ class _Pass:
             except (OSError, ValueError, RuntimeError, rgit.GitError) as exc:
                 self.errors.append({"job_id": job_id, "error": f"recovery: {type(exc).__name__}: {exc}"})
         return in_flight
+
+    def _recheck_history(self, retirement: rarch.Retirement) -> None:
+        """Wake only a still-deferred history check, before this pass selects jobs."""
+        journal = retirement.journal
+        if not journal or not journal.get("defer_until") or not journal.get("common"):
+            return
+        job_id = retirement.job_id
+        reason = self.state.deferral(job_id, self.clock())
+        if not reason or reason.partition(":")[0] != "remote-less-history":
+            return
+        current = self.ctx.history_fingerprint(Path(journal["common"]))
+        if current is not None and current != journal.get("history_fingerprint"):
+            retirement.save(defer_until=None)
+            self.state.deferred.pop(job_id, None)
+            self.progress["deferred"].pop(job_id, None)
 
     # sizes -----------------------------------------------------------------------
 
@@ -1050,7 +1077,13 @@ class _Pass:
                     watches[job_id] = retirement.watch(inodes=job_id in second)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     unreadable[job_id] = f"manifest: {type(exc).__name__}: {exc}"
-            if watches:
+            # Building watches can itself take the rest of the window. Leave
+            # every unchecked job in its journal for the next shared listing.
+            now = self.clock()
+            fits = self.deadline is None or (now < self.deadline and self.deadline - now >= self.state.listing_s)
+            if watches and (now < self.state.listing_due or not fits):
+                self.progress["listing_wait"] = True
+            elif watches:
                 checks = {"first" if job_id in first else "second" for job_id in watches}
                 self.progress["listing"] = {
                     "stamp": started,
@@ -1075,6 +1108,8 @@ class _Pass:
             if busy.get(job_id):
                 self._rollback(retirement, "busy", rarch.DEFER_BUSY_S, "; ".join(busy[job_id][:3]))
                 retirements.pop(job_id, None)
+            elif self.progress.get("listing_wait"):
+                continue
             elif job_id in first:
                 retirement.save(check1=True)
             else:
@@ -1102,12 +1137,12 @@ class _Pass:
             retirements.pop(job_id, None)
 
     def _listing(self, watches: dict[str, Any], check: str) -> dict[str, list[str]]:
-        """One whole-machine holder listing for `watches`: counted, timed (wall
-        seconds, whatever the pass's clock) and logged in exactly one line, ok
+        """One whole-machine holder listing for `watches`: counted, timed on
+        the pass's monotonic clock and logged in exactly one line, ok
         or failed with the reason (D-HOLDERS-LSOF1; nothing logged a successful
         listing before, so nobody could count them)."""
         reader = reader_name(self.holders)
-        started = time.perf_counter()
+        self.state.listing_started = self.clock()
         outcome, busy = "ok", None
         try:
             busy = self.holders(watches, cancel=self.cancel)
@@ -1118,7 +1153,8 @@ class _Pass:
             outcome = "failed: " + refusals.scrubbed_line(" ".join(str(exc).split()) or type(exc).__name__, 300)
             raise
         finally:
-            seconds = time.perf_counter() - started
+            # Even a failed scan used the machine and sets the next floor.
+            seconds = self.state.listing_s = self.clock() - self.state.listing_started
             self.progress["listings"] += 1
             self.progress["listing_s"] = round(self.progress["listing_s"] + seconds, 3)
             stats = getattr(busy, "stats", None) or {}

@@ -47,8 +47,9 @@ bin/sf2 --help
 ```
 
 The default suite uses temporary stores and fake providers. Real-provider tests
-require explicit opt-in. GitHub Actions runs the suite on macOS with Python 3.12
-and 3.14; process containment is tested on the same operating system as deployment.
+require explicit opt-in. GitHub Actions runs the suite on macOS: with Python 3.14 on a
+pull request, and with Python 3.12 on each push to `main` or a release line. Process
+containment is tested on the same operating system as deployment.
 `bin/sf2` uses this checkout's environment and ignores inherited Python paths from
 v1. Keep it separate from the installed `subfleet` command during validation.
 
@@ -89,6 +90,7 @@ do not exclude lanes or queue work:
 | `weekly_reserve` | `0.02` | Prefer lanes with at least 2% weekly headroom. |
 | `five_hour_reserve` | `0.10` | Then prefer lanes with at least 10% five-hour headroom. |
 | `lane_spread` | `2` | Rank by `in_flight // 2` before usage; `null` removes bands. |
+| `stall_notice_s` | `1800` | Flag a running attempt after this many quiet seconds if the provider has no live work among its descendants. Set a positive whole number of seconds. `null` disables the notice. |
 
 The two reserves are finite fractions in [0, 1]. After them, rank by earliest
 weekly reset, greater weekly headroom, fewer in-flight attempts, then lane id.
@@ -97,6 +99,21 @@ headroom and reading age; JSON includes scoped model details. Probe cycles read
 idle and busy lanes through no-turn sensors; busy reads hold no slot lease.
 The [replay and validation report](docs/reports/2026-10-03-rank-earliest-reset.md)
 explains the defaults and the simulation's limits.
+
+`runs`, `why` and `status` show the age of the last provider activity and
+mark quiet attempts `stalled` under `admission.stall_notice_s`. The notice
+has no effect on the job or admission. In `runs show --json` and `why --json`,
+each attempt has `last_activity_at`, `last_activity_source` and `stalled`.
+Codex activity comes from its event stream and Claude activity from a
+matching session transcript under the lane home's `projects/` directory.
+Activity cannot predate the attempt's start. Finished attempts and attempts
+with an exit receipt report a null time and source `ended`. A missing or
+untrusted source gives a null time and `none`. Neither case triggers a
+notice. For both providers, the check follows parent links across process
+groups. It treats the provider's sole live child as a persistent helper
+if it started within 60 seconds of the provider and has no live children.
+An incomplete parent listing suppresses all notices for that read. An
+unreadable provider or descendant suppresses only that attempt's notice.
 
 An operator closes a lane with `subfleet lanes hold <lane> --until <iso> --note
 <why>` (the note is optional: one line of at most 160 printable characters, and

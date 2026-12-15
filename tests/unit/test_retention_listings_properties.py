@@ -25,7 +25,7 @@ Checked as the events arrive and after every pass:
    quarantined in it, or waited archived, or waited for check 1).
 
 And while a job waits archived, the pass reports more work and progress, so the
-daemon's next pass comes at `RETENTION_CATCH_UP_S`. A final drain with free
+daemon's next pass comes on the catch-up clock subject to the listing floor. A final drain with free
 listings retires every job, so no job is stranded short of its check 2.
 """
 from __future__ import annotations
@@ -43,7 +43,7 @@ from hypothesis import strategies as st
 from subfleet import retention
 from subfleet import retention_archive as rarch
 from subfleet.retention_holders import ScanFailed
-from tests.unit.retention_world import Clock, World, trust_temporary_directories
+from tests.unit.retention_world import Clock, ListingWorld, trust_temporary_directories
 
 EXAMPLES = int(os.environ.get("RETENTION_PROP_EXAMPLES", "10"))
 JOBS = ("job-a", "job-b", "job-c")
@@ -182,7 +182,7 @@ def test_listings_follow_their_events_and_every_commit_takes_check_2(tmp_path, m
 
 
 def _run(base: Path, model: Model, plans: list[dict]) -> None:
-    w = World(base)
+    w = ListingWorld(base)
     model.store = w.store
     try:
         for index, name in enumerate(JOBS):
@@ -245,7 +245,7 @@ def _run(base: Path, model: Model, plans: list[dict]) -> None:
             except Crash:
                 crashed[0] = True
                 assert len(current.get("listings", [])) <= 1
-                clock.now += 1
+                clock.advance(retention.LISTING_FLOOR_S)
                 return None
             listings = current.get("listings", [])
             quarantined = any(event[0] == "quarantined" for event in model.events[mark:])
@@ -264,7 +264,7 @@ def _run(base: Path, model: Model, plans: list[dict]) -> None:
                         assert record["state"] == "quarantined" and not record.get("check1"), (job_id, record)
                     for job_id in only["second"]:
                         assert journal(w.root, job_id)["state"] == "archived", job_id
-                clock.now += 1
+                clock.advance(retention.LISTING_FLOOR_S)
                 return result
             if listings:
                 record, (only,) = result["listing"], listings
@@ -277,7 +277,7 @@ def _run(base: Path, model: Model, plans: list[dict]) -> None:
             assert sorted(result["awaiting_check2"]) == waiting
             if waiting:
                 assert result["more"] is True and result["progressed"] is True
-            clock.now += 1
+            clock.advance(retention.LISTING_FLOOR_S)
             return result
 
         for drawn in plans:

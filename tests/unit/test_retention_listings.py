@@ -24,7 +24,7 @@ import pytest
 from subfleet import retention
 from subfleet import retention_archive as rarch
 from subfleet.retention_holders import Busy, ScanFailed, Watch, parse
-from tests.unit.retention_world import Clock, World, trust_temporary_directories
+from tests.unit.retention_world import Clock, ListingWorld, trust_temporary_directories
 
 LINE = re.compile(r"retention: holder listing check=(first|second|both) jobs=(\d+) reader=(\S+) "
                   r"seconds=(\d+\.\d\d) (ok(?: \S+=\S+)*|failed: .*)$")
@@ -33,7 +33,7 @@ LINE = re.compile(r"retention: holder listing check=(first|second|both) jobs=(\d
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     trust_temporary_directories(monkeypatch)
-    w = World(tmp_path)
+    w = ListingWorld(tmp_path)
     yield w
     w.close()
 
@@ -61,9 +61,12 @@ def listing_lines(caplog) -> list[re.Match]:
     return matches
 
 
-def run(w: World, log: logging.Logger, **kwargs):
+def run(w: ListingWorld, log: logging.Logger, **kwargs):
     kwargs.setdefault("max_jobs", 0)
     kwargs.setdefault("max_bytes", 0)
+    if "clock" not in kwargs:
+        w.clock.advance(retention.LISTING_FLOOR_S)
+        kwargs["clock"] = w.clock
     return retention.maintenance(w.store, w.root, log=log, **kwargs)
 
 
@@ -127,7 +130,7 @@ def test_the_daemons_pass_logs_to_daemon_log(monkeypatch):
 # --- one listing a pass (change 2) ------------------------------------------------------
 
 
-def journal(w: World, job_id: str) -> dict | None:
+def journal(w: ListingWorld, job_id: str) -> dict | None:
     path = rarch.journal_path(w.root, job_id)
     return json.loads(path.read_text()) if path.exists() else None
 
@@ -152,11 +155,57 @@ def test_one_listing_a_pass_serves_both_checks(world, caplog):
     assert [r["awaiting_check2"] for r in results] == [["job-a"], ["job-b"], []]
 
 
+def test_listing_floor_and_budget_keep_both_checks_for_one_later_scan(world):
+    for index, name in enumerate(("job-a", "job-b", "job-c", "job-d")):
+        world.job(name, worktree=False, created=f"2026-09-01T00:0{index}:00Z")
+    state, clock = retention.RetentionState(), Clock(0)
+    starts, durations = [], iter((8, 65, 7))
+
+    def reader(watches, **_):
+        starts.append((clock(), sorted(watches)))
+        clock.advance(next(durations))
+        return {}
+
+    def window(seconds=180):
+        return run(world, logging.getLogger("test.retention.pacing"), state=state, clock=clock,
+                   deadline=clock() + seconds, batch=2, holders=reader)
+
+    first = window()
+    assert first["listing_s"] == 8 and first["awaiting_check2"] == ["job-a", "job-b"]
+    clock.advance(51)
+    early = window()
+    assert early["listings"] == 0 and early["listing"] is None and early["more"]
+    assert not journal(world, "job-c")["check1"] and not journal(world, "job-d")["check1"]
+    clock.advance(1)
+    short = window(7)
+    assert short["listings"] == 0 and short["pruned"] == [] and short["listing_wait"]
+    both = window(8)
+    assert both["listing_s"] == 65 and both["interrupted"] == "deadline"
+    assert both["pruned"] == ["job-a", "job-b"] and both["awaiting_check2"] == ["job-c", "job-d"]
+    assert state.listing_due == 125
+    assert window(64)["listings"] == 0
+    assert window(65)["pruned"] == ["job-c", "job-d"]
+    assert starts == [(0, ["job-a", "job-b"]), (60, ["job-a", "job-b", "job-c", "job-d"]),
+                      (125, ["job-c", "job-d"])]
+
+
+def test_failed_listing_also_sets_the_floor(world):
+    state, clock = retention.RetentionState(), Clock(0)
+    world.job("job-before", worktree=False)
+    log = logging.getLogger("test.retention.pacing")
+    failed = run(world, log, state=state, clock=clock, holders=Reader(ScanFailed("fixture")))
+    assert failed["holder_scan_failed"]
+    world.job("job-after", worktree=False)
+    clock.advance(59)
+    assert run(world, log, state=state, clock=clock, holders=Reader())["listings"] == 0
+    clock.advance(1)
+    assert run(world, log, state=state, clock=clock, holders=Reader())["awaiting_check2"] == ["job-after"]
+
+
 def test_a_job_archived_in_a_pass_waits_for_the_next_listing(world):
     """A job archived in a pass takes check 2 from the next pass's listing, not the
     one before its archive. While it waits, the pass reports more work and progress,
-    which keeps the daemon's next pass at `RETENTION_CATCH_UP_S` (daemon.py's
-    `_retention`; test_review130_ab's churn test sees the 5 s)."""
+    keeping the daemon on the catch-up clock subject to the listing floor."""
     w = world
     w.job("job-a", worktree=False)
     reader, state = Reader(), retention.RetentionState()

@@ -1,5 +1,6 @@
 """Operator maintenance waits for recovery; failed retention follows its retry clock."""
 import json
+import logging
 import time
 
 import pytest
@@ -87,10 +88,10 @@ _OUTCOMES = {'ok': 5.0, 'deadline': 60.0, 'sized-deadline': 60.0, 'pruning-deadl
 #: Outcomes after which the next pass comes at `RETENTION_CATCH_UP_S`: an advancing
 #: batch, and a failed holder scan that left a job archived and waiting for its
 #: check 2 from the next pass's listing (D-HOLDERS-LSOF1, review r1 finding 1).
-_CATCH_UP = ('advancing-batch', 'scan-failed-waiting')
+_CATCH_UP = ('advancing-batch', 'scan-failed-waiting', 'pruning-deadline', 'sized-deadline')
 
 
-def _drive(service, monkeypatch, start, gaps, outcomes):
+def _drive(service, monkeypatch, start, gaps, outcomes, *, listing_s=0):
     """Run the control loop at `start` and again `gap` seconds after each
     iteration ends; the (began, ended, outcome) of every retention pass.
 
@@ -124,7 +125,11 @@ def _drive(service, monkeypatch, start, gaps, outcomes):
         if outcome == 'sized-deadline':
             return {'interrupted': 'deadline', 'pruned': [], 'progressed': True, 'jobs_after': 3, 'bytes_before': 4096}
         if outcome == 'pruning-deadline':
-            return {'interrupted': 'deadline', 'pruned': ['job-1'], 'jobs_after': 2, 'bytes_before': 4096}
+            if listing_s:
+                kwargs['state'].listing_started = clock.now - listing_s
+                kwargs['state'].listing_s = listing_s
+            return {'interrupted': 'deadline', 'pruned': ['job-1'], 'jobs_after': 2, 'bytes_before': 4096,
+                    'listing_s': listing_s}
         if outcome == 'scan-failed':
             return {'more': True, 'progressed': True, 'holder_scan_failed': True, 'jobs_after': 3}
         if outcome == 'scan-failed-waiting':
@@ -150,10 +155,9 @@ def _began(passes):
     return [began for began, _ended, _outcome in passes]
 
 
-@pytest.mark.parametrize('failure', ['raise', 'pruning-deadline', 'sized-deadline'])
-def test_retention_failure_is_reoffered_after_backoff_not_after_an_hour(state_daemon, monkeypatch, failure):
-    """C-5.10, C-8.4: a pass that raised, or ran out of time with a prune in hand,
-    is tried again on the worker retry clock."""
+def test_retention_failure_is_reoffered_after_backoff_not_after_an_hour(state_daemon, monkeypatch, caplog):
+    """C-5.10: a pass that raises is tried again on the worker retry clock."""
+    failure = 'raise'
     service, _ = state_daemon
     seen = []
     real_mark = service.timers.mark
@@ -166,7 +170,8 @@ def test_retention_failure_is_reoffered_after_backoff_not_after_an_hour(state_da
     # The failure is counted when the pass ends; the retry is 0.5 s after that.
     assert _began(passes) == [7200.0, 7200.0 + took + .5]
     assert seen[0]['next_due'] == f'due:{7200.0 + took + .5:g}'
-    assert seen[0]['last_error_type'] == ('OSError' if failure == 'raise' else 'TimeoutError')
+    assert seen[0]['last_error_type'] == 'OSError'
+    assert 'worker retention failed: OSError (1 in a row' in caplog.text
     ended = passes[1][1]
     assert service._last_maintenance == ended
     assert service.timers.status()['retention']['next_due'] == f'due:{ended + 3600:g}'
@@ -281,15 +286,44 @@ def test_old_service_notices_go_whatever_becomes_of_the_pass(state_daemon, monke
     assert left == [('acknowledged', '2999'), ('pending', '2026')]
 
 
-def test_a_pass_that_advances_sizing_but_pruned_nothing_is_retried(state_daemon, monkeypatch):
-    """#76 caches sizes: reaching the next unsized job is progress, even without
-    a prune. An interrupted sizing pass must use the worker clock."""
+@pytest.mark.parametrize("outcome,listing_s,delay", [
+    ("sized-deadline", 0, 5), ("pruning-deadline", 0, 5), ("pruning-deadline", 15, 45),
+])
+def test_advancing_deadlines_continue_without_worker_failures(state_daemon, monkeypatch, caplog,
+                                                              outcome, listing_s, delay):
     service, _ = state_daemon
-    passes = _drive(service, monkeypatch, 7200.0, [.25, .25, .5, .5],
-                    ['sized-deadline', 'sized-deadline'])
-    assert [outcome for *_times, outcome in passes] == ['sized-deadline', 'sized-deadline', 'ok']
-    assert passes[1][0] == passes[0][1] + .5
-    assert passes[2][0] == passes[1][1] + 1
+    with caplog.at_level(logging.INFO, logger=service.log.name):
+        passes = _drive(service, monkeypatch, 7200.0, [delay - .5, .5] * 2,
+                        [outcome] * 3, listing_s=listing_s)
+    assert _began(passes) == [7200 + n * (60 + delay) for n in range(3)]
+    assert "retention" not in service._worker_failures and "retention" not in service._worker_retry_at
+    assert service.timers.status()["retention"]["last_error_type"] is None
+    assert service.timers.status()["retention"]["next_due"] == f"due:{passes[-1][1] + delay:g}"
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("retention catch-up:")]
+    assert len(lines) == 3 and all(f"listing_share={listing_s / 60:.3f}" in line for line in lines)
+
+
+def test_a_listing_longer_than_a_window_does_not_block_all_future_passes(state_daemon, monkeypatch):
+    service, _ = state_daemon
+    clock = _Clock(7200)
+    monkeypatch.setattr(daemon_module, "time", clock)
+    state = service._retention_state
+    state.listing_started, state.listing_s = clock.now - 205, 200
+    estimates = []
+
+    def maintenance(*args, **kwargs):
+        estimates.append(kwargs["state"].listing_s)
+        return {"listing_wait": True, "more": True} if estimates[-1] else {}
+
+    monkeypatch.setattr(daemon_module, "maintenance", maintenance)
+    service._retention()
+    clock.now += daemon_module.RETENTION_INTERVAL_S - 1
+    assert not service._retention_due()
+    clock.now += 1
+    assert service._retention_due()
+    service._retention()
+    assert estimates == [200, 0]
 
 
 class _JumpingTime:
@@ -316,11 +350,8 @@ def _old_jobs(service, *names, kind="dispatch"):
         (directory / "stdout").write_bytes(b"x" * 10)
 
 
-def test_the_real_pass_with_slow_selection_still_prunes_and_is_retried(state_daemon, monkeypatch):
-    """Slow pre-selection work must still permit one archive slice; the deadline
-    between batches then retries on the worker clock. One listing a pass
-    (D-HOLDERS-LSOF1): the slice's job waits archived for its holder check 2,
-    which the retry's listing gives it, and the retry commits it."""
+def test_the_real_pass_waits_for_a_listing_budget_after_slow_selection(state_daemon, monkeypatch):
+    """A slow pass still quarantines a job, then continues in a fresh window."""
     from subfleet import retention
     service, _ = state_daemon
     _old_jobs(service, "old-a", "old-b")
@@ -330,29 +361,27 @@ def test_the_real_pass_with_slow_selection_still_prunes_and_is_retried(state_dae
                         lambda *a, **k: (clock.jumped.set(), real_reasons(*a, **k))[1])
     _budget(service, jobs=0)
     service._last_maintenance = 0
-    with pytest.raises(TimeoutError):
-        service._retention()
-    assert service._last_maintenance == 0
-    assert not (service.root / "jobs" / "old-a").exists(), "old-a was quarantined and archived"
+    service._retention()
+    assert not service._retention_due()
+    assert not (service.root / "jobs" / "old-a").exists()
     assert service.store.get_job("old-a") is not None and service.store.get_job("old-b") is not None
-    clock.jumped.clear()                     # the retry: slow pre-selection again
-    with pytest.raises(TimeoutError):
-        service._retention()
-    assert service._last_maintenance == 0
-    assert service.store.get_job("old-a") is None and service.store.get_job("old-b") is not None
+    assert service._retention_state.listing_started == float("-inf")
+    clock.jumped.clear()
+    monkeypatch.setattr(retention._Pass, "_reasons", real_reasons)
+    service._retention()
+    assert service.store.get_job("old-a") is None and service.store.get_job("old-b") is None
 
 
 def test_the_real_pass_that_runs_out_of_time_after_a_prune_is_retried(state_daemon, monkeypatch):
     """C-8.4, C-5.10: against the real `maintenance`, a deadline that falls after the
-    first batch has committed raises, so the worker clock retries the pass."""
+    first batch commits leaves the next batch on the catch-up clock."""
     service, _ = state_daemon
     _old_jobs(service, "old-a", "old-b")
     _deadline_after_first_prune(service, monkeypatch)
     _budget(service, jobs=0)
     service._last_maintenance = 0
-    with pytest.raises(TimeoutError):
-        service._retention()
-    assert service._last_maintenance == 0                      # still due: C-5.10's clock offers it again
+    service._retention()
+    assert not service._retention_due()
     pruned = [name for name in ("old-a", "old-b") if service.store.get_job(name) is None]
     assert len(pruned) == 1
 
@@ -383,15 +412,15 @@ def _deadline_after_first_prune(service, monkeypatch):
 def test_the_real_pass_prunes_turn_jobs_on_their_own_budget(state_daemon, monkeypatch):
     """C-8.4, C-26.12 (port review of 454525ec): the turn pool's budget and keep time
     reach the real pass from policy. Only turn jobs are over budget; the first batch
-    is pruned and the deadline before the next batch raises."""
+    is pruned and the deadline before the next batch rearms catch-up."""
     service, _ = state_daemon
     _old_jobs(service, "turn-a", "turn-b", kind="turn")
     _old_jobs(service, "kept")
     _budget(service, turn_jobs=0, turn_keep_days=0)
     _deadline_after_first_prune(service, monkeypatch)
     service._last_maintenance = 0
-    with pytest.raises(TimeoutError):
-        service._retention()
+    service._retention()
+    assert not service._retention_due()
     assert [name for name in ("turn-a", "turn-b") if service.store.get_job(name) is None] in (["turn-a"], ["turn-b"])
     assert service.store.get_job("kept") is not None, "the detached pool is under its own budget"
 
@@ -435,7 +464,7 @@ def test_retention_runs_exactly_when_its_two_clocks_allow(state_daemon, monkeypa
     """C-8.4, C-5.10: for every sequence of outcomes and ticks, a pass starts at the
     first tick an hour after one ended that ran to its end, was cancelled, or ran out
     of time without advancement; five seconds after an advancing batch; or the
-    worker retry delay after an exception or advancing deadline, and at no other tick."""
+    worker retry delay after an exception, and at no other tick."""
     service, _ = state_daemon
     passes = _drive(service, monkeypatch, 7200.0, gaps, outcomes)
 
@@ -449,7 +478,7 @@ def test_retention_runs_exactly_when_its_two_clocks_allow(state_daemon, monkeypa
         outcome = next(script, 'ok')
         began, now = now, now + _OUTCOMES[outcome]
         expected.append((began, now, outcome))
-        if outcome in ('raise', 'pruning-deadline', 'sized-deadline'):
+        if outcome == 'raise':
             failures += 1
             retry_at = now + min(60, .5 * 2 ** (failures - 1))
         else:
@@ -459,7 +488,7 @@ def test_retention_runs_exactly_when_its_two_clocks_allow(state_daemon, monkeypa
     # The bound itself, stated without the model: a pass that did not fail is
     # followed by none before its catch-up/hour or worker retry delay.
     for (_began_at, ended_at, outcome), (next_began, *_rest) in zip(passes, passes[1:]):
-        if outcome in ('raise', 'pruning-deadline', 'sized-deadline'):
+        if outcome == 'raise':
             assert next_began - ended_at >= .5
         elif outcome in _CATCH_UP:
             assert next_began - ended_at >= 5
@@ -521,7 +550,6 @@ def test_retention_log_lines_report_what_the_archives_added(state_daemon, monkey
     """Final review of e50716e8, N1: the daemon's retention lines name the
     bytes the archives added (bundles, manifests, rows) and the net on disk,
     beside what was freed and what was moved into the archive."""
-    import logging
     service, _ = state_daemon
     freed = {'pruned': ['a', 'b'], 'freed_bytes': 9000, 'freed_disk_bytes': 8000, 'archived_bytes': 7000,
              'added_bytes': 3000}
@@ -540,6 +568,7 @@ def test_retention_log_lines_report_what_the_archives_added(state_daemon, monkey
 @pytest.mark.parametrize('result', [
     {'interrupted': 'cancelled', 'pruned': ['a'], 'progressed': True},
     {'interrupted': 'deadline', 'progressed': False, 'jobs_after': 3},
+    {'interrupted': 'deadline', 'progressed': True},
     {'more': True, 'progressed': True}, {},
     {'more': True, 'progressed': True, 'holder_scan_failed': True},
     {'more': True, 'progressed': True, 'holder_scan_failed': True, 'awaiting_check2': ['a']},
@@ -584,8 +613,8 @@ def test_notice_prune_is_first_and_once_per_retention_call(state_daemon, monkeyp
                 'progressed': outcome in ('sized-deadline', 'advancing-batch', 'scan-failed'),
                 'holder_scan_failed': outcome == 'scan-failed'}
     monkeypatch.setattr(daemon_module, 'maintenance', maintenance)
-    if outcome in ('raise', 'sized-deadline'):
-        with pytest.raises((OSError, TimeoutError)):
+    if outcome == 'raise':
+        with pytest.raises(OSError):
             service._retention()
     else:
         service._retention()
