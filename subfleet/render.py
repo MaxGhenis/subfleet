@@ -598,6 +598,10 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
                      f"expires {bump['expires_at']})")
     elif standing.get("class") == "priority":
         lines.append("class priority (admission.priority_callers)")
+    elif aged_at := standing.get("aged_at"):
+        lines.append(f"background job ordered with session work since {aged_at} (admission.background_age_s)")
+    elif ages_at := standing.get("ages_at"):
+        lines.append(f"background job will be ordered with session work at {ages_at} (admission.background_age_s)")
     qos = standing.get("qos") or {}
     if qos.get("requested") == "default" and qos.get("reason"):
         # D-QOS-BOOKED1: a `run --qos default` says whether a launch now honours it, and

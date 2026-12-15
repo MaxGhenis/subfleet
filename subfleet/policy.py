@@ -369,6 +369,8 @@ def lane_slot_cap(caps: Mapping[str, Any] | None, measured: bool) -> int | None:
 #: fails it, and the notice still goes. `pin_hold_far_s` is how far out a
 #: closure must end to count as a hold rather than a wait (C-11.8): seven days
 #: is the longest usage window Subfleet reads (`seven_day`).
+#: `background_age_s` is how long a background job waits before it joins
+#: session work in its tier for ordering alone (C-6.26). Null leaves it last.
 #: `prove_idle_s` is how long a lane may go without showing a model's answer
 #: before it is proven again by one detached attempt, its pilot, while every
 #: other detached attempt waits for that answer (C-6.14); null never holds a
@@ -429,6 +431,7 @@ ADMISSION_DEFAULTS: dict[str, Any] = {
     "bump_callers": None,
     "pin_grace_s": 1800,
     "pin_hold_far_s": 7 * 86400,
+    "background_age_s": None,
     "prove_idle_s": 900,
     "prove_wait_s": 300,
     "probe_deadline_s": 180,
@@ -890,6 +893,11 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     far = settings["pin_hold_far_s"]
     if not isinstance(far, (int, float)) or isinstance(far, bool) or not math.isfinite(far) or far <= 0:
         fail("admission.pin_hold_far_s", "must be a positive finite number of seconds")
+    age = settings["background_age_s"]
+    if age is not None and (not isinstance(age, (int, float)) or isinstance(age, bool)
+                            or age <= 0 or isinstance(age, float) and not math.isfinite(age)):
+        fail("admission.background_age_s", "must be a positive finite number of seconds, "
+                                            "or null to leave background jobs last (C-6.26)")
     prove = settings["prove_idle_s"]
     if prove is not None and (not isinstance(prove, (int, float)) or isinstance(prove, bool)
                               or not math.isfinite(prove) or prove <= 0):

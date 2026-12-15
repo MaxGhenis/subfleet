@@ -306,14 +306,30 @@ def launch_qos(job: Any, *, policy: Mapping[str, Any],
                        "provider clamped to utility")
 
 
+def background_aging(klass: str, created_at: str | None, age_s: float | None,
+                     now: str | None) -> tuple[str | None, str | None]:
+    """C-6.26: when a job joined session order or when it will, if applicable."""
+    if klass != "background" or age_s is None or now is None or not isinstance(created_at, str):
+        return None, None
+    try:
+        # Queue timestamps and utcnow() use whole UTC seconds ending in Z.
+        # Round up to the first such second at or after the threshold so the
+        # same ISO strings compare chronologically in both checks and sorting.
+        at = _iso(_time(created_at) + timedelta(seconds=math.ceil(age_s)))
+    except (ValueError, OverflowError):
+        return None, None
+    return (at, None) if at <= now else (None, at)
+
+
 def ordered_jobs(policy: Mapping[str, Any], jobs: Iterable[Any], live: Liveness | None = None, *,
-                 ancestors: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+                 ancestors: Mapping[str, Any] | None = None, now: str | None = None) -> list[dict[str, Any]]:
     """C-4.1, C-6.9, C-26.9; plan amendment 11: class, then tier, then FIFO.
 
     Classes go `attended`, `priority`, `session`, `background` (`priority_class`);
     live bumps lead priority work in grant order (C-6.25), then priority work
     is FIFO regardless of tier (C-6.16). Other classes keep the
-    policy's tier order, then oldest first. Stable
+    policy's tier order, then oldest first. Aged background jobs join session
+    order at their threshold, after sessions tied with it (C-6.26). Stable
     sorting preserves the store's submission order when second-precision
     timestamps are tied.
     """
@@ -321,14 +337,19 @@ def ordered_jobs(policy: Mapping[str, Any], jobs: Iterable[Any], live: Liveness 
     default = "standard" if "standard" in tiers else tiers[0]
     rank = {tier: index for index, tier in enumerate(tiers)}
     classes = {name: index for index, name in enumerate(PRIORITY_CLASSES)}
+    age_s = admission_settings(policy)["background_age_s"] if now is not None else None
     rows = [_row(job) for job in jobs]
     family = {**(ancestors or {}), **{job["job_id"]: job for job in rows if job.get("job_id")}}
 
-    def key(job: dict[str, Any]) -> tuple[int, bool, str, int, str]:
+    def key(job: dict[str, Any]) -> tuple[int, bool, str, int, str, bool]:
         klass = priority_class(job, live, policy=policy, jobs=family)
         grant = live.bumps.get(job.get("job_id")) if live and klass == "priority" else None
         tier = 0 if klass == "priority" else rank.get(job.get("tier") or default, len(tiers))
-        return classes[klass], grant is None, grant or "", tier, job.get("created_at") or ""
+        created = job.get("created_at")
+        aged_at, _ = background_aging(klass, created, age_s, now)
+        position = classes["session"] if aged_at else classes[klass]
+        stamp = aged_at or (created if isinstance(created, str) else "")
+        return position, grant is None, grant or "", tier, stamp, bool(aged_at)
 
     return sorted(rows, key=key)
 

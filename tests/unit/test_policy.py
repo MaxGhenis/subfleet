@@ -661,7 +661,8 @@ def test_admission_settings_default_and_validate(tmp_path, policy_data):
     loaded = load_policy(write_policy(tmp_path, policy_data))
     assert loaded["admission"] == {"lane_spread": None, "machine_guard": None, "desktop_recent_s": 0,
                                    "pin_grace_s": None, "pin_hold_far_s": 3600, "prove_idle_s": None,
-                                   "prove_wait_s": None, "weekly_reserve": .02, "five_hour_reserve": .10,
+                                   "prove_wait_s": None, "background_age_s": None,
+                                   "weekly_reserve": .02, "five_hour_reserve": .10,
                                    "probe_deadline_s": 180, "stall_notice_s": 1800,
                                    "priority_callers": None, "bump_callers": None, "disk": DISK_DEFAULTS,
                                    "ramp": {"enabled": False, "per_minute": 12, "window_s": 60}}
@@ -704,6 +705,24 @@ def test_machine_signal_thresholds_reject_oversized_integers(tmp_path, policy_da
     with pytest.raises(PolicyError) as caught:
         load_policy(write_policy(tmp_path, policy_data))
     assert caught.value.key == f"admission.machine_guard.background.{key}"
+
+
+@pytest.mark.parametrize("value", [None, .25, 3600])
+def test_background_age_defaults_to_null_and_accepts_positive_seconds(tmp_path, policy_data, value):
+    assert admission_settings({})["background_age_s"] is None
+    policy_data["admission"] = {"background_age_s": value}
+    assert load_policy(write_policy(tmp_path, policy_data))["admission"]["background_age_s"] == value
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "3600", float("inf"), float("nan")])
+def test_background_age_rejects_invalid_seconds_and_explains_null(tmp_path, policy_data, value):
+    policy_data["admission"] = {"background_age_s": value}
+    with pytest.raises(PolicyError) as caught:
+        load_policy(write_policy(tmp_path, policy_data))
+    assert caught.value.key == "admission.background_age_s"
+    assert str(caught.value).endswith(
+        "admission.background_age_s: must be a positive finite number of seconds, "
+        "or null to leave background jobs last (C-6.26)")
 
 
 @pytest.mark.parametrize("section,error_key", [
