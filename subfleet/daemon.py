@@ -245,16 +245,15 @@ PROBE_RECORD = (
 #: `store.STATEMENT_RESERVE` (2) of them; a read that finds none free waits at
 #: most `store.READ_WAIT_S` (1 s), then opens one of its own, and says so.
 READ_CONNECTIONS = 6
-#: d635: seconds a retention pass may start new work; a started job gets its
-#: archive slice (`retention.SLICE_S`), and the pass its one holder listing
-#: (D-HOLDERS-LSOF1).
+#: d635: seconds a retention pass may start new work, including its one
+#: budgeted holder listing. Checked jobs get an archive slice (retention.SLICE_S).
 RETENTION_PASS_S = 180
 #: C-8.4: an idle, cancelled or non-advancing pass waits an hour from its end.
 RETENTION_INTERVAL_S = 3600
 #: Set to "1" in the daemon's environment, retention selects, archives and deletes
 #: nothing (2.1.11 ships it dormant; see `_retention`).
 RETENTION_DORMANT_ENV = "SUBFLEET_RETENTION_DORMANT"
-#: d635: seconds between passes while a backlog is being worked off.
+#: d635: minimum seconds between passes while working off a backlog.
 RETENTION_CATCH_UP_S = 5
 #: C-16.5: the ops a PostToolUse or prompt hook sends, which only read the store.
 #: They have their own pool, so they never queue behind a view build or a write
@@ -6411,15 +6410,22 @@ class Daemon:
             return
         budget = {**RETENTION_DEFAULTS, **(self.policy.get("retention") or {})}
         with self._unrun_lock:
+            started = time.monotonic()
+            state = self._retention_state
+            # A scan can outlast an entire window. After an hour without a
+            # scan the estimate is stale, and its start-time floor has passed.
+            if started - (state.listing_started + state.listing_s) >= RETENTION_INTERVAL_S:
+                state.listing_s = 0.0
             result = maintenance(self.store, self.root, max_jobs=int(budget["jobs"]), max_bytes=int(budget["bytes"]),
                                  turn_max_jobs=int(budget["turn_jobs"]), turn_max_bytes=int(budget["turn_bytes"]),
                                  turn_keep_s=float(budget["turn_keep_days"]) * 86400,
                                  notice_keep_s=float(budget["notice_keep_days"]) * 86400,
                                  pins=self._retention_pins,
-                                 cancel=self.timers.cancel, deadline=time.monotonic() + RETENTION_PASS_S,
-                                 state=self._retention_state,
+                                 cancel=self.timers.cancel, deadline=started + RETENTION_PASS_S,
+                                 state=state,
                                  remote_less_history_bytes=int(budget["remote_less_history_bytes"]),
                                  log=self.log)
+            window_s = time.monotonic() - started
         if self._unrun_dirty:
             # C-6.20: a sweep offered while this pass ran found the lock taken.
             self._sweep_unrun_worktrees()
@@ -6435,6 +6441,9 @@ class Daemon:
             self._last_maintenance = time.monotonic()
             self._retention_delete_owed = False
             return
+        delay = max(RETENTION_CATCH_UP_S, state.listing_due - time.monotonic())
+        listing_s = result.get("listing_s", 0.0)
+        share = listing_s / window_s if window_s > 0 else 0.0
         if result.get("holder_scan_failed"):
             if result.get("awaiting_check2"):
                 # A job archived in this pass waits for its check 2 from the next
@@ -6442,10 +6451,10 @@ class Daemon:
                 # the jobs it was for, so the waiting job keeps catch-up pacing;
                 # if the next listing fails too, it puts that job back, and then
                 # the hour applies (review r1, finding 1).
-                delay = RETENTION_CATCH_UP_S
                 self.timers.mark("retention", error="ScanFailed", next_due=after(delay))
                 self.log.warning("retention: holder scan failed; %d jobs wait for their holder check 2; "
-                                 "next pass in %g seconds", len(result["awaiting_check2"]), delay)
+                                 "listing_share=%.3f (%.3fs/%.3fs); next pass in %g seconds",
+                                 len(result["awaiting_check2"]), share, listing_s, window_s, delay)
                 self._last_maintenance = time.monotonic() - RETENTION_INTERVAL_S + delay
                 return
             # Quarantining and rolling back is action, but another batch cannot
@@ -6456,30 +6465,30 @@ class Daemon:
             self._last_maintenance = time.monotonic()
             self._retention_delete_owed = False
             return
-        if interrupted:
-            if not progressed:
-                self.timers.mark("retention", error="TimeoutError", next_due=after(RETENTION_INTERVAL_S))
-                self.log.warning("retention: deadline reached before it pruned a job or advanced; "
-                                 "%d jobs in the store; next pass in an hour", result.get("jobs_after", 0))
-                self._last_maintenance = time.monotonic()
-                self._retention_delete_owed = False
-                return
-            self.log.warning("retention: deadline reached after progress (%d jobs pruned); "
-                             "%d jobs in the store; retrying on the worker clock", pruned, result.get("jobs_after", 0))
-            # Stay due. _schedule records the error and applies C-5.10.
-            raise TimeoutError("retention deadline reached after progress")
+        if interrupted and not progressed:
+            self.timers.mark("retention", error="TimeoutError", next_due=after(RETENTION_INTERVAL_S))
+            self.log.warning("retention: deadline reached before it pruned a job or advanced; "
+                             "%d jobs in the store; next pass in an hour", result.get("jobs_after", 0))
+            self._last_maintenance = time.monotonic()
+            self._retention_delete_owed = False
+            return
         for error in (result.get("errors") or [])[:5]:
             self.log.warning("retention: %s: %s", error.get("job_id"), refusals.scrubbed_line(str(error.get("error")), 300))
-        if result.get("more") and progressed:
-            delay = RETENTION_CATCH_UP_S
+        if interrupted or (result.get("more") and progressed) or result.get("listing_wait"):
+            if not interrupted and result.get("listing_wait") and state.listing_s >= RETENTION_PASS_S:
+                # Even a fresh window cannot fit this estimate. Avoid polling
+                # every five seconds until it expires.
+                delay = RETENTION_INTERVAL_S
             self.log.info("retention catch-up: retired %d jobs (freed %d bytes, %d on disk; moved %d bytes into the "
                           "archive, which added %d bytes; net %d on disk), %d in flight, %d deferred; "
-                          "continuing in %g seconds",
+                          "%slisting_share=%.3f (%.3fs/%.3fs); continuing in %g seconds",
                           len(result.get("pruned") or ()), result.get("freed_bytes") or 0,
                           result.get("freed_disk_bytes") or 0, result.get("archived_bytes") or 0,
                           result.get("added_bytes") or 0,
                           (result.get("freed_disk_bytes") or 0) - (result.get("added_bytes") or 0),
-                          len(result.get("in_flight") or ()), len(result.get("deferred") or {}), delay)
+                          len(result.get("in_flight") or ()), len(result.get("deferred") or {}),
+                          "deadline reached after progress; " if interrupted else "",
+                          share, listing_s, window_s, delay)
             self.timers.mark("retention", next_due=after(delay))
             self._last_maintenance = time.monotonic() - RETENTION_INTERVAL_S + delay
             return

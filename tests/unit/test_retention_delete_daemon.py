@@ -241,7 +241,7 @@ def passing(path, monkeypatch, outcomes, *, due: bool = True) -> tuple[Daemon, l
     d.timers = SimpleNamespace(cancel=threading.Event(), mark=Marks())
     d._sweep_attempt_tmpdirs = lambda: None
     d._prune_service_notices = lambda: None
-    d._retention_state = None
+    d._retention_state = daemon_module.RetentionState()
     d.store = d.root = None
     queue = list(outcomes)
     calls: list = []
@@ -263,7 +263,7 @@ def make_due(d: Daemon) -> None:
 #: Pass outcomes that leave retention due, as `_retention` reads them, and how the call ends.
 LEAVE_DUE = {
     "catch-up": ({"pruned": ["j1"], "more": True}, None),
-    "deadline after progress": ({"pruned": ["j1"], "interrupted": "deadline"}, TimeoutError),
+    "deadline after progress": ({"pruned": ["j1"], "interrupted": "deadline"}, None),
     "scan failed, a job waits for check 2": ({"holder_scan_failed": True, "awaiting_check2": ["j1"]}, None),
     "pass raised": (RuntimeError("store busy"), RuntimeError),
 }
@@ -432,7 +432,7 @@ def scheduled(path, monkeypatch, outcomes):
 
 #: Passes that fail, so `_schedule` holds the key for its C-5.10 retry delay.
 FAILING = {
-    "deadline after progress": {"pruned": ["j1"], "interrupted": "deadline"},
+    "timeout raised": TimeoutError("store busy"),
     "pass raised": RuntimeError("store busy"),
 }
 

@@ -33,7 +33,7 @@ from subfleet import retention_fs as rfs
 from subfleet import retention_git as rgit
 from subfleet.retention_holders import ScanFailed
 from tests.unit.retention_world import (
-    Clock, World, all_commits, git, inode_groups, snapshot, trust_temporary_directories,
+    Clock, ListingWorld, World, all_commits, git, inode_groups, snapshot, trust_temporary_directories,
 )
 
 # One listing a pass (D-HOLDERS-LSOF1): a retirement finishes in the pass after its
@@ -626,6 +626,7 @@ def test_batch_bounds_a_pass_and_takes_the_oldest_first(world):
     state = retention.RetentionState()
 
     def one_pass():
+        state.listing_started -= retention.LISTING_FLOOR_S      # the next pass starts after the listing floor
         return single(w.store, w.root, max_jobs=0, max_bytes=0, holders=lambda watches, **_: {}, batch=2,
                       state=state)
     first = one_pass()
@@ -1784,13 +1785,116 @@ def test_a_remote_less_repository_over_the_history_limit_keeps_its_job(world):
     result = run(w, remote_less_history_bytes=100_000)
     assert result["pruned"] == []
     assert result["deferred"]["job-big"].startswith(f"remote-less-history: {measured} bytes"), result["deferred"]
-    assert snapshot(wt) == before and w.store.get_job("job-big") and not (w.root / "retention" / "job-big").exists()
+    assert snapshot(wt) == before and w.store.get_job("job-big")
+    idle = rarch.load_journal(w.root, "job-big")
+    assert idle["state"] == "idle" and idle["history_fingerprint"] == ""
     assert not git(w.repo, "for-each-ref", "refs/subfleet-archive")               # nothing anchored either
     assert run(w, remote_less_history_bytes=0)["pruned"] == []                    # 0: every such job with history
     # The bundle also carries the anchor and a pack's own overhead.
-    retired = run(w, remote_less_history_bytes=measured + 64 * 1024, state=retention.RetentionState())
+    state, clock = retention.RetentionState(), Clock()
+    assert not run(w, remote_less_history_bytes=measured + 64 * 1024, state=state, clock=clock)["pruned"]
+    clock.advance(rarch.DEFER_PERMANENT_S + 1)
+    retired = run(w, remote_less_history_bytes=measured + 64 * 1024, state=state, clock=clock)
     assert retired["pruned"] == ["job-big"], retired["deferred"]
     assert (w.root / "archive" / "job-big" / "commits.bundle").stat().st_size <= measured + 64 * 1024
+
+
+@pytest.fixture
+def history_jobs(tmp_path, monkeypatch):
+    """Two jobs share a fake repository. Moving its tracking ref requires no fetch."""
+    w = ListingWorld(tmp_path)
+    w.repo.mkdir()
+    for job_id in ("job-first", "job-second"):
+        w.job(job_id)
+    common = w.repo / ".git"
+    refs = {"tip": "b" * 40, "reads": 0, "estimate": 200}
+
+    def fingerprint(repository, remotes, **kwargs):
+        assert repository == common and set(remotes) == {"origin"}
+        refs["reads"] += 1
+        if refs["tip"] is None:
+            raise rgit.GitError("unavailable")
+        return refs["tip"]
+
+    def bundle(builder, reg, repository, fmt):
+        path = builder.dir / "fake.bundle"
+        path.write_bytes(b"x" * 200)
+        builder._over_the_limit(path, repository, ["--glob=refs/remotes/origin/*"])
+        path.unlink()
+        return {}
+
+    monkeypatch.setattr(rgit, "common_dir", lambda *a, **k: common)
+    monkeypatch.setattr(rgit, "object_format", lambda *a, **k: "sha1")
+    monkeypatch.setattr(rgit, "network_remotes", lambda *a, **k: {"origin": "https://example.invalid/missing"})
+    monkeypatch.setattr(rgit, "held_state", fingerprint)
+    monkeypatch.setattr(rgit, "baseline_held", lambda repo, baseline, held, **k: baseline == refs["tip"])
+    monkeypatch.setattr(rgit, "history_bytes", lambda *a, **k: refs["estimate"])
+    monkeypatch.setattr(rgit, "scratch_reason", lambda *a, **k: None)
+    monkeypatch.setattr(rarch._Builder, "_git", bundle)
+
+    def attempt(state, **kwargs):
+        w.clock.advance(60)
+        return run(w, state=state, clock=w.clock, deadline=w.clock() + 180,
+                   remote_less_history_bytes=100, **kwargs)
+
+    try:
+        yield w, refs, attempt
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("post_bundle", [False, True])
+def test_changed_tracking_refs_wake_history_jobs(history_jobs, restart, post_bundle):
+    w, refs, attempt = history_jobs
+    if post_bundle:
+        refs["estimate"] = 1
+    state = retention.RetentionState()
+    jobs = {"job-first", "job-second"}
+    first = attempt(state)
+    assert set(first["deferred"]) == jobs and refs["reads"] == 1
+    original = rarch.load_journal(w.root, "job-first")
+    assert original["history_fingerprint"] == refs["tip"] and original["defer_until"] > time.time()
+    if post_bundle:
+        assert original["history_bytes"] == 200
+    if restart:
+        state = retention.RetentionState()
+    unchanged = attempt(state)
+    assert not unchanged["pruned"] and not unchanged["progressed"] and refs["reads"] == 2
+    assert set(state.deferred) == jobs and rarch.load_journal(w.root, "job-first") == original
+    refs["tip"] = "a" * 40
+    assert set(attempt(state)["pruned"]) == jobs
+    assert not state.deferred and refs["reads"] == 3
+
+
+def test_unheld_baseline_defers_again_on_new_refs(history_jobs):
+    w, refs, attempt = history_jobs
+    state = retention.RetentionState()
+    attempt(state)
+    refs["tip"] = "c" * 40
+    changed = attempt(state, referenced_job_ids=["job-second"])
+    assert changed["deferred"]["job-first"].startswith("remote-less-history:")
+    assert state.deferred["job-first"][0] == w.clock() + rarch.DEFER_PERMANENT_S
+    assert rarch.load_journal(w.root, "job-first")["history_fingerprint"] == refs["tip"]
+    # A pin prevents selection, but the old deferral must be gone even after restart.
+    assert "job-second" not in state.deferred
+    assert rarch.load_journal(w.root, "job-second")["defer_until"] is None
+    assert refs["reads"] == 2
+
+
+def test_unreadable_refs_and_other_reasons_keep_their_deferrals(history_jobs):
+    w, refs, attempt = history_jobs
+    state = retention.RetentionState()
+    attempt(state)
+    other = rarch.Retirement(rarch.Context(w.root, w.store), "job-second")
+    other.save(reason="registration: fixture")
+    state = retention.RetentionState()
+    refs["tip"] = None
+    assert not attempt(state)["progressed"] and refs["reads"] == 2
+    refs["tip"] = "a" * 40
+    assert attempt(state)["pruned"] == ["job-first"]
+    assert state.deferral("job-second", w.clock()) == "registration: fixture"
+    assert rarch.load_journal(w.root, "job-second")["defer_until"] == other.journal["defer_until"]
 
 
 def test_the_history_limit_is_for_repositories_without_a_network_remote(world):
