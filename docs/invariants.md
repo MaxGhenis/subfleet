@@ -55,13 +55,15 @@ rows 125 to 127, the learned-capacity estimator, are replaced by `provider` read
 Claude stream event and the two usage endpoints; row 171, keepalive without a run directory, is
 replaced by the readings table; row 133, the Codex weekly-reset ordering, is explicitly kept.
 
-Fifteen rows depart from the ledger beyond that: 6, 7, 8, 32, 49, 81, 87, 88, 94, 107, 114, 140,
+The original lane changed fifteen more rows in the ledger, 6, 7, 8, 32, 49, 81, 87, 88, 94, 107, 114, 140,
 143, 147, and 212. Each carries `verdict change:` in **notes**, appears under Replaced or Dropped
 below, and is listed again in the lane report. The test applied to each was: does the obligation
 this row imposes still bind v2? If it binds and only the code carrying it moved, the row is a
 `keep`. If v2 imposes a different obligation instead, it is a `replace` and the new obligation is
 written out. If v2 imposes none — because plan B removed the sensor, the flag, or the file the rule
 governs — it is a `drop`.
+
+Row 65 changed later after testing Codex 0.177.3 (C-23.6).
 
 The contract binds milestones 1 to 3. Behaviour belonging to milestone 4 (hooks and notice
 delivery), 5 (timers, keepalive, alerts, reset credits, the mirror), 6 (tickle, muster, revive,
@@ -137,7 +139,7 @@ milestone that owes it.
 | 62 | Deny `find .` or `rg pat .` when the payload cwd is itself a broad root. | `bin/subfleet-guard-hook:615-621` | safety-guard | keep | n/a | C-14.1 | unit | subfleet/guard/never-rules-hook.sh | test_guard_hook_denies_dot_search_from_broad_root_cwd | Rationale: crawl by cwd. Preserved by the byte-identical hook copy; the cwd broad-root list is part of the pinned file. |
 | 63 | Mirror Codex's own patch parser for hf-dest, including Rust `str::trim()` Unicode whitespace and case-folded path matching. | `bin/subfleet-guard-hook:121-203,244-251`, `docs/guard.md:27-28` | safety-guard | keep | n/a | C-14.1 | unit | subfleet/guard/never-rules-hook.sh | test_guard_hook_hf_dest_parser_matches_codex_unicode_and_case_folding | 2026-08-20 adjudication: NBSP headers and APFS case aliases bypassed the scan; parser survives byte for byte under C-14.1. |
 | 64 | Scan only decisive hf-dest bases: the payload cwd plus `cd` targets containing the repo name. | `bin/subfleet-guard-hook:237-245` | safety-guard | keep | n/a | C-14.1 | unit | subfleet/guard/never-rules-hook.sh | test_guard_hook_bounds_hf_dest_bases_against_cd_flood | A 71 KB, 6000-`cd` command took about 72 s and timed the hook out into fail-open; test asserts a wall-clock bound. |
-| 65 | Document the `write_stdin` PTY guard bypass and provide `SUBFLEET_CODEX_UNIFIED_EXEC=off` to close it. | `bin/subfleet-codex:60-69`, `docs/guard.md:146` | safety-guard | keep | n/a | C-23.6 | unit | subfleet/adapters/codex.py | test_codex_launch_can_disable_unified_exec_to_close_write_stdin_hole | 421 unguarded `write_stdin` calls in one sampled rollout; C-12.3 mirrors v1 argv but names no unified-exec switch, and section 14 omits the hole. Milestone 1. |
+| 65 | Document the `write_stdin` PTY guard bypass and the intended role of `SUBFLEET_CODEX_UNIFIED_EXEC=off`. | `bin/subfleet-codex:60-69`, `docs/guard.md:146` | safety-guard | replace | Pass `-c features.unified_exec=false` to request unified exec off when configured, on network-enabled launches and on full-access jobs. | C-23.6 | unit | subfleet/adapters/codex.py | test_c23_6_the_unified_exec_switch_reaches_exec_launches | Verdict change: Codex 0.177.3 still offers `write_stdin` and sends no PreToolUse event for its input. |
 | 66 | Force a deterministic `/usr/bin:/bin` PATH prefix inside the hook. | `bin/subfleet-guard-hook:66-67` | safety-guard | keep | n/a | C-14.1 | unit | subfleet/guard/never-rules-hook.sh | test_guard_hook_forces_deterministic_path_prefix | Rationale: caller PATH must not change rule behaviour; test runs the pinned hook with a hostile PATH and shadowed binaries. |
 | 67 | Block provider runners launched straight from a session's Bash tool and name the `subfleet run` replacement in the message. | `bin/subfleet-hook:40-68`, `subfleet/hooks.py:10-15` | process-survival | keep | n/a | C-23.54 | unit | subfleet/hooks.py | test_session_hook_blocks_direct_provider_launch_and_names_subfleet_run | 2026-08-23, observed three times; v1 already blocks bare `codex exec`, so the rule survives the bash runners' removal. Milestone 4. |
 | 68 | Count only a runner in command position; `bash -n bin/subfleet-claude` or a heredoc mention is not a launch. | `bin/subfleet-hook:47-59` | UX-contract | keep | n/a | C-23.48 | unit | subfleet/hooks.py | test_session_hook_ignores_runner_mention_outside_command_position | Rationale: false blocks on inspection commands. Milestone 4; no clause states the PreToolUse hook's matching rules. |
@@ -303,11 +305,11 @@ None of the 92 turned out to be covered by an existing clause; all 92 carry a pr
 
 ## Replaced
 
-Twenty-one rows change obligation rather than mechanism. Each is quoted from
+Twenty-two rows have replacement rules. Each is quoted from
 `reports/A-invariants.md` with the v2 rule that supersedes it and the authority for the change.
 Eight were decided before this lane started — the four the ledger itself marks `keep-simplified`
-(44, 57, 58, 116) and the four plan B rev 4 names in Appendix A (125 to 127, 171). The other
-thirteen are verdict changes made here and listed again in the lane report.
+(44, 57, 58, 116) and the four plan B rev 4 names in Appendix A (125 to 127, 171). The lane report lists thirteen further changes.
+Testing Codex 0.177.3 led to the replacement of row 65.
 
 ### Prompts and ownership
 
@@ -456,6 +458,12 @@ SHA-256 pinned in `TRUST` (C-14.1). The "edit the Claude hook first" ordering su
 maintenance rule — rule changes land upstream in the global Claude hook and the file is re-copied
 wholesale, with the pin updated in the same commit — and the decision-parity corpus v1 kept only in
 its tests becomes milestone 8's parity suite (plan B, build sequence 8).
+
+#### 65 — the unified exec argument
+
+Codex 0.177.3 still offers `write_stdin` when Subfleet passes `-c features.unified_exec=false`.
+The [guard tests](reports/2026-12-11-codex-0177-pin.md) saw no PreToolUse event for that input.
+C-23.6 therefore requires the argument and documents the gap.
 
 ### Capacity truth
 
@@ -646,8 +654,8 @@ By disposition:
 
 | disposition | rows |
 |---|---|
-| keep | 195 |
-| replace | 21 |
+| keep | 194 |
+| replace | 22 |
 | drop | 4 |
 | **total** | **220** |
 
@@ -656,7 +664,7 @@ clause proposed in `invariant-gaps.md`:
 
 | class | rows | keep | replace | drop | `C-x.y` | `P-23.<n>` |
 |---|---|---|---|---|---|---|
-| safety-guard | 52 | 46 | 6 | 0 | 27 | 25 |
+| safety-guard | 52 | 45 | 7 | 0 | 27 | 25 |
 | capacity-truth | 40 | 35 | 4 | 1 | 28 | 11 |
 | ops-hygiene | 33 | 25 | 6 | 2 | 15 | 16 |
 | session-continuity | 20 | 20 | 0 | 0 | 6 | 14 |
@@ -666,7 +674,7 @@ clause proposed in `invariant-gaps.md`:
 | UX-contract | 13 | 12 | 0 | 1 | 4 | 8 |
 | work-salvage | 7 | 7 | 0 | 0 | 7 | 0 |
 | process-survival | 7 | 7 | 0 | 0 | 4 | 3 |
-| **total** | **220** | **195** | **21** | **4** | **124** | **92** |
+| **total** | **220** | **194** | **22** | **4** | **124** | **92** |
 
 The 92 proposed-clause rows become 55 clauses; `invariant-gaps.md` lists them by class with the
 rows each covers. None of the 92 turned out to be covered by an existing clause under the test

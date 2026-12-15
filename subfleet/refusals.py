@@ -78,6 +78,18 @@ FULL_ACCESS_FIX = 'add the task to full_access.tasks in policy.json ("*" allows 
 FULL_ACCESS_RESUME_FIX = ('add the task to full_access.tasks in policy.json ("*" allows every job), '
                           'or submit the work as a new dispatch with -s workspace-write')
 FULL_ACCESS_RESUME = "full_access_resume"
+FULL_ACCESS_ISOLATED = "full_access_isolated"
+FULL_ACCESS_UNSUPPORTED = "full_access_unsupported"
+FULL_ACCESS_KIND_FIX = "use the sandbox supported by this job"
+
+
+def full_access_policy_fix(details: dict) -> str:
+    if details.get(FULL_ACCESS_ISOLATED) is True:
+        return "use read-only access for an isolated review or gate round"
+    if details.get(FULL_ACCESS_UNSUPPORTED) is True:
+        return FULL_ACCESS_KIND_FIX
+    return FULL_ACCESS_RESUME_FIX if details.get(FULL_ACCESS_RESUME) is True else FULL_ACCESS_FIX
+
 
 HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     # Jobs, requests and lists.
@@ -89,6 +101,7 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "unknown-pinned-model": ("unknown pinned model {pin!r}", "pin a model from the live policy"),
     "why-task": ("why: unknown task", "choose a task from the live policy's chains"),
     "why-tier": ("why: unknown tier", "choose a tier from the live policy's tiers"),
+    "resume-only-model": ("the pinned model is resume-only", "use {model} for new jobs and turns"),
     "needs-shell": ("needs a shell: {model} runs {sandbox} jobs without one",
                     "pass -s workspace-write, or pin a Codex model"),
     "list-kind": ("kind must name a job kind", None),
@@ -196,9 +209,11 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
                             "resume without --mcp, or submit a fresh job naming the servers it needs"),
     "resume-mcp-unreadable": ("the source job's MCP servers cannot be read",
                               "submit a fresh job naming them with --mcp"),
+    "continuation-manifest-unreadable": ("the resume or revive manifest could not be read",
+                                         "check access to the job's manifest.json and resubmit"),
     "resume-identity-missing": ("resume source identity is missing", "resubmit the resume from the original job"),
-    "resume-identity-mismatch": ("resume source identity is missing or does not match this attempt",
-                                 "resubmit the resume from the original job"),
+    "resume-identity-mismatch": ("no policy entry serves the recorded model {model}",
+                                 "add a resume_only entry with id {model} to the policy"),
     "resume-provider": ("{provider} cannot resume a session in place",
                         "use `subfleet sessions handoff` to continue this session"),
     "isolation-resume": ("isolated review cannot resume a contextual session", "submit a fresh isolated review job"),
@@ -269,12 +284,12 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "codex-guard-required": ("Writable Codex jobs require the never-rules guard",
                              "Run the guard trust preflight and supply its hooks override."),
     # C-12.12, D-FULL-ACCESS1: a full-access request the daemon or the Codex launch refuses.
-    "codex-full-access-refused": ("full access is only for a writable job that is not a review",
-                                  "submit it with -s workspace-write"),
-    "full-access-kind": ("full access is for a dispatched job or its resume only",
-                         "submit it with -s workspace-write"),
+    "codex-full-access-refused": ("full access requires a writable, non-isolated job of a supported kind",
+                                  "use the sandbox supported by this job"),
+    "full-access-kind": ("this job kind does not support full access", FULL_ACCESS_KIND_FIX),
     "full-access-isolated": ("an isolated review reads only, never with full access",
                              "pass -s read-only for an isolated review"),
+    # Legacy reason retained in the handler vocabulary (C-16.2).
     "full-access-review": ("a review never runs with full access: its launch must not publish",
                            "pass -s workspace-write, or drop -s for the review's own worktree"),
     "full-access-policy": ("the policy does not allow full access for {task} jobs", FULL_ACCESS_FIX),
@@ -292,6 +307,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "turn-manifest": ("turn job has no turn manifest", "the dispatcher creates turn jobs"),
     "turn-guard": ("a Codex turn needs the verified never-rules guard", None),
     "api-key-home": ("API-key home refused", "log this lane into a subscription account"),
+    "auth-json-unreadable": ("lane auth.json is unreadable", "log this lane in again"),
+    "auth-json-not-object": ("lane auth.json is not an object", "log this lane in again"),
     "credential-env-inherited": ("lane environment credential names a variable every launch inherits",
                                  "store the lane OAuth token under a daemon variable no launch inherits"),
     "credential-env": ("could not resolve lane environment credential",
@@ -454,6 +471,7 @@ LESS_SPECIFIC: dict[str, tuple[tuple[str, str | None], ...]] = {
     "different-payload": (("request id already used with a different payload", None),),
     "unknown-pinned-model": (("unknown pinned model {model!r}", HANDLER_MESSAGES["unknown-pinned-model"][1]),
                              ("unknown pinned model", HANDLER_MESSAGES["unknown-pinned-model"][1])),
+    "resume-only-model": (("the pinned model is resume-only", "choose a model from models.list for new work"),),
     "needs-shell": (("needs a shell: the pinned launch runs without one", HANDLER_MESSAGES["needs-shell"][1]),),
     "full-access-policy": (("the policy does not allow full access for this job", FULL_ACCESS_FIX),),
     "policy-workdir": (("these jobs write by policy, and {repository}", HANDLER_MESSAGES["policy-workdir"][1]),
@@ -480,6 +498,8 @@ LESS_SPECIFIC: dict[str, tuple[tuple[str, str | None], ...]] = {
                              HANDLER_MESSAGES["resume-conversation"][1]),),
     "resume-retention": (("resume refused: the source job is being archived by retention", "retry in a minute"),),
     "resume-provider": (("provider cannot resume a session in place", HANDLER_MESSAGES["resume-provider"][1]),),
+    "resume-identity-mismatch": (("resume source identity is missing or does not match this attempt",
+                                  "resubmit the resume from the original job"),),
     "mcp-provider": (("only a Claude launch starts MCP servers (C-12.9)", HANDLER_MESSAGES["mcp-provider"][1]),),
     "isolation-env": (("isolated review inherits a managed settings variable",
                        "use an unmanaged review environment"),),
@@ -701,14 +721,26 @@ def render(reason: Any, details: Any = None) -> tuple[str, str | None]:
             fix = RESUME_PIN_FIX
         elif trimmed != pin and trimmed in choices:
             fix = f"did you mean {trimmed!r}?"
-    if reason == "full-access-policy" and details.get(FULL_ACCESS_RESUME) is True:
-        fix = FULL_ACCESS_RESUME_FIX
+    if reason == "full-access-policy":
+        fix = full_access_policy_fix(details)
     if details.get(BY_POLICY) is True:
         # d261: a writer's refusal of a job its caller did not ask to write.
         task = details.get("task") if checked("task", details.get("task")) else "these"
         message = f"{message} ({task} jobs write by policy)"
         fix = (fix + "; or " if fix else "") + _BY_POLICY_FIX
     return message, fix
+
+
+def check_fresh_model(policy: dict, short: str) -> None:
+    """C-11.11: a new job or conversation must use a model available for fresh work."""
+    from .adapters.base import AdapterError
+    from .policy import default_model
+
+    entry = policy["models"][short]
+    if entry.get("resume_only"):
+        details = {"model": default_model(policy, entry["provider"])}
+        message, fix = render("resume-only-model", details)
+        raise AdapterError(message, code=7, fix=fix, reason="resume-only-model", details=details)
 
 
 def refusal(code: int, message: str, fix: str | None = None) -> dict[str, Any]:

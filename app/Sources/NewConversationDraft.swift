@@ -16,6 +16,7 @@ struct NewConversationDraft: Codable, Equatable {
     var checkedWorkspace: String?
     var checkedPermission: String?
     var checkedProvider: String?
+    var checkedModel: String?
     /// A transport failure is provisional; keep the folder and allow a recheck.
     var workspaceCheckTransient: Bool?
     /// Stable across a crash between journal writes and clearing the composer.
@@ -45,7 +46,7 @@ struct NewConversationDraft: Codable, Equatable {
 
     var canStart: Bool {
         canSend && workspaceCheck?.ok == true && resolvedWorkspace == checkedWorkspace
-            && settings.permission == checkedPermission && provider == checkedProvider
+            && settings.permission == checkedPermission && provider == checkedProvider && settings.model == checkedModel
     }
 
     var startResolution: String {
@@ -57,6 +58,7 @@ struct NewConversationDraft: Codable, Equatable {
         checkedWorkspace = nil
         checkedPermission = nil
         checkedProvider = nil
+        checkedModel = nil
         workspaceCheckTransient = nil
     }
 
@@ -67,6 +69,7 @@ struct NewConversationDraft: Codable, Equatable {
         checkedWorkspace = workspace
         checkedPermission = permission
         checkedProvider = provider
+        checkedModel = settings.model
         workspaceCheckTransient = transient
     }
 

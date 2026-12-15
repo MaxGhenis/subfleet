@@ -158,6 +158,8 @@ Twenty-five rows, fourteen clauses.
 
 ### P-23.6 — the `write_stdin` hole is closable
 
+_Superseded 2026-12-12: Codex does not honor this switch, so the hole is open. C-23.6 has the current text._
+
 > **P-23.6** A Codex launch reads `SUBFLEET_CODEX_UNIFIED_EXEC`; when it is `off` the launch carries
 > `-c features.unified_exec=false`, leaving `shell_command` as the only shell tool. `doctor` reports
 > which setting is in force.

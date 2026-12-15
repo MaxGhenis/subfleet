@@ -136,6 +136,7 @@ def test_unknown_pin_is_daemon_refusal_listing_policy_models(shell_state, bad_mo
     with pytest.raises(AdapterError) as refused:
         service.dispatch('submit', harness.submit_args(pinned_model=bad_model, task='review', tier='hard', needs_shell=False))
     assert refused.value.code == 7
+    # C-11.11: suggest every fresh pin, including those outside the chains.
     choices = ", ".join(f"{name} ({entry['id']})" for name, entry in service.policy['models'].items()
                         if not entry.get("resume_only"))
     named = f" {bad_model!r}" if isinstance(bad_model, str) else ""

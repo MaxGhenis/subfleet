@@ -23,7 +23,7 @@ from ..guardian import atomic_publish
 from ..sessions.transcripts import NotRegularFile, open_regular, read_regular
 from ..contracts import (
     Attestation, AttestationResult, ClockSource, Closure, ClosureReason, Credential,
-    ExitInfo, GUESSED_CLOSURE_S, JobSpec, Lane, LaneInfo, Launch, Outcome,
+    ExitInfo, FULL_ACCESS_JOB_KINDS, GUESSED_CLOSURE_S, JobSpec, Lane, LaneInfo, Launch, Outcome,
     OutcomeClass, Reading, ReadingLabel, Sandbox, WINDOW_KEYS,
 )
 
@@ -53,6 +53,9 @@ CREDITS_RE = re.compile(
     r"credits?.{0,35}(?:exhausted|depleted|insufficient|required)|"
     r"credits?[ _-]rejection", re.I,
 )
+#: Every `codex exec` launch, fresh or resumed, carries this once among its options
+#: (C-12.3, D-CODEX-0177).
+EXEC_APPROVAL_CONFIG = 'approval_policy="never"'
 LIMIT_RE = re.compile(
     r"hit your usage limit|usage limit reached|usage_limit_reached|"
     r"(?:model|account).{0,60}(?:quota|usage limit)|quota exceeded|" + CREDITS_RE.pattern, re.I,
@@ -301,21 +304,24 @@ def _reset(event: dict, text: str, now: datetime) -> str | None:
             return None
         try:
             local = now.astimezone(ZoneInfo(zone)) if zone else now.astimezone()
-        except ZoneInfoNotFoundError:
-            return None
-        result = local.replace(hour=hour % 12 + (12 if meridian.upper() == "P" else 0), minute=minute, second=0, microsecond=0)
-        # v1 prints an optional date in the process locale after the clock.
-        date_match = re.search(r"(?:on\s+|\()(\w{3,9}\s+\d{1,2},?\s+\d{4})", text[match.end():])
-        if date_match:
-            for fmt in ("%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y"):
-                try:
-                    day = datetime.strptime(date_match.group(1), fmt)
+            result = local.replace(hour=hour % 12 + (12 if meridian.upper() == "P" else 0),
+                                   minute=minute, second=0, microsecond=0)
+            # v1 prints an optional date in the process locale after the clock.
+            date_match = re.search(r"(?:on\s+|\()(\w{3,9}\s+\d{1,2},?\s+\d{4})", text[match.end():])
+            if date_match:
+                for fmt in ("%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y"):
+                    try:
+                        day = datetime.strptime(date_match.group(1), fmt)
+                    except ValueError:
+                        continue
                     return _iso(result.replace(year=day.year, month=day.month, day=day.day))
-                except ValueError:
-                    pass
-        if result <= local:
-            result += timedelta(days=1)
-        return _iso(result)
+            if result <= local:
+                result += timedelta(days=1)
+            return _iso(result)
+        except (ZoneInfoNotFoundError, ValueError, OSError, OverflowError):
+            # C-9.4: an unreadable zone or a date outside the conversion range
+            # gives no reported clock, so the limit closes on a guessed one.
+            return None
     return None
 
 
@@ -579,10 +585,10 @@ class CodexAdapter(Adapter):
                 credential_env: dict[str, str], prompt_path: Path, guard_override: str | None,
                 model_id: str | None, effort: str | None, session_id: str | None) -> Launch:
         sandbox = Sandbox(job.sandbox)
-        if job.full_access and (sandbox != Sandbox.WORKSPACE_WRITE or job.isolated_review or publishing_denied(job)):
-            # C-12.12: submit refuses these; a launch never widens one that got past it.
-            raise AdapterError("full access is only for a writable job that is not a review",
-                               fix="submit it with -s workspace-write", reason="codex-full-access-refused")
+        if job.full_access and (sandbox != Sandbox.WORKSPACE_WRITE or job.isolated_review
+                                or job.kind not in FULL_ACCESS_JOB_KINDS):
+            raise AdapterError("full access requires a writable, non-isolated job of a supported kind",
+                               fix="use the sandbox supported by this job", reason="codex-full-access-refused")
         full_access = job.full_access
         if sandbox == Sandbox.WORKSPACE_WRITE and not guard_override:
             raise AdapterError("Writable Codex jobs require the never-rules guard", fix="Run the guard trust preflight and supply its hooks override.", reason="codex-guard-required")
@@ -628,6 +634,13 @@ class CodexAdapter(Adapter):
         # user can and reaches the network and every local socket; the never-rules
         # guard (required above, as for any writer) is the one layer left.
         argv += ["--sandbox", "danger-full-access" if full_access else sandbox.value]
+        # D-CODEX-0177: codex-cli 0.174.0 (openai/codex #63515) stopped forcing
+        # `approval_policy=never` on exec, and 0.175.0 (#65236) sends an eligible
+        # OpenAI session's approval requests to the automatic reviewer, which can
+        # approve sandbox escalation and network access. Set here, before `resume`,
+        # so a fresh launch and a resume both keep the `never` that every observed
+        # 0.169.1 exec turn recorded.
+        argv += ["-c", EXEC_APPROVAL_CONFIG]
         network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review and not full_access
         if network:
             # d260: gh, curl and git push reach the network, as in a writable
@@ -637,9 +650,10 @@ class CodexAdapter(Adapter):
             argv += ["-c", "sandbox_workspace_write.network_access=true"]
         if network or full_access or os.environ.get("SUBFLEET_CODEX_UNIFIED_EXEC") == "off":
             # C-23.6: unified exec's write_stdin feeds a running shell text the
-            # never-rules guard never sees; with the network open (always, under
-            # full access) that hole matters, so `shell_command` is the only shell
-            # tool (network still verified live with this switch: HTTP 200).
+            # never-rules guard never sees, and that matters most with the network
+            # open (always, under full access). This asks Codex to turn it off, but
+            # 0.169.1 and 0.177.3 both turn it back on, so write_stdin stays offered
+            # and the gap is open (docs/reports/2026-12-11-codex-0177-pin.md).
             argv += ["-c", "features.unified_exec=false"]
         if guard_override and not job.isolated_review:
             argv += ["-c", guard_override if guard_override.startswith("hooks=") else f"hooks={guard_override}"]

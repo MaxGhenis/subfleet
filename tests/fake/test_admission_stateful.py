@@ -1360,9 +1360,13 @@ def test_adm3_started_job_does_not_remain_an_older_waiter(provider_cap, _context
         review = {"tier": "standard", "model": "opus", "task": "review", "pin": None,
                   "legacy": False, "authorize": False, "exclusions": "[]"}
         machine.fleet(cap=None, per_lane=None, reserve=False, claude=[None], codex_email=None,
-                      second_codex=False, capacity=[("closure", 0, "model", 5, 1)],
+                      second_codex=False, capacity=[],
                       queue=[review, {**review, "model": "sonnet"}],
                       probe="ok", prove=None, provider_caps={"claude": provider_cap})
+        # Only the older job waits on this reset, independent of policy model order.
+        machine.store.add_closure(Closure("claude-1", machine.policy["models"]["opus"]["id"],
+                                          machine.clock.iso(5), ClosureReason.PROVIDER_LIMIT,
+                                          ClockSource.REPORTED, "fixture"))
         older, younger = sorted(machine.jobs(), key=machine.seq.get)
         machine.admission_pass()               # Both recheck at t=1.
         machine.time_passes(seconds=1)          # Both back off to t=3.

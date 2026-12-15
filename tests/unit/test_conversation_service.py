@@ -33,7 +33,7 @@ import pytest
 
 from subfleet import protocol, refusals
 from subfleet.adapters.base import AdapterError
-from subfleet.contracts import Credential, Lane, LaneOwner
+from subfleet.contracts import FULL_ACCESS, Credential, Lane, LaneOwner
 from subfleet.daemon import Daemon
 from subfleet.conversations import attachments as attachment_module
 from subfleet.conversations import catalog as catalog_module
@@ -1167,6 +1167,117 @@ def test_a_permanent_refusal_fails_the_message_with_its_reason(svc, refusal, rea
     svc.clock.now += 1000
     svc._dispatch()
     assert len(svc.daemon.submits) == 1
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_message_replay_after_retirement_uses_original_settings(svc, explicit):
+    old = "nonexistent-retired-id"
+    svc.daemon.policy["retired"] = {old: "opus"}
+    settings = {**SETTINGS, "model": old}
+    cid = conversation(svc, settings=settings)
+    args = {"conversation_id": cid, "message_id": str(uuid.uuid4()), "text": "fixture"}
+    if explicit:
+        args["settings"] = settings
+    first = svc.handle("message.submit", args, None)
+    svc._dispatch()
+    assert svc.store.conversation(cid)["settings"]["model"] == POLICY["models"]["opus"]["id"]
+    replay = svc.handle("message.submit", args, None)
+    assert not replay["created"] and replay["settings"] == first["settings"]
+    for changed in ({"text": "different"}, {"settings": SETTINGS}):
+        with pytest.raises(ConversationError) as error:
+            svc.handle("message.submit", {**args, **changed}, None)
+        assert error.value.reason == "message-id-conflict"
+
+
+def test_message_model_switch_replays_the_accepted_pin(svc):
+    old = "nonexistent-retired-id"
+    svc.daemon.policy["retired"] = {old: "opus"}
+    args = {"conversation_id": conversation(svc), "message_id": str(uuid.uuid4()), "text": "fixture",
+            "settings": {**SETTINGS, "model": old}}
+    assert svc.handle("message.submit", args, None)["created"]
+    del svc.daemon.policy["retired"][old]
+    assert not svc.handle("message.submit", args, None)["created"]
+    svc._dispatch()
+    assert [args.pinned_model for args in svc.daemon.submits] == ["opus"]
+
+
+def test_fresh_turn_short_name_shadowing_a_resume_only_id(svc):
+    key = "nonexistent-old-id"
+    svc.daemon.policy["models"].update({
+        key: {"provider": "claude", "id": "nonexistent-new-id"},
+        "nonexistent-legacy": {"provider": "claude", "id": key, "resume_only": True}})
+    settings = {**SETTINGS, "model": key}
+    row = svc.handle("conversation.create", {"request_id": "nonexistent-request", "settings": settings,
+                                             "workspace": svc.test_workspace}, None)["conversation"]
+    svc.handle("message.submit", {"conversation_id": row["conversation_id"], "message_id": str(uuid.uuid4()),
+                                  "text": "fixture"}, None)
+    svc._dispatch()
+    assert svc.daemon.submits[0].pinned_model == key
+    assert row["settings"]["model"] == "nonexistent-new-id"
+
+
+@pytest.mark.parametrize("pin", ["nonexistent-legacy", "nonexistent-model-id", "nonexistent-model-id[1m]"])
+def test_resume_only_model_is_hidden_and_refused_for_new_conversations(svc, pin):
+    """C-11.11: neither a new conversation nor a model switch is a continuation."""
+    svc.daemon.policy["models"]["nonexistent-legacy"] = {
+        "provider": "claude", "id": "nonexistent-model-id", "resume_only": True}
+    settings = {**SETTINGS, "model": pin}
+    with pytest.raises(AdapterError, match="resume-only") as refusal:
+        svc.handle("conversation.create", {"request_id": "nonexistent-request", "settings": settings,
+                                            "workspace": svc.test_workspace}, None)
+    assert "opus" in refusal.value.fix
+    cid = conversation(svc)
+    with pytest.raises(AdapterError, match="resume-only"):
+        svc.handle("conversation.settings", {"conversation_id": cid, "settings": settings}, None)
+    with pytest.raises(AdapterError, match="resume-only"):
+        svc.handle("message.submit", {"conversation_id": cid, "message_id": str(uuid.uuid4()),
+                                      "text": "x", "settings": settings}, None)
+    listed = svc.handle("models.list", {}, None)
+    assert [model["short"] for model in listed["models"]] == ["opus"]
+
+
+@pytest.mark.parametrize("value", ["nonexistent-legacy", "nonexistent-model-id", "nonexistent-model-id[1m]"])
+def test_persisted_resume_only_turn_requires_exact_id(svc, value):
+    svc.daemon.policy["models"]["nonexistent-legacy"] = {
+        "provider": "claude", "id": "nonexistent-model-id", "resume_only": True}
+    cid = conversation(svc, settings={**SETTINGS, "model": value})
+    mid = str(uuid.uuid4())
+    svc.handle("message.submit", {"conversation_id": cid, "message_id": mid, "text": "fixture"}, None)
+    svc._dispatch()
+    if value == "nonexistent-legacy":
+        assert not svc.daemon.submits and svc.store.message(mid)["state"] == "failed"
+        assert "resume-only" in svc.store.message(mid)["state_reason"]
+    else:
+        assert [args.pinned_model for args in svc.daemon.submits] == ["nonexistent-legacy"]
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_retirement_catalog_spelling_keeps_the_selected_id(svc, collision):
+    old, current = "nonexistent-old-id", "nonexistent-current-id"
+    key, spelling = "nonexistent-current", "nonexistent-catalog"
+    svc.daemon.policy["retired"] = {old: key}
+    svc.daemon.policy["models"][key] = {"provider": "claude", "id": current}
+    if collision:
+        svc.daemon.policy["models"][spelling] = {"provider": "claude", "id": "nonexistent-other-id"}
+    svc._on_catalog("claude", "claude-1", [{"value": spelling + "[1m]", "model": current}])
+    row = svc.handle("conversation.create", {"request_id": "nonexistent-request", "workspace": svc.test_workspace,
+                                             "settings": {**SETTINGS, "model": old}}, None)["conversation"]
+    svc.handle("message.submit", {"conversation_id": row["conversation_id"], "message_id": str(uuid.uuid4()),
+                                  "text": "fixture"}, None)
+    svc._dispatch()
+    assert [args.pinned_model for args in svc.daemon.submits] == [key]
+    assert row["settings"]["model"] == current
+
+
+def test_handoff_creates_a_fresh_conversation_on_the_routed_entry(world):
+    """C-11.11: a handoff's first turn must inherit the new model."""
+    cid, _ = handoff_source(world)
+    world.daemon.policy["retired"]["nonexistent-old"] = "astra"
+    result = handoff(world, cid, to={"provider": "codex", "settings": {
+        "model": "nonexistent-old", "permission": "read-only"}})
+    current = world.daemon.policy["models"]["astra"]["id"]
+    assert result["conversation"]["settings"]["model"] == current
+    assert world.store.message(result["brief"]["message_id"])["settings"]["model"] == current
 
 
 def test_an_unknown_model_fails_before_submit(svc):
@@ -2504,6 +2615,7 @@ class EndedRunner(FakeRunner):
         super().__init__(finished=True)
         self.adir, self.message_id, self.conversation_id = adir, message_id, conversation_id
         self.attempt_id = "turn-job-0/a1"
+        self.spec = mock.Mock(model_id=SETTINGS["model"])
         self.attempt = {"attempt_id": self.attempt_id, "lane_id": "claude-1"}
         self.offset, self.next_seq = 0, 1          # what settling reads to stamp its reconcile event
 
@@ -2646,6 +2758,34 @@ def test_only_chargeable_failures_use_up_readmissions(endings, unread):
             daemon.store.close()
 
 
+@pytest.mark.parametrize("newer", [False, True])
+def test_retired_turn_failover_keeps_routed_model_and_newer_defaults(svc, tmp_path, newer):
+    old, current = "nonexistent-old-id", POLICY["models"]["opus"]["id"]
+    svc.daemon.policy["retired"] = {old: "opus"}
+    cid = conversation(svc, settings={**SETTINGS, "model": old})
+    mid = str(uuid.uuid4())
+    svc.handle("message.submit", {"conversation_id": cid, "message_id": mid, "text": "fixture"}, None)
+    svc._dispatch()
+    assert svc.store.conversation(cid)["settings"]["model"] == current
+    if newer:
+        svc.daemon.policy["models"]["nonexistent-new"] = {"provider": "claude", "id": "nonexistent-new-id"}
+        svc.store.update_conversation(cid, settings={**SETTINGS, "model": "nonexistent-new-id", "fast": True})
+    before = svc.store.conversation(cid)["settings"]
+    svc.store.set_state(mid, "running")
+    adir = tmp_path / "nonexistent-attempt"
+    adir.mkdir()
+    (adir / "turn.json").write_text(json.dumps({"state": "failed", "reason": "limited", "served": {},
+                                                "user_frame_written": True, "accepted": True}))
+    runner = EndedRunner(adir, mid, cid)
+    runner.spec = mock.Mock(model_id=current)
+    svc._on_outcome(runner)
+    follow = svc.store.one("SELECT message_id FROM messages WHERE continues=?", (mid,))
+    assert svc.store.message(follow["message_id"])["settings"]["model"] == current
+    assert svc.store.conversation(cid)["settings"] == before
+    svc._dispatch()
+    assert len(svc.store.query("SELECT 1 FROM events WHERE kind='conversation.model_changed'")) == 1
+
+
 def test_a_limited_turns_continuation_exists_before_the_failure_is_visible(svc, tmp_path, monkeypatch):
     """C-26.7, D-6: whoever sees the limited message failed also sees its continuation,
     and settling the same outcome again (a replay) adds no second one."""
@@ -2720,6 +2860,35 @@ def test_a_conversation_lists_the_runs_its_turns_dispatched(svc):
     assert (new["lane_id"], new["model_served"], new["attempt_state"], new["attempts"], new["task"], new["tier"]) == (
         "codex-2", "gpt-6-astra", "running", 2, "build", "hard")
     assert runs[1]["lane_id"] is None and runs[1]["attempts"] == 0
+    assert runs[1]["sandbox"] == "read-only" and "full_access" not in runs[1]
+
+
+@pytest.mark.parametrize("worktree_exists", [True, False], ids=["existing-worktree", "missing-worktree"])
+def test_conversation_runs_shows_requested_sandbox(svc, tmp_path, worktree_exists):
+    store = svc.daemon.store
+    session_id = "no-such-session-access-description"
+    cid = conversation(svc, origin="native", native_session_id=session_id)
+    worktree = tmp_path / "no-such-job-worktree"
+    if worktree_exists:
+        worktree.mkdir()
+
+    ordinary_id = "no-such-job-ordinary"
+    full_access_id = "no-such-job-full-access"
+    fields = dict(payload_digest="synthetic", kind="dispatch", caller_session=session_id,
+                  workdir=svc.test_workspace, worktree=str(worktree), prompt_path=str(tmp_path / "no-such-prompt"),
+                  sandbox="workspace-write", created_at="2026-09-25T01:00:00Z")
+    store.add_job(job_id=ordinary_id, request_id=ordinary_id, **fields)
+    store.add_job(job_id=full_access_id, request_id=full_access_id, full_access=True, **fields)
+
+    runs = svc.handle("conversation.runs", {"conversation_id": cid}, None)["runs"]
+    full_access, ordinary = runs
+    assert ordinary["job_id"] == ordinary_id
+    assert ordinary["sandbox"] == "workspace-write"
+    assert ordinary["workdir"] == svc.test_workspace
+    assert {"full_access", "worktree"}.isdisjoint(ordinary)
+    assert full_access == {**ordinary, "job_id": full_access_id, "sandbox": FULL_ACCESS}
+    assert store.get_job(full_access_id)["sandbox"] == "workspace-write"
+    assert store.get_job(full_access_id)["full_access"] is True
 
 
 def test_an_approval_view_names_the_providers_request_under_both_names(svc):

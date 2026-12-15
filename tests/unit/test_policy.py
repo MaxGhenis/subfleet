@@ -10,7 +10,8 @@ from hypothesis import given, settings, strategies as st
 
 from subfleet.contracts import DEFAULT_CAPS, HEADROOM_FLOOR, READING_TTL_S, Exit
 from subfleet.policy import (
-    DEFAULT_POLICY_PATH, PolicyError, admission_settings, load_policy, policy_hash, resolve_model,
+    DEFAULT_POLICY_PATH, PolicyError, admission_settings, default_model, flatten_chain, load_policy,
+    policy_hash, resolve_model, review_family_defaults, routing_chain,
 )
 
 
@@ -23,6 +24,109 @@ def write_policy(tmp_path, value):
     path = tmp_path / "custom-policy.json"
     path.write_text(json.dumps(value), encoding="utf-8")
     return path
+
+
+def test_shipped_fable_resume_is_excluded_from_fresh_choices():
+    from subfleet.daemon import _resume_pin
+    from subfleet.scheduler import _higher_model_scopes
+
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    legacy = "fable51_resume"
+    old_id = "claude-fable-5-1"
+    assert policy["models"][legacy] == {**policy["models"]["fable"], "id": old_id, "resume_only": True}
+    assert resolve_model(policy, old_id, note=False) == "fable"
+    assert _resume_pin(policy, "fable", old_id) == legacy
+    assert all(legacy not in flatten_chain(chain) for chain in policy["chains"].values())
+    assert legacy not in review_family_defaults(policy).values()
+    assert default_model(policy, "claude") == "opus"
+    assert old_id not in _higher_model_scopes(policy, "opus")
+    assert policy["models"]["fable"]["id"] in _higher_model_scopes(policy, "opus")
+
+
+def test_unavailable_builtin_reviewers_are_skipped(tmp_path, policy_data):
+    policy_data.pop("review_family_defaults")
+    policy_data["chains"] = {"review": [["astra", "sonnet"]] * len(policy_data["tiers"])}
+    for name in ("sol62", "opus"):
+        policy_data["models"][name]["resume_only"] = True
+    policy_data["retired"].pop("sol")
+    policy_data["permissions"] = {"*": "read-only"}
+    policy = load_policy(write_policy(tmp_path, policy_data))
+    assert review_family_defaults(policy) == {"claude": None, "codex": None}
+    assert routing_chain(policy, "review", caller_family="claude") == ["astra"]
+    assert routing_chain(policy, "review", caller_family="codex") == ["sonnet"]
+
+
+@settings(deadline=None, max_examples=100)
+@given(st.lists(st.tuples(st.sampled_from(["nonexistent-id-a", "nonexistent-id-b"]), st.booleans()),
+                min_size=1, max_size=4), st.booleans())
+def test_model_identity_for_small_policies(entries, alias):
+    """C-11.11: shared IDs, a retired ID and every possible short-name hint."""
+    from subfleet import refusals
+    from subfleet.adapters.base import AdapterError
+    from subfleet.conversations.service import policy_model
+    from subfleet.daemon import _resume_pin
+
+    models = {f"nonexistent-{index}": {"id": model_id, "provider": "claude", "resume_only": legacy}
+              for index, (model_id, legacy) in enumerate(entries)}
+    ordinary = [name for name, entry in models.items() if not entry["resume_only"]]
+    retired = {"nonexistent-id-a": ordinary[-1]} if alias and ordinary else {}
+    policy = {"models": models, "retired": retired}
+    for pin in {*models, *retired, *(entry["id"] for entry in models.values())}:
+        short = resolve_model(policy, pin, note=False)
+        assert policy_model(policy, "claude", pin + "[1m]") == short
+        stored = policy_model(policy, "claude", pin + "[1m]", continuation=True)
+        matches = [name for name in models if models[name]["id"] == pin]
+        assert stored == next((name for name in matches if name in ordinary), matches[0] if matches else short)
+        expected = (pin if pin in models else retired.get(pin)
+                    or next((name for name in ordinary if models[name]["id"] == pin), None))
+        try:
+            refusals.check_fresh_model(policy, short)
+        except AdapterError as exc:
+            assert exc.reason == "resume-only-model" and expected not in ordinary
+        else:
+            assert short == expected and short in ordinary
+    for source in ("nonexistent-id-a", "nonexistent-id-b"):
+        matches = [name for name in models if models[name]["id"] == source]
+        for hint in (None, *models, *retired):
+            if not matches:
+                with pytest.raises(AdapterError, match=source):
+                    _resume_pin(policy, hint, source)
+                continue
+            short = _resume_pin(policy, hint, source)
+            assert models[short]["id"] == source
+            if any(name in ordinary for name in matches):
+                assert short in ordinary
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false", [], {}])
+def test_resume_only_requires_a_boolean(tmp_path, policy_data, value):
+    policy_data["models"]["astra"]["resume_only"] = value
+    with pytest.raises(PolicyError) as error:
+        load_policy(write_policy(tmp_path, policy_data))
+    assert error.value.key == "models.astra.resume_only"
+
+
+@pytest.mark.parametrize("key", ["chains.lookup[0]", "chains.review[3][1]",
+                                 "review_family_defaults.claude", "retired.nonexistent"])
+def test_resume_only_cannot_be_a_route(tmp_path, policy_data, key):
+    name = "nonexistent-legacy"
+    model = policy_data["models"][name] = {"provider": "codex", "id": "nonexistent-model-id"}
+    if key == "chains.lookup[0]":
+        policy_data["chains"]["lookup"][0] = name
+    elif key == "chains.review[3][1]":
+        policy_data["chains"]["review"][3] = ["astra", name]
+    elif key == "review_family_defaults.claude":
+        policy_data["review_family_defaults"]["claude"] = name
+    else:
+        policy_data["retired"]["nonexistent"] = name
+    for flag in (None, False):
+        if flag is not None:
+            model["resume_only"] = flag
+        assert resolve_model(load_policy(write_policy(tmp_path, policy_data)), model["id"]) == name
+    model["resume_only"] = True
+    with pytest.raises(PolicyError, match="resume.only") as error:
+        load_policy(write_policy(tmp_path, policy_data))
+    assert error.value.key == key
 
 
 #: D-PROBE-DEADLINE1 r2: what the loader says for every refused `probe_deadline_s`.

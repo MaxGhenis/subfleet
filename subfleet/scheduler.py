@@ -21,7 +21,7 @@ from .protocol import PROVIDER_QOS_REQUESTS
 from .contracts import (CAPACITY_RECHECK_BASE_S, CAPACITY_RECHECK_CEILING_S, CAPACITY_RECHECK_EVENT_CEILING_S, DEFAULT_CAPS,
                         HEADROOM_FLOOR, Decision, Exit, hold_source_shown, launch_has_shell)
 from .policy import (MEMORY_PRESSURE_LEVELS, PolicyError, admission_settings, cap, flatten_chain, lane_slot_cap,
-                     provider_cap, provider_caps_on, resolve_model, resolve_sandbox, routing_chain,
+                     fresh_models, provider_cap, provider_caps_on, resolve_model, resolve_sandbox, routing_chain,
                      turn_cap, job_needs_shell, OTHER_FAMILY)
 
 ACTIVE_ATTEMPTS = frozenset({"reserved", "starting", "running", "finalizing"})
@@ -729,8 +729,8 @@ def _higher_model_scopes(policy: Mapping[str, Any], short: str) -> set[str]:
                 break
     priority = model.get("priority")
     if priority is not None:
-        higher.update(name for name, other in policy["models"].items()
-                      if other.get("priority", -1) > priority)
+        higher.update(name for name in fresh_models(policy, model["provider"])
+                      if policy["models"][name].get("priority", -1) > priority)
     return {policy["models"][name]["id"] for name in higher if name != short
             and policy["models"][name]["provider"] == model["provider"]}
 
@@ -852,14 +852,14 @@ def prepare(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any) -> dic
         if job_mcp_servers(job) and selected["provider"] != MCP_PROVIDER:
             raise RouteError(f"mcp_servers: this job names MCP servers, which only a Claude launch starts, "
                              f"and lane {pin!r} is a {selected['provider']} lane")
-        model_name = next((name for name, model in policy["models"].items()
-                           if model["provider"] == selected["provider"]), None)
+        model_name = next(iter(fresh_models(policy, selected["provider"])), None)
         if model_name is None:
             raise PolicyError(policy.get("_policy_path", "policy.json"), "pinned_lane",
                               f"lane {pin!r} has provider {selected['provider']!r} with no models in policy")
         chain = [model_name]
     elif not chain:
-        chain = (mcp_chain(policy, policy["models"], job) or [next(iter(policy["models"]))])[:1]
+        available = fresh_models(policy)
+        chain = (mcp_chain(policy, available, job) or available)[:1]
     if pin:
         chain = chain[:1]
         if selected and chain and policy["models"][chain[0]]["provider"] != selected["provider"]:

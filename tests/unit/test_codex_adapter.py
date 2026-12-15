@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import uuid
 from dataclasses import replace
@@ -10,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from hypothesis import assume, given, settings, strategies as st
+from hypothesis import assume, example, given, settings, strategies as st
 
 from subfleet.adapters import codex as codex_module
 from subfleet.adapters.base import AdapterError
@@ -185,7 +186,7 @@ def test_d260_only_a_writable_job_the_policy_allows_reaches_the_network(tmp_path
                                          "hooks={}")
     overrides = [launch.argv[i + 1] for i, value in enumerate(launch.argv) if value == "-c"]
     assert ("sandbox_workspace_write.network_access=true" in overrides) is expected
-    # C-23.6: with the network open, write_stdin (unseen by the guard) is closed.
+    # C-23.6 requests unified exec off. Codex 0.177.3 still offers write_stdin.
     assert ("features.unified_exec=false" in overrides) is expected
 
 
@@ -252,6 +253,95 @@ def test_resume_keeps_native_model_instead_of_forwarding_policy_alias(tmp_path):
     assert "-m" not in launch.argv
     assert "astra" not in launch.argv
     assert launch.argv[-3:] == ("resume", THREAD, "-")
+
+
+@pytest.mark.parametrize("sandbox", list(Sandbox))
+@pytest.mark.parametrize("network", [False, True])
+def test_resume_launch_names_its_sandbox_once_before_the_resume_subcommand(tmp_path, sandbox, network):
+    """C-12.3 Codex 0.172.0 restores the saved sandbox unless the launch selects one explicitly (89feadf3cc).
+
+    The explicit `--sandbox` before `resume` gives Subfleet control of the resume sandbox.
+    """
+    home = tmp_path / "lane-home"
+    prompt = tmp_path / "continuation.md"
+    prompt.write_bytes(b"Continue the work.\n")
+    job = replace(_job(tmp_path, prompt, sandbox), network=network)
+    launch = CodexAdapter().resume_launch(
+        job, "job/a2", tmp_path / "a2", _lane(home), {"CODEX_HOME": str(home)},
+        THREAD, prompt, GUARD_OVERRIDE,
+    )
+    assert launch is not None
+    argv = launch.argv
+    assert argv.count("--sandbox") == 1
+    assert argv[argv.index("--sandbox") + 1] == sandbox.value
+    assert argv.count("resume") == 1
+    assert argv[-3:] == ("resume", THREAD, "-")
+    assert not {"-C", "--cd", "--remote", "--remote-auth-token-env"}.intersection(argv)
+    if sandbox == Sandbox.WORKSPACE_WRITE and network:
+        assert "sandbox_workspace_write.network_access=true" in argv
+
+
+APPROVAL_NEVER = 'approval_policy="never"'
+
+
+def assert_approvals_off(argv):
+    """`-c approval_policy="never"` once among the options (before any `resume`), and no
+    other `-c`/`--config` or flag that sets the approval policy or its reviewer."""
+    argv = list(argv)
+    stop = argv.index("resume") if "resume" in argv else len(argv)
+    configs = [(at, argv[at + 1]) for at, arg in enumerate(argv[:-1]) if arg in ("-c", "--config")]
+    ours = [at for at, value in configs if value == APPROVAL_NEVER]
+    assert len(ours) == 1, f"{APPROVAL_NEVER} appears {len(ours)} times"
+    assert ours[0] < stop
+    others = [value for _, value in configs if value != APPROVAL_NEVER
+              and value.split("=", 1)[0].strip() in {"approval_policy", "approvals_reviewer"}]
+    assert not others
+    assert not any(arg.startswith(("--config=", "--ask-for-approval", "--dangerously")) for arg in argv)
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+@pytest.mark.parametrize("sandbox,full_access", [
+    (Sandbox.READ_ONLY, False), (Sandbox.WORKSPACE_WRITE, False), (Sandbox.WORKSPACE_WRITE, True),
+], ids=["read-only", "workspace-write", "full-access"])
+@pytest.mark.parametrize("network", [False, True])
+def test_every_exec_launch_turns_approvals_off_before_resume(tmp_path, resume, sandbox, full_access, network):
+    """C-12.3 D-CODEX-0177 codex-cli 0.174.0 (#63515) stopped forcing `never` on exec, and
+    0.175.0 (#65236) routes an eligible OpenAI session's approvals to the automatic
+    reviewer, which can approve a sandbox escape. Every launch, fresh or resumed, sets
+    `never` itself."""
+    home = tmp_path / "lane-home"
+    prompt = tmp_path / "prompt.md"
+    prompt.write_bytes(b"Caller prompt.\n")
+    job = replace(_job(tmp_path, prompt, sandbox), network=network, full_access=full_access)
+    adapter, credential = CodexAdapter(), {"CODEX_HOME": str(home)}
+    if resume:
+        launch = adapter.resume_launch(job, "job/a2", tmp_path / "a2", _lane(home), credential, THREAD, prompt,
+                                       GUARD_OVERRIDE)
+        assert launch.argv[-3:] == ("resume", THREAD, "-")
+    else:
+        launch = adapter.build_launch(job, "job/a1", tmp_path / "a1", _lane(home), credential, MODEL, "high",
+                                      prompt, GUARD_OVERRIDE)
+    assert launch.argv[launch.argv.index("--sandbox") + 1] == ("danger-full-access" if full_access
+                                                                else sandbox.value)
+    assert_approvals_off(launch.argv)
+
+
+def test_an_isolated_review_turns_approvals_off_too(tmp_path, monkeypatch):
+    """C-12.3 C-23.2 D-CODEX-0177 The isolated review's own configuration keeps the key.
+    An isolated review never resumes (`isolation-resume-codex`)."""
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin:/bin"})
+    folder, home = tmp_path / "review", tmp_path / "lane-home"
+    folder.mkdir()
+    home.mkdir()
+    prompt = tmp_path / "prompt.md"
+    prompt.write_bytes(b"Review this.\n")
+    job = replace(_job(folder, prompt), task="review", isolated_review=True, review_root=str(folder))
+    adapter, credential = CodexAdapter(), {"CODEX_HOME": str(home)}
+    adapter.isolation_inspector = lambda *args, **kwargs: (
+        {"requirements": None}, {"layers": [{"name": {"type": "user"}, "config": {}}]}, [])
+    launch = adapter.build_launch(job, "job/a1", tmp_path / "a1", _lane(home), credential, MODEL, None, prompt, None)
+    assert "--ignore-user-config" in launch.argv
+    assert_approvals_off(launch.argv)
 
 
 def test_authentication_precedes_admission_and_quota(tmp_path):
@@ -848,6 +938,75 @@ def test_reported_reset_clock_uses_explicit_timezone(tmp_path):
     outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
     assert outcome.closure.clock_source == ClockSource.REPORTED
     assert outcome.closure.until_at == "2026-09-06T01:00:00Z"
+
+
+#: Keys the reset-clock pattern captures that `ZoneInfo` refuses with ValueError: not normalized.
+UNNORMALIZED_ZONES = ["America//New_York", "America/New_York/", "America/Indiana//Indianapolis"]
+
+
+@pytest.mark.parametrize("channel", ["stream", "stderr"])
+@pytest.mark.parametrize("zone", UNNORMALIZED_ZONES)
+def test_a_reset_clock_in_a_zone_that_does_not_normalize_is_guessed(tmp_path, zone, channel):
+    """C-9.4, C-6.12: `_reset` caught only `ZoneInfoNotFoundError`, so `ZoneInfo`'s ValueError for
+    such a key left `classify`, and from an admission probe ended the admission pass
+    (tests/fake/test_admission_probe_errors.py). The limit now closes on a guessed clock, as a
+    limit with no reset clock does."""
+    message = f"You've hit your usage limit. Try again at 6:00 PM ({zone})."
+    launch = (_events(tmp_path, {"type": "turn.failed", "error": {"message": message}}) if channel == "stream"
+              else _events(tmp_path, stderr=f"ERROR: {message}\n"))
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.clock_source == ClockSource.GUESSED
+    assert outcome.closure.until_at == "2026-09-05T13:00:00Z"
+
+
+def test_a_reset_clock_in_a_zone_this_host_has_not_is_guessed(tmp_path):
+    """C-9.4: the case the code already covered (`ZoneInfoNotFoundError`), kept beside the new one."""
+    launch = _events(tmp_path, stderr="You've hit your usage limit. Try again at 6:00 PM (Mars/Olympus_Mons).\n")
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.closure.clock_source == ClockSource.GUESSED
+
+
+_UNCONVERTIBLE_RESET = "try again at 1:00 AM (Asia/Tokyo) on Jan 1, 0001"
+
+
+def test_c9_4_a_reset_date_this_host_cannot_convert_is_guessed(tmp_path):
+    launch = _events(tmp_path, stderr=f"You've hit your usage limit. {_UNCONVERTIBLE_RESET}.\n")
+    outcome = CodexAdapter(now=lambda: NOW).classify(tmp_path, launch, _exit())
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.clock_source == ClockSource.GUESSED
+    assert outcome.closure.until_at == "2026-09-05T13:00:00Z"
+
+
+_JSON = st.recursive(st.none() | st.booleans() | st.integers() | st.floats() | st.text(max_size=12),
+                     lambda inner: st.lists(inner, max_size=3)
+                     | st.dictionaries(st.sampled_from(["resets_at", "reset_at", "resetsAt", "reset_time",
+                                                        "reset_timestamp", "error", "message"]) | st.text(max_size=6),
+                                       inner, max_size=3), max_leaves=8)
+#: A Codex rejection's wall clock, with any zone the pattern captures and any date words after it.
+_WALL_CLOCK = st.builds(
+    "{} {}:{:02d} {}M ({}){}".format,
+    st.sampled_from(["try again at", "resets at", "reset", "Try again at"]),
+    st.integers(0, 13), st.integers(0, 61), st.sampled_from("APap"),
+    st.sampled_from(["UTC", "America/New_York", "Asia/Tokyo", "Mars/Olympus_Mons", *UNNORMALIZED_ZONES])
+    | st.from_regex(r"[A-Za-z_]{1,8}/[A-Za-z_/]{1,12}", fullmatch=True),
+    st.one_of(st.just(""), st.text(max_size=20).map(" on {}".format),
+              st.builds("  ({} {}, {:04d})".format, st.sampled_from(["Feb", "February", "Sep", "Jan"]),
+                        st.integers(0, 40), st.integers(1, 9999))))
+
+
+@settings(max_examples=400, deadline=None)
+@given(event=_JSON, text=st.one_of(st.text(max_size=80), _WALL_CLOCK))
+@example(event={}, text=_UNCONVERTIBLE_RESET)
+def test_property_reset_gives_a_utc_clock_or_none(event, text):
+    """C-9.4: for events from `_JSON` and any text, `_reset` gives a UTC clock or None.
+
+    Traversing an event nested past the interpreter's recursion limit can raise
+    `RecursionError` in `_objects`.
+    """
+    result = codex_module._reset(event if isinstance(event, dict) else {"error": event}, text, NOW)
+    assert result is None or (isinstance(result, str) and result.endswith("Z")
+                              and datetime.fromisoformat(result.replace("Z", "+00:00")).tzinfo is not None)
 
 
 def test_explicit_account_scope_beats_requested_model_metadata(tmp_path):

@@ -53,9 +53,10 @@ def resolve_sandbox(policy: Mapping[str, Any], source: str, *, task: str | None,
 
 
 def full_access_permitted(policy: Mapping[str, Any], task: str | None) -> bool:
-    """C-11.1, C-12.12 (D-FULL-ACCESS1): whether a job of this task may ask for full
-    access. Only the tasks `full_access.tasks` names may, and `*` names every job,
-    one with no task included. An omitted section names none."""
+    """C-11.1, C-12.12: task eligibility for a separate full-access request.
+
+    `*` includes taskless jobs. An omitted or empty list authorizes no task.
+    """
     tasks = (policy.get("full_access") or {}).get("tasks") or ()
     return "*" in tasks or (task is not None and task in tasks)
 
@@ -76,6 +77,32 @@ def flatten_chain(chain: Sequence[str | list[str]], tier_index: int = 0) -> list
                              for name in (entry if isinstance(entry, list) else [entry])))
 
 
+def fresh_models(policy: Mapping[str, Any], provider: str | None = None) -> list[str]:
+    """C-11.11: policy order for new work. Native resumes can still resolve every entry."""
+    return [name for name, entry in policy["models"].items()
+            if not entry.get("resume_only") and (provider is None or entry["provider"] == provider)]
+
+
+def default_model(policy: Mapping[str, Any], provider: str) -> str | None:
+    """The short name models.list recommends for this provider, also used in pin repairs."""
+    models = policy["models"]
+    retired = policy.get("retired") or {}
+    offered = [name for name in fresh_models(policy, provider)
+               if name not in retired and models[name]["id"] not in retired]
+    if not offered:
+        return None
+    tiers = policy.get("tiers") or []
+    if provider == "claude" and "opus" in offered:
+        return "opus"
+    if provider == "codex" and "hard" in tiers:
+        hard = tiers.index("hard")
+        for chain in (policy.get("chains") or {}).values():
+            for name in flatten_chain(chain[hard:hard + 1]):
+                if name in offered:
+                    return name
+    return next((name for name in offered if not models[name].get("scope")), offered[0])
+
+
 #: C-6.23: each caller family's first reviewer, from the other family, at every
 #: tier (Max, d2937 item 3: "a Claude caller gets Sol first"). Older operator
 #: policies need no new key; `load_policy` checks these as it checks the key.
@@ -87,6 +114,8 @@ def _usable_review_default(models: Mapping[str, Any], family: str, name: Any) ->
     """Why `name` cannot be `family`'s default reviewer, or None when it can."""
     if not isinstance(name, str) or name not in models:
         return f"unknown model {name!r}; expected a models key"
+    if models[name].get("resume_only"):
+        return f"model {name!r} is resume-only"
     if models[name].get("provider") == family:
         return "reviewer must be from the other model family"
     return None
@@ -628,6 +657,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
             fail(f"{key}.provider", f"must be one of {', '.join(PROVIDERS)}")
         if not _name(model.get("id")):
             fail(f"{key}.id", "must be a nonempty model id")
+        if "resume_only" in model and type(model["resume_only"]) is not bool:
+            fail(f"{key}.resume_only", "must be a boolean")
         for optional in ("effort", "scope"):
             if optional in model and not _name(model[optional]):
                 fail(f"{key}.{optional}", "must be a nonempty string when provided")
@@ -664,6 +695,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
                 model_key = f"{entry_key}[{offset}]" if isinstance(entry, list) else entry_key
                 if not _name(model) or model not in models:
                     fail(model_key, f"unknown model {model!r}; expected a models key")
+                if models[model].get("resume_only"):
+                    fail(model_key, f"model {model!r} is resume-only")
                 if model in names[:offset]:
                     fail(model_key, f"duplicate model {model!r}")
     if value["fallback"] != "upward-only":
@@ -708,6 +741,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
             fail(f"retired.{alias}", "alias must not shadow a current model short name")
         if not _name(target) or target not in models:
             fail(f"retired.{alias}", f"unknown model {target!r}; expected a models key")
+        if models[target].get("resume_only"):
+            fail(f"retired.{alias}", f"model {target!r} is resume-only")
 
     if not isinstance(value["caps"], dict):
         fail("caps", "must be a map of positive admission bounds")
@@ -995,8 +1030,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         fail("providers.codex.ca_bundle", "must be an absolute PEM bundle path or null")
     value["providers"] = {**providers, "codex": {**codex, "ca_bundle": bundle}}
 
-    # `full_access` (C-12.12, D-FULL-ACCESS1): the tasks whose jobs may ask for full
-    # access with `run -s danger-full-access`. Omitted, or an empty list, is none.
+    # `full_access` (C-12.12): task eligibility to request danger-full-access.
+    # Omitted or empty means no eligible tasks.
     full_access = value.get("full_access", {})
     if not isinstance(full_access, dict):
         fail("full_access", "must be an object")
@@ -1102,15 +1137,32 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     return value
 
 
+def model_by_id(policy: Mapping[str, Any], model_id: str, *, hint: str | None = None,
+                provider: str | None = None) -> str | None:
+    """C-11.11: prefer ordinary entries, then the recorded effort within that group."""
+    models = policy["models"]
+    matches = (short for short, entry in models.items() if entry["id"] == model_id
+               and (provider is None or entry["provider"] == provider))
+    return min(matches, key=lambda short: (models[short].get("resume_only", False), short != hint),
+               default=None)
+
+
+def continuation_model(policy: Mapping[str, Any], value: str, *, provider: str | None = None) -> str:
+    """C-11.11, C-23.39: stored conversation and session IDs outrank retired aliases."""
+    base = value.removesuffix("[1m]")
+    return (model_by_id(policy, base, provider=provider)
+            or resolve_model(policy, base, provider=provider, note=False))
+
+
 def resolve_model(policy: Mapping[str, Any], name: str, *, key: str = "pinned_model",
-                  note: bool = True) -> str:
-    """C-11.1: resolve a current name, exact id, or retired alias to a short name."""
+                  note: bool = True, provider: str | None = None) -> str:
+    """C-11.1: resolve a short name, then a retired alias, then an ID."""
     models = policy["models"]
     if _name(name):
-        if name in models:
+        if name in models and (provider is None or models[name]["provider"] == provider):
             return name
         retired = policy.get("retired", {})
-        if name in retired:
+        if name in retired and (provider is None or models[retired[name]]["provider"] == provider):
             target = retired[name]
             if note:
                 # The daemon's stderr is daemon.log: written as its handler writes a
@@ -1119,9 +1171,10 @@ def resolve_model(policy: Mapping[str, Any], name: str, *, key: str = "pinned_mo
                 daemon_log.write_scrubbed(f"subfleet: retired model {name!r} resolves to {target!r}",
                                           logging.WARNING)
             return target
-        for short, model in models.items():
-            if model["id"] == name:
-                return short
+        # Keep a sole resume-only match for the specific refusal at submit.
+        short = model_by_id(policy, name, provider=provider)
+        if short is not None:
+            return short
     raise PolicyError(policy.get("_policy_path", "policy.json"), key,
                       f"unknown model {name!r}; expected a models or retired key")
 

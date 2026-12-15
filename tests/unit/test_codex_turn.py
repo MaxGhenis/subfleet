@@ -470,10 +470,11 @@ def test_each_outcome_says_what_ended_the_turn():
     assert cut.eof(50).outcome.ended_by == "eof"
 
 
-def test_c23_6_a_turn_whose_shell_reaches_the_network_has_unified_exec_off():
+def test_c23_6_a_turn_whose_shell_reaches_the_network_asks_for_unified_exec_off():
     """d260, review of 14f818c: `write_stdin` runs input the never-rules guard never
-    sees, so a turn granted the network always has unified exec off; so does any
-    turn when the operator switched it off; otherwise it stays on."""
+    sees, so a turn granted the network always passes the key that asks Codex to turn
+    unified exec off; so does any turn when the operator switched it off; otherwise
+    the key is absent. Codex does not honor the key (C-23.6)."""
     from subfleet.conversations import codex_turn
     assert codex_turn.unified_exec_off("bypass", True, environ={}) is True
     assert codex_turn.unified_exec_off("ask", True, environ={}) is False           # no network under ask
@@ -485,7 +486,7 @@ def test_c23_6_a_turn_whose_shell_reaches_the_network_has_unified_exec_off():
     assert command[-2 - len(shell):] == ["-c", "features.unified_exec=false", *shell]
 
 
-def test_c23_6_the_service_launches_network_turns_with_unified_exec_off(tmp_path, monkeypatch):
+def test_c23_6_the_service_passes_the_unified_exec_off_argument_for_network_turns(tmp_path, monkeypatch):
     """The wiring, not the helper alone: the conversation service's launch of a
     Codex turn passes the switch to the server's command and to the turn spec for
     a bypass turn granted the network, and not for one without it or under ask."""
@@ -497,7 +498,7 @@ def test_c23_6_the_service_launches_network_turns_with_unified_exec_off(tmp_path
     lane = SimpleNamespace(provider="codex", lane_id="codex-1", home=str(tmp_path / "home"), credential=None,
                            identity="acct:org", label="me@example.com")
     guard = SimpleNamespace(override="hooks={x}", executable="codex", hooks_hash="h")
-    service = SimpleNamespace(root=tmp_path)
+    service = SimpleNamespace(root=tmp_path, daemon=SimpleNamespace(policy={}))     # no retired model to move
     for n, (permission, network, off) in enumerate([("bypass", True, True), ("bypass", False, False),
                                                     ("ask", True, False), ("accept-edits", True, False)]):
         job = {"job_id": f"j{n}"}

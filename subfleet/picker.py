@@ -15,7 +15,7 @@ from typing import Any
 
 from . import render
 from .capacity import fresh_provider
-from .policy import admission_settings, resolve_model
+from .policy import admission_settings, fresh_models, resolve_model
 from .scheduler import evaluate, prepare, rank_key, ranking_usage, ranking_reading_age
 from .status_json import closure_row
 
@@ -50,8 +50,10 @@ def rank(policy: dict, view: dict, *, family: str = "codex", model: str | None =
     selected = resolve_model(policy, model) if model is not None else None
     if selected and policy["models"][selected]["provider"] != family:
         raise ValueError("pick: model belongs to a different provider")
-    models = [selected] if selected else [name for name, item in policy["models"].items()
-                                         if item["provider"] == family]
+    models = [selected] if selected else fresh_models(policy, family)
+    legacy_scopes = {entry["id"] for entry in policy["models"].values()
+                     if entry["provider"] == family and entry.get("resume_only")}
+    legacy_scopes.difference_update(policy["models"][name]["id"] for name in models)
     # Legacy --min-headroom can demand more capacity, never waive policy floors.
     rules = {**policy, "headroom_floor": max(policy.get("headroom_floor", .05),
                                             (min_headroom or 0) / 100)}
@@ -97,7 +99,8 @@ def rank(policy: dict, view: dict, *, family: str = "codex", model: str | None =
         if not selected:
             # Unknown/retired model scopes can still close the caller's model.
             for closure in view.get("closures", []):
-                if closure["lane_id"] == identity and not closure.get("released_at"):
+                if (closure["lane_id"] == identity and not closure.get("released_at")
+                        and closure["scope"] not in legacy_scopes):
                     until = datetime.fromisoformat(closure["until_at"].replace("Z", "+00:00"))
                     if until > now:
                         reasons[identity].append("closed:" + closure["scope"])

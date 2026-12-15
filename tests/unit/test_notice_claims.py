@@ -979,22 +979,33 @@ def test_c15_9_a_fold_removes_stopped_folds_temporaries(core, monkeypatch, pendi
 
 
 def test_c15_9_an_unremovable_stopped_fold_temporary_does_not_block_folding(core, monkeypatch):
-    """#347: even an abandoned temporary that unlink cannot remove must not block folds."""
+    """#347: an unlink failure leaves the temporary and cleanup continues."""
     clock = [1800000000.0]
     wake_engine(core, monkeypatch, clock)
     aggregate = notice_claims.activity_path(core.root, SESSION)
-    abandoned = aggregate.with_name(f"{aggregate.name}.{'0' * 32}.tmp")
-    abandoned.mkdir(parents=True)
+    unremovable = aggregate.with_name(f"{aggregate.name}.{0:032x}.tmp")
+    unremovable.mkdir(parents=True)
+    removable = aggregate.with_name(f"{aggregate.name}.{1:032x}.tmp")
+    removable.touch()
+    glob = Path.glob
+
+    def ordered_glob(path, pattern, *args, **kwargs):
+        matches = glob(path, pattern, *args, **kwargs)
+        if path == aggregate.parent and pattern.endswith(".tmp"):
+            return iter(sorted(matches))  # The failed unlink comes first.
+        return matches
+
+    monkeypatch.setattr(Path, "glob", ordered_glob)
     wire_id = add_notice(core)
-    for index in range(6):
+    clock[0] += 1
+    assert TEXT in offline_hook(core)
+    assert not removable.exists()
+    assert unremovable.is_dir()
+    for _ in range(5):
         clock[0] += 1
-        output = offline_hook(core)
-        if index == 0:
-            assert TEXT in output
-        else:
-            assert output == ""
+        assert offline_hook(core) == ""
     receipts = notice_claims.read_receipts(core.root, SESSION)
     assert [item["notice_id"] for item in receipts] == [wire_id]
     assert activity_records(core.root, SESSION) == [aggregate]
     assert len(session_entries(core.root, SESSION)) == 6
-    assert abandoned.is_dir()
+    assert unremovable.is_dir()
