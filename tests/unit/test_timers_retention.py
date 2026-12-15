@@ -224,6 +224,7 @@ def test_a_deadline_after_the_first_prune_reports_that_prune(retained, monkeypat
     first = single(store, root, max_jobs=0, deadline=real_time.monotonic() + 600, batch=1, state=state)
     assert first["pruned"] == [] and first["awaiting_check2"] == ["a"] and first["progressed"] is True
     assert "interrupted" not in first and later.exists()
+    state.listing_started -= retention.LISTING_FLOOR_S          # the next pass starts after the listing floor
     result = single(store, root, max_jobs=0, deadline=real_time.monotonic() + 600, batch=1, state=state)
     assert result["interrupted"] == "deadline"
     assert result["pruned"] == ["a"]
@@ -282,6 +283,7 @@ def test_a_journal_less_leftover_lease_takes_priority_over_older_jobs(retained, 
     # the second gives it check 2 and commits it (and starts the next batch).
     single, state = getattr(retention.maintenance, 'real', retention.maintenance), retention.RetentionState()
     assert single(store, root, max_jobs=0, batch=1, state=state)['awaiting_check2'] == ['leftover']
+    state.listing_started -= retention.LISTING_FLOOR_S          # the next pass starts after the listing floor
     result = single(store, root, max_jobs=0, batch=1, state=state)
     assert result['pruned'] == ['leftover']
     assert store.get_job('a') and store.get_job('b')
@@ -304,6 +306,7 @@ def test_orphan_priority_survives_an_interrupted_pass(retained, monkeypatch):
     assert result['interrupted'] == 'cancelled' and 'z' in state.leftovers
     single = getattr(retention.maintenance, 'real', retention.maintenance)
     assert single(store, root, state=state, max_jobs=0, batch=1)['awaiting_check2'] == ['z']
+    state.listing_started -= retention.LISTING_FLOOR_S          # the next pass starts after the listing floor
     result = single(store, root, state=state, max_jobs=0, batch=1)
     assert result['pruned'] == ['z']
 

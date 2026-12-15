@@ -79,10 +79,7 @@ def test_gap6b_notices_are_pruned_whatever_becomes_of_the_pass(state_daemon, mon
     calls = []
     monkeypatch.setattr(service, '_prune_service_notices', lambda: calls.append(1) or 0)
     _fake(monkeypatch, result)
-    try:
-        service._retention()
-    except TimeoutError:
-        pass
+    service._retention()
     assert calls == [1]
 
 
@@ -144,10 +141,8 @@ def _old_jobs(service, names):
     service.policy = {**service.policy, 'retention': {**service.policy['retention'], 'jobs': 0}}
 
 
-def _real_pass(monkeypatch, clock, holders, *, single=False):
+def _real_pass(monkeypatch, clock, holders):
     real = daemon_module.maintenance
-    if single:                       # one pass a call, as the daemon makes it
-        real = getattr(real, "real", real)
 
     def maintenance(*args, **kwargs):
         clock.skipped = 0.0
@@ -170,10 +165,7 @@ def _passes(service, count):
 
 @pytest.mark.parametrize("overhead", [200, 400])
 def test_f2_slow_pin_reads_never_stall_retention_at_the_hour(state_daemon, monkeypatch, overhead):
-    """Each pass spends 200 s before selection (between the 180 s deadline and
-    deadline + SLICE_S). 08d6a09a still starts, archives and commits one job a
-    pass; a5ea556a raises its deadline before selection, has done nothing, and
-    rearms the hour, pass after pass."""
+    """Slow selection still quarantines a job. The next window can list it."""
     from subfleet import retention
     service, _ = state_daemon
     _old_jobs(service, ['a', 'b'])
@@ -181,13 +173,15 @@ def test_f2_slow_pin_reads_never_stall_retention_at_the_hour(state_daemon, monke
     _real_pass(monkeypatch, clock, lambda *a, **k: {})
     real_reasons = retention._Pass._reasons
 
+    delays = iter([overhead])
+
     def reasons(run, *args, **kwargs):
-        clock.skipped += overhead
+        clock.skipped += next(delays, 0)
         return real_reasons(run, *args, **kwargs)
     monkeypatch.setattr(retention._Pass, '_reasons', reasons)
     rows = _passes(service, 3)
     print('\nSLOW-PINS-DAEMON', rows)
-    assert rows[-1][2] == 0, rows
+    assert rows[0] == ('returned', 5, 2) and rows[-1][2] == 0, rows
 
 
 def test_churn_a_failing_holder_scan_waits_the_hour_then_recovers(state_daemon, monkeypatch):
@@ -204,24 +198,38 @@ def test_churn_a_failing_holder_scan_waits_the_hour_then_recovers(state_daemon, 
         if unavailable[0]:
             raise ScanFailed('lsof exited 1: fixture')
         return {}
-    _real_pass(monkeypatch, _Skipping(), failing, single=True)
-    rows = _passes(service, 1)
-    assert rows == [('returned', 3600, 70)]
+    from types import SimpleNamespace
+    from tests.unit.retention_world import Clock
+    clock = Clock(7200)
+    monkeypatch.setattr(daemon_module, 'time', SimpleNamespace(monotonic=clock))
+    single = daemon_module.maintenance.real
+    monkeypatch.setattr(daemon_module, 'maintenance',
+                        lambda *a, **k: single(*a, clock=clock, holders=failing, **k))
+    service._retention()
+    assert service._last_maintenance == clock()
     assert len(scans) == 1
-    assert not _due(service), 'failed listings must not offer the next batch after 5 s'
+    assert not service._retention_due()
     assert service.timers.status()['retention']['last_error_type'] == 'ScanFailed'
     unavailable[0] = False
-    # One listing a pass (D-HOLDERS-LSOF1): the recovered pass archives a batch
-    # of 32, which waits for check 2 and keeps catch-up due; the next pass's
-    # listing gives it check 2 and check 1 to the last 6 over budget.
-    assert _passes(service, 3) == [('returned', 5, 70), ('returned', 5, 38), ('returned', 3600, 32)]
-    assert len(scans) == 4, 'one listing a pass'
+    # After an hour the scan failures have expired. The next two batches
+    # each finish 32 jobs while checking the next batch's quarantines. The
+    # pass that empties the store never sized its jobs, so one more looks and
+    # finds nothing to do before the hour applies.
+    for delay, jobs in ((3600, 70), (60, 38), (60, 6), (60, 0), (60, 0)):
+        clock.advance(delay - 1)
+        assert not service._retention_due()
+        clock.advance(1)
+        assert service._retention_due()
+        service._retention()
+        assert len(service.store.list_jobs()) == jobs
+    assert service._last_maintenance == clock()
+    assert len(scans) == 5, 'one listing a pass'
 
 
-def test_rule1_a_deadline_after_progress_still_raises_with_more_waiting(state_daemon, monkeypatch):
+def test_rule1_a_deadline_after_progress_continues_with_more_waiting(state_daemon, monkeypatch):
     """§5 rule 1 with the review's fixes applied as well: three old jobs, a batch
     of two, the clock passes the deadline after the first commit. The pass keeps
-    `pruned`, reports more waiting, and the daemon raises onto C-5.10's clock."""
+    `pruned`, reports more waiting, and the daemon schedules catch-up."""
     from contextlib import contextmanager
     from subfleet import retention
     service, _ = state_daemon
@@ -242,8 +250,7 @@ def test_rule1_a_deadline_after_progress_still_raises_with_more_waiting(state_da
             clock.skipped = 10 ** 6
     monkeypatch.setattr(service.store, 'transaction', transaction)
     service._last_maintenance = 0
-    with pytest.raises(TimeoutError):
-        service._retention()
-    assert service._last_maintenance == 0
+    service._retention()
+    assert not _due(service) and service.timers.status()['retention']['last_error_type'] is None
     assert service.store.get_job('c') is not None and service.store.get_job('a') is None
     assert service.store.get_job('b') is None, 'the deadline must not stop a verified batch midway through commit'

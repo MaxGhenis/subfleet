@@ -22,7 +22,7 @@ that text. The kinds:
   and the conversation's title when it is a turn.
 - `blocked`, `workspace`, `route`, `admission`, `placed`: the conversation is
   blocked, its folder could not be prepared, its route could not be evaluated,
-  admission has not looked at it yet (or keeps it behind an older job), it was
+  admission is pending (including an operator's sandbox hold), it was
   placed and its provider is starting.
 
 Functions here are pure: the service passes `describe` to name a lease's holder
@@ -202,6 +202,9 @@ def hold_reason(hold: Mapping[str, Any], *, describe: Callable[[str], str],
     reason = str(hold.get("reason") or "waiting")
     if reason == "message-settled":
         return None
+    if reason == "task-held":
+        return (f"admission: the operator holds sandbox {hold.get('sandbox', 'workspace-write')} "
+                f"until {hold.get('until', '?')} ({hold.get('note', '?')})")
     if reason == "lease-held":
         held = [describe(key) for key in hold.get("leases") or ()]
         behind = [who(job_id) for job_id in hold.get("queued_behind") or ()]

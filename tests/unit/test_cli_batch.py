@@ -113,6 +113,7 @@ def test_c17_7_a_refused_entry_does_not_stop_the_rest(daemon, capsys, briefs):
     assert [row["index"] for row in rows] == [1, 2, 3]
     assert [bool(row["job_id"]) for row in rows] == [True, False, True]
     assert rows[1]["rc"] == 7 and rows[1]["error"] == "writable job refused on main" and rows[1]["fix"]
+    assert rows[1]["ok"] is False and rows[1]["code"] == 7 and rows[1]["message"] == rows[1]["error"]
     assert {row["batch"] for row in rows} == {rows[0]["batch"]} and rows[0]["label"] == "codex handoff"
 
 

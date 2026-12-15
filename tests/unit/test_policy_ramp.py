@@ -19,8 +19,9 @@ def test_shipped_policy_preserves_raw_hash_and_disabled_ramp_defaults():
     # admission decision even when the ramp is absent or disabled (C-6.18 R6).
     # D-PROBE-DEADLINE1 adds the admission deadline to the shipped bytes,
     # D-WAKE-CALLER1 adds three session keys and D-REVIEW-FAMILY1 updates the
-    # shipped reviewer choices; loading ramp defaults still changes no bytes.
-    before = "299189fa51b5dfc4bfbf2f1e435cc642bb55671db51ca1df0e1ffee9c748d042"
+    # shipped reviewer choices. C-6.27 adds the stall notice interval.
+    # Loading ramp defaults still changes no bytes.
+    before = "f0a2e793301dbfb155a77cc47ef47dd819b27ea92beadba4252947aaf3a015e5"
     assert "ramp" not in json.loads(DEFAULT_POLICY_PATH.read_bytes())["admission"]
     assert policy_hash(DEFAULT_POLICY_PATH) == before
     loaded = load_policy(DEFAULT_POLICY_PATH)

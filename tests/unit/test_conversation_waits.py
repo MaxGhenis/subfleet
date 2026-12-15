@@ -82,11 +82,12 @@ def test_a_lane_a_codex_conversation_keeps_that_can_never_take_it_is_named_with_
     into account the message read "every lane that can take it is pin-unadmittable"."""
     closed = "closed:account:2027-01-01T00:00:00Z"
     hold = {"reason": "pin-unadmittable", "lane_id": "codex-2", "reasons": ["disabled", closed],
-            "closures": [{"scope": "account", "until_at": "2027-01-01T00:00:00Z", "reason": "usage"}],
+            "closures": [{"scope": "account", "until_at": "2027-01-01T00:00:00Z", "reason": "provider-limit"}],
             "since": "2026-10-01T08:00:00Z", "fail_at": None}
     assert waits.hold_reason(hold, describe=str, who=str) == (
         "no-lane: this conversation's lane codex-2 cannot take it (codex-2 is disabled; "
-        "codex-2: usage until 2027-01-01T00:00:00Z); it waits until that changes")
+        "codex-2: account reached its limit (provider-limit, window unknown), reset unknown, "
+        "closure until 2027-01-01T00:00:00Z); it waits until that changes")
 
 
 HOLDS = st.one_of(

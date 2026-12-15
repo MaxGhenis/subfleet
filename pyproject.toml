@@ -48,6 +48,7 @@ pythonpath = ["."]
 markers = [
     "real_lsof: runs the real process listing retention uses (slow under load)",
     "real_cwd: reads cwd in process, with the kernel pid list restricted to test-owned processes",
+    "real_kern_proc: reads Darwin's kernel process listing to check the parent of a test-owned child",
     "retention_catch_up: one maintenance call runs the follow-up passes the daemon's catch-up would, while a job waits for its holder check 2",
     "documented_limitation: asserts a known limitation that a follow-up must deliberately change",
 ]

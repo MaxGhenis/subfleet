@@ -36,6 +36,17 @@ def wait_on_capacity(service, job_id, seconds=30):
     service.store.update_job(job_id, state="waiting", wait_reason="capacity", next_check_at=after(seconds))
 
 
+def wait_on_retry(service, job_id, model, seconds=30):
+    """The job's first attempt ended `transient` and its one retry is on its clock (C-4.5).
+
+    An open lane does not bring that clock forward. It does bring forward a priority job
+    that only waited for a lane (C-6.10), which then starts itself and holds nobody."""
+    service.store.add_attempt(attempt_id=f"{job_id}/a1", job_id=job_id, seq=1, lane_id="codex-1",
+                              model_requested=service.policy["models"][model]["id"], state="failed",
+                              outcome_class="transient")
+    wait_on_capacity(service, job_id, seconds)
+
+
 def admitted(service, job_id):
     return [row["state"] for row in service.store.list_attempts(job_id)] == ["reserved"]
 
@@ -115,7 +126,7 @@ def test_c6_16_a_waiting_priority_job_holds_back_competing_jobs_of_every_tier(fl
     trivial = submit(service, harness, pinned_model="astra", tier="trivial", caller_session="other")
     standard = submit(service, harness, pinned_model="astra", tier="standard", caller_session="chosen")
     terra = submit(service, harness, pinned_model="terra", tier="trivial", caller_session="other")
-    wait_on_capacity(service, older)
+    wait_on_retry(service, older, "astra")
     service._admit()
     assert admitted(service, terra)
     for held in (trivial, standard):
@@ -135,7 +146,7 @@ def test_c6_16_a_job_passing_a_priority_waiter_of_another_tier_leaves_it_the_las
     assert admitted(service, running)
     older = submit(service, harness, pinned_model="astra", tier="hard", caller_session="CHOSEN")
     passer = submit(service, harness, pinned_model="terra", tier="trivial", caller_session="other")
-    wait_on_capacity(service, older)
+    wait_on_retry(service, older, "astra")
     service._admit()
     assert not service.store.list_attempts(passer)                 # 1 live + the kept slot = the cap of 2
     assert service.store.get_job(passer)["state"] == "waiting"
@@ -153,7 +164,7 @@ def test_c6_16_a_detached_tier_named_like_a_turn_queue_is_still_held(fleet):
     service.policy["admission"]["priority_callers"] = ["chosen"]
     older = submit(service, harness, pinned_model="astra", tier="hard", caller_session="chosen")
     oddly = submit(service, harness, pinned_model="astra", tier="trivial#turn", caller_session="other")
-    wait_on_capacity(service, older)
+    wait_on_retry(service, older, "astra")
     service._admit()
     assert not service.store.list_attempts(oddly)
     assert service._holds[oddly]["behind"] == older

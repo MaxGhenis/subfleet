@@ -216,6 +216,21 @@ def test_an_admitted_revive_puts_only_the_job_id_on_stdout(monkeypatch):
     assert "continues 3f9c1a2e" in err
 
 
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_mirror_pass_error_keeps_the_report_and_operational_exit(monkeypatch, tmp_path, json_flag):
+    from subfleet.sessions import mirror
+    result = mirror.Pass("nonexistent-time", state="error", error="nonexistent folder", dry_run=True)
+    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
+    monkeypatch.setattr(mirror.Mirror, "run_once", lambda self, options: result)
+    code, output, errors = run(["sessions", "mirror", "--dry-run", *json_flag], monkeypatch)
+    assert code == 1
+    if json_flag:
+        assert json.loads(output) == {**result.to_dict(), "ok": False, "code": 1,
+                                      "message": result.error, "fix": None}
+    else:
+        assert result.error in errors
+
+
 def test_json_emits_objects_only(monkeypatch, tmp_path):
     """C-17.4: `--json` prints JSON objects and nothing else."""
     from subfleet.sessions import mirror as mirror_module
@@ -265,6 +280,7 @@ def test_a_daemon_that_is_older_than_the_op_says_so(monkeypatch, tmp_path):
     monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
     code, out, err = run(["sessions", "list"], monkeypatch, _sessions=unsupported)
     assert code == int(Exit.DAEMON_UNAVAILABLE) == 69
+    assert out == ""
     assert "older than the sessions kit" in err or "does not answer" in err
     assert "daemon stop" in err
 
@@ -372,7 +388,9 @@ def test_a_refused_revive_reports_seven_under_json_too(monkeypatch):
     monkeypatch.setattr(revive_module, "revive", lambda *a, **k: held)
     code, out, err = run(["sessions", "revive", ALICE, "--json"], monkeypatch)
     assert code == int(Exit.REFUSED) == 7
-    assert json.loads(out)["admitted"] is False
+    result = json.loads(out)
+    assert result["admitted"] is result["ok"] is False
+    assert result["code"] == 7 and held.reason in result["message"] and result["fix"] == held.fix
 
 
 def test_the_cold_sweep_can_hand_off_instead_of_reviving(monkeypatch):
@@ -576,11 +594,11 @@ def test_the_refusal_compares_the_named_and_refused_sessions_in_either_case(name
     kit refused is refused (exit 7) whichever case the request and the refusal
     spell each UUID in; one that also names another session is not."""
     assert sessions_cli._fenced_refusal("v", [named_as(CONVERSATION)], conversations=[refused_as(CONVERSATION)],
-                                        lanes=[], quiet=True) == int(Exit.REFUSED)
+                                        lanes=[], result={}) == int(Exit.REFUSED)
     assert sessions_cli._fenced_refusal("v", [named_as(LANE)], conversations=[], lanes=[refused_as(LANE)],
-                                        quiet=True) == int(Exit.REFUSED)
+                                        result={}) == int(Exit.REFUSED)
     assert sessions_cli._fenced_refusal("v", [named_as(CONVERSATION), ALICE],
-                                        conversations=[refused_as(CONVERSATION)], lanes=[], quiet=True) is None
+                                        conversations=[refused_as(CONVERSATION)], lanes=[], result={}) is None
 
 
 @pytest.mark.parametrize("handoff", [False, True], ids=["revive", "handoff"])
@@ -592,7 +610,10 @@ def test_the_cold_scope_refusal_holds_under_json(handoff, cold_kit, monkeypatch)
     argv += ["--handoff", "--to", "opus"] if handoff else ["--revive"]
     code, out, err = run(argv, monkeypatch)
     assert code == int(Exit.REFUSED) == 7
-    rows = json.loads(out)["sessions"]
+    result = json.loads(out)
+    assert result["ok"] is False and result["code"] == 7
+    assert CONVERSATION[:8] in result["message"] and "Subfleet app" in result["fix"]
+    rows = result["sessions"]
     assert len(rows) == 1 and rows[0]["session_id"] == CONVERSATION
     assert rows[0]["reason"].startswith("bound to a Subfleet conversation")
     assert "Subfleet app" in rows[0]["fix"]
@@ -756,8 +777,15 @@ def test_a_daemon_older_than_the_conversation_fence_is_refused_not_trusted(
     code, out, err = run(argv, monkeypatch)
     assert code == int(Exit.DAEMON_UNAVAILABLE) == 69, (out, err)
     assert "conversation_sessions" in err and "C-26.13" in err
-    assert "fix: subfleet daemon stop && subfleet daemon start" in err
-    assert out == ""
+    restart = "subfleet daemon stop && subfleet daemon start"
+    assert f"fix: {restart}" in err
+    if "--json" in argv:
+        result = json.loads(out)
+        assert result["ok"] is False and result["code"] == code
+        assert "conversation_sessions" in result["message"] and result["message"] in err
+        assert result["fix"] == restart
+    else:
+        assert out == ""
     assert daemon.submits == [] and daemon.pings == [] and daemon.records == []
     assert daemon.revives == {} and daemon.state_calls, "the reply was read, then refused"
 

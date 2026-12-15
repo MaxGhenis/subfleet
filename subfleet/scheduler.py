@@ -11,7 +11,7 @@ import json
 import math
 import time
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -214,10 +214,12 @@ class Liveness:
 
     `sessions` are the Claude Code session ids (lower case) that a registry row
     names whose pid is still the process that wrote it (`registry.validated`);
-    `jobs` the ids of jobs not yet finished, for a job's parent."""
+    `jobs` the ids of jobs not yet finished, for a job's parent. A missing
+    registry leaves `sessions` unknown even when `bumps` supplies grant times."""
 
-    sessions: frozenset[str] = frozenset()
+    sessions: frozenset[str] | None = frozenset()
     jobs: frozenset[str] = frozenset()
+    bumps: Mapping[str, str] = field(default_factory=dict)
 
 
 def priority_class(job: Any, live: Liveness | None = None, *,
@@ -225,7 +227,8 @@ def priority_class(job: Any, live: Liveness | None = None, *,
                    jobs: Mapping[str, Any] | None = None) -> str:
     """C-6.9: a job's class, from what it records and who is live now.
 
-    A turn is `attended`. Detached work whose caller or any ancestor's caller
+    A turn is `attended`. A live bump makes only its own job `priority`
+    (C-6.25). Detached work whose caller or any ancestor's caller
     is in `admission.priority_callers` is `priority` (C-6.16), regardless of
     liveness. `jobs` supplies ancestor rows, including finished jobs; missing
     parents end the walk, and a visited set terminates cycles.
@@ -241,6 +244,8 @@ def priority_class(job: Any, live: Liveness | None = None, *,
     kind = job.get("kind")
     if kind == "turn":
         return "attended"
+    if live is not None and job.get("job_id") in live.bumps:
+        return "priority"
     callers = {item.strip().lower() for item in admission_settings(policy or {})["priority_callers"] or ()}
     if callers:
         current = job
@@ -254,7 +259,7 @@ def priority_class(job: Any, live: Liveness | None = None, *,
                 break
             seen.add(parent)
             current = _row((jobs or {}).get(parent, {}))
-    if kind == "gate-review" or live is None:
+    if kind == "gate-review" or live is None or live.sessions is None:
         return "session"
     session = str(job.get("caller_session") or "").strip().lower()
     if session and session in live.sessions:
@@ -276,13 +281,13 @@ def requested_qos(job: Any) -> str:
 
 
 def launch_qos(job: Any, *, policy: Mapping[str, Any],
-               jobs: Mapping[str, Any] | None = None) -> tuple[str, str]:
+               jobs: Mapping[str, Any] | None = None, bumped: bool = False) -> tuple[str, str]:
     """C-5.1, D-QOS-BOOKED1: what this launch of the job's provider asks the guardian
     for, `inherit` or `utility`, and why, in the words `why` shows.
 
     Only a job that requested `default` and is `priority` now asks for `inherit`
     (C-6.16: its caller or an ancestor's is in `admission.priority_callers`; `jobs`
-    supplies the ancestors, as for `priority_class`). It is decided at each launch,
+    supplies the ancestors, or the job has a live bump, C-6.25). It is decided at each launch,
     from the policy then, so a caller taken off the list between attempts is clamped
     on the next. A request that is not honoured is no error: the provider starts
     clamped, as every other provider does."""
@@ -292,6 +297,8 @@ def launch_qos(job: Any, *, policy: Mapping[str, Any],
     if job.get("kind") == "turn":
         return "utility", ("qos default requested; a conversation turn is never priority (C-6.16); "
                            "provider clamped to utility")
+    if bumped:
+        return "inherit", "qos default requested; class priority (bumped); provider starts unclamped"
     if priority_class(job, None, policy=policy, jobs=jobs) == "priority":
         return "inherit", ("qos default requested; class priority (admission.priority_callers); "
                            "provider starts unclamped")
@@ -299,13 +306,30 @@ def launch_qos(job: Any, *, policy: Mapping[str, Any],
                        "provider clamped to utility")
 
 
+def background_aging(klass: str, created_at: str | None, age_s: float | None,
+                     now: str | None) -> tuple[str | None, str | None]:
+    """C-6.26: when a job joined session order or when it will, if applicable."""
+    if klass != "background" or age_s is None or now is None or not isinstance(created_at, str):
+        return None, None
+    try:
+        # Queue timestamps and utcnow() use whole UTC seconds ending in Z.
+        # Round up to the first such second at or after the threshold so the
+        # same ISO strings compare chronologically in both checks and sorting.
+        at = _iso(_time(created_at) + timedelta(seconds=math.ceil(age_s)))
+    except (ValueError, OverflowError):
+        return None, None
+    return (at, None) if at <= now else (None, at)
+
+
 def ordered_jobs(policy: Mapping[str, Any], jobs: Iterable[Any], live: Liveness | None = None, *,
-                 ancestors: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+                 ancestors: Mapping[str, Any] | None = None, now: str | None = None) -> list[dict[str, Any]]:
     """C-4.1, C-6.9, C-26.9; plan amendment 11: class, then tier, then FIFO.
 
     Classes go `attended`, `priority`, `session`, `background` (`priority_class`);
-    priority work is FIFO regardless of tier (C-6.16). Other classes keep the
-    policy's tier order, then oldest first. Stable
+    live bumps lead priority work in grant order (C-6.25), then priority work
+    is FIFO regardless of tier (C-6.16). Other classes keep the
+    policy's tier order, then oldest first. Aged background jobs join session
+    order at their threshold, after sessions tied with it (C-6.26). Stable
     sorting preserves the store's submission order when second-precision
     timestamps are tied.
     """
@@ -313,13 +337,19 @@ def ordered_jobs(policy: Mapping[str, Any], jobs: Iterable[Any], live: Liveness 
     default = "standard" if "standard" in tiers else tiers[0]
     rank = {tier: index for index, tier in enumerate(tiers)}
     classes = {name: index for index, name in enumerate(PRIORITY_CLASSES)}
+    age_s = admission_settings(policy)["background_age_s"] if now is not None else None
     rows = [_row(job) for job in jobs]
     family = {**(ancestors or {}), **{job["job_id"]: job for job in rows if job.get("job_id")}}
 
-    def key(job: dict[str, Any]) -> tuple[int, int, str]:
+    def key(job: dict[str, Any]) -> tuple[int, bool, str, int, str, bool]:
         klass = priority_class(job, live, policy=policy, jobs=family)
+        grant = live.bumps.get(job.get("job_id")) if live and klass == "priority" else None
         tier = 0 if klass == "priority" else rank.get(job.get("tier") or default, len(tiers))
-        return classes[klass], tier, job.get("created_at") or ""
+        created = job.get("created_at")
+        aged_at, _ = background_aging(klass, created, age_s, now)
+        position = classes["session"] if aged_at else classes[klass]
+        stamp = aged_at or (created if isinstance(created, str) else "")
+        return position, grant is None, grant or "", tier, stamp, bool(aged_at)
 
     return sorted(rows, key=key)
 

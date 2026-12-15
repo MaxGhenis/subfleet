@@ -146,6 +146,80 @@ def test_daemon_start_exits_69_with_the_log_tail(root, monkeypatch, tmp_path, ca
     assert (root / "daemon.log").exists()
 
 
+@pytest.mark.parametrize("verb", ["start", "stop", "install"])
+def test_daemon_timeout_refuses_with_one_object(verb, tmp_path, capsys, monkeypatch):
+    """Only feed results to the output code. No process is launched or signalled."""
+    from types import SimpleNamespace
+
+    args = cli.build_parser().parse_args(["daemon", verb, "--json"])
+    assert args.json and cli.build_parser().parse_args(["daemon", "--json", verb]).json
+    monkeypatch.setattr(cli, "_log_tail", lambda path: "nonexistent log tail")
+
+    def report(ns):
+        if verb == "start":
+            return cli._daemon_start_failure(tmp_path, "daemon start: nonexistent socket")
+        if verb == "stop":
+            return cli._daemon_stop_result(ns, 999999999, False)
+        ticks = iter([0, 11])
+        monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+        return cli._daemon_install_result(ns, tmp_path, tmp_path / "nonexistent.plist",
+                                          SimpleNamespace(returncode=0), already_running=False)
+
+    code = 1 if verb == "stop" else 69
+    assert cli.invoke(args, report) == code
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == code
+    assert result["message"] in captured.err
+    assert result["fix"] == (None if verb == "stop" else "subfleet daemon logs")
+    assert "nonexistent log tail" not in captured.out
+    if verb != "stop":
+        assert "nonexistent log tail" in captured.err
+
+
+def test_install_failure_and_success_keep_the_plist_path_out_of_prose(tmp_path, capsys):
+    from types import SimpleNamespace
+
+    args = cli.build_parser().parse_args(["daemon", "--json", "install"])
+    target = tmp_path / "nonexistent.plist"
+    for returncode in (1, 0):
+        loaded = SimpleNamespace(returncode=returncode, stderr="nonexistent service")
+        assert cli.invoke(args, lambda ns: cli._daemon_install_result(
+            ns, tmp_path, target, loaded, already_running=True)) == returncode
+        result = json.loads(capsys.readouterr().out)
+        if returncode:
+            assert result == {"ok": False, "code": 1, "fix": None,
+                              "message": "daemon install: launchctl load failed: nonexistent service"}
+        else:
+            assert result == {"ok": True, "path": str(target)}
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_daemon_install_diff_stays_out_of_json_until_success(dry_run, capsys):
+    from types import SimpleNamespace
+
+    report = {"ok": True, "path": "nonexistent", "diff": "+ nonexistent\n",
+              "changed_events": ["nonexistent-event"]}
+    args = SimpleNamespace(json=True, dry_run=dry_run)
+    result = cli._daemon_hooks_preview(args, report)
+    captured = capsys.readouterr()
+    assert report["diff"] in captured.err
+    if dry_run:
+        assert result == 0
+        assert json.loads(captured.out) == {
+            "ok": True, "path": report["path"], "dry_run": True, "diff": report["diff"]}
+    else:
+        assert result is None and captured.out == ""
+
+
+def test_daemon_status_unavailable_keeps_diagnostics_in_json(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
+    assert cli.main(["daemon", "status", "--json"]) == 69
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False and result["code"] == 69 and result["fix"] is None
+    assert result["ping"] is False and result["message"] == result["detail"]
+
+
 def test_daemon_status_without_a_daemon_is_69(root, capsys):
     """C-17.3, C-5.8 `daemon status` reports an absent socket and lock and exits 69."""
     assert cli.main(["daemon", "status"]) == 69

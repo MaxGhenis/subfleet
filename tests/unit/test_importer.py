@@ -2068,8 +2068,11 @@ def test_a_conversation_store_newer_than_this_build_refuses_the_import(v1, capsy
     connection.close()
     capsys.readouterr()
     assert importer.main(["--legacy-cockpit", "--state-root", str(v1["root"]), "--v1-state", str(v1["state"]),
-                          "--claude-dir", str(v1["claude"])]) == 1
-    err = capsys.readouterr().err
+                          "--claude-dir", str(v1["claude"]), "--json"]) == 1
+    out, err = capsys.readouterr()
+    result = json.loads(out)
+    assert result["ok"] is False and result["code"] == 1 and result["fix"] is None
+    assert result["message"] in err
     assert "subfleet import: schema:" in err and "schema 99" in err
     assert not conversations(v1["root"], "SELECT * FROM conversations")
 
@@ -2644,3 +2647,19 @@ def test_v1_fixture_uses_real_process_identity_where_the_host_allows_it(v1, proc
     assert LIVE_PID == os.getpid() and DEAD_PID != 999_999_991
     assert importer.procs.identity(LIVE_PID) is not None
     assert importer.procs.identity(DEAD_PID) is None
+
+
+def test_import_schema_refusal_keeps_both_versions(tmp_path, monkeypatch, capsys):
+    from subfleet.store import SchemaVersionError
+
+    def bad_store(*args, **kwargs):
+        raise SchemaVersionError("store schema 989 is newer than supported schema 987")
+
+    monkeypatch.setattr(importer, "Store", bad_store)
+    assert importer.main(["--dry-run", "--json", "--state-root", str(tmp_path),
+                          "--home", str(tmp_path / "nonexistent-home")]) == 1
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert json.loads(captured.out) == {
+        "ok": False, "code": 1, "message": "import: store schema 989 is newer than supported schema 987",
+        "fix": "run the import from the build that wrote the store"}
