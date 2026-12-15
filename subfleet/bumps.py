@@ -78,7 +78,7 @@ def change(store: Store, policy: dict, args: BumpArgs, clock) -> dict:
     caller = args.caller_session.strip() if isinstance(args.caller_session, str) else ""
     allowed = admission_settings(policy)["bump_callers"] or ()
     if not caller or caller.lower() not in {item.strip().lower() for item in allowed}:
-        raise AdapterError("this caller cannot change priority bumps", reason="bump-not-allowed")
+        raise AdapterError("bump: this caller is not allowed by admission.bump_callers", reason="bump-not-allowed")
     if (not isinstance(args.job_id, str) or not isinstance(args.clear, bool)
             or args.reason is not None and (not isinstance(args.reason, str) or len(args.reason) > 500)):
         raise AdapterError("bump requires a job id, boolean clear and optional reason up to 500 characters",
@@ -90,7 +90,7 @@ def change(store: Store, policy: dict, args: BumpArgs, clock) -> dict:
         now = clock()
         job = tx.execute("SELECT kind,state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if not job:
-            raise AdapterError("no such job", reason="bump-unknown-job")
+            raise AdapterError("bump: no such job", reason="bump-unknown-job")
         live = {row["job_id"]: row for row in listing(tx.execute, now)}
         if args.clear:
             if job_id in live:
@@ -99,9 +99,9 @@ def change(store: Store, policy: dict, args: BumpArgs, clock) -> dict:
         if job_id in live:
             return live[job_id]
         if job["state"] not in ("queued", "waiting") or job["kind"] == "turn":
-            raise AdapterError("only a queued or waiting detached job can be bumped", reason="bump-not-waiting")
+            raise AdapterError("bump: only a queued or waiting detached job can be bumped", reason="bump-not-waiting")
         if len(live) >= 2:
-            raise AdapterError("two jobs already have live priority bumps", reason="bump-cap")
+            raise AdapterError("bump: two jobs already have live priority bumps", reason="bump-cap")
         key = "bump:" + job_id
         _remove(tx, job_id, now, "expired")
         expires = (datetime.fromisoformat(now) + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
