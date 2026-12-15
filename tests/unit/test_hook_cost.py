@@ -74,7 +74,7 @@ def test_a_hooks_refused_connect_after_busy_asks_about_the_holder_once(tmp_path,
     """C-16.7: after a busy answer, even an opted-out hook client asks once whether the lock's holder lives.
 
     C-15.6's opt-out covers a plain refused connect (`unreachable`, tested above), never this case: a dead
-    holder after busy is an absent daemon and ends the loop (#232 review r5, P2).
+    holder after busy starts a bounded outage (C-15.4).
     """
     quiet = Client(tmp_path, verify_lock=False)
     asked = []
@@ -83,12 +83,9 @@ def test_a_hooks_refused_connect_after_busy_asks_about_the_holder_once(tmp_path,
     assert len(asked) == 1
 
 
-def test_the_hook_loop_ends_at_once_on_a_dead_holder_after_busy(tmp_path):
-    """#232 review r5's executed shape: busy, then refused with a dead holder. The hook ends at once.
-
-    At 1717ee7fc the loop took every such refusal as busy and polled until its deadline (28.6 s of a 30 s budget,
-    33 connects, no `ps`); release and this fix ask once and return.
-    """
+def test_the_hook_bounds_a_dead_holder_after_busy(tmp_path, monkeypatch):
+    """C-15.4: one lock probe identifies the outage. No retry repeats that probe."""
+    monkeypatch.setattr(client_module, "RESTART_WINDOW_S", 2.0)
     clock = [0.0]
     calls, asked = [], []
 
@@ -113,5 +110,6 @@ def test_the_hook_loop_ends_at_once_on_a_dead_holder_after_busy(tmp_path):
     rc = hooks._wait_and_deliver(Crashed(tmp_path), "s-1", "j-1", 30.0, stderr=None,
                                  now=lambda: clock[0], sleep=sleep)
     assert rc == 0
-    assert calls == ["wait", "wait"] and len(asked) == 1
-    assert clock[0] < 1.0
+    assert len(calls) > 2 and set(calls) == {"wait"}
+    assert asked == [{"deadline_at": 28.0}]
+    assert 2.0 < clock[0] <= 3.05

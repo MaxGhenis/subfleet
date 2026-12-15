@@ -61,13 +61,14 @@ from .client import (
     DEFAULT_TIMEOUT_S,
     DaemonError,
     DaemonStopped,
-    is_stopped,
     DaemonUnavailable,
-    REFUSED_UNVERIFIED_MAX_S,
-    busy_pause,
-    refused_while_busy,
     OutcomeUnknown,
     ResponseLost,
+    RestartWindow,
+    busy_pause,
+    daemon_identity,
+    is_stopped,
+    refused_while_busy,
     same_process,
     state_root,
 )
@@ -115,6 +116,7 @@ PING_STDIN_WAIT_S = 2.0
 PING_STDIN_WAIT_MAX_S = 86400.0
 PING_STDIN_WAIT_ENV = "SUBFLEET_PING_STDIN_WAIT_S"
 STDIN_MAX_BYTES = 8 * 1024 * 1024
+WAIT_TRANSPORT_SLACK_S = 15    # time to receive the reply after the server poll
 WAIT_BACKOFF_MAX_S = 5.0        # cap on the pause after an immediate long poll
 PLIST_LABEL = "com.subfleet.daemon"
 PLIST_PATH = "~/Library/LaunchAgents/com.subfleet.daemon.plist"
@@ -1380,7 +1382,7 @@ def _run_result(args: argparse.Namespace, submit: protocol.SubmitArgs, result: d
         return int(Exit.OK)
     if _json_errors.get() is not None:
         _json_errors.set({"stage": "wait", "job_id": job_id, "request_id": request_id})
-    return wait_jobs(args, [job_id], timeout=None, quiet=args.json)
+    return wait_jobs(args, [job_id], timeout=None, quiet=args.json, reached=True)
 
 
 # --- run --batch (C-17.7) ------------------------------------------------------
@@ -1683,7 +1685,7 @@ def _report_batch(args: argparse.Namespace, prepared: list[tuple[str, protocol.S
         return _report_error(Exit.DAEMON_UNAVAILABLE, str(gone), gone.fix)
     mode, _reason = launch_mode(args)
     if submitted and not stopped and (bool(args.attach) or mode == "sync"):
-        waited = wait_jobs(args, submitted, timeout=None, quiet=args.json)
+        waited = wait_jobs(args, submitted, timeout=None, quiet=args.json, reached=True)
         return worst or waited
     return worst
 
@@ -1815,10 +1817,32 @@ def _wait_summary(job: dict[str, Any]) -> str:
             + (f" · {capability}" if capability else ""))
 
 
+def _wait_answered(window: RestartWindow, client: Client,
+                   identity: tuple[Any, Any] | None) -> tuple[Any, Any] | None:
+    current = daemon_identity(client)
+    if window.answered():
+        restarted = identity is not None and current is not None and current != identity
+        note(f"{PROG} wait: daemon {'restarted' if restarted else 'answered again'}; still waiting")
+    return current
+
+
+def _wait_unknown(pending: set[str], mine: str | None, last: bool) -> None:
+    """C-17.3: the waiter lost contact. It learned no terminal outcome."""
+    if len(pending) == 1 and not (mine or last):
+        check = f"{PROG} runs show {shlex.quote(next(iter(pending)))}"
+    else:
+        check = f"{PROG} runs" + (" --mine" if mine else " --last 1" if last else "")
+    note(f"{PROG} wait: the job's state is unknown. Check with {check}")
+
+
 def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
               timeout: float | None, mine: str | None = None,
-              last: bool = False, quiet: bool = False) -> int:
-    """Loop the daemon's long poll until terminal or `--timeout` (C-15.4)."""
+              last: bool = False, quiet: bool = False, reached: bool = False) -> int:
+    """Loop the daemon's long poll until terminal or `--timeout` (C-15.4).
+
+    An answered submit or kill counts as reaching a daemon before poll one.
+    Only the read is repeated, even when its first reply was lost.
+    """
     started = time.monotonic()
     requested = {str(job_id) for job_id in ids}
     pending = set(requested)
@@ -1832,12 +1856,38 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
     retired_in_answers: set[str] = set()
     idle_polls = 0
     busy: DaemonError | None = None
-    busy_streak = 0
-    unverified_since: float | None = None     # refused after busy, with a lock that cannot say
+    streak = 0
+    window = RestartWindow()
+    lost: Exception | None = None
+    answered_at = started
+    deadline_at = None if timeout is None else started + timeout
+    as_json = quiet or bool(getattr(args, "json", False))
+    refused = False                           # the daemon answered, and said no
+
+    def report_finished() -> int:
+        worst = int(Exit.OK)
+        for job_id, job in sorted(finished.items()):
+            if as_json:
+                emit(job)
+            else:
+                note(_wait_summary(job))
+            worst = max(worst, exit_for_job(job, quiet=as_json))
+        return worst
+
+    def end_early() -> None:
+        """C-15.4: report the jobs that did end. If the daemon was lost and not a
+        refusal, the rest are in a state this wait doesn't know."""
+        report_finished()
+        if refused and finished:
+            _offer_waited(client, finished.values())     # C-15.3: the daemon is up to mark them
+        if reached and not refused:
+            _wait_unknown(pending, mine, last)
+
     try:
-        client = _client(args, timeout=WAIT_POLL_MAX_S + 15)
+        client = _client(args, timeout=WAIT_POLL_MAX_S + WAIT_TRANSPORT_SLACK_S)
+        identity = daemon_identity(client)
         while True:
-            remaining = None if timeout is None else timeout - (time.monotonic() - started)
+            remaining = None if deadline_at is None else deadline_at - time.monotonic()
             if remaining is not None and remaining <= 0:
                 timed_out = True
                 break
@@ -1848,8 +1898,9 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
             before = time.monotonic()
             # `--timeout` is a wall-clock bound: a wedged daemon must still end
             # in exit 124, not in a socket error (C-15.4, C-17.3).
-            budget = deadline + 15 if remaining is None else min(
-                deadline + 15, remaining)
+            budget = deadline + WAIT_TRANSPORT_SLACK_S
+            if remaining is not None:
+                budget = min(budget, remaining)
             try:
                 # C-16.7: busy is an empty poll here, and this loop asks again, so
                 # the next poll has its whole deadline. A retry inside `call` would
@@ -1857,62 +1908,67 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 # transport budget, and a lost answer would end even an unbounded
                 # `wait` (review of 3c8fe55, P1; #55 on main).
                 result = client.call("wait", _asdict(poll), timeout=budget, retry_busy=False)
-            except ProtocolError:
-                if timeout is not None and timeout - (time.monotonic() - started) <= 0:
+            except (DaemonError, DaemonUnavailable, ProtocolError) as exc:
+                # Diagnosis can use the last probe slot. A poll cut by our
+                # own --timeout is never the start of a daemon outage.
+                now = time.monotonic()
+                if deadline_at is not None and now >= deadline_at:
                     timed_out = True
+                    if isinstance(exc, DaemonError):
+                        window.answered()       # too late for the wait, but no outage now
                     break
-                raise
-            except (DaemonError, DaemonUnavailable) as exc:
-                # Failure diagnosis can consume the remaining probe-slot wait.
-                # The overall wait deadline still determines its timeout exit.
-                if timeout is not None and time.monotonic() - started >= timeout:
-                    timed_out = True
-                    break
-                # C-15.10: a daemon older than `retired` calls a job retention
-                # retired under a resolver's poll unknown. One this call did not
-                # name is skipped, once; the next poll's `list` no longer names it.
-                gone = _unknown_job(exc) if adopting else None
-                if gone is not None and gone not in requested and gone not in retired:
-                    retired.add(gone)
-                    pending.discard(gone)
-                    continue
-                # C-16.7: a daemon at its connection cap answers "try again
-                # shortly" before it reads the poll. The loop does, backing off,
-                # inside `--timeout` (review of the descriptor hotfix, F8). A
-                # connect refused after a busy answer is the same busy daemon
-                # behind a full listen backlog, never an absent one (review r2, P1).
-                if isinstance(exc, DaemonUnavailable):
-                    verdict = None if busy is None else refused_while_busy(
-                        client, exc, deadline_at=None if timeout is None else started + timeout)
-                    if busy is None or verdict is False:
+                if isinstance(exc, DaemonError):
+                    # C-15.10: older daemons report a retired resolver job as
+                    # unknown. This too is an answer, even when we skip it.
+                    gone = _unknown_job(exc) if adopting else None
+                    skip = gone is not None and gone not in requested and gone not in retired
+                    if not (skip or exc.busy):
+                        refused = True      # a refusal ends the wait, so no "still waiting"
                         raise
-                    if verdict is None and timeout is None:
-                        # The lock cannot say whether the daemon lives: busy for a
-                        # bounded time only, since this loop has no deadline of its
-                        # own; with `--timeout`, that bounds it (review of 1efa0ef, P3).
-                        unverified_since = unverified_since or time.monotonic()
-                        if time.monotonic() - unverified_since > REFUSED_UNVERIFIED_MAX_S:
+                    reached, answered_at = True, now
+                    identity = _wait_answered(window, client, identity)
+                    if skip:
+                        retired.add(gone)
+                        pending.discard(gone)
+                        busy, streak = None, 0
+                        continue
+                    busy = exc
+                elif isinstance(exc, (DaemonUnavailable, ResponseLost)):
+                    if isinstance(exc, DaemonStopped) or (isinstance(exc, DaemonUnavailable) and not reached):
+                        raise
+                    # C-16.7: only the same busy daemon can have a full
+                    # backlog. A bounded wait can tolerate an uncertain lock.
+                    backlog = False
+                    if (busy is not None and isinstance(exc, DaemonUnavailable)
+                            and daemon_identity(client) == identity):
+                        verdict = refused_while_busy(client, exc, deadline_at=deadline_at)
+                        backlog = verdict is True or (verdict is None and deadline_at is not None)
+                        now = time.monotonic()
+                        if deadline_at is not None and now >= deadline_at:
+                            timed_out = True
+                            break
+                    if not backlog:
+                        reached, busy, lost = True, None, exc
+                        if not window.lost(now):
+                            note(f"{PROG} wait: the daemon has not answered for "
+                                 f"{now - answered_at:.0f}s, and the {window.seconds:g}s "
+                                 f"restart window from its first failed poll has passed")
                             raise
-                    else:
-                        unverified_since = None
-                elif not exc.busy:
-                    raise
                 else:
-                    busy, unverified_since = exc, None
-                busy_streak += 1
-                pause = busy_pause(busy_streak)
-                if timeout is not None:
-                    left = timeout - (time.monotonic() - started)
-                    if left <= 0:
-                        timed_out = True
-                        break
-                    pause = min(pause, left)
+                    raise
+                streak += 1
+                pause = busy_pause(streak)
+                if deadline_at is not None:
+                    pause = min(pause, max(0.0, deadline_at - time.monotonic()))
                 time.sleep(pause)
                 continue
-            if timeout is not None and time.monotonic() - started > timeout:
+            now = time.monotonic()
+            if deadline_at is not None and now > deadline_at:
                 timed_out = True
+                window.answered()
                 break
-            busy, busy_streak, unverified_since = None, 0, None
+            busy, streak, reached, answered_at = None, 0, True, now
+            identity = _wait_answered(window, client, identity)
             if adopting:
                 reported = {job_id for job_id in _retired_from_wait(result) if job_id not in requested}
                 retired_in_answers.update(reported)
@@ -1942,53 +1998,53 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 # A daemon whose long poll returns at once must not be polled
                 # five times a second; back off instead (C-15.4, C-16.4).
                 pause = min(WAIT_BACKOFF_MAX_S, 0.2 * (2 ** min(idle_polls, 5)))
-                if remaining is not None:
-                    pause = min(pause, max(0.0, timeout - (time.monotonic() - started)))
+                if deadline_at is not None:
+                    pause = min(pause, max(0.0, deadline_at - time.monotonic()))
                 time.sleep(pause)
-    except DaemonUnavailable as exc:
+    except (DaemonUnavailable, DaemonError, ProtocolError, OSError) as exc:
         _note_retired_before_error(retired, retired_in_answers, exc)
-        return _daemon_down(exc)
-    except DaemonError as exc:
-        _note_retired_before_error(retired, retired_in_answers, exc)
-        return _daemon_error(exc)
-    except ProtocolError as exc:
-        _note_retired_before_error(retired, retired_in_answers, exc)
-        return _protocol_failure(exc)
-    except OSError as exc:
-        _note_retired_before_error(retired, retired_in_answers, exc)
-        return fail(Exit.OPERATIONAL, str(exc))
+        # The client lets some transport errors out raw (e.g. creating the socket
+        # in _call_once), so an OSError is reported here as `main` would report it.
+        # The last line is then still the one about the jobs.
+        code = (_daemon_down(exc) if isinstance(exc, DaemonUnavailable)
+                else _daemon_error(exc) if isinstance(exc, DaemonError)
+                else _protocol_failure(exc) if isinstance(exc, ProtocolError)
+                else fail(Exit.OPERATIONAL, str(exc)))
+        end_early()
+        return code
 
-    worst = int(Exit.OK)
-    as_json = quiet or bool(getattr(args, "json", False))
+    silent = timed_out and window.since is not None     # the deadline passed during an outage
     if timed_out and busy is not None:
         note(f"{PROG} wait: the daemon was still busy ({busy}); the jobs are unaffected")
-    for job_id, job in sorted(finished.items()):
-        if as_json:
-            emit(job)
-        else:
-            note(_wait_summary(job))
-        worst = max(worst, exit_for_job(job, quiet=as_json))
+    if silent:
+        note(f"{PROG} wait: the daemon has not answered for "
+             f"{time.monotonic() - answered_at:.0f}s ({lost})")
+    worst = report_finished()
     if finished:
         _offer_waited(client, finished.values())
     elapsed = time.monotonic() - started
     for job_id in sorted(pending):
         if as_json:
-            emit({"job_id": job_id, "state": "running", "timeout": True,
+            emit({"job_id": job_id, "state": "unknown" if silent else "running", "timeout": True,
                   "waited_s": round(elapsed, 1)})
         else:
-            note(f"{PROG} wait: {job_id} still running after {elapsed:.0f}s (timeout)")
+            note(f"{PROG} wait: {job_id} " + ("not known to have ended" if silent else "still running")
+                 + f" after {elapsed:.0f}s (timeout)")
         worst = max(worst, int(Exit.WAIT_TIMEOUT))
     if timed_out and not pending and not finished:
         # --mine and --last never seed `pending`, so a deadline that expires
         # before the daemon names a job is still a timeout, not success.
         if as_json:
-            emit({"state": "running", "timeout": True, "waited_s": round(elapsed, 1)})
+            emit({"state": "unknown" if silent else "running", "timeout": True,
+                  "waited_s": round(elapsed, 1)})
         else:
             note(f"{PROG} wait: nothing reached a terminal state in "
                  f"{elapsed:.0f}s (timeout)")
         worst = max(worst, int(Exit.WAIT_TIMEOUT))
     if retired:
         note(_retired_note(retired))
+    if silent:
+        _wait_unknown(pending, mine, last)
     return worst
 
 
@@ -2647,7 +2703,7 @@ def cmd_kill(args: argparse.Namespace) -> int:
         except ProtocolError as exc:
             worst = max(worst, _protocol_failure(exc))
     if args.wait and killed:
-        return max(worst, wait_jobs(args, killed, timeout=args.timeout))
+        return max(worst, wait_jobs(args, killed, timeout=args.timeout, reached=True))
     return worst
 
 

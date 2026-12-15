@@ -466,6 +466,22 @@ def no_desktop_store(tmp_path_factory, monkeypatch):
         monkeypatch.setenv(name, str(base / relative))
 
 
+#: What an agent's shell adds to the environment, and `cli.caller_family` and
+#: `cli.session_source` read (C-6.5, C-25.1).
+CALLER_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+                  "SUBFLEET_SESSION_ID", "SUBFLEET_CALLER_FAMILY")
+
+
+@pytest.fixture(autouse=True)
+def no_ambient_caller(monkeypatch):
+    """The calling agent's identity belongs to whoever runs the tests. CI has none,
+    but a Claude or Codex session's shell names one, and 18 tests of
+    `test_sessions_cli` failed only there (2026-12-13). A test about a caller sets
+    the marker it means, and its `setenv` wins."""
+    for name in CALLER_MARKERS:
+        monkeypatch.delenv(name, raising=False)
+
+
 #: C-6.13: a machine with nothing to do, which no guard holds anything for.
 QUIET_MACHINE = {"load1": 0.5, "load5": 0.5, "cpus": 8, "memory_pressure": 1, "observed_at": 0.0}
 

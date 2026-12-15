@@ -180,11 +180,41 @@ class DaemonError(Exception):
         return self.code == Exit.DAEMON_UNAVAILABLE
 
 
-#: C-16.7: how long a loop with no deadline of its own keeps taking refused
-#: connects after a busy answer as busy while `daemon.lock` cannot say whether its
-#: holder lives (no lock, no usable pid, `ps` blocked by a sandbox); past it the
-#: daemon is reported absent (review of 4fc5b49, P2).
-REFUSED_UNVERIFIED_MAX_S = 60.0
+# C-15.4. Allow for a slow restart and for starvation like the four-minute
+# outage on 2026-10-10 (D-DS1). Each outage starts at the first failed poll.
+RESTART_WINDOW_S = 300.0
+
+
+class RestartWindow:
+    """Track consecutive failures of a poll that is safe to repeat."""
+
+    def __init__(self):
+        self.seconds = RESTART_WINDOW_S
+        self.since: float | None = None
+
+    def lost(self, now: float) -> bool:
+        """Record a failed poll and return whether to ask again."""
+        if self.since is None:
+            self.since = now
+        return now - self.since <= self.seconds
+
+    def answered(self) -> bool:
+        """An answer ends any outage, even if the daemon was busy."""
+        ended = self.since is not None
+        self.since = None
+        return ended
+
+
+def daemon_identity(client: Any) -> tuple[Any, Any] | None:
+    """Read the lock's process identity without probing liveness (C-5.13)."""
+    read = getattr(client, "lock_info", None)
+    try:
+        info = read() if callable(read) else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(info, dict) or not info.get("pid"):
+        return None
+    return info["pid"], info.get("proc_start")
 
 
 def refused_while_busy(client: Any, exc: BaseException, *,
@@ -192,9 +222,8 @@ def refused_while_busy(client: Any, exc: BaseException, *,
     """C-16.7: whether a `DaemonUnavailable` that followed a busy answer is that busy
     daemon's full listen backlog. True: a refused connect (ECONNREFUSED) while
     `daemon.lock` names a living daemon, so busy. None: refused, but the lock
-    cannot say whether its holder lives, which a caller with no deadline of its own
-    takes as busy for at most `REFUSED_UNVERIFIED_MAX_S` (a busy daemon must not
-    send a sandboxed caller, which cannot run `ps`, offline). False: a socket gone
+    cannot say whether its holder lives. Bounded callers treat this as busy.
+    An unbounded CLI wait uses the restart window. False: a socket gone
     (the daemon stopped and unlinked it), a holder that is dead, or any other
     failure, so absent, and no loop asks for ever (reviews of eac0706 and
     4fc5b49). The lock check costs a `ps` and a `sysctl`, paid only on this path."""
