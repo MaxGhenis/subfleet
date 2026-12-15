@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 import json
+import re
 import socket
 import subprocess
 import tempfile
@@ -80,6 +81,62 @@ def logs(h: Harness) -> str:
     """The daemon's own log and the child's stdout and stderr."""
     path = h.root / "daemon.log"
     return (path.read_text(errors="replace") if path.exists() else "") + "\n" + h.log_text()
+
+
+#: C-5.10's records that carry a failure's cause, traceback included: a worker's, the
+#: control loop's and a request's. A traceback under any other line (an uncaught
+#: exception, a thread's, an unraisable one's) is a crash.
+CAUSE_RECORD = re.compile(r"^(worker \S+ failed: |control iteration failed: |request \S+ failed: )")
+#: What running out of descriptors raises: the kernel's EMFILE, or SQLite's open
+#: failure, which carries no errno. The store's database exists throughout the test,
+#: so SQLite cannot open it only for want of a descriptor.
+EXHAUSTION = ("OSError: [Errno 24] Too many open files",
+              "sqlite3.OperationalError: unable to open database file")
+CHAINED = ("The above exception was the direct cause of the following exception:",
+           "During handling of the above exception, another exception occurred:")
+
+
+def stray_tracebacks(text: str) -> list[tuple[str, str]]:
+    """Report the owner and the offending exception or group line.
+
+    Only plain tracebacks from C-5.10 cause records of descriptor exhaustion pass.
+    A chained traceback keeps the owner of its first traceback. Every exception in
+    the chain must be exhaustion.
+    """
+    lines = text.splitlines()
+    nonblank = [i for i, line in enumerate(lines) if line.strip()]
+    stray, owner = [], ""
+    checked = -1
+    for pos, at in enumerate(nonblank):
+        if at <= checked:
+            continue
+        line = lines[at]
+        chained = pos > 0 and lines[nonblank[pos - 1]] in CHAINED
+        grouped = line.lstrip(" \t+|") == "Exception Group Traceback (most recent call last):"
+        # CPython omits the heading for an unraised group. Match the margin
+        # and exception count, so source lines starting with operators pass.
+        if grouped or re.match(r"^[ \t]*\| .*\(\d+ sub-exceptions?\)$", line):
+            if not chained:
+                owner = lines[at - 1] if at else ""
+            stray.append((owner, line))
+            checked = at
+            while checked + 1 < len(lines) and re.match(r"^[ \t]*[+|][ -]", lines[checked + 1]):
+                checked += 1
+            continue
+        if line == "Traceback (most recent call last):":
+            checked = next((i for i in range(at + 1, len(lines))
+                            if not lines[i].startswith((" ", "\t"))), len(lines))
+        elif chained or (pos + 1 < len(nonblank) and lines[nonblank[pos + 1]] in CHAINED):
+            # A plain cause may also have been printed without a traceback.
+            checked = at
+        else:
+            continue
+        if not chained:
+            owner = lines[at - 1] if at else ""
+        raised = lines[checked] if checked < len(lines) else ""
+        if not (CAUSE_RECORD.match(owner) and raised.startswith(EXHAUSTION)):
+            stray.append((owner, raised))
+    return stray
 
 
 @pytest.fixture
@@ -220,4 +277,80 @@ def test_c16_6_emfile_from_accept_is_waited_out_under_a_real_kernel_limit(harnes
     assert h.process.poll() is None
     counts = h.call("daemon.status")["descriptors"]
     assert counts["accept_failures"] > 0 and counts["idle_closed"] > 0, counts
-    assert "Traceback" not in logs(h)
+    # The limit starves the daemon's own work too, which C-16.7's storm test above does
+    # not: a worker that cannot open the store then logs its cause, traceback included
+    # (C-5.10). Only such a traceback may appear; any other is a crash.
+    assert not stray_tracebacks(logs(h)), logs(h)
+
+
+#: The worker record CI logged under the kernel limit at 7fd1546d1 (run 46175783856,
+#: Python 3.12 shard 3/7), frames shortened.
+CI_CAUSE = """accept failed: EMFILE (6 in a row, 47 connections open, 64 descriptors, next try in 0.5 s)
+worker admission failed: OperationalError (1 in a row, next try in 0.5 s)
+Traceback (most recent call last):
+  File "subfleet/daemon.py", line 5773, in done
+  File "subfleet/store.py", line 698, in _open_reader
+sqlite3.OperationalError: unable to open database file
+client connections: 1 idle connections closed so far (48 of 500 held)
+accept recovered after 6 failures
+"""
+
+
+def test_c16_6_only_a_cause_record_of_exhaustion_may_carry_a_traceback():
+    """The kernel-limit test's log check, read on texts: C-5.10's cause record of a
+    descriptor shortfall passes, and every other traceback is reported."""
+    assert stray_tracebacks(CI_CAUSE) == []
+    assert stray_tracebacks("accept failed: EMFILE\naccept recovered after 3 failures\n") == []
+    chained = CI_CAUSE.replace("sqlite3.OperationalError: unable to open database file\n",
+                               "OSError: [Errno 24] Too many open files\n\n" + CHAINED[0] + "\n\n"
+                               "Traceback (most recent call last):\n  File \"x.py\", line 1, in f\n"
+                               "sqlite3.OperationalError: unable to open database file\n")
+    assert stray_tracebacks(chained) == []
+    # A thread that died, whatever it raised, is a crash.
+    thread = CI_CAUSE.replace("worker admission failed: OperationalError (1 in a row, next try in 0.5 s)",
+                              "Exception in thread lookups_0")
+    assert stray_tracebacks(thread) == [("Exception in thread lookups_0",
+                                         "sqlite3.OperationalError: unable to open database file")]
+    uncaught = "uncaught exception\nTraceback (most recent call last):\n  File \"x.py\", line 1\nOSError: [Errno 24] Too many open files\n"
+    assert len(stray_tracebacks(uncaught)) == 1
+    # A cause record of anything but exhaustion is reported, and so is one chained to it.
+    other = CI_CAUSE.replace("sqlite3.OperationalError: unable to open database file",
+                             "sqlite3.OperationalError: database is locked")
+    assert stray_tracebacks(other) == [("worker admission failed: OperationalError (1 in a row, next try in 0.5 s)",
+                                        "sqlite3.OperationalError: database is locked")]
+    mixed = chained.replace("line 1, in f\nsqlite3.OperationalError: unable to open database file",
+                            "line 1, in f\nKeyError: 'job'")
+    assert stray_tracebacks(mixed) == [("worker admission failed: OperationalError (1 in a row, next try in 0.5 s)",
+                                        "KeyError: 'job'")]
+    # A traceback with no line before it has no owner.
+    assert len(stray_tracebacks("Traceback (most recent call last):\nOSError: [Errno 24] Too many open files\n")) == 1
+
+
+def test_c16_6_grouped_traceback_is_rejected_under_a_cause_record():
+    owner = "worker admission failed: ExceptionGroup (1 in a row, next try in 0.5 s)"
+    heading = "  + Exception Group Traceback (most recent call last):"
+    grouped = f"""{owner}
+{heading}
+  |   File "nonexistent_fixture.py", line 1, in run
+  | ExceptionGroup: descriptor exhaustion (1 sub-exception)
+  +-+---------------- 1 ----------------
+    | OSError: [Errno 24] Too many open files
+    +------------------------------------
+"""
+    assert stray_tracebacks(grouped) == [(owner, heading)]
+
+
+@pytest.mark.parametrize("separator", CHAINED)
+@pytest.mark.parametrize("cause", [
+    "KeyError: 'nonexistent-job'",
+    """  | ExceptionGroup: x (1 sub-exception)
+  +-+---------------- 1 ----------------
+    | KeyError: 'nonexistent-job'
+    +------------------------------------""",
+])
+def test_c16_6_unraised_cause_cannot_borrow_an_earlier_exhaustion_record(separator, cause):
+    owner = "worker admission failed: OSError (1 in a row, next try in 0.5 s)"
+    tail = f"\n\n{separator}\n\nTraceback (most recent call last):\n{EXHAUSTION[0]}\n"
+    assert stray_tracebacks(CI_CAUSE + f"{owner}\n{cause}" + tail) == [(owner, cause.splitlines()[0])]
+    assert stray_tracebacks(CI_CAUSE + f"{owner}\n{EXHAUSTION[1]}" + tail) == []
+    assert stray_tracebacks(CI_CAUSE + f"uncaught\n{EXHAUSTION[1]}" + tail)

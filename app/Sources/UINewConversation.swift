@@ -43,7 +43,9 @@ struct NewConversationDraftView: View {
                     VStack(alignment: .leading, spacing: Theme.space.step) {
                         Text(check.reason ?? "This folder cannot be used.")
                         if let fix = check.fix { Text(fix).foregroundStyle(Theme.text.secondary.color) }
-                        Button("Use a new scratch folder", action: model.useNewScratchFolder)
+                        if check.model_refused != true {
+                            Button("Use a new scratch folder", action: model.useNewScratchFolder)
+                        }
                     }
                 }
             } else if model.newDraft.workspaceCheck == nil {
@@ -116,7 +118,10 @@ struct NewConversationDraftView: View {
             model.validateNewDraftWorkspace()
         }
         .onChange(of: model.newDraft.workspace) { _, _ in model.validateNewDraftWorkspace() }
-        .onChange(of: model.newDraft.settings.model) { _, _ in model.reconcileNewDraft() }
+        .onChange(of: model.newDraft.settings.model) { _, _ in
+            model.reconcileNewDraft()
+            model.validateNewDraftWorkspace()
+        }
         .onChange(of: model.newDraft.settings.permission) { _, _ in
             model.newDraft.confirmWiden = false
             model.validateNewDraftWorkspace()

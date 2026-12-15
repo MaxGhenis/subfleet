@@ -31,7 +31,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Sequence
 
-from ..contracts import Exit
+from ..contracts import FULL_ACCESS, Exit, Sandbox
 from ..ids import request_id_arg as validate_request_id
 from ..protocol import ProtocolError
 from . import handoff as handoff_module
@@ -48,7 +48,7 @@ HANDOFF_TARGETS = ("fable", "opus", "sonnet", "haiku", "astra", "terra", "sol")
 TASK_CHOICES = ("lookup", "research", "sweep", "review", "build",
                 "authored-prose", "strategy", "adjudication")
 TIER_CHOICES = ("trivial", "easy", "standard", "hard")
-SANDBOX_CHOICES = ("read-only", "workspace-write")
+SANDBOX_CHOICES = (*(item.value for item in Sandbox), FULL_ACCESS)
 
 
 # --- output, shaped exactly as `subfleet/cli.py` shapes it --------------------
@@ -865,7 +865,7 @@ def add_handoff_flags(parser: argparse.ArgumentParser) -> None:
                         help="what kind of work this is; also picks the sandbox")
     parser.add_argument("--tier", choices=TIER_CHOICES)
     parser.add_argument("-s", dest="s", choices=SANDBOX_CHOICES,
-                        help="sandbox (default: the task's policy permission)")
+                        help="sandbox (default: the task's policy permission; full access requires an eligible task)")
     parser.add_argument("-o", dest="o", metavar="OUT",
                         help="export the deliverable here")
     parser.add_argument("--request-id", metavar="ID", dest="request_id",

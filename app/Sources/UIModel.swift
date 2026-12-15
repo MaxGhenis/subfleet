@@ -817,7 +817,7 @@ final class UIModel: ObservableObject {
     }
 
     /// The check's generation and exact picks prevent a slow previous answer
-    /// from enabling Start after the person changes folder or permission.
+    /// from enabling Start after the person changes folder, model or permission.
     func validateNewDraftWorkspace(selectDefault: Bool = false) {
         guard let engine else { return }
         newDraft.invalidateWorkspaceCheck()
@@ -825,6 +825,7 @@ final class UIModel: ObservableObject {
         let generation = draftWorkspaceChecks
         let provider = newDraft.provider
         let permission = newDraft.settings.permission
+        let model = newDraft.settings.model
         let recovery = failedDrafts.first { $0.id == failedDraftKey }?.create
         let selectingDefault = draftNeedsWorkspaceDefault && (selectDefault || newDraft.workspace == nil)
         let candidates = selectingDefault ? recentWorkspaces() : []
@@ -853,6 +854,7 @@ final class UIModel: ObservableObject {
             draftCheckInFlight = false
             return
         }
+        let previewModel = capabilities.has("workspace.check.model.v1") && !model.isEmpty ? model : nil
         draftCheckInFlight = true
         Task {
             defer { if generation == draftWorkspaceChecks { draftCheckInFlight = false } }
@@ -860,9 +862,11 @@ final class UIModel: ObservableObject {
                 if selectingDefault {
                     var accepted: (String, WorkspaceCheckResult)?
                     for path in candidates {
-                        let result = try await onReads { try engine.checkWorkspace(path, provider: provider, permission: permission) }
-                        guard generation == draftWorkspaceChecks else { return }
-                        if result.ok { accepted = (path, result); break }
+                        let result = try await onReads {
+                            try engine.checkWorkspace(path, provider: provider, permission: permission, model: previewModel)
+                        }
+                        guard generation == draftWorkspaceChecks, model == newDraft.settings.model else { return }
+                        if result.ok || result.model_refused == true { accepted = (path, result); break }
                     }
                     guard generation == draftWorkspaceChecks else { return }
                     draftNeedsWorkspaceDefault = false
@@ -882,16 +886,17 @@ final class UIModel: ObservableObject {
                 // checks the new directory itself before journaling anything.
                 let checkPath = newDraft.workspace ?? paths.support.path
                 let result = try await onReads {
-                    try engine.checkWorkspace(checkPath, provider: provider, permission: permission,
+                    try engine.checkWorkspace(checkPath, provider: provider, permission: permission, model: previewModel,
                                               kind: recovery?.workspace_kind ?? "in-place", allowMain: recovery?.allow_main)
                 }
-                guard generation == draftWorkspaceChecks else { return }
+                guard generation == draftWorkspaceChecks, model == newDraft.settings.model else { return }
                 newDraft.applyWorkspaceCheck(result, workspace: selected, provider: provider, permission: permission)
-                if !result.ok, defaults.string(forKey: "lastWorkspace") == newDraft.workspace {
+                if !result.ok, result.model_refused != true, defaults.string(forKey: "lastWorkspace") == newDraft.workspace {
                     defaults.removeObject(forKey: "lastWorkspace")
                 }
             } catch {
-                guard generation == draftWorkspaceChecks, let selected = newDraft.resolvedWorkspace else { return }
+                guard generation == draftWorkspaceChecks, model == newDraft.settings.model,
+                      let selected = newDraft.resolvedWorkspace else { return }
                 newDraft.applyWorkspaceCheck(WorkspaceCheckResult(ok: false, reason: "Could not check folder: \(error)",
                                                                    fix: "Try again when the daemon is available."),
                                              workspace: selected, provider: provider, permission: permission, transient: true)
@@ -902,7 +907,7 @@ final class UIModel: ObservableObject {
     private func saveNewDraft() {
         guard !restoringComposer else { return }
         var saved = newDraft
-        if saved.workspaceCheck?.ok == false && saved.workspaceCheckTransient != true {
+        if saved.workspaceCheck?.ok == false && saved.workspaceCheck?.model_refused != true && saved.workspaceCheckTransient != true {
             saved.workspace = nil
             saved.scratchWorkspace = nil
             saved.invalidateWorkspaceCheck()
@@ -927,6 +932,7 @@ final class UIModel: ObservableObject {
         let messageID = failedDrafts.first(where: { $0.id == recovering })?.messages.first?.key
             ?? draft.messageID ?? Outbox.newMessageID()
         let checkSupported = state.availability.capabilities.map { $0.has("workspace.check.v1") } ?? true
+        let previewModel = state.availability.capabilities?.has("workspace.check.model.v1") == true ? draft.settings.model : nil
         if !stayHere { draftDestinations[messageID] = token }
         newDraft.isSubmitting = true
         // A conversation the person starts is newer than any click still held.
@@ -937,7 +943,8 @@ final class UIModel: ObservableObject {
                     if draft.workspace == nil { try ensurePrivateDirectory(URL(fileURLWithPath: workspace, isDirectory: true)) }
                     if checkSupported {
                         let check = try engine.checkWorkspace(workspace, provider: draft.provider, permission: draft.settings.permission,
-                                                         kind: recovery?.workspace_kind ?? "in-place", allowMain: recovery?.allow_main)
+                                                              model: previewModel, kind: recovery?.workspace_kind ?? "in-place",
+                                                              allowMain: recovery?.allow_main)
                         guard check.ok else {
                             throw DaemonClientError.daemon(DaemonError(code: 7, message: check.reason ?? "Folder refused", fix: check.fix))
                         }

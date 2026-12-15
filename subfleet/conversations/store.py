@@ -882,6 +882,20 @@ class ConversationStore:
                 self._change(tx, conversation_id, None, None)
         return restored
 
+    def move_retired_model(self, conversation_id: str, message_id: str, old: str, new: str) -> None:
+        """C-11.11: move the stored default and record it once, preserving newer settings."""
+        with self.transaction() as tx:
+            changed = tx.execute(
+                "UPDATE conversations SET settings_json=json_set(settings_json,'$.model',?),updated_at=? "
+                "WHERE conversation_id=? AND json_extract(settings_json,'$.model')=?",
+                (new, utcnow(), conversation_id, old)).rowcount
+            if changed:
+                tx.execute("INSERT INTO events(conversation_id,message_id,attempt_id,source,position,ordinal,kind,data_json,ts) "
+                           "VALUES(?,?,?,'system',?,0,'conversation.model_changed',?,?)",
+                           (conversation_id, message_id, f"system:{conversation_id}", str(uuid.uuid4()),
+                            json.dumps({"from": old, "to": new, "reason": "retired"}), utcnow()))
+                self._change(tx, conversation_id, None, None)
+
     def update_conversation(self, conversation_id: str, **fields: Any) -> dict:
         allowed = {"native_session_id", "title", "lane_id", "settings", "blocked_by", "allow_main", "archived_at",
                    "workspace", "worktree"}
@@ -1009,7 +1023,7 @@ class ConversationStore:
 
     def submit_message(self, *, conversation_id: str, message_id: str, after_message_id: str | None,
                        text: str, attachments: list[str], settings: dict, origin: str = "person",
-                       wake_claim: dict | None = None,
+                       wake_claim: dict | None = None, routed_model: str | None = None,
                        continues: str | None = None, state: str = QUEUED,
                        state_reason: str | None = None,
                        on_accept: Callable[[sqlite3.Connection], None] | None = None,
@@ -1038,6 +1052,12 @@ class ConversationStore:
         if len(attachments) > 8 or len(set(attachments)) != len(attachments):
             raise ConversationError("bad-attachments", "at most 8 distinct attachments")
         digest = message_digest(conversation_id, text, attachments, settings)
+        # Keep the requested settings for digest verification. Only a fresh
+        # model switch can have a different route at acceptance.
+        recorded = defaults = settings
+        if routed_model and routed_model != settings["model"]:
+            recorded = {**settings, "routed_model": routed_model}
+            defaults = {**settings, "model": routed_model}
         now = utcnow()
         # Named by content too, so a racing submit of the same id with other text
         # can never overwrite the text of the one that was accepted.
@@ -1075,9 +1095,13 @@ class ConversationStore:
                 "attachments_json,settings_json,state,state_reason,created_at,updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (message_id, conversation_id, seq, after_message_id, origin, continues, digest, str(text_path),
-                 json.dumps(list(attachments)), json.dumps(settings), state, state_reason, now, now))
-            tx.execute("UPDATE conversations SET updated_at=?, settings_json=? WHERE conversation_id=?",
-                       (now, json.dumps(settings), conversation_id))
+                 json.dumps(list(attachments)), json.dumps(recorded), state, state_reason, now, now))
+            if origin == "failover":
+                # A repair continues an earlier turn. Its settings are not a user edit.
+                tx.execute("UPDATE conversations SET updated_at=? WHERE conversation_id=?", (now, conversation_id))
+            else:
+                tx.execute("UPDATE conversations SET updated_at=?, settings_json=? WHERE conversation_id=?",
+                           (now, json.dumps(defaults), conversation_id))
             if origin == "person":
                 tx.execute("UPDATE conversations SET wake_streak=0,last_wake_at=NULL WHERE conversation_id=?",
                            (conversation_id,))
@@ -2068,6 +2092,8 @@ def _decode_conversation(row: dict) -> dict:
 def _decode_message(row: dict) -> dict:
     out = dict(row)
     out["settings"] = json.loads(out.pop("settings_json"))
+    if "routed_model" in out["settings"]:
+        out["routed_model"] = out["settings"].pop("routed_model")
     out["attachments"] = json.loads(out.pop("attachments_json"))
     out["served"] = json.loads(out.pop("served_json")) if out.get("served_json") else None
     out["resolution"] = json.loads(out.pop("resolution_json")) if out.get("resolution_json") else None

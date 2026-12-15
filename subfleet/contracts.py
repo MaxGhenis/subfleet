@@ -437,10 +437,11 @@ def hold_note(value: Any) -> str | None:
     separator character other than the space), from 1 to `HOLD_NOTE_MAX` of
     them, that the C-23.14 scrubber leaves whole, read from its start or from
     just after any `-` or `_` (`ids.holds_credential`), both as written and as
-    JSON writes it (review r2 of #263, P3-1: the scrubber's URL rule finds no
+    JSON writes it (review r2 of #263, P3-1: release/217's URL rule finds no
     word boundary before `https` in `ühttps://u:<password>@host` and leaves it
     whole, but masks the password in `\\u00fchttps://…`, the form `status
-    --json` and `status.json` carry). Anything else raises ValueError naming
+    --json` and `status.json` carry; since fix r1 of #308 the head's URL rule
+    masks both, and the JSON form is still read). Anything else raises ValueError naming
     the rule it breaks, never the text, and the caller writes nothing. The
     length is checked first, so a longer text is never read for a credential."""
     if value is None:
@@ -497,12 +498,16 @@ def hold_source_shown(source_event: Any) -> Any:
 #: conversation dispatcher creates (C-26.1). `runs --kind` names one of them.
 JOB_KINDS = ("dispatch", "resume", "revive", "gate-review", "handoff", "turn")
 
+#: C-12.12: gate rounds require isolation and conversation turns select their
+#: own access. The other job kinds can carry a full-access request.
+FULL_ACCESS_JOB_KINDS = ("dispatch", "resume", "revive", "handoff")
+
 
 @dataclass(frozen=True)
 class JobSpec:
     """What `submit` carries (C-6)."""
     request_id: str
-    kind: str               # "dispatch" | "probe" | "gate-review" | "revive" | "handoff"
+    kind: str  # JOB_KINDS, or "probe" for a capacity probe
     workdir: str
     prompt_path: str
     task: str | None
@@ -532,11 +537,9 @@ class JobSpec:
     # (`network.codex_workspace_write`), not the job row; Claude's writable
     # launch has it already, and read-only and isolated launches never do.
     network: bool = False
-    # C-12.12, D-FULL-ACCESS1: a writable job its caller asked to run with full
-    # access (`run -s danger-full-access`), which the policy allowed for its task
-    # (`full_access.tasks`). From the job row. A Codex launch drops its sandbox;
-    # a Claude launch is unchanged, since a writable Claude launch has no OS
-    # sandbox to drop.
+    # C-12.12: from the job row. An explicit request or inherited resume access
+    # passed the task policy. Codex drops its OS sandbox while keeping the guard
+    # and any review publication restrictions. Claude uses its ordinary writer launch.
     full_access: bool = False
     # C-12.9, d714: the MCP servers a writable Claude launch starts, none unless
     # the job named them (`run --mcp`), and the daemon's copy of their entries

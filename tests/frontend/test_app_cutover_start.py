@@ -112,8 +112,31 @@ def test_start_creates_and_checks_scratch_before_journaling(cutover_model_probe,
     assert journal["entries"][0]["create"]["workspace"] == reserved
     assert journal["entries"][1]["message"]["text"] == "Hello"
     assert any(c["args"]["workspace"] == reserved for c in out["calls"])
+    model = journal["entries"][0]["create"]["settings"]["model"]
+    checks = [c["args"] for c in out["calls"] if c["op"] == "workspace.check"]
+    assert checks and all(args["model"] == model for args in checks)
     from pathlib import Path
     assert Path(reserved).is_dir() and Path(reserved).stat().st_mode & 0o777 == 0o700
+
+
+def test_folder_only_daemon_receives_no_model(cutover_model_probe, tmp_path, world):
+    caps = world.call("capabilities")
+    caps["capabilities"].remove("workspace.check.model.v1")
+    data = input_for(tmp_path, world, availability=caps, steps=[{"action": "open", "text": "Hello", "confirm": True}])
+    out = show(cutover_model_probe, tmp_path, data)
+    assert out["snapshots"][-1]["draft"]["can_start"]
+    assert out["calls"] and all("model" not in call["args"] for call in out["calls"])
+
+
+def test_model_refusal_preserves_the_selected_folder(cutover_model_probe, tmp_path, world):
+    folder = str(world.workspace)
+    refused = world.call("workspace.check", workspace=folder, model="nonexistent-unknown")
+    data = input_for(tmp_path, world, checks={folder: refused}, steps=[
+        {"action": "open", "text": "Hello", "confirm": True}, {"action": "folder", "path": folder}])
+    draft = show(cutover_model_probe, tmp_path, data)["snapshots"][-1]["draft"]
+    assert not draft["can_start"] and draft["workspaceCheck"]["model_refused"]
+    saved = json.loads((tmp_path / "app/support/new-conversation-draft.json").read_text())
+    assert saved["workspace"] == folder
 
 
 def test_folder_refusal_disables_start_and_scratch_recovers(cutover_model_probe, tmp_path, world):
@@ -184,7 +207,7 @@ def test_discard_withdraws_only_the_selected_draft_and_queued_message(cutover_mo
 
 def test_retry_preserves_ids_and_sends_the_first_message_after_fixed_create(core_probe, tmp_path, world):
     journal_path = tmp_path / "outbox.json"
-    settings = world.settings()
+    settings = world.settings(model="gpt-6-astra")
     mid, original = refused_journal(journal_path, settings)
     created = world.call("conversation.create", request_id="app-second", provider="codex",
                          workspace=str(world.workspace), settings={**settings, "permission": "read-only"})

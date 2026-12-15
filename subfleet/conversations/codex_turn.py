@@ -72,9 +72,10 @@ AGENT_ITEM_TYPES = frozenset({"reasoning", "agentMessage", "commandExecution", "
 
 
 def unified_exec_off(permission: str, network: bool, environ=None) -> bool:
-    """C-23.6: a turn's unified exec is off when the operator switched it off, and
-    always when its shell reaches the network (d260): `write_stdin` runs input
-    the never-rules guard never sees."""
+    """C-23.6: whether a turn asks Codex to turn unified exec off: when the operator
+    switched it off, and always when its shell reaches the network (d260), since
+    `write_stdin` runs input the never-rules guard never sees. Codex 0.169.1 and
+    0.177.3 do not honor the request."""
     environ = os.environ if environ is None else environ
     return environ.get("SUBFLEET_CODEX_UNIFIED_EXEC") == "off" or network_granted(permission, network)
 

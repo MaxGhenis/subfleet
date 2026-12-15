@@ -6,7 +6,7 @@ transactions contain only SQL (C-3.3, C-16.4).
 """
 from __future__ import annotations
 
-from .contracts import FULL_ACCESS, launch_has_shell, launch_capability
+from .contracts import FULL_ACCESS, FULL_ACCESS_JOB_KINDS, launch_has_shell, launch_capability
 from .policy import full_access_permitted, job_needs_shell, resolve_sandbox, routing_chain
 
 import argparse
@@ -51,7 +51,7 @@ from . import bumps, daemon_log, refusals, resource_leases, review_subject, task
 from .actions import demand_verdict
 from . import activity, attempt_tmp, worktree_add
 from .attempt_tmp import AttemptTemp, env_value, probe_tmpdir_rows
-from .conversations.store import canonical_native, native_any_case
+from .conversations.store import ConversationError, canonical_native, native_any_case
 from .conversations.peers import peer_token
 from .adapters import claude_mcp
 from .descriptors import busy_answer, send_reply  # noqa: F401 - busy_answer: the tests' busy line
@@ -78,8 +78,8 @@ from .frozen_stream import InvalidFrozenStream, freeze_stream, read_freeze_recei
 from .lockwatch import LockWatch
 from .waits import WaitHub
 from .policy import (RETENTION_DEFAULTS, PolicyError, admission_settings, cap as policy_cap, check_lane_credentials,
-                     disk_settings, flatten_chain, load_policy, policy_hash, ramp_settings, startup_notes,
-                     resolve_model, turn_cap)
+                     continuation_model, disk_settings, flatten_chain, fresh_models, load_policy,
+                     model_by_id, policy_hash, ramp_settings, resolve_model, startup_notes, turn_cap)
 from .retention import RetentionState, maintenance
 from .retention_notices import expire_outcomes
 from . import retention_delete
@@ -560,35 +560,32 @@ def native_session_lease_key(lane_id: str, session_id: str) -> str:
     return f"native-session:{lane_id}:{canonical_native(session_id)}"
 
 
-def _resume_pin(policy: dict, recorded: Any, model_id: str) -> str:
-    """C-12.4: the model a resume pins for a source attempt that ran at `model_id`.
+def _resume_pin(policy: dict, recorded: Any, model_id: str, *, revive: bool = False) -> str:
+    """C-12.4: an effort hint cannot change identity. Only revives may follow retirement."""
+    short = model_by_id(policy, model_id, hint=recorded)
+    if short is None and revive and isinstance(model_id, str):
+        short = policy.get("retired", {}).get(model_id)
+    if short is None:
+        details = {"model": model_id}
+        message, fix = refusals.render("resume-identity-mismatch", details)
+        raise AdapterError(message, fix=fix, reason="resume-identity-mismatch", details=details)
+    return short
 
-    The attempt's recorded alias, while `resolve_model` still maps it to an entry
-    at that ID (a retired alias included), so the alias's entry supplies the
-    effort. Otherwise the short name of the first current entry with that ID.
-    If no entry holds the ID, return the ID itself for `submit` to refuse at the pin.
+
+def _pinned_model(policy: dict, pin: str, resume: dict | None = None, *, recorded: bool = False) -> str:
+    """Resolve the exact pin for both submit and a prospective why (C-17.2).
+
+    `recorded` marks the model ID a revived session stored: it outranks a retired
+    alias spelled the same and may match a resume-only entry (C-11.11).
     """
-    if isinstance(recorded, str):
-        try:
-            entry = policy["models"].get(resolve_model(policy, recorded, note=False))
-        except PolicyError:
-            entry = None
-        if isinstance(entry, dict) and entry.get("id") == model_id:
-            return recorded
-    return next((short for short, entry in policy["models"].items() if entry["id"] == model_id), model_id)
-
-
-def _pinned_model(policy: dict, pin: str, resume: dict | None = None) -> str:
-    """Resolve the exact pin for both submit and a prospective why (C-17.2)."""
     try:
-        model = resolve_model(policy, pin)
+        model = continuation_model(policy, pin) if recorded else resolve_model(policy, pin)
     except PolicyError:
         pass
     else:
         if resume is None or policy["models"][model]["id"] == resume["model_id"]:
             return model
-    choices = {name: entry["id"] for name, entry in policy["models"].items()
-               if not entry.get("resume_only")}
+    choices = {name: policy["models"][name]["id"] for name in fresh_models(policy)}
     details = {"pin": pin, "models": choices, refusals.RESUME_PIN: resume is not None}
     message, fix = refusals.render("unknown-pinned-model", details)
     raise AdapterError(message, code=7, fix=fix, reason="unknown-pinned-model", details=details)
@@ -702,13 +699,85 @@ HEADLESS_PREAMBLE = (
 #: `ps` read was running, or the table, its boot identity or the guardian could
 #: not be read). `_schedule` counts it as neither a success, which would clear
 #: the key's failure count, nor a failure. `_retention` returns it for a delete
-#: step it took while the hourly pass was due (C-8.7, d3085).
+#: step it took while the hourly pass was due (C-8.7, d3085), and `_wake_callers`
+#: returns it when its scan gate is closed.
 DEFERRED = object()
 
 
 def worker_retry_delay(failures: int) -> float:
     """C-5.10: seconds before a worker that has raised `failures` times in a row is tried again."""
     return min(WORKER_RETRY_CEILING_S, WORKER_RETRY_BASE_S * 2 ** min(max(failures, 1) - 1, 16))
+
+
+#: C-5.10: the first failure of a paced streak, then the 33rd, 65th, ...
+WORKER_CAUSE_EVERY = 32
+#: C-5.10: distinct causes remembered before starting again.
+TRACED_CAUSES_MAX = 256
+
+
+#: `type`'s own `__qualname__`, read past any metaclass's attribute hooks.
+_TYPE_QUALNAME = type.__dict__["__qualname__"]
+
+
+def _plain(value: object) -> str | int | None:
+    """`value` as an exact str or int (None for anything else), so a signature
+    hashes and compares without running a subclass's methods."""
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__index__(value)
+    return None
+
+
+def _frame_location(tb) -> tuple:
+    code = tb.tb_frame.f_code
+    return (_plain(code.co_filename), _plain(tb.tb_lineno), _plain(code.co_name))
+
+
+def raise_signature(exc: BaseException) -> tuple:
+    """C-5.10: exception types and raise locations, independent of their words.
+
+    Each link of the chain is its type's qualified name and two frames of its
+    traceback: the innermost, where it was first raised, and the outermost, where
+    the handler caught it. Raising the same object again adds frames between them
+    and keeps both, so a stored failure re-raised each tick keeps one signature.
+    Read no source files or exception messages, and no attribute a metaclass or an
+    exception subclass can hook; every part is an exact str, int or None, so the
+    signature hashes without running a subclass's code. Cyclic chains terminate
+    and unreadable exception metadata has a fixed fallback: this runs inside the
+    control loop's exception handler, which another raise would leave.
+    """
+    try:
+        links, seen, link = [], set(), exc
+        while link is not None and id(link) not in seen:
+            seen.add(id(link))
+            # Read stored metadata, bypassing exception subclasses' hooks: a
+            # hostile __traceback__ must not merge distinct raise locations.
+            tb = BaseException.__traceback__.__get__(link)
+            outer = inner = None
+            if tb is not None:
+                outer = _frame_location(tb)
+                while tb.tb_next is not None:
+                    tb = tb.tb_next
+                inner = _frame_location(tb)
+            links.append((_plain(_TYPE_QUALNAME.__get__(type(link))), inner, outer))
+            cause = BaseException.__cause__.__get__(link)
+            link = (cause if cause is not None else None
+                    if BaseException.__suppress_context__.__get__(link)
+                    else BaseException.__context__.__get__(link))
+        return tuple(links)
+    except Exception:                       # noqa: BLE001 - never render a failed signature
+        return (("exception", None, None),)
+
+
+def failure_class(exc: BaseException) -> str:
+    """C-5.10: an exception's class name for a failure's summary line, read past any
+    metaclass hook, as an exact str; `Exception` where it cannot be read."""
+    try:
+        name = type.__dict__["__name__"].__get__(type(exc))
+        return str.__str__(name) if isinstance(name, str) else "Exception"
+    except Exception:                       # noqa: BLE001 - the summary line never raises
+        return "Exception"
 
 
 def utcnow() -> str:
@@ -1057,6 +1126,11 @@ class Daemon:
         # C-5.10: worker key -> consecutive failures, and the earliest next try.
         self._worker_failures: dict[str, int] = {}
         self._worker_retry_at: dict[str, float] = {}
+        # C-5.10: control causes since the last completed iteration, and request
+        # causes per operation for this daemon's lifetime. Requests run in pools.
+        self._control_traced: set[tuple] = set()
+        self._request_traced: set[tuple] = set()
+        self._request_traced_lock = threading.Lock()
         self._last_maintenance = time.monotonic()
         self._retention_dormant_logged = False
         # d635: deferrals and measured sizes carried between retention passes.
@@ -1404,6 +1478,7 @@ class Daemon:
         # this round (`_probe_choice`). In memory as C-6.10's records are; replaced
         # whole on each change.
         self._probe_misses: dict[str, dict[str, frozenset[str]]] = {}
+        self._probe_directory_failures: set[str] = set()
         # A probe-free early look can end in a different wait (e.g. a
         # lease). Keep the provider deadline independent of that new clock.
         self._probe_backoffs: dict[str, dict] = {}
@@ -1623,7 +1698,7 @@ class Daemon:
         safe, receipt = self._await_probe(record, child)
         if not safe:
             raise AdapterError('enrollment containment is quarantined; its lane remains fenced', code=7, reason="enroll-quarantined")
-        if not receipt:
+        if not receipt or isinstance(receipt, Outcome):
             raise AdapterError('enrollment ended without an exit receipt', code=5, reason="enroll-receipt")
         rc = receipt.get('rc')
         if rc is None:
@@ -3012,12 +3087,13 @@ class Daemon:
         demand = []
         for job in scheduler.ordered_jobs(self.policy, rows):
             try:
+                job = self._admission_model(job)
                 previous, exclusions, retry = self._retry_pin(job)
                 if retry and self._retry_waits_on_a_slot(retry, exclusions, desktop):
                     continue
                 # C-9.5: as admission routes it, its capacity steer included.
                 decision = self._pick(self._route_job(job, previous), extra_exclusions=exclusions, desktop=desktop)
-            except (*ROUTE_ERRORS, Unroutable):
+            except (*ROUTE_ERRORS, Unroutable, AdapterError):
                 continue            # C-6.12: a route that cannot be evaluated is no demand
             demand.append({"job_id": job["job_id"], "tier": job["tier"], **demand_verdict(decision)})
         return demand
@@ -3062,6 +3138,56 @@ class Daemon:
             "SELECT evidence_json FROM attempts WHERE job_id=? AND outcome_class='auth-dead'", (job_id,))
             if _lane_fault_of(row["evidence_json"]))
 
+    def _continuation_manifest(self, job: dict) -> dict:
+        """Read the recorded identity without submitting, settling or changing a job."""
+        try:
+            manifest = self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json")
+            if isinstance(manifest, dict):
+                return manifest
+        except (OSError, ValueError):
+            pass
+        message, fix = refusals.render("continuation-manifest-unreadable")
+        raise AdapterError(message, fix=fix, reason="continuation-manifest-unreadable")
+
+    def _admission_model(self, job: dict) -> dict:
+        """C-11.11: rebind a continuation before checking its lane, demand or retry."""
+        pin = job["pinned_model"]
+        if job["kind"] == "turn":
+            # Admission already checked the manifest. Demand and why read
+            # plain job rows and must not run admission_hold's side effects.
+            identity = job.get("turn_model")
+            if identity is None:
+                turn = self._continuation_manifest(job).get("turn")
+                settings = turn.get("settings") if isinstance(turn, dict) else None
+                if not isinstance(settings, dict) or not isinstance(settings.get("model"), str):
+                    return job  # Older turn manifests may only have a job pin.
+                identity = (turn.get("provider"), settings["model"])
+            try:
+                return {**job, "pinned_model": self.conversations.turn_model(*identity)}
+            except ConversationError as exc:
+                raise Unroutable(exc) from exc
+        if job["kind"] in ("resume", "revive"):
+            manifest = self._continuation_manifest(job)
+            if job["kind"] == "resume":
+                source = manifest.get("resume")
+                if not isinstance(source, dict) or not source.get("model_id") or not source.get("native_session_id"):
+                    raise AdapterError("resume source identity is missing",
+                                       fix="resubmit the resume from the original job", reason="resume-identity-missing")
+                model_id = source["model_id"]
+                job = {**job, "native_session_id": source["native_session_id"]}
+            else:
+                model_id = manifest.get("revive_model_id")
+            if model_id:
+                short = _resume_pin(self.policy, pin, model_id, revive=job["kind"] == "revive")
+                return {**job, "pinned_model": short, "continuation_id": self.policy["models"][short]["id"]}
+        if pin:
+            try:
+                short = resolve_model(self.policy, pin, note=False)
+            except PolicyError:
+                return job  # C-6.12 handles an unknown pin.
+            refusals.check_fresh_model(self.policy, short)
+        return job
+
     def _retry_pin(self, job: dict) -> tuple[list[dict], tuple[str, ...], dict | None]:
         """C-4.5: a job's attempts, the lanes they exclude, and the one-time retry pin.
 
@@ -3088,9 +3214,16 @@ class Daemon:
         exclusions += tuple(dict.fromkeys(lane for a in previous if transient.get(lane_of[a["lane_id"]], 0) >= 2
                                           for lane in (a["lane_id"], lane_of[a["lane_id"]])))
         last = previous[-1] if previous else None
-        pin = ({**job, "pinned_lane": last["lane_id"], "pinned_model": last["model_requested"]}
-               if last and last["outcome_class"] == "transient" and transient[lane_of[last["lane_id"]]] == 1
-               and not _capacity_steer_of(last["evidence_json"]) and self._retry_pair_routable(last) else None)
+        pin = None
+        if (last and last["outcome_class"] == "transient" and transient[lane_of[last["lane_id"]]] == 1
+                and not _capacity_steer_of(last["evidence_json"])):
+            model = last["model_requested"]
+            continuation = job.get("kind") == "resume" or bool(job.get("continuation_id"))
+            if continuation:
+                # A retired spelling can shadow an ordinary or a resume-only ID.
+                model = _resume_pin(self.policy, job["pinned_model"], job.get("continuation_id", model))
+            if self._retry_pair_routable(last, model, continuation=continuation):
+                pin = {**job, "pinned_lane": last["lane_id"], "pinned_model": model}
         return previous, exclusions, pin
 
     def _capacity_steer(self, job: dict, previous: list[dict], now: datetime | None = None) -> dict[str, str]:
@@ -3149,7 +3282,7 @@ class Daemon:
             "SELECT lane_id FROM attempts WHERE job_id=? AND outcome_class='transient' AND attempt_id!=?",
             (job_id, attempt["attempt_id"])) if scheduler.current_lane_id(roster, lane_id) == here)
 
-    def _retry_pair_routable(self, attempt: dict) -> bool:
+    def _retry_pair_routable(self, attempt: dict, model: str, *, continuation: bool = False) -> bool:
         """C-4.5, C-6.12: could a transient attempt's lane and model be tried once more at all?
 
         A cheap roster and policy check, made on every pass because the pin sets
@@ -3164,7 +3297,9 @@ class Daemon:
         never resolves back: a retry pinned to either would never be placed.
         """
         try:
-            short = resolve_model(self.policy, attempt["model_requested"], note=False)
+            short = resolve_model(self.policy, model, note=False)
+            if not continuation and self.policy["models"][short].get("resume_only"):
+                return False
             lane = scheduler.resolve_lane(self._pin_roster(), attempt["lane_id"])
         except ROUTE_ERRORS:                    # a PolicyError is a ValueError; the pass must not end here
             return False
@@ -3430,8 +3565,54 @@ class Daemon:
                 # repository inside one). Admission reads retention's fence on each,
                 # and retention keeps a tree any of them is in (`dependencies`).
                 depends = dependencies.record(str(workdir), review_root=review_root, out_path=out)
-                model = (_pinned_model(self.policy, args.pinned_model, resume)
-                         if args.pinned_model is not None else None)
+                pin = args.pinned_model
+                model = None
+                revive_id = None
+                revive_route = {}
+                existing = self.store.one("SELECT * FROM jobs WHERE request_id=?", (args.request_id,))
+                recorded = None
+                revive_replay = False
+                if args.kind == "revive" and args.caller_session:
+                    if existing and existing["kind"] == "revive":
+                        # A retry must not rediscover a different session model.
+                        saved = self._continuation_manifest(existing)
+                        if "revive_pin" in saved and saved["revive_pin"] == pin:
+                            revive_replay = True
+                            model = existing["pinned_model"]
+                            if saved.get("revive_reason"):
+                                revive_route = {"revive_model": model, "revive_reason": saved["revive_reason"]}
+                    if not revive_replay:
+                        from .sessions.revive import recorded_model
+                        try:
+                            recorded = recorded_model(args.caller_session)
+                        except OSError:
+                            recorded = None
+                        recorded = recorded.removesuffix("[1m]") if isinstance(recorded, str) and recorded else None
+                        if pin is None:
+                            pin = recorded
+                        elif isinstance(pin, str):
+                            pin = pin.removesuffix("[1m]")
+                if pin is not None and not revive_replay:
+                    model = _pinned_model(self.policy, pin, resume, recorded=pin == recorded)
+                    if args.kind == "revive":
+                        routed_id = self.policy["models"][model]["id"]
+                        if not recorded:
+                            revive_route = {"revive_model": model, "revive_reason":
+                                            f"the session model could not be read, routed to {model}"}
+                        elif pin == recorded or routed_id == recorded:
+                            # Store an ID even when the desktop recorded a short name.
+                            revive_id = routed_id
+                            if recorded in self.policy["retired"] and recorded != routed_id:
+                                revive_route = {"revive_model": model, "revive_reason":
+                                                f"the recorded model is retired, routed to {model}"}
+                            elif args.pinned_model is None:
+                                revive_route = {"revive_model": model, "revive_reason":
+                                                f"the session's recorded model, routed to {model}"}
+                        # A different explicit pin follows the fresh-work rules.
+                        if pin != recorded and pin in self.policy["retired"] and pin != routed_id:
+                            why = (f"operator substituted {args.pinned_model} for {recorded}" if recorded else
+                                   f"the session model could not be read, requested {args.pinned_model}")
+                            revive_route = {"revive_model": model, "revive_reason": f"{why}, routed to {model}"}
                 if args.needs_shell is not None and type(args.needs_shell) is not bool:
                     raise ValueError("needs_shell must be true or false")
                 if args.provider_qos is not None and (type(args.provider_qos) is not str
@@ -3458,15 +3639,17 @@ class Daemon:
                 # resume retries. The digest can still resolve a key or retired
                 # alias spelled like the source ID. Routing uses the model pinned
                 # above, whose ID has already been checked against the source.
-                digest_model = resolve_model(self.policy, resume["model_id"]) if resume else model
+                digest_model = resolve_model(self.policy, resume["model_id"], note=False) if resume else model
                 # C-6.2: hash ordinary pins as written. Reserve authorization
                 # is bound to an enrolled lane id and always includes a model.
                 lane = self._resolve_pin(args, model, reason) if reason is not None else None
                 digest_pin = lane.lane_id if lane else args.pinned_lane
+                # C-6.2: a change to resume-only cannot invalidate an accepted payload.
+                replay = revive_replay or (existing and model and self.policy["models"][model].get("resume_only"))
                 digest = ids.payload_digest(prompt, workdir=str(workdir), workdir_head=head,
                     task=args.task, tier=args.tier, pinned_model=digest_model, pinned_lane=digest_pin,
                     sandbox=FULL_ACCESS if full_access else sandbox.value, exclusions=args.exclusions, out_path=out,
-                    allow_desktop=args.allow_desktop, policy_hash=self.policy_digest,
+                    allow_desktop=args.allow_desktop, policy_hash=existing["policy_hash"] if replay else self.policy_digest,
                     isolated_review=args.isolated_review, review_root=review_root,
                     round_lease=args.round_lease, resume=resume,
                     unmeasured_reserve_reason=reason, mcp_servers=mcp_servers,
@@ -3479,7 +3662,6 @@ class Daemon:
                     digest = turn["digest"]
                 # Caller attribution is outside the digest (C-6.21). Resolve
                 # a replay before applying the family rules for new jobs (C-6.23).
-                existing = self.store.one("SELECT * FROM jobs WHERE request_id=?", (args.request_id,))
                 if existing:
                     if existing["payload_digest"] != digest:
                         # Named, so a caller settling a lost answer (C-16.3) learns
@@ -3488,8 +3670,11 @@ class Daemon:
                                                      f"payload by job {existing['job_id']}", reason="different-payload",
                                                      details={"job_id": existing['job_id']})
                     return {"job_id": existing["job_id"], "request_id": args.request_id, "created": False,
+                            **revive_route,
                             **self._where_it_writes(existing["job_id"], existing["sandbox"],
                                                     bool(existing.get("full_access")))}
+                if model and resume is None and not revive_id and turn is None:
+                    refusals.check_fresh_model(self.policy, model)
                 if args.allow_same_family and args.parent_job_id and args.kind != "resume":
                     # C-6.23: a resume uses its parent field for the source job.
                     message, fix = refusals.HANDLER_MESSAGES["same-family-consent"]
@@ -3518,7 +3703,7 @@ class Daemon:
                         allow_same_family=args.allow_same_family), {"mcp_servers": mcp_servers})
                     task_model = chain[0] if chain else None
                 else:
-                    task_model = next((k for k, v in self.policy["models"].items() if v["provider"] == lane.provider), None)
+                    task_model = next(iter(fresh_models(self.policy, lane.provider)), None)
                 if mcp_servers:
                     self._refuse_mcp(mcp_servers, sandbox, task_model, lane, turn)
                 # C-6.23: a review whose policy names no other-family reviewer
@@ -3632,6 +3817,12 @@ class Daemon:
                 manifest["batch"] = batch
             if resume:
                 manifest["resume"] = resume
+            if revive_id:
+                manifest["revive_model_id"] = revive_id
+            if args.kind == "revive":
+                manifest["revive_pin"] = args.pinned_model
+                if revive_route:
+                    manifest["revive_reason"] = revive_route["revive_reason"]
             if turn is not None:
                 manifest["turn"] = turn
             note = b""
@@ -3767,7 +3958,7 @@ class Daemon:
                 raise
             self._notify()
             return {"job_id": job_id, "request_id": args.request_id, "created": True,
-                    **self._where_it_writes(job_id, sandbox.value, full_access)}
+                    **revive_route, **self._where_it_writes(job_id, sandbox.value, full_access)}
 
     def _resolve_pin(self, args: protocol.SubmitArgs, model: str | None, reason: str | None) -> Lane:
         """C-11.2: the lane a submitted pin names, resolved once, as admission would.
@@ -3970,13 +4161,7 @@ class Daemon:
         # otherwise a forged review request could silently shed invalid fields.
         if source["task"] != "review" and (args.review_subject is not None or args.review_round is not None):
             raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
-        # C-12.4: model IDs can have several policy aliases with different
-        # efforts (including none), so the source attempt's recorded alias is
-        # kept while it still names an entry at the attempt's provider model ID.
-        # Otherwise the first current entry at that provider model ID supplies
-        # the pin, including for imported v1 spellings. Submit refuses at the
-        # pin if no entry holds the ID. Read the source evidence in memory
-        # and leave the row intact (C-23.32).
+        # C-12.4: the short name hints at the effort. Leave the source intact (C-23.32).
         evidence = json.loads(attempt["evidence_json"] or "{}")
         pinned_model = _resume_pin(self.policy, evidence.get("model_short") if isinstance(evidence, dict) else None,
                                    attempt["model_requested"])
@@ -4417,22 +4602,47 @@ class Daemon:
 
     @staticmethod
     def _validate_home(lane: Lane) -> None:
+        """C-6.5: a Codex home logged in with an API key is refused, at submit (a lane
+        pin), at an attempt's launch and at an admission probe (C-11.4).
+
+        So is one whose `auth.json` is not a JSON object (empty, cut short, not text in
+        UTF-8, UTF-16 or UTF-32, or `[]`, `null`, a string or a number). Each is an
+        `AdapterError` those callers already handle: the probe ends `unknown`, the
+        launch is refused, submit answers code 7. Parsed and `.get` as it stood, such a
+        file raised JSONDecodeError or AttributeError out of the probe and so out of the
+        admission pass (C-6.12), and out of the launch; submit answered it as invalid
+        input or raised; `null` was taken for no file at all. A read the host refuses
+        (an OSError) says nothing about the file and is raised as before: the probe
+        ends `unknown` on it (`_probe_candidate`)."""
         if lane.provider != "codex" or lane.credential.kind != "home":
             return
         path = Path(lane.credential.ref).expanduser() / "auth.json"
         try:
-            auth = json.loads(read_regular(path))                  # never waiting in open()
+            data = read_regular(path)                              # never waiting in open()
         except (FileNotFoundError, NotRegularFile):
-            auth = None                                            # none there, as `is_file()` had said
-        if auth is not None:
-            if auth.get("OPENAI_API_KEY") or auth.get("auth_mode") in ("api_key", "apikey"):
-                raise AdapterError("API-key home refused", fix="log this lane into a subscription account", reason="api-key-home")
+            return                                                 # none there, as `is_file()` had said
+        try:
+            auth, parsed = json.loads(data), True
+        except (ValueError, RecursionError):                       # JSONDecodeError, UnicodeDecodeError
+            auth, parsed = None, False
+        if not parsed:
+            # Raised here, not in the handler: the parser's error keeps the whole document,
+            # the lane's tokens, and would ride along as this error's context.
+            raise AdapterError("lane auth.json is unreadable", fix="log this lane in again", reason="auth-json-unreadable")
+        if not isinstance(auth, dict):
+            raise AdapterError("lane auth.json is not an object", fix="log this lane in again", reason="auth-json-not-object")
+        if auth.get("OPENAI_API_KEY") or auth.get("auth_mode") in ("api_key", "apikey"):
+            raise AdapterError("API-key home refused", fix="log this lane into a subscription account", reason="api-key-home")
 
     def _adapter(self, provider: str):
         adapter = get_adapter(provider)
         environment = getattr(self, "_provider_environment", None)
         if environment is not None:
             adapter.provider_environment = environment
+        if provider == "claude":
+            from .adapters.claude import resolve_scoped_model_ids
+
+            adapter.scoped_models = resolve_scoped_model_ids(self.policy)
         return adapter
 
     def _lane_credential_references(self) -> frozenset[str]:
@@ -4722,6 +4932,7 @@ class Daemon:
                 raise protocol.ProtocolError("allow_same_family must be true or false", reason="invalid-args")
             if a.pinned_model is not None:
                 a.pinned_model = _pinned_model(self.policy, a.pinned_model)
+                refusals.check_fresh_model(self.policy, a.pinned_model)
             if a.task is not None and a.task not in self.policy["chains"]:
                 message, fix = refusals.HANDLER_MESSAGES["why-task"]
                 raise protocol.ProtocolError(message, fix=fix, reason="why-task")
@@ -5005,8 +5216,9 @@ class Daemon:
                            else f"{record.get('error_type')}: {record.get('error')}")
         if decision is None and pending:
             try:
-                decision, source = dataclasses.asdict(self._pick(job, desktop=self._desktop_identity())), "evaluated-now"
-            except ROUTE_ERRORS as exc:
+                route = self._admission_model(job)
+                decision, source = dataclasses.asdict(self._pick(route, desktop=self._desktop_identity())), "evaluated-now"
+            except (*ROUTE_ERRORS, Unroutable, AdapterError) as exc:
                 # C-6.12: on 2026-09-22 this was swallowed and the answer read
                 # "No decision recorded." for five jobs that stopped admission.
                 route_error = f"{type(exc).__name__}: {exc}"
@@ -5910,16 +6122,18 @@ class Daemon:
             try:
                 deferred = f.result() is DEFERRED
                 with self._busy_lock:
-                    if not deferred:            # C-5.11: a deferred retry keeps its count
+                    if not deferred:            # C-5.10: a deferred retry keeps its count
                         self._worker_failures.pop(key, None)
                     self._worker_retry_at.pop(key, None)
             except Exception as exc:
                 if key == "admission":
                     self._wake_admission()          # C-5.10 alone paces failures
-                # Provider/keychain errors can contain secrets; log the error
-                # type only. Safe details belong in structured outcome rows.
+                # C-5.10: the existing handler scrubs and bounds the whole record,
+                # including the cause's traceback, message, notes and chain.
                 if not paced:
-                    self.log.error("worker %s failed: %s", key, type(exc).__name__)
+                    # True uses the active exception without Logger._log reading
+                    # an exception subclass's overridden __traceback__ attribute.
+                    self.log.error("worker %s failed: %s", key, failure_class(exc), exc_info=True)
                     return
                 # C-5.10: the control loop offers every live key again each tick,
                 # so a worker that raises at once would otherwise be retried, and
@@ -5929,10 +6143,11 @@ class Daemon:
                     delay = worker_retry_delay(count)
                     self._worker_retry_at[key] = time.monotonic() + delay
                 if key == "retention":
-                    self.timers.mark("retention", error=type(exc).__name__, next_due=after(delay))
-                if count & (count - 1) == 0:     # 1, 2, 4, 8, ...: the log stays bounded
+                    self.timers.mark("retention", error=failure_class(exc), next_due=after(delay))
+                cause = count % WORKER_CAUSE_EVERY == 1          # 1, 33, 65, ...
+                if cause or count & (count - 1) == 0:     # powers of two and each cause
                     self.log.error("worker %s failed: %s (%d in a row, next try in %g s)",
-                                   key, type(exc).__name__, count, delay)
+                                   key, failure_class(exc), count, delay, exc_info=cause)
             finally:
                 # Waiters read only the store, so a pass during which nothing
                 # was committed (a running attempt's tick, an idle admission
@@ -6227,20 +6442,39 @@ class Daemon:
                     self._schedule("timer-recovery", self._recover_then_start_timers, paced=True)
                 if self._retention_due():
                     self._schedule("retention", self._retention, paced=True)
+                self._control_traced.clear()
             except Exception as exc:
-                self.log.error("control iteration failed: %s", type(exc).__name__)
+                first = self._first_trace(self._control_traced, raise_signature(exc))
+                self.log.error("control iteration failed: %s", failure_class(exc),
+                               exc_info=first)
             self.stopping.wait(self.tick_s)
 
-    def _wake_callers(self) -> None:
+    @staticmethod
+    def _first_trace(traced: set[tuple], signature: tuple) -> bool:
+        """C-5.10: remember a new signature, starting again when the set is full.
+        A signature that cannot be compared is new: the cause is logged, and the
+        handler that asked never raises."""
+        try:
+            if signature in traced:
+                return False
+            if len(traced) >= TRACED_CAUSES_MAX:
+                traced.clear()
+            traced.add(signature)
+        except Exception:                   # noqa: BLE001 - never raise into the failure handler
+            pass
+        return True
+
+    def _wake_callers(self) -> object | None:
         """C-15.9: startup and periodic scans share durable delivery state."""
         now = time.monotonic()
         if now < self.__dict__.get("_caller_wake_next", 0):
-            return
+            return DEFERRED
         self._caller_wake_next = now + 1
         from .caller_wakes import CallerWakeEngine
         if "_caller_wakes" not in self.__dict__:
             self._caller_wakes = CallerWakeEngine(self)
         self._caller_wakes.pass_once()
+        return None
 
     def _timer_notice(self, notice: dict) -> bool:
         """C-15.8, C-18.1: an alert is a notice for `alerts.operator_session` when
@@ -6632,7 +6866,7 @@ class Daemon:
             if not safe:
                 return Outcome(OutcomeClass.UNKNOWN, "timer quarantined", evidence={"probe_quarantined": True})
             raise
-        requested = (self._read_json(directory / "request.json") or {}).get("requested_at")
+        requested = self._read_probe_request(record).get("requested_at")
         if requested:
             self.store.add_event("timer.request", lane_id=lane.lane_id,
                                  data={"requested_at": requested, "purpose": purpose,
@@ -7039,31 +7273,28 @@ class Daemon:
         return {"sandbox": FULL_ACCESS if full_access else sandbox, "worktree": workspace.get("worktree")}
 
     def _refuse_full_access(self, args: protocol.SubmitArgs) -> None:
-        """C-12.12, D-FULL-ACCESS1: full access only for a fresh dispatch, or a resume
-        of one, whose task the policy names in `full_access.tasks`. Never for a
-        review, whose launch must not publish (C-12.4), nor an isolated review or a
-        gate round, which read only (C-23.2), nor a conversation's turn."""
-        if args.kind not in ("dispatch", "resume"):
-            raise AdapterError(f"full access is for dispatched jobs, not a {args.kind} job", code=7,
-                               fix="submit it with -s workspace-write", reason="full-access-kind")
+        """C-12.12: an eligible explicit request must also support a writable launch."""
+        unsupported = args.kind not in FULL_ACCESS_JOB_KINDS
+        self._refuse_full_access_policy(args.task, resume=args.kind == "resume", unsupported=unsupported,
+                                        isolated=args.isolated_review or args.kind == "gate-review")
+        if unsupported:
+            message, fix = refusals.HANDLER_MESSAGES["full-access-kind"]
+            raise AdapterError(message, code=7, fix=fix, reason="full-access-kind")
         if args.isolated_review:
-            raise AdapterError("an isolated review reads only, never with full access", code=7,
-                               fix="pass -s read-only for an isolated review", reason="full-access-isolated")
-        if args.task == "review" or args.review_subject is not None:
-            raise AdapterError("a review never runs with full access: its launch must not publish", code=7,
-                               fix="pass -s workspace-write, or drop -s for the review's own worktree",
-                               reason="full-access-review")
-        self._refuse_full_access_policy(args.task, resume=args.kind == "resume")
+            message, fix = refusals.HANDLER_MESSAGES["full-access-isolated"]
+            raise AdapterError(message, code=7, fix=fix, reason="full-access-isolated")
 
-    def _refuse_full_access_policy(self, task: str | None, *, resume: bool) -> None:
+    def _refuse_full_access_policy(self, task: str | None, *, resume: bool, isolated: bool = False,
+                                   unsupported: bool = False) -> None:
         """C-12.12: admission to full access also depends on the current policy
         at every attempt launch, not just the policy at submission."""
         if not full_access_permitted(self.policy, task):
             what = f"{task} jobs" if task else "a job with no task"
+            details = {"task": task, refusals.FULL_ACCESS_RESUME: resume,
+                       refusals.FULL_ACCESS_ISOLATED: isolated, refusals.FULL_ACCESS_UNSUPPORTED: unsupported}
             raise AdapterError(f"the policy does not allow full access for {what}", code=7,
-                               fix=refusals.FULL_ACCESS_RESUME_FIX if resume else refusals.FULL_ACCESS_FIX,
-                               reason="full-access-policy",
-                               details={"task": task, **({refusals.FULL_ACCESS_RESUME: True} if resume else {})})
+                               fix=refusals.full_access_policy_fix(details), reason="full-access-policy",
+                               details=details)
 
     def _launch_dir(self, job: dict, provider: str | None = None) -> str:
         """Where the provider starts: the caller's directory, or in a worktree the
@@ -7654,16 +7885,48 @@ class Daemon:
                            (after(60), record["job_id"]))
         return census.verified_empty
 
-    def _await_probe(self, record: dict, child=None) -> tuple[bool, dict | None]:
-        """Re-adopt the same gated guardian, bounded by its durable deadline."""
+    @staticmethod
+    def _read_probe_json(path: Path) -> tuple[dict | None, str | None]:
+        """Read a probe JSON record, returning only the type of a read error."""
+        try:
+            value = Daemon._read_json(path)
+        except (OSError, ValueError, RecursionError) as exc:
+            return None, type(exc).__name__
+        if value is not None and not isinstance(value, dict):
+            return None, "ValueError"
+        if path.name == "exit.json" and value and value.get("child_pid") is not None:
+            if type(value["child_pid"]) is not int:
+                return None, "ValueError"
+        if path.name == "start.json" and value:
+            if any(type(value.get(key)) not in (int, type(None)) for key in ("guardian_pid", "pgid")):
+                return None, "ValueError"
+            if any(not isinstance(value.get(key), (str, type(None)))
+                   for key in ("boot_id", "proc_start", "started_at")):
+                return None, "ValueError"
+        return value, None
+
+    def _read_probe_request(self, record: dict) -> dict:
+        request, error = self._read_probe_json(Path(record["directory"]) / "request.json")
+        if error:
+            self.log.warning("probe %s on %s: its request could not be read: %s",
+                             record["holder"], record["lane_id"], error)
+        return request or {}
+
+    def _await_probe(self, record: dict, child=None) -> tuple[bool, dict | Outcome | None]:
+        """Re-adopt the guardian until its deadline, then verify containment.
+
+        A receipt that remains unreadable after verified containment yields an
+        unknown outcome in place of the receipt.
+        """
         directory = Path(record["directory"])
         next_census = next_liveness = 0.0
         while not self.stopping.is_set():
             if child:
                 child.poll()  # Reap our own guardian when it finishes.
-            receipt = self._read_json(directory / "exit.json")
-            if receipt:
-                record["child_pid"] = receipt.get("child_pid")
+            receipt, error = self._read_probe_json(directory / "exit.json")
+            if receipt is not None or error:
+                if receipt is not None:
+                    record["child_pid"] = receipt.get("child_pid")
                 break
             job = self.store.get_job(record["job_id"])
             if not record.get("timer_kind") and (not job or job["cancel_requested_at"] or job["state"] in TERMINAL):
@@ -7707,7 +7970,16 @@ class Daemon:
         safe = self._contain_probe(record)
         if child:
             child.poll()
-        return safe, self._read_json(directory / "exit.json")
+        receipt, error = self._read_probe_json(directory / "exit.json")
+        if safe and error:
+            self.log.warning("probe %s on %s: its receipt could not be read: %s",
+                             record["holder"], record["lane_id"], error)
+            evidence = {"error_type": error}
+            if record.get("stopped"):
+                evidence["stopped"] = record["stopped"]
+            return safe, Outcome(OutcomeClass.UNKNOWN, f"probe receipt could not be read: {error}",
+                                 evidence=evidence)
+        return safe, receipt
 
     def _execute_probe(self, job: dict, lane: Lane, model: dict, holder: str) -> Outcome:
         """C-11.4, C-5.1: run a read-only requested-model probe through the guardian.
@@ -7784,12 +8056,19 @@ class Daemon:
         if not safe:
             return Outcome(OutcomeClass.UNKNOWN, "probe containment is quarantined",
                            evidence={"probe_quarantined": True})
+        if isinstance(receipt, Outcome):
+            return receipt
         stopped = {"stopped": record["stopped"]} if record.get("stopped") else {}
         if not receipt:
             return Outcome(OutcomeClass.UNKNOWN, "probe ended without an exit receipt", evidence=dict(stopped))
-        outcome = adapter.classify(directory, launch, ExitInfo(**{key: receipt.get(key) for key in
-                                ("rc", "signal", "wall_s", "child_pid", "spawn_error")}))
-        request = self._read_json(directory / "request.json") or {}
+        try:
+            outcome = adapter.classify(directory, launch, ExitInfo(**{key: receipt.get(key) for key in
+                                    ("rc", "signal", "wall_s", "child_pid", "spawn_error")}))
+        except sqlite3.Error:
+            raise                                   # C-6.12: a store error is the pass's; C-5.10 retries it
+        except Exception as exc:                    # noqa: BLE001 - the receipt's, never the pass's (C-6.12)
+            outcome = self._unclassified(record, exc)
+        request = {} if record.get("timer_kind") else self._read_probe_request(record)
         return dataclasses.replace(outcome, evidence={**outcome.evidence, **request, **stopped,
                                    "rc": receipt.get("rc"), "signal": receipt.get("signal")})
 
@@ -7803,7 +8082,7 @@ class Daemon:
                 record["lane_id"], record["model_id"], after(3600), ClosureReason.PROVIDER_LIMIT,
                 ClockSource.GUESSED, None))
         if record.get("timer_kind"):
-            sent = (self._read_json(Path(record["directory"]) / "request.json") or {}).get("requested_at")
+            sent = self._read_probe_request(record).get("requested_at")
             if sent:
                 self.store.add_event("timer.request", lane_id=record["lane_id"], data={"requested_at": sent, "rc": outcome.evidence.get("rc"),
                                                                       "native_session_id": outcome.native_session_id})
@@ -7855,23 +8134,51 @@ class Daemon:
             safe, receipt = self._await_probe(record)
             if not safe:
                 continue
+            if isinstance(receipt, Outcome):
+                self._finish_probe(record, receipt)
+                continue
             outcome = Outcome(OutcomeClass.UNKNOWN, "probe recovered without an exit receipt")
-            if receipt and (value := self._read_json(Path(record["directory"]) / "launch.json")):
-                value.update(env_add=self._relaunch_env(record["lane_id"]),
-                             argv=tuple(value["argv"]), env_remove=tuple(value["env_remove"]))
-                adapter = self._adapter(self.store.get_lane(record["lane_id"]).provider)
-                outcome = adapter.classify(Path(record["directory"]), Launch(**value), ExitInfo(**{
-                    key: receipt.get(key) for key in ("rc", "signal", "wall_s", "child_pid", "spawn_error")}))
+            try:
+                # Its launch is rebuilt in here too: one this daemon's `Launch` cannot take
+                # (written by another version) is as unclassifiable as the receipt.
+                if receipt and (value := self._read_json(Path(record["directory"]) / "launch.json")):
+                    value.update(env_add=self._relaunch_env(record["lane_id"]),
+                                 argv=tuple(value["argv"]), env_remove=tuple(value["env_remove"]))
+                    adapter = self._adapter(self.store.get_lane(record["lane_id"]).provider)
+                    outcome = adapter.classify(Path(record["directory"]), Launch(**value), ExitInfo(**{
+                        key: receipt.get(key) for key in ("rc", "signal", "wall_s", "child_pid", "spawn_error")}))
+            except sqlite3.Error:
+                raise                               # C-6.12: a store error is the pass's; C-5.10 retries it
+            except Exception as exc:                # noqa: BLE001 - the receipt's, never the pass's (C-6.12)
+                outcome = self._unclassified(record, exc)
             self._finish_probe(record, outcome)
+
+    def _unclassified(self, record: dict, exc: Exception) -> Outcome:
+        """C-6.12, C-11.4: a probe whose receipt its adapter raised on ends `unknown`.
+
+        Both callers have verified the probe's containment first, so the lease
+        `_finish_probe` then releases holds nothing that runs. What the adapter raised
+        is the receipt's, never the pass's: a reset clock in a zone that does not
+        normalize made the Codex adapter raise ValueError, which ended the pass from
+        `_execute_probe`, and from `_recover_probes` ended every pass after it, since
+        that probe's lease was never released. Its type is recorded and logged, never
+        its message, as C-5.10 logs a worker's: a provider's text can hold a secret."""
+        error = type(exc).__name__
+        self.log.warning("admission: probe %s on %s: its receipt could not be classified: %s",
+                         record["holder"], record["lane_id"], error)
+        return Outcome(OutcomeClass.UNKNOWN, f"probe receipt could not be classified: {error}",
+                       evidence={"error_type": error})
 
     def _probe_candidate(self, job: dict, decision, holder: str) -> Outcome:
         lane = self.store.get_lane(decision.chosen_lane)
         model = self.policy["models"][decision.chosen_model]
         try:
             outcome = self._execute_probe(job, lane, model, holder)
-        except (AdapterError, OSError, subprocess.SubprocessError) as exc:
-            outcome = Outcome(OutcomeClass.UNKNOWN, f"probe unavailable: {type(exc).__name__}")
+        except sqlite3.Error:
+            raise                                   # C-6.12: a store error is the pass's; C-5.10 retries it
+        except Exception as exc:                    # noqa: BLE001 - a probe failure is local after containment
             self._contain_probe(self._probe_record(holder))
+            outcome = Outcome(OutcomeClass.UNKNOWN, f"probe unavailable: {type(exc).__name__}")
         record = self._probe_record(holder)
         if record["state"] not in ("reserved", "contained", "quarantined"):
             self._contain_probe(record)
@@ -7902,10 +8209,11 @@ class Daemon:
         next probe goes to a lane it has not had such an answer on, so a lane whose
         probes keep saying nothing (a slow one at the top of the ranking) costs it one
         probe a round, not every probe, and every lane that would take it is probed
-        for it within a round. Or this look could not reserve its probe (`busy`: its
-        slot is held, it changed hands; review of #153, P1-2). The job is evaluated
-        again with those lanes left out (only those it could use, `_probe_reach`), and
-        goes to the first lane `evaluate` then ranks, of the same model only (a model
+        for it within a round. Or this look could not create its probe directory
+        or reserve its probe (`busy`: its slot is held, it changed hands; review
+        of #153, P1-2). The job is evaluated again with those lanes left out (only
+        those it could use, `_probe_reach`) and goes to the first lane `evaluate`
+        then ranks, of the same model only (a model
         the chain promotes to is never taken this way); a lane that needs no probe
         there is taken as it is. With no such lane, the lanes that said nothing start
         the round again, whether or not an older job's turn is ahead (an older job can
@@ -7964,7 +8272,8 @@ class Daemon:
         # The admission worker serializes probes; a distinct durable holder and
         # a gated guardian prevent a restart from launching a duplicate probe.
         approved = set()
-        busy: set[str] = set()                   # C-11.4: lanes this look could not reserve a probe on
+        # C-11.4: lanes where this look could not create or reserve a probe.
+        busy: set[str] = set()
         for _ in range(len(self.store.list_lanes()) * len(self.policy["models"]) + 1):
             desktop = self._desktop_identity()
             current = self._job(job["job_id"])
@@ -8019,7 +8328,16 @@ class Daemon:
             token = os.urandom(12).hex()
             holder = f"probe:{token}"
             directory = self.root / "lanes" / decision.chosen_lane / "probes" / token
-            directory.mkdir(mode=0o700, parents=True)
+            try:
+                directory.mkdir(mode=0o700, parents=True)
+            except OSError as exc:
+                if decision.chosen_lane not in self._probe_directory_failures:
+                    self.log.warning("probe directory on %s could not be created: %s",
+                                     decision.chosen_lane, type(exc).__name__)
+                    self._probe_directory_failures.add(decision.chosen_lane)
+                busy.add(decision.chosen_lane)
+                continue
+            self._probe_directory_failures.discard(decision.chosen_lane)
             probe_deadline_s = admission_settings(self.policy)["probe_deadline_s"]
             created_at = utcnow()
             record = {"holder": holder, "job_id": job["job_id"], "lane_id": decision.chosen_lane,
@@ -8061,7 +8379,7 @@ class Daemon:
                     self._save_probe(record)
                     reserved = True
             except _ProbeLaneBusy:
-                # C-11.4: this lane cannot be probed now; this look tries another of the model.
+                # As with a failed mkdir, this look tries another lane of the model.
                 busy.add(decision.chosen_lane)
                 continue
             finally:
@@ -8797,9 +9115,10 @@ class Daemon:
             if until <= utcnow():
                 return
             try:
+                row = self._admission_model(row)        # C-11.11: the model the due look will use
                 previous, exclusions, retry = self._retry_pin(row)
                 candidate, check = check_opening(row, self._route_job(row, previous), retry, exclusions)
-            except Unroutable:
+            except (Unroutable, AdapterError):
                 return  # The due look owns the error and its retry count.
             watch_route(candidate, check, until=until)
 
@@ -8939,6 +9258,11 @@ class Daemon:
                 if hold:
                     holds[job["job_id"]] = hold
                     continue
+            # A quarantined probe may still have live processes. Never fail
+            # its job and release its leases while a person must resolve it.
+            if job["wait_reason"] in ("approval", "uncertain"):
+                holds[job["job_id"]] = {"reason": job["wait_reason"]}
+                continue
             if job["wait_reason"] == "workspace" and job["next_check_at"] and job["next_check_at"] > utcnow():
                 # C-6.8: neither a pin nor an all-lanes refusal can replace
                 # the deferral before its retry. Keep the last error visible.
@@ -8952,7 +9276,15 @@ class Daemon:
                 holds[job["job_id"]] = hold
                 keep_workspace_start(job)
                 continue
-            if job["pinned_lane"] and job["wait_reason"] not in ("approval", "uncertain"):
+            try:
+                job = self._admission_model(job)
+            except Unroutable as exc:
+                self._unroutable(job, exc, holds)
+                continue
+            except AdapterError as exc:
+                self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
+                continue
+            if job["pinned_lane"]:
                 # C-11.8: a job pinned to a lane that can never admit it is held here,
                 # every pass, before it could wait behind or ahead of anyone (C-6.9):
                 # it holds no other job back, its caller is told once, and it fails
@@ -8965,7 +9297,6 @@ class Daemon:
                 if job is None:
                     continue                    # C-11.10: held since the door's look
             if (not job["pinned_lane"] and job["kind"] != "turn"
-                    and job["wait_reason"] not in ("approval", "uncertain")
                     and self.store.one("SELECT 1 FROM attempts WHERE job_id=? LIMIT 1", (job["job_id"],))):
                 # D-WALL1 leaves admission waits uncharged. A retry that no
                 # candidate can ever take instead has C-11.8's durable grace.
@@ -8985,7 +9316,7 @@ class Daemon:
                 if job is None:
                     continue                    # C-11.10: held since the door's look
             due = not (job["next_check_at"] and job["next_check_at"] > utcnow())
-            if job["kind"] != "turn" and job["wait_reason"] not in ("approval", "uncertain"):
+            if job["kind"] != "turn":
                 # C-6.13: at the door, before any git: a saturated machine holds the
                 # detached jobs of the classes its guard names. Never a turn or
                 # priority job. A due workspace retry is held too, before its git
@@ -9124,9 +9455,6 @@ class Daemon:
                 if older_hold.get("key", "").startswith("providers."):
                     holds[job["job_id"]].update({key: older_hold[key] for key in
                                                 ("provider", "live", "max_active_attempts", "key")})
-                continue
-            if job["wait_reason"] in ("approval", "uncertain"):
-                holds[job["job_id"]] = {"reason": job["wait_reason"]}
                 continue
             known = self._capacity_waits.get(job["job_id"])
             if known and job["wait_reason"] != "capacity":
@@ -9367,13 +9695,7 @@ class Daemon:
                 else:
                     workspace, head, baseline, skipped = self._workspace(job)
                     pinned = self._pin_baseline(job, previous, workspace, head, baseline, skipped)
-                native_session = job["caller_session"] if job["kind"] == "revive" else None
-                if job["kind"] == "resume":
-                    manifest = self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json") or {}
-                    native_session = (manifest.get("resume") or {}).get("native_session_id")
-                    if not native_session:
-                        raise AdapterError("resume source identity is missing",
-                                           fix="resubmit the resume from the original job", reason="resume-identity-missing")
+                native_session = job["caller_session"] if job["kind"] == "revive" else job.get("native_session_id")
                 if native_session and job["kind"] in ("resume", "revive"):
                     # C-26.13: the session became a conversation's after this job
                     # was submitted (a person opened it in the app). Refused, not
@@ -11708,10 +12030,14 @@ class Daemon:
 
     def _contain(self, a: dict):
         """C-5.5: one identity/bounds path for every deciding census, probes too."""
-        directory = (Path(a["directory"]) if a.get("directory") else
-                     attempt_dir(self.root, a["job_id"], a["seq"]))
-        start = self._read_json(directory / "start.json") or {}
-        receipt = self._read_json(directory / "exit.json") or {}
+        probe = a.get("directory")
+        directory = Path(probe) if probe else attempt_dir(self.root, a["job_id"], a["seq"])
+        # A probe's start file is only a fallback. Its guardian publishes it
+        # after the daemon saves the identity in the probe record.
+        start_path = directory / "start.json"
+        start = (Daemon._read_probe_json(start_path)[0] if probe else self._read_json(start_path)) or {}
+        receipt_path = directory / "exit.json"
+        receipt = (Daemon._read_probe_json(receipt_path)[0] if probe else self._read_json(receipt_path)) or {}
         evidence = json.loads(a.get("evidence_json") or "{}")
         owned = a.get("owned_identities", evidence.get("owned_identities", {}))
         recorded = {int(pid): procs.ProcessIdentity(**value) for pid, value in owned.items()}
@@ -13771,7 +14097,10 @@ class Daemon:
         except (ValueError, TypeError, KeyError) as exc:
             response = protocol.refuse(req.id, exc)
         except Exception as exc:
-            self.log.error("request %s failed: %s", req.op, type(exc).__name__)
+            with self._request_traced_lock:
+                first = self._first_trace(self._request_traced, (req.op, raise_signature(exc)))
+            self.log.error("request %s failed: %s", req.op, failure_class(exc),
+                           exc_info=first)
             response = protocol.fail(req.id, 1, "operation failed; inspect daemon status")
         send_reply(conn, write_lock, response, end_stream=self._end_stream)
 

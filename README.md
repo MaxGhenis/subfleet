@@ -53,6 +53,10 @@ containment is tested on the same operating system as deployment.
 `bin/sf2` uses this checkout's environment and ignores inherited Python paths from
 v1. Keep it separate from the installed `subfleet` command during validation.
 
+When installing over an older release, start the new daemon once to upgrade
+the store. Only then stop it and close other store connections for optional
+offline compaction. See the [store upgrade procedure](docs/migration.md#store-upgrade-v2-to-v2).
+
 The tracked `bin/codex` PATH shim uses the installed native entrypoint at
 `~/.local/share/subfleet/current/venv/bin/subfleet`. After installing and verifying
 that release, replace the old shim from the reviewed checkout:

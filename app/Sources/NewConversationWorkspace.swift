@@ -5,6 +5,7 @@ struct WorkspaceCheckArgs: Codable, Equatable {
     var workspace: String
     var provider: String
     var permission: String
+    var model: String?
     var workspace_kind: String? = nil
     var allow_main: Bool? = nil
 }
@@ -14,6 +15,7 @@ struct WorkspaceCheckResult: Codable, Equatable {
     var reason: String?
     var fix: String?
     var workspace: String?
+    var model_refused: Bool?
 }
 
 extension Ops {
@@ -21,10 +23,11 @@ extension Ops {
 }
 
 extension ConversationEngine {
-    func checkWorkspace(_ workspace: String, provider: String, permission: String,
+    func checkWorkspace(_ workspace: String, provider: String, permission: String, model: String?,
                         kind: String = "in-place", allowMain: Bool? = nil) throws -> WorkspaceCheckResult {
         try client.call(Ops.workspaceCheck, WorkspaceCheckArgs(workspace: workspace, provider: provider,
-                                                               permission: permission, workspace_kind: kind, allow_main: allowMain))
+                                                               permission: permission, model: model,
+                                                               workspace_kind: kind, allow_main: allowMain))
     }
 }
 

@@ -84,7 +84,9 @@ In this order: stop v2 admissions; stop the daemon's timers; restore the v1 hook
 
 ## Store upgrade (v2 to v2)
 
-Stop admission; drain or re-adopt attempts; `VACUUM INTO '<state root>/backups/state-<utc>.sqlite3'`; apply additive migrations; `PRAGMA integrity_check`; resume. A CLI newer than the daemon refuses to write and prints both versions (C-3.5).
+Stop admission, drain or re-adopt attempts and take a backup with `VACUUM INTO '<state root>/backups/state-<utc>.sqlite3'`. Start the new daemon once so it applies the additive migrations. Verify `PRAGMA integrity_check` before resuming admission. A CLI newer than the daemon refuses to write and prints both versions (C-3.5).
+
+Run offline compaction (`python -m subfleet.compact_store`, C-3.10) only after that first successful start. Stop the daemon again and close every other store connection first. The compactor requires the current schema. Restart the daemon after compaction.
 
 ## Pruning redundant decision rows (one-off)
 

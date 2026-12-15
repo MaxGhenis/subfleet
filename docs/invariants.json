@@ -833,16 +833,16 @@
  },
  {
   "id": 65,
-  "invariant": "Document the `write_stdin` PTY guard bypass and provide `SUBFLEET_CODEX_UNIFIED_EXEC=off` to close it.",
+  "invariant": "Document the `write_stdin` PTY guard bypass and the intended role of `SUBFLEET_CODEX_UNIFIED_EXEC=off`.",
   "v1_location": "`bin/subfleet-codex:60-69`, `docs/guard.md:146`",
   "class": "safety-guard",
-  "disposition": "keep",
-  "replacement": "",
+  "disposition": "replace",
+  "replacement": "Pass `-c features.unified_exec=false` to request unified exec off when configured, on network-enabled launches and on full-access jobs.",
   "contract_clause": "C-23.6",
   "acceptance_owner": "unit",
   "v2_module": "subfleet/adapters/codex.py",
-  "test_name": "test_codex_launch_can_disable_unified_exec_to_close_write_stdin_hole",
-  "notes": "421 unguarded `write_stdin` calls in one sampled rollout; C-12.3 mirrors v1 argv but names no unified-exec switch, and section 14 omits the hole. Milestone 1."
+  "test_name": "test_c23_6_the_unified_exec_switch_reaches_exec_launches",
+  "notes": "Verdict change: Codex 0.177.3 still offers `write_stdin` and sends no PreToolUse event for its input."
  },
  {
   "id": 66,

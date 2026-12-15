@@ -44,6 +44,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -325,6 +326,14 @@ def admits(candidate: Candidate, *, policy: dict[str, Any], opt_in: bool,
     return True, f"interrupted: {candidate.state.detail}", None
 
 
+def recorded_model(session_id: str) -> str | None:
+    """Read the same model evidence as inspect() for a daemon-side revive pin."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+        return None
+    return (store_metadata(session_id).get("model")
+            or transcripts.last_assistant_model(transcripts.transcript_path(session_id)))
+
+
 def model_for(candidate: Candidate, policy: dict[str, Any],
               override: str | None = None) -> tuple[str | None, str]:
     """C-23.39: revive keeps the session's own tier unless `--model` is given.
@@ -335,13 +344,8 @@ def model_for(candidate: Candidate, policy: dict[str, Any],
     if override:
         return override, f"operator substituted {override} for {candidate.model or 'unknown'}"
     if not candidate.model:
-        return None, "the session records no model; routing picks its own"
-    retired = policy.get("retired", {})
-    if candidate.model in retired:
-        # A session last served by a retired pin revives on the current id of
-        # that tier, never on the retired model.
-        return retired[candidate.model], (f"{candidate.model} is retired; its tier "
-                                          f"is now {retired[candidate.model]}")
+        return None, "the session model could not be read"
+    # Send the recorded ID intact, even when fresh work treats it as retired.
     return candidate.model, "the session's own recorded model"
 
 
@@ -421,6 +425,9 @@ def revive(sessions, policy: dict[str, Any], session_id: str, *,
                        task=task, tier=tier)
     result = sessions.submit(args, minted=request_id is None if minted is None else minted)
     job_id = result.get("job_id")
+    # The daemon can see a different projects directory from the CLI.
+    if result.get("revive_reason"):
+        pinned, why = result["revive_model"], result["revive_reason"]
     # Record only accepted submissions; refused requests did not change models.
     sessions.record_revive(
         session_id, dedupe_key=candidate.state.dedupe_key,

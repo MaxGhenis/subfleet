@@ -55,12 +55,16 @@ def outcome(fn, *args):
 @given(legacy_cases())
 def test_string_chains_match_release217_candidates_and_routed_choice(release217, case):
     policy, snapshot, task = case
-    for short in policy["models"]:
-        assert scheduler._higher_model_scopes(policy, short) == release217["_higher_model_scopes"](policy, short)
-    assert outcome(scheduler.prepare, policy, snapshot, task) == outcome(release217["prepare"], policy, snapshot, task)
+    # C-11.11: release/217 had no resume-only entries. They rank above no model and
+    # route no fresh job, so the new code must decide as it did without them.
+    earlier = {**policy, "models": {name: entry for name, entry in policy["models"].items()
+                                    if not entry.get("resume_only")}}
+    for short in earlier["models"]:
+        assert scheduler._higher_model_scopes(policy, short) == release217["_higher_model_scopes"](earlier, short)
+    assert outcome(scheduler.prepare, policy, snapshot, task) == outcome(release217["prepare"], earlier, snapshot, task)
     # Compare the entire decision, so model, lane, refusals, promotion and order
     # are checked, including jobs with pins, exclusions, caps and turns.
-    assert outcome(scheduler.evaluate, policy, snapshot, task) == outcome(release217["evaluate"], policy, snapshot, task)
+    assert outcome(scheduler.evaluate, policy, snapshot, task) == outcome(release217["evaluate"], earlier, snapshot, task)
 
 
 @PROPERTY
