@@ -6,9 +6,9 @@ until that instant or `subfleet tasks release T`. Lanes stay open: jobs of every
 other task, and conversation turns, are placed as if no hold existed.
 
 A sandbox hold uses `sandbox-hold:workspace-write` with the same row rules.
-It covers detached task-bearing jobs whose stored sandbox is workspace-write
-(or empty in legacy state). Task and sandbox holds compose through the later
-active end. Turns and taskless jobs remain unheld.
+It covers all jobs and turns whose stored sandbox is workspace-write (or
+empty in legacy state). Task and sandbox holds compose through the later
+active end.
 
 A hold is one row of `leases`, so it needs no schema change (no table or
 column of its own; release/217's migrations 8 and 9 add only job and attempt
@@ -183,17 +183,17 @@ def listing(holds: Mapping[HoldKey, Mapping[str, Any]],
             for key, hold in sorted(holds.items(), key=lambda pair: (isinstance(pair[0], tuple), pair[0]))]
 
 
-#: Task -> how many jobs wait `task-held`, counted over every row (C-17.4), so a
+#: Target -> how many jobs wait `task-held`, counted over every row (C-17.4), so a
 #: listing capped for display (offline status lists 50 jobs) never caps the count.
 WAITING_SQL = ("SELECT task, count(*) AS n, NULL AS sandbox FROM jobs WHERE state='waiting' AND wait_reason='task-held' "
-               "AND kind!='turn' GROUP BY task "
+               "AND kind!='turn' AND COALESCE(task,'')!='' GROUP BY task "
                "UNION ALL SELECT NULL AS task, count(*) AS n, 'workspace-write' AS sandbox FROM jobs "
-               "WHERE state='waiting' AND wait_reason='task-held' AND kind!='turn' AND COALESCE(task,'')!='' "
+               "WHERE state='waiting' AND wait_reason='task-held' "
                "AND COALESCE(NULLIF(sandbox,''),'workspace-write')='workspace-write'")
 
 
 def waiting_counts(rows: Iterable[Mapping[str, Any]]) -> dict[HoldKey, int]:
-    """`WAITING_SQL`'s rows as task -> count."""
+    """`WAITING_SQL`'s rows as task or sandbox index key -> count."""
     counts = {}
     for row in map(dict, rows):
         if row.get("sandbox"):
@@ -211,40 +211,42 @@ def release_command(task: str = "", *, sandbox: str | None = None) -> str:
 
 
 def hold_for(job: Mapping[str, Any], holds: Mapping[HoldKey, dict[str, Any]]) -> dict[str, Any] | None:
-    """The covering hold with the later end; turns and taskless jobs stay unheld.
+    """The covering hold with the later end. Only detached jobs match task holds.
 
     Admission uses the resolved sandbox on the job row, never today's policy.
     A legacy empty sandbox is conservatively workspace-write.
     """
-    if job["kind"] == "turn" or not job["task"]:
-        return None
-    candidates = [hold for hold in (holds.get(job["task"]),
-                  holds.get(("sandbox", job.get("sandbox") or SANDBOX))) if hold is not None]
+    task = job.get("task") if job.get("kind") != "turn" else None
+    task_hold = holds.get(task) if task else None
+    sandbox_hold = holds.get(("sandbox", job.get("sandbox") or SANDBOX))
+    if not task_hold or not sandbox_hold:
+        return task_hold or sandbox_hold
+    candidates = [task_hold, sandbox_hold]
+
     def end(hold):
         try:
             return instant(hold["until"])
         except (ValueError, TypeError, OverflowError):
             return datetime.max.replace(tzinfo=timezone.utc)
-    if not candidates:
-        return None
     chosen = max(candidates, key=end)
     # Both active intervals cover now, hence their union has no gap. Its
     # earliest start matters to a stale pin-episode writer, even when the
     # later-ending row began after that episode's snapshot.
     starts = [hold["since"] for hold in candidates if hold.get("since")]
-    return {**chosen, "since": min(starts, key=instant)} if len(candidates) > 1 and starts else chosen
+    return {**chosen, "since": min(starts, key=instant)} if starts else chosen
 
 
 def job_held(conn: Any, job_id: str, now: str | datetime) -> dict[str, Any] | None:
     """C-11.10: the covering task or sandbox hold in force at `now`, read on `conn` (the caller's
-    own transaction, so it judges the rows it commits beside), or None. A conversation
-    turn and a job with no task are never held."""
+    own transaction, so it judges the rows it commits beside), or None."""
     row = conn.execute("SELECT kind, task, sandbox FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-    if row is None or row[0] == "turn" or not row[1]:
+    if row is None:
         return None
+    kind, task, sandbox = row
+    task_key = lease_key(task) if task and kind != "turn" else None
     rows = conn.execute("SELECT lease_key,holder,acquired_at,expires_at FROM leases WHERE lease_key IN (?,?)",
-                        (lease_key(row[1]), SANDBOX_KEY + (row[2] or SANDBOX))).fetchall()
-    return hold_for({"kind": row[0], "task": row[1], "sandbox": row[2]},
+                        (task_key, SANDBOX_KEY + (sandbox or SANDBOX))).fetchall()
+    return hold_for({"kind": kind, "task": task, "sandbox": sandbox},
                     in_force([dict(zip(("lease_key", "holder", "acquired_at", "expires_at"), lease))
                               for lease in rows], now))
 

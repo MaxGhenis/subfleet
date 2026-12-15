@@ -4,9 +4,7 @@ what a hold's commit, may touch.
 - "A release with no row changes nothing and records nothing." Review r1's probe p5:
   a sandbox release with no sandbox row woke a job that a stale task hold kept
   waiting. Each case here has a control in which the released target's row exists.
-- Review r1's probe p4: a sandbox hold's commit takes the task-bearing
-  workspace-write jobs it covers and leaves a taskless workspace-write job and a
-  workspace-write turn queued; each of those gets its one attempt.
+- D-SANDBOX-HOLD-ALL1 extends probe p4 to all queued writable work.
 """
 
 from __future__ import annotations
@@ -121,30 +119,23 @@ def test_a_release_with_no_row_and_no_held_job_is_a_no_op_reply():
         assert store_image(service) == before
 
 
-def test_p4_the_sandbox_hold_commit_leaves_taskless_jobs_and_turns_queued():
-    """p4: with jobs queued before the hold, the commit takes the covered review only;
-    a taskless workspace-write job and a workspace-write turn stay queued, untouched,
-    and each gets exactly one attempt at the next pass."""
+def test_p4_the_sandbox_hold_commit_takes_all_queued_writers():
     with fleet() as (service, harness, clock, signals):
         jobs = jobs_from(service, harness, [("review", "workspace-write", "dispatch"),
                                             (None, "workspace-write", "dispatch"),
                                             ("build", "workspace-write", "turn"),
                                             (None, "", "dispatch")])
-        covered, taskless, turn, legacy = (jobs[f"generated-{n}"] for n in range(4))
-        rows = {ident: job(service, ident) for ident in (taskless, turn, legacy)}
-        assert all(row["state"] == "queued" for row in rows.values())
+        assert all(job(service, ident)["state"] == "queued" for ident in jobs.values())
         events = len(hold_events(service))
         sandbox_hold(service, 100)
         assert [(kind, ident) for kind, ident, _ in hold_events(service, events)] == [
-            ("job.task_held", covered), ("task.held", None)]
-        assert (job(service, covered)["wait_reason"], job(service, covered)["next_check_at"]) == (
-            "task-held", stamp(100))
-        for ident, row in rows.items():
-            assert job(service, ident) == row, "the hold's commit touched an exempt job"
+            *(("job.task_held", ident) for ident in jobs.values()), ("task.held", None)]
+        for ident in jobs.values():
+            row = job(service, ident)
+            assert (row["wait_reason"], row["next_check_at"]) == ("task-held", stamp(100))
         service._admit()
-        assert attempts(service, covered) == []
-        for ident in (taskless, turn, legacy):
-            assert len(attempts(service, ident)) == 1, "an exempt job was held or placed twice"
+        assert attempts(service) == []
+        assert sandbox_release(service)["woken"] == len(jobs)
         service._admit()
-        assert [len(attempts(service, ident)) for ident in (covered, taskless, turn, legacy)] == [0, 1, 1, 1]
+        assert all(len(attempts(service, ident)) == 1 for ident in jobs.values())
         assert signals == []

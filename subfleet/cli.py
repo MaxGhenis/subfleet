@@ -730,12 +730,10 @@ def format_status(data: dict[str, Any]) -> str:
             # lists every nonterminal job, so counting its rows is the whole count too.
             waiting = hold.get("waiting")
             if not isinstance(waiting, int) or isinstance(waiting, bool):
-                waiting = sum(1 for row in live if row.get("wait_reason") == "task-held"
-                              and row.get("kind") != "turn" and row.get("task")
-                              and ((row.get("sandbox") or "workspace-write") == hold.get("sandbox")
-                                   if hold.get("sandbox") else row.get("task") == hold.get("task")))
-            target = f"sandbox {hold['sandbox']}" if hold.get("sandbox") else hold.get("task")
-            lines.append(f"  {target} until {hold.get('until')} ({waiting} waiting): {hold.get('note')}")
+                target = {task_holds.index_key(hold): hold}
+                waiting = sum(1 for row in (*running, *turns) if row.get("wait_reason") == "task-held"
+                              and task_holds.hold_for(row, target))
+            lines.append("  " + render.task_hold_line({**hold, "waiting": waiting}))
     lines.append("")
     callers = rows_of(data.get("priority_callers"))
     lines.extend(render.bump_line(row) for row in rows_of(data.get("bumps")))
@@ -2903,15 +2901,13 @@ def cmd_tasks(args: argparse.Namespace) -> int:
     try:
         client = _client(args)
         if "sandbox" in payload:
-            # D-RO-ADMIT1 (fix r1 of #309): an older daemon drops `sandbox`, sees no task
-            # and refuses "unknown task None". Ask first, so it is sent nothing and the
-            # operator reads why. One swapped for an older daemon after this check still
-            # refuses that way, writing nothing.
-            capability = protocol.TASKS_SANDBOX_CAPABILITY
+            # A v1 daemon accepts this target but lets writable turns and taskless
+            # jobs through. Require coverage of all writers before sending either action.
+            capability = protocol.TASKS_SANDBOX_V2_CAPABILITY
             if capability not in _daemon_capabilities(client):
                 return fail(Exit.CLI_TOO_OLD,
                             f"task-hold-capability: tasks {action} --sandbox needs daemon capability "
-                            f"`{capability}`; this daemon does not support sandbox holds",
+                            f"`{capability}`; this daemon cannot hold all writable jobs and turns",
                             RESTART_DAEMON, refused="task-hold-capability", capability=capability)
         try:
             result = client.call("tasks", payload)
@@ -4339,15 +4335,16 @@ def build_parser() -> argparse.ArgumentParser:
                             help="print the roster diff and write nothing")
     _add_json(l_transfer, nested=True)
 
+    hold_scope = ("A task hold covers only detached jobs with that task. "
+                  "--sandbox workspace-write covers writable turns and jobs with or without a task, "
+                  "including full-access jobs. Read-only work stays eligible under a sandbox hold. "
+                  "Running attempts are never touched. ")
     p_tasks = sub.add_parser("tasks", help="hold one task or sandbox at admission; lanes stay open",
                              description="C-11.10: --if-note-prefix P on hold/release checks ownership inside "
-                             "the write transaction. Hold either a task or --sandbox workspace-write. "
-                             "While its hold is in force, no new attempt of a matching detached job starts; "
-                             "other jobs place as before. Conversation turns and jobs with no task are never "
-                             "held, and running attempts are never touched. "
+                             f"the write transaction. {hold_scope}"
                              "Prefixes must have no surrounding spaces. "
                              "Exit 7: task-hold-condition; exit 6: daemon missing tasks.if_note_prefix.v2, "
-                             "or tasks.sandbox.v1 for --sandbox. "
+                             "or tasks.sandbox.v2 for --sandbox. "
                              "With --json each refusal is one JSON object on stdout; prose stays on stderr.")
     _add_json(p_tasks)
     p_tasks.set_defaults(handler=cmd_tasks, tasks_command=None)
@@ -4355,29 +4352,27 @@ def build_parser() -> argparse.ArgumentParser:
     t_list = tasks_sub.add_parser("list", help="the holds in force")
     _add_json(t_list, nested=True)
     t_hold = tasks_sub.add_parser("hold", help="hold a task or sandbox until an instant; a second hold replaces it",
-                                 description="Hold either a task or --sandbox workspace-write. Conversation turns "
-                                 "and jobs with no task are never held; running attempts are never touched. "
+                                 description=f"Hold a task or sandbox at admission. {hold_scope}"
                                  "With --if-note-prefix P, write only if no hold is in force "
                                  "or its note starts with P; --note must also start with P. "
                                  "Exit 7: task-hold-condition; exit 6: daemon missing tasks.if_note_prefix.v2, "
-                                 "or tasks.sandbox.v1 for --sandbox. "
+                                 "or tasks.sandbox.v2 for --sandbox. "
                                  "--json refusals are one object on stdout, with prose on stderr.")
     hold_target = t_hold.add_mutually_exclusive_group(required=True)
     hold_target.add_argument("task", nargs="?", help=f"a task the policy routes ({', '.join(TASK_CHOICES)})")
     hold_target.add_argument("--sandbox", choices=("workspace-write",),
-                             help="hold detached jobs that have a task and this stored sandbox")
+                             help="hold all turns and jobs with this stored sandbox, including legacy empty values")
     t_hold.add_argument("--until", help="ISO 8601 instant; no zone is UTC")
     t_hold.add_argument("--note", help=f"required: why, one line of at most {task_holds.NOTE_MAX} characters")
     t_hold.add_argument("--if-note-prefix", metavar="P", help="case-sensitive note prefix; no surrounding spaces; "
                         "one printable line, at most 160 characters, with no credential")
     _add_json(t_hold, nested=True)
     t_release = tasks_sub.add_parser("release", help="end a task or sandbox hold at once",
-                                    description="Release either a task's hold or --sandbox workspace-write. "
-                                    "Conversation turns and jobs with no task are never held; running attempts "
-                                    "are never touched. With --if-note-prefix P, delete only if "
+                                    description=f"Release a task or sandbox hold. {hold_scope}"
+                                    "With --if-note-prefix P, delete only if "
                                     "the stored note starts with P, even for an expired hold; no row succeeds. "
                                     "Exit 7: task-hold-condition; exit 6: daemon missing tasks.if_note_prefix.v2, "
-                                    "or tasks.sandbox.v1 for --sandbox. "
+                                    "or tasks.sandbox.v2 for --sandbox. "
                                     "--json refusals are one object on stdout, with prose on stderr.")
     release_target = t_release.add_mutually_exclusive_group(required=True)
     release_target.add_argument("task", nargs="?")

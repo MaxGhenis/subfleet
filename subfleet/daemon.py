@@ -1744,13 +1744,12 @@ class Daemon:
         return task_holds.in_force([dict(row) for row in rows], utcnow())
 
     def _task_hold_for(self, job: dict, holds: dict[task_holds.HoldKey, dict]) -> dict | None:
-        """C-11.10: the task or sandbox hold that keeps `job` from a new attempt, or None.
-        Conversation turns and jobs with no task stay unheld (C-26.9)."""
+        """C-11.10: the task or sandbox hold that keeps `job` from a new attempt, or None."""
         return task_holds.hold_for(job, holds)
 
     def _task_held(self, job: dict, hold: dict, holds: dict[str, dict], *,
                    tx: sqlite3.Connection | None = None) -> None:
-        """C-11.10: `job` waits for the operator's hold on its task: `task-held`, its clock
+        """C-11.10: `job` waits for the operator's task or sandbox hold: `task-held`, its clock
         the hold's end. The row is written only when it says otherwise, so a pass that
         finds the job held as before writes nothing. Its capacity wait is forgotten: a
         hold is no verdict on capacity (C-6.10), and no reset credit is spent for it
@@ -1980,13 +1979,13 @@ class Daemon:
 
     def _take_task_jobs(self, tx: sqlite3.Connection, hold: dict, now: str) -> None:
         """C-11.10, T6 (review r2 of #260, F1): inside the `task.held` transaction, the hold
-        takes every job of its task that waits or is queued when it commits, as a release
+        takes every matching job that waits or is queued when it commits, as a release
         gives them back inside its own, so their clocks stop at the commit and not at the
         first pass that looks: a hold that ended before any pass (the daemon stopped, paced
         by C-5.10, or still in startup recovery) had charged all its held time to a grace.
 
-        - A job a person must act on first (`approval`, `uncertain`), a conversation turn,
-          and a job being cancelled are left alone, as a pass leaves them.
+        - A job a person must act on first (`approval`, `uncertain`) and a job being
+          cancelled are left alone, as a pass leaves them.
         - A job the hold in force that this one replaces keeps (`task-held`, moved to this
           end beside this call) waits for this end.
         - A job still `task-held` for a hold that ended by its clock before this one, which
@@ -1997,8 +1996,7 @@ class Daemon:
         Each take writes its own `job.task_held` event (`_take_for_hold`)."""
         clause, params = self._hold_jobs_clause(hold)
         rows = tx.execute("SELECT job_id, state, wait_reason, next_check_at FROM jobs WHERE " + clause +
-                          " AND kind!='turn' "
-                          "AND state IN ('queued','waiting') AND cancel_requested_at IS NULL "
+                          " AND state IN ('queued','waiting') AND cancel_requested_at IS NULL "
                           "AND COALESCE(wait_reason,'') NOT IN ('approval','uncertain') "
                           "ORDER BY created_at, rowid", params).fetchall()
         for job_id, state, reason, clock in rows:
@@ -2022,11 +2020,10 @@ class Daemon:
 
     @staticmethod
     def _hold_jobs_clause(hold: dict) -> tuple[str, tuple]:
-        """Only detached, task-bearing jobs of the chosen target; no live attempt read."""
+        """Match the stored sandbox across both pools, or a task in the detached pool."""
         if "sandbox" in hold:
-            return ("COALESCE(task,'')!='' AND COALESCE(NULLIF(sandbox,''),'workspace-write')=?",
-                    (hold["sandbox"],))
-        return "task=?", (hold["task"],)
+            return "COALESCE(NULLIF(sandbox,''),'workspace-write')=?", (hold["sandbox"],)
+        return "kind!='turn' AND task=?", (hold["task"],)
 
     def _task_hold_restore(self, tx: sqlite3.Connection, job_id: str, ended_at: str, now: str, *,
                            record: dict, unheld_s: float = 0.0) -> tuple[str, str | None, str | None] | None:
@@ -2139,7 +2136,10 @@ class Daemon:
     def _tasks(self, a: protocol.TasksArgs) -> dict:
         """`tasks [list]`, `tasks hold <task> --until <iso> --note <text>`, `tasks release <task>` (C-11.10)."""
         if a.action == "list":
-            return {"task_holds": task_holds.listing(self._task_holds_now())}
+            with self.store.snapshot():
+                holds = self._task_holds_now()
+                waiting = task_holds.waiting_counts(self.store.query(task_holds.WAITING_SQL))
+            return {"task_holds": task_holds.listing(holds, waiting=waiting)}
         if a.action in ("hold-if", "release-if") and a.if_note_prefix is None:
             raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["task-hold-note"][0],
                                          reason="task-hold-note")
@@ -2264,7 +2264,7 @@ class Daemon:
             tx.execute("DELETE FROM leases WHERE lease_key=?", (key,))
             clause, params = self._hold_jobs_clause(target)
             held = tx.execute("SELECT job_id, next_check_at FROM jobs WHERE state='waiting' "
-                              "AND wait_reason='task-held' AND " + clause + " AND kind!='turn' "
+                              "AND wait_reason='task-held' AND " + clause + " "
                               "AND cancel_requested_at IS NULL ORDER BY created_at, rowid", params).fetchall()
             woken = 0
             for job_id, clock in held:

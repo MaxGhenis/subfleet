@@ -229,7 +229,7 @@ def test_tasks_outcome_codes_are_distinct_by_outcome_category(monkeypatch, capsy
                                   ["tasks", "release", "--help"]])
 def test_tasks_help_names_condition_exit_codes_and_json_contract(capsys, argv):
     assert cli.main(argv) == 0
-    text = capsys.readouterr().out
+    text = " ".join(capsys.readouterr().out.split())   # argparse wraps help at the terminal width
     assert "--if-note-prefix" in text
     assert "Exit 7" in text and "exit 6" in text
     assert CAPABILITY in text and "stdout" in text and "stderr" in text

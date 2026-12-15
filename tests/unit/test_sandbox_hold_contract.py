@@ -181,7 +181,7 @@ def test_cli_json_condition_refusal_preserves_sandbox_details(monkeypatch, capsy
         def call(self, op, args):
             if op == "capabilities":
                 return {"capabilities": [protocol.TASKS_IF_NOTE_PREFIX_CAPABILITY,
-                                         protocol.TASKS_SANDBOX_CAPABILITY]}
+                                         protocol.TASKS_SANDBOX_CAPABILITY, "tasks.sandbox.v2"]}
             assert op == "tasks" and args["sandbox"] == SANDBOX
             response = protocol.refuse("sandbox-condition", protocol.ProtocolError(
                 "private diagnostic", Exit.REFUSED, reason="task-hold-condition", details={"task_hold": HOLD}))
@@ -220,7 +220,7 @@ def test_daemon_refuses_mixed_or_unsupported_targets_without_mutation(action, ta
 
 
 @pytest.mark.parametrize("reader", ("daemon", "offline"))
-def test_status_counts_all_sandbox_held_jobs_and_excludes_exempt_rows(reader):
+def test_status_counts_all_sandbox_held_jobs_and_turns(reader):
     """Count the complete store even when offline status returns only 50 jobs."""
     with fresh_daemon() as (service, harness, clock, signals):
         for index in range(51):
@@ -230,17 +230,14 @@ def test_status_counts_all_sandbox_held_jobs_and_excludes_exempt_rows(reader):
         submit(service, harness, "review", "read-only-review")
         taskless = submit(service, harness, None, "taskless-writer")
         conversation = turn(service, harness, 1, task="review")
+        with service.store.transaction("test.writable_jobs") as tx:
+            tx.execute("UPDATE jobs SET sandbox=? WHERE job_id IN (?,?)", (SANDBOX, taskless, conversation))
         hold_sandbox(service, until=UNTIL)
-        # Reader protection against stale metadata: even if old waiting rows
-        # name task-held, the turn and taskless exclusions still apply.
-        with service.store.transaction("test.stale_exempt_waits") as tx:
-            tx.execute("UPDATE jobs SET sandbox=?,state='waiting',wait_reason='task-held',next_check_at=? "
-                       "WHERE job_id IN (?,?)", (SANDBOX, UNTIL, taskless, conversation))
         status = service.dispatch("daemon.status", {}) if reader == "daemon" else Offline(service.root).status()
         assert status["task_holds"] == [{"sandbox": SANDBOX, "until": UNTIL, "note": "disk brake",
-                                         "since": stamp(0), "waiting": 51}]
+                                         "since": stamp(0), "waiting": 53}]
         if reader == "offline":
             assert len(status["running"]) == 50
-        assert "workspace-write until 2099-06-01T00:00:00Z (51 waiting)" in cli.format_status(status)
+        assert "workspace-write until 2099-06-01T00:00:00Z (53 waiting)" in cli.format_status(status)
         counts = task_holds.waiting_counts(service.store.query(task_holds.WAITING_SQL))
-        assert counts[task_holds.index_key(HOLD)] == 51
+        assert counts[task_holds.index_key(HOLD)] == 53

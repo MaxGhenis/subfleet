@@ -390,7 +390,8 @@ _HOLD_TEXT = {
 def task_hold_line(hold: Mapping[str, Any]) -> str:
     """C-11.10: one hold in force, as both status views show it."""
     target = f"sandbox {hold['sandbox']}" if "sandbox" in hold else hold.get("task")
-    return f"{target} until {hold.get('until')}: {hold.get('note')}"
+    count = f" ({hold['waiting']} waiting)" if "waiting" in hold else ""
+    return f"{target} until {hold.get('until')}{count}: {hold.get('note')}"
 
 
 def provider_cap_text(row: Mapping[str, Any]) -> str:
