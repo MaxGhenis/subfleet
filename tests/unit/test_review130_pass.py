@@ -193,21 +193,20 @@ def test_f1_a_parked_job_does_not_delay_verified_batch_commits(retained, monkeyp
 # --- F2: no job starts once the pre-selection work outlasts the deadline -----------
 
 @pytest.mark.parametrize("overhead", [200, 400])
-def test_f2_slow_pin_reads_still_start_a_job_each_pass(retained, monkeypatch, overhead):
-    """08d6a09a starts the first chosen job even past the deadline (`and
-    retirements`), and a slice may start until deadline + SLICE_S. Each pass
-    here spends 200 s or 400 s before selection, including beyond the slice grace."""
+def test_f2_slow_pin_reads_still_start_a_job_but_leave_its_check_for_next_pass(retained, monkeypatch, overhead):
+    """Selection can overrun the deadline. The listing must fit its own window."""
     store, root = retained
     _aged(store, root, ["a", "b"])
     clock, state = _Clock(), retention.RetentionState()
-    _overhead(monkeypatch, clock, overhead)
-    rows = []
-    for _ in range(3):
+    with monkeypatch.context() as patch:
+        _overhead(patch, clock, overhead)
         result = retention.maintenance(store, root, max_jobs=0, clock=clock, deadline=clock() + 180,
                                        holders=_no_holders, state=state)
-        rows.append((result["pruned"], result.get("interrupted"), result.get("progressed"), result["more"]))
-    print("\nSLOW-PINS", rows)
-    assert not store.list_jobs(), rows
+    assert result["progressed"] and result["interrupted"] == "deadline"
+    assert result["listings"] == 0 and _state(root, "a") == "quarantined"
+    result = retention.maintenance(store, root, max_jobs=0, clock=clock, deadline=clock() + 180,
+                                   holders=_no_holders, state=state)
+    assert sorted(result["pruned"]) == ["a", "b"]
 
 
 # --- safety: deferred commits, restarts, leftover priority ------------------------
