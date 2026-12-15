@@ -728,6 +728,11 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
         lines.append(f"background job ordered with session work since {aged_at} (admission.background_age_s)")
     elif ages_at := standing.get("ages_at"):
         lines.append(f"background job will be ordered with session work at {ages_at} (admission.background_age_s)")
+    if waiting := standing.get("waiting_session"):
+        if standing.get("waiting_session_live") is False:
+            lines.append(f"session {waiting} is no longer live, so it cannot qualify this job as session work")
+        elif standing.get("waiting_session_live") and standing.get("class") == "session":
+            lines.append(f"session work: session {waiting} is waiting on this job")
     qos = standing.get("qos") or {}
     if qos.get("requested") == "default" and qos.get("reason"):
         # D-QOS-BOOKED1: a `run --qos default` says whether a launch now honours it, and

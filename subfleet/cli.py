@@ -1148,6 +1148,7 @@ def _prepare_submit(args: argparse.Namespace,
         sandbox=sandbox,
         needs_shell=getattr(args, "needs_shell", None),
         provider_qos=getattr(args, "qos", None),
+        waiting_session=getattr(args, "for_session", None),
         task=args.task,
         tier=args.tier,
         pinned_model=args.m,
@@ -1383,6 +1384,7 @@ BATCH_KEYS: dict[str, tuple[str, str]] = {
     "push_branch": ("push_branch", "str"),
     "needs_shell": ("needs_shell", "bool"),
     "qos": ("qos", "str"),
+    "for_session": ("for_session", "str"),
 }
 BATCH_CHOICES = {"task": TASK_CHOICES, "tier": TIER_CHOICES,
                  "sandbox": SANDBOX_CHOICES, "qos": protocol.PROVIDER_QOS_REQUESTS}
@@ -4194,6 +4196,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="the provider's QoS (default: utility, C-5.1); default starts it unclamped, "
                             "but only at a launch where this job's caller, or an ancestor's, is in "
                             "admission.priority_callers (C-6.16) or the job has a live bump (C-6.25)")
+    p_run.add_argument("--for-session", metavar="ID",
+                       help="count this job as session work while the named Claude Code session "
+                            "(UUID) is live, without changing caller identity (C-6.28)")
     p_run.add_argument("-x", "--exclude", action="append", default=[], metavar="EMAIL",
                        help="never pick this account (repeatable)")
     p_run.add_argument("--allow-desktop", action="store_true",

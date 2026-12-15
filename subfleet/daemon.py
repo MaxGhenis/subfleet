@@ -3347,6 +3347,13 @@ class Daemon:
         if args.caller_session_kind is not None and (type(args.caller_session_kind) is not str or
                                                      args.caller_session_kind not in ("claude", "codex")):
             raise protocol.ProtocolError("caller_session_kind must be claude, codex or null", reason="invalid-args")
+        if args.waiting_session is not None:
+            import re
+            if (args.kind != "dispatch" or not isinstance(args.waiting_session, str)
+                    or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+                                        args.waiting_session)):
+                raise protocol.InvalidWaitingSession()
+            args = dataclasses.replace(args, waiting_session=args.waiting_session.lower())
         if ((args.review_subject is not None or args.review_round is not None) and args.task != "review"
                 or args.review_round is not None and args.review_subject is None):
             raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
@@ -3654,7 +3661,8 @@ class Daemon:
                     round_lease=args.round_lease, resume=resume,
                     unmeasured_reserve_reason=reason, mcp_servers=mcp_servers,
                     push_branch=args.push_branch, push_remote=push_remote, needs_shell=needs_shell,
-                    provider_qos=args.provider_qos, review_subject=args.review_subject, review_round=args.review_round,
+                    provider_qos=args.provider_qos, waiting_session=args.waiting_session,
+                    review_subject=args.review_subject, review_round=args.review_round,
                     allow_same_family=args.allow_same_family)
                 if turn is not None:
                     # C-6.2 for turns: the message digest, not HEAD or the policy
@@ -5266,8 +5274,12 @@ class Daemon:
         aged_at, ages_at = scheduler.background_aging(
             klass, job.get("created_at"), admission_settings(self.policy)["background_age_s"],
             utcnow() if pending else None)
+        waiting = job.get("waiting_session")
         standing = {"job_id": job["job_id"], "kind": job["kind"], "state": job["state"], "tier": job["tier"],
                     "bump": bump, "class": klass, "aged_at": aged_at, "ages_at": ages_at,
+                    "waiting_session": waiting,
+                    "waiting_session_live": (waiting in live.sessions
+                                             if waiting and live and live.sessions is not None else None),
                     # C-26.12: a turn is named `turn-<conversation id>` (design §3).
                     "conversation_id": (job["name"][len("turn-"):] if job["kind"] == "turn"
                                         and str(job["name"] or "").startswith("turn-") else None),

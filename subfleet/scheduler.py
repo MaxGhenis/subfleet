@@ -234,8 +234,8 @@ def priority_class(job: Any, live: Liveness | None = None, *,
     parents end the walk, and a visited set terminates cycles.
     Otherwise a gate round is `session`: a gate is always waited on
     by the `subfleet gate` that asked for it. Any other job is `session` while its
-    caller's Claude Code session is live (a validated registry row names
-    `caller_session`) or its parent job is unfinished; otherwise `background`. A
+    caller's Claude Code session or its own named waiting session (C-6.28)
+    is live, or its parent job is unfinished; otherwise `background`. A
     caller's pid alone is not evidence: a live pid proves a process, not the
     caller. With no liveness to read (`live` None) every other detached job is
     `session`, which orders as before when priority callers are unset.
@@ -263,6 +263,8 @@ def priority_class(job: Any, live: Liveness | None = None, *,
         return "session"
     session = str(job.get("caller_session") or "").strip().lower()
     if session and session in live.sessions:
+        return "session"
+    if job.get("waiting_session") in live.sessions:
         return "session"
     if job.get("parent_job_id") and job["parent_job_id"] in live.jobs:
         return "session"
