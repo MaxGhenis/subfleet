@@ -693,7 +693,9 @@ def test_i2_i5_generated_reservations_holds_and_capacity_clocks_equal_the_base(
                         "holds": normalized(service._holds),
                         "clocks": [(service.store.get_job(job)["wait_reason"],
                                     service.store.get_job(job)["next_check_at"]) for job in jobs],
-                        "waits": normalized(service._capacity_waits),
+                        # `look` is the walk `why` explains (C-6.11); the base never kept one.
+                        "waits": normalized({job: {key: value for key, value in wait.items() if key != "look"}
+                                             for job, wait in service._capacity_waits.items()}),
                         "demand": [ids[row["job_id"]] for row in service._reset_demand()]})
     assert results[0] == results[1]
 
