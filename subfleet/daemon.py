@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
 from . import __version__
 from . import capacity, dependencies, descriptors, disk, folders, host_push, ids, lanes_transfer, machine, procs, protocol, ramp, render, route_check, scheduler
-from . import daemon_log, refusals, resource_leases, review_subject, task_holds
+from . import bumps, daemon_log, refusals, resource_leases, review_subject, task_holds
 from .actions import demand_verdict
 from . import attempt_tmp, worktree_add
 from .attempt_tmp import AttemptTemp, env_value, probe_tmpdir_rows
@@ -2750,18 +2750,23 @@ class Daemon:
                         pending.add(row["parent_job_id"])
         return family
 
-    def _launch_qos(self, job: dict) -> tuple[str, str]:
+    def _launch_qos(self, job: dict, *, bumped: bool | None = None) -> tuple[str, str]:
         """C-5.1, D-QOS-BOOKED1: `scheduler.launch_qos` with the job's caller ancestry read
         now (C-6.16). Only a `default` request reads it, and `_priority_jobs` reads nothing
         while no priority callers are set."""
-        family = self._priority_jobs([job]) if scheduler.requested_qos(job) == "default" else {}
-        return scheduler.launch_qos(job, policy=self.policy, jobs=family)
+        requested = scheduler.requested_qos(job) == "default"
+        family = self._priority_jobs([job]) if requested else {}
+        if requested and bumped is None:
+            # The reservation's pass may be long over. Recheck at each launch.
+            bumped = bool(self.store.one(
+                "SELECT 1 FROM leases WHERE lease_key=? AND expires_at>?", ("bump:" + job["job_id"], utcnow())))
+        return scheduler.launch_qos(job, policy=self.policy, jobs=family, bumped=bool(bumped))
 
-    def _why_qos(self, job: dict) -> dict:
+    def _why_qos(self, job: dict, *, bumped: bool) -> dict:
         """D-QOS-BOOKED1, for `why`: what the job requested, what a launch now asks the
         guardian for and why, and what its latest attempt's provider was given, as that
         attempt's guardian recorded it (`start.json`; None before any started)."""
-        qos, reason = self._launch_qos(job)
+        qos, reason = self._launch_qos(job, bumped=bumped)
         last = self.store.one("SELECT seq FROM attempts WHERE job_id=? ORDER BY seq DESC LIMIT 1", (job["job_id"],))
         started = None
         if last:
@@ -2775,17 +2780,18 @@ class Daemon:
         """C-6.9: who is waiting on these jobs now (`scheduler.priority_class`).
 
         The Claude Code sessions a validated registry row names (its pid still the
-        process that wrote it), and the parents that are not finished. Read once
-        per pass, off the store lock but for one indexed query. A caller's pid
+        process that wrote it), unfinished parents and live bumps. Read once
+        per pass with indexed lookups. A caller's pid
         alone is not asked: a live pid proves a process, not the caller (review of
         the uncap plan).
         """
+        bump_times = bumps.times(self.store, utcnow(), sweep=getattr(self._admission_thread, "active", False))
         found = self._session_rows()
         if found is None:
             # Unknown, not empty: with no liveness to read every detached job is
             # `session` (C-6.9), rather than each live caller's job `background`
             # (review of PR #72).
-            return None
+            return scheduler.Liveness(sessions=None, bumps=bump_times) if bump_times else None
         sessions = frozenset(row.session_id.lower() for row in found["rows"] if row.alive)
         parents = sorted({job["parent_job_id"] for job in jobs if job.get("parent_job_id")})
         live_jobs: set[str] = set()
@@ -2794,7 +2800,7 @@ class Daemon:
             live_jobs.update(row["job_id"] for row in self.store.query(
                 f"SELECT job_id FROM jobs WHERE job_id IN ({','.join('?' * len(chunk))}) "
                 "AND state IN ('queued','running','waiting')", tuple(chunk)))
-        return scheduler.Liveness(sessions=sessions, jobs=frozenset(live_jobs))
+        return scheduler.Liveness(sessions=sessions, jobs=frozenset(live_jobs), bumps=bump_times)
 
     def _priority_callers_status(self) -> list[dict]:
         """C-6.16: configured callers, with registry names when available."""
@@ -4663,6 +4669,8 @@ class Daemon:
                              client_gone=client_gone)
         if op == "kill":
             return self.kill(protocol.coerce_args(protocol.KillArgs, args), pid=peer.pid if peer else None)
+        if op == "bump":
+            return bumps.change(self.store, self.policy, protocol.coerce_args(protocol.BumpArgs, args), utcnow)
         if op == "lanes":
             a = protocol.coerce_args(protocol.LanesArgs, args)
             if a.action == "transfer":
@@ -4807,6 +4815,7 @@ class Daemon:
             # D-STATUS-SRC1: each closure says what it is (`kind`) and, for a hold, why (`note`).
             view = closure_rows(self._capacity_view(self._desktop_identity()))
             view["disk"] = self._disk_status()
+            view["bumps"] = bumps.listing(self.store.query, utcnow())
             from .store import RESTRICTED_RUNS_SQL, restricted_window
             view["restricted_runs_24h"] = [row["job_id"] for row in self.store.query(
                 RESTRICTED_RUNS_SQL, restricted_window(utcnow()))]
@@ -4975,9 +4984,17 @@ class Daemon:
         hold = self._holds.get(job["job_id"]) if pending else None
         wait = self._capacity_waits.get(job["job_id"]) if pending else None
         recheck = ({key: wait[key] for key in ("rechecks", "since", "checked_at", "label")} if wait else None)
+        live = None if job["kind"] == "turn" else self._liveness([job])
+        bump = None
+        if live and job["job_id"] in live.bumps:
+            bump = next((row for row in bumps.listing(self.store.query, utcnow())
+                         if row["job_id"] == job["job_id"]), None)
+            if bump is None:  # Cleared or expired between the two reads.
+                live = dataclasses.replace(live, bumps={})
         standing = {"job_id": job["job_id"], "kind": job["kind"], "state": job["state"], "tier": job["tier"],
+                    "bump": bump,
                     "class": scheduler.priority_class(
-                        job, None if job["kind"] == "turn" else self._liveness([job]), policy=self.policy,
+                        job, live, policy=self.policy,
                         jobs={} if job["kind"] == "turn" else self._priority_jobs([job])),
                     # C-26.12: a turn is named `turn-<conversation id>` (design §3).
                     "conversation_id": (job["name"][len("turn-"):] if job["kind"] == "turn"
@@ -4985,7 +5002,7 @@ class Daemon:
                     "wait_reason": job["wait_reason"], "next_check_at": job["next_check_at"],
                     "hold": hold, "recheck": recheck, "decision_source": source,
                     "decided_at": row["evaluated_at"] if row else None,
-                    "qos": self._why_qos(job)}
+                    "qos": self._why_qos(job, bumped=bool(bump))}
         queue = render.why_queue(standing)
         # C-6.12: a refusal comes first; a decision recorded before it is the last walk it had.
         lines = [*queue, *([f"Refused at admission: {refused}"] if refused else [])]
@@ -6011,7 +6028,9 @@ class Daemon:
         holders = (job_id, attempt_id or job_id)
         keep = observers != frozenset() and bool(tx.execute(
             "SELECT 1 FROM leases WHERE lease_key LIKE 'worktree:%' AND holder IN (?,?)", holders).fetchone())
-        tx.execute("DELETE FROM leases WHERE holder IN (?,?)" +
+        # A retry keeps its bump. The terminal state update owns its release,
+        # even on paths that release attempt resources before updating the job.
+        tx.execute("DELETE FROM leases WHERE holder IN (?,?) AND lease_key NOT GLOB 'bump:*'" +
                    (" AND lease_key NOT LIKE 'worktree:%'" if keep else ''), holders)
         if keep and convert:
             self._keep_for_cwd(tx, job_id, attempt_id)
@@ -8578,7 +8597,8 @@ class Daemon:
         # C-11.10: an operator's task hold is a row here too, and no capacity: its
         # release frees nothing a capacity wait waits for (it wakes its own jobs).
         leases_now = frozenset((row["lease_key"], row["holder"]) for row in self.store.query(
-            f"SELECT lease_key,holder FROM leases WHERE {probes} AND NOT (lease_key >= ? AND lease_key < ?) "
+            f"SELECT lease_key,holder FROM leases WHERE {probes} AND lease_key NOT GLOB 'bump:*' "
+            "AND NOT (lease_key >= ? AND lease_key < ?) "
             "AND NOT (lease_key >= ? AND lease_key < ?)",
             (*LEASE_CENSUS_SKIPS, *SANDBOX_CENSUS_SKIPS)))
         quarantines_now = (frozenset(row["attempt_id"] for row in self.store.query(PROVIDER_QUARANTINES)
@@ -8597,6 +8617,9 @@ class Daemon:
         # machine is, each read once for the pass. A turn is always `attended` and
         # never held by the guard, so the turn pass reads neither and stays cheap.
         liveness = self._liveness(queued) if kind == "detached" else None
+        # A bump promotes queue order and launch QoS. Guard exemptions still
+        # require the job to qualify in its own right under C-6.16.
+        unbumped = dataclasses.replace(liveness, bumps={}) if liveness and liveness.bumps else liveness
         priority_jobs = self._priority_jobs(queued) if kind == "detached" else {}
         reading = self._machine_reading() if kind == "detached" else None
         if kind == "detached":
@@ -8810,6 +8833,8 @@ class Daemon:
             tier = scheduler.waiter_class(job, job["tier"] or default_tier)
             klass = (scheduler.priority_class(job, liveness, policy=self.policy, jobs=priority_jobs)
                      if job["kind"] != "turn" else "attended")
+            guard_class = (scheduler.priority_class(job, unbumped, policy=self.policy, jobs=priority_jobs)
+                           if liveness and job["job_id"] in liveness.bumps else klass)
             if job["job_id"] in workspace_skips:
                 # The reaper already decided this job. Only watch its start:
                 # even a missing pin must not replace the error or its clock.
@@ -8924,13 +8949,13 @@ class Daemon:
                 # detached jobs of the classes its guard names. Never a turn or
                 # priority job. A due workspace retry is held too, before its git
                 # (review of PR #72).
-                busy = self._disk_hold(klass) or scheduler.machine_hold(self.policy, reading, klass)
+                busy = self._disk_hold(klass) or scheduler.machine_hold(self.policy, reading, guard_class)
                 if not busy and job["kind"] != "turn" and ramp_config["enabled"]:
                     # Once full, ordinary placements stop for this whole pass.
                     # Otherwise an expiry between two jobs could let the later
                     # one pass the earlier job we just held (C-6.18's FIFO).
-                    busy = (ramp_hold if klass != "priority" and ramp_hold
-                            else self._ramp.hold(klass, utcnow()))
+                    busy = (ramp_hold if guard_class != "priority" and ramp_hold
+                            else self._ramp.hold(guard_class, utcnow()))
                     if busy:
                         ramp_hold = busy
                 if busy:
@@ -10012,7 +10037,7 @@ class Daemon:
                             # under the same write lock, before taking any lease.
                             reserved_at = utcnow()
                             self._begin_ramp_pass(now=reserved_at, read=read)
-                            hold = self._ramp.hold(klass, reserved_at)
+                            hold = self._ramp.hold(guard_class, reserved_at)
                             if hold:
                                 # C-3.8: as a folder that is absent, above.
                                 self._audit_wait(opened, job, None, hold, None, state=opened[0], wait_reason=opened[1])
@@ -10533,7 +10558,8 @@ class Daemon:
             why = "disk hold" if hold.get("reason") == "disk" else "no lane"
         # Retention's own: a fence on the job, or a retirement it has begun.
         if os.path.lexists(self.root / "retention" / job_id) or self.store.one(
-                "SELECT 1 FROM leases WHERE lease_key=? OR holder=? LIMIT 1", (f"retire:{job_id}", job_id)):
+                "SELECT 1 FROM leases WHERE lease_key=? OR (holder=? AND lease_key NOT GLOB 'bump:*') LIMIT 1",
+                (f"retire:{job_id}", job_id)):
             return False
         tree = str(path)
         # As retention's: another job that needs a place in the tree, or whose evidence is

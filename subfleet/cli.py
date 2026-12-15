@@ -7,6 +7,7 @@
   subfleet runs show <id>        one job's metadata and artifacts (alias: show)
   subfleet runs reap             reconcile jobs whose runner is gone
   subfleet wait <id>...          long-poll until terminal; rc = the job's rc
+  subfleet bump [--clear] <id>   grant or clear a two-hour priority bump
   subfleet kill <id>             cancel a job (offline: signal the recorded pgid)
   subfleet resume <id> [PROMPT]  continue a job on its own lane (alias: resume-codex)
   subfleet lanes [list|probe|enroll|hold|release|transfer]
@@ -704,6 +705,7 @@ def format_status(data: dict[str, Any]) -> str:
             lines.append(f"  {target} until {hold.get('until')} ({waiting} waiting): {hold.get('note')}")
     lines.append("")
     callers = rows_of(data.get("priority_callers"))
+    lines.extend(render.bump_line(row) for row in rows_of(data.get("bumps")))
     if isinstance(data.get("disk"), dict):
         lines.append(render.disk_line(data["disk"]))
     if isinstance(data.get("ramp"), dict):
@@ -2388,6 +2390,28 @@ def cmd_runs_reap(args: argparse.Namespace) -> int:
     return int(Exit.OK)
 
 
+def cmd_bump(args: argparse.Namespace) -> int:
+    if args.reason is not None and len(args.reason) > 500:
+        return fail(Exit.INVALID_INPUT, "bump: --reason must be at most 500 characters")
+    request = protocol.BumpArgs(job_id=args.id, clear=args.clear, reason=args.reason,
+                                caller_session=session_id())
+    try:
+        result = _client(args).call("bump", _asdict(request))
+    except DaemonUnavailable as exc:
+        return _daemon_down(exc)
+    except DaemonError as exc:
+        return _daemon_error(exc)
+    except ProtocolError as exc:
+        return _protocol_failure(exc)
+    if args.json:
+        emit(result)
+    elif args.clear:
+        out(f"{args.id}: " + ("bump cleared" if result["cleared"] else "no live bump"))
+    else:
+        out(render.bump_line(result))
+    return int(Exit.OK)
+
+
 # --- kill (C-7.1, C-17.5) -----------------------------------------------------
 
 def _finished_as(client: Client, job_id: str) -> dict[str, Any]:
@@ -4036,7 +4060,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--qos", choices=protocol.PROVIDER_QOS_REQUESTS,
                        help="the provider's QoS (default: utility, C-5.1); default starts it unclamped, "
                             "but only at a launch where this job's caller, or an ancestor's, is in "
-                            "admission.priority_callers (C-6.16); `why` says which")
+                            "admission.priority_callers (C-6.16) or the job has a live bump (C-6.25)")
     p_run.add_argument("-x", "--exclude", action="append", default=[], metavar="EMAIL",
                        help="never pick this account (repeatable)")
     p_run.add_argument("--allow-desktop", action="store_true",
@@ -4144,6 +4168,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="seconds before giving up (exit 124)")
     _add_json(p_wait)
     p_wait.set_defaults(handler=cmd_wait)
+
+    p_bump = sub.add_parser("bump", help="give a waiting job priority for up to two hours")
+    p_bump.add_argument("id", metavar="JOB")
+    change = p_bump.add_mutually_exclusive_group()
+    change.add_argument("--clear", action="store_true", help="end the job's priority bump")
+    change.add_argument("--reason", metavar="TEXT", help="reason shown in status, at most 500 characters")
+    _add_json(p_bump)
+    p_bump.set_defaults(handler=cmd_bump)
 
     p_kill = sub.add_parser("kill", help="cancel a job and contain its process tree")
     p_kill.add_argument("ids", nargs="+")

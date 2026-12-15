@@ -234,6 +234,12 @@ def restricted_runs_text(ids: list[str]) -> str:
     return f"last 24h: {len(ids)} runs with no shell or no writes; ids: {', '.join(ids) or '-'}"
 
 
+def bump_line(bump: Mapping[str, Any]) -> str:
+    """One status line, even for a multiline reason."""
+    reason = " ".join((bump.get("reason") or "").splitlines())
+    return f"bump {bump['job_id']} until {bump['expires_at']}" + (f" ({reason})" if reason else "")
+
+
 def status(view: Mapping[str, Any]) -> str:
     """C-9.1, C-11.3: show evidence and attempts in the Codex reset waterfall."""
     # Rebuild only from supplied rows, for the same time, so offline and online
@@ -246,6 +252,7 @@ def status(view: Mapping[str, Any]) -> str:
                           weekly_samples=view.get("weekly_samples"))
     lines = [f"Capacity at {snapshot['now']}", "Codex order: weekly reset ascending, then lane id; unmeasured last."]
     lines.extend(provider_cap_text(row) for row in view.get("provider_caps", ()))
+    lines.extend(bump_line(row) for row in view.get("bumps", ()))
     if "restricted_runs_24h" in view:
         lines.append(restricted_runs_text(view["restricted_runs_24h"]))
     if view.get("disk") is not None:
@@ -562,7 +569,10 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
                  "Its outcome goes to the conversation, not to a notice or a deliverable (C-26.12)"]
     else:
         lines = [f"Job: {standing.get('job_id')} is {state}{reason}"]
-    if standing.get("class") == "priority":
+    if bump := standing.get("bump"):
+        lines.append(f"class priority (bumped {bump['bumped_at']} by {bump['caller_session']}, "
+                     f"expires {bump['expires_at']})")
+    elif standing.get("class") == "priority":
         lines.append("class priority (admission.priority_callers)")
     qos = standing.get("qos") or {}
     if qos.get("requested") == "default" and qos.get("reason"):
