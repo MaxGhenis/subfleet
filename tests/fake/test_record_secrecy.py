@@ -320,6 +320,8 @@ def test_no_reply_or_row_holds_what_a_checkout_hook_said(state_daemon, before, l
     then every reply about the job and every stored row."""
     daemon, harness = state_daemon
     session = f"hook-{uuid.uuid4().hex[:12]}"       # the fixture's daemon outlives one example
+    for earlier in daemon.store.query("SELECT job_id FROM jobs WHERE state='waiting'"):
+        daemon.store.update_job(earlier["job_id"], state="cancelled")   # it would keep this one's start (C-6.9)
     job_id = hooked(daemon, harness, said(before, left, secret, right, after), transient=transient, session=session)
     daemon._admit()
     assert daemon.store.get_job(job_id)["state"] == ("waiting" if transient else "failed")
