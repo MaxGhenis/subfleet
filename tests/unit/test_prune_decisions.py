@@ -505,20 +505,48 @@ def test_a_schema_behind_this_build_is_refused_before_a_write_can_migrate_it(see
 
 
 @pytest.mark.parametrize("option", ["--state-root", "--backup-dir"])
-def test_unresolvable_prune_path_is_invalid_input(tmp_path, monkeypatch, capsys, option):
+@pytest.mark.parametrize("error", [RuntimeError, ValueError, OSError])
+def test_unresolvable_prune_path_is_invalid_input(seeded, monkeypatch, capsys, option, error):
+    _, root = seeded  # The store must exist before prune needs the backup directory.
     original = Path.expanduser
 
     def expand(path):
         if str(path).startswith("~nonexistent-user"):
-            raise RuntimeError("nonexistent home")
+            raise error("nonexistent home")
         return original(path)
 
     monkeypatch.setattr(Path, "expanduser", expand)
-    argv = ["--state-root", str(tmp_path), option, "~nonexistent-user/dir", "--no-report", "--json"]
+    argv = ["--state-root", str(root)] if option == "--backup-dir" else []
+    argv += [option, "~nonexistent-user/dir", "--no-report", "--json"]
     assert prune_decisions.main(argv) == 2
     assert json.loads(capsys.readouterr().out) == {
         "ok": False, "code": 2, "message": "prune decisions: nonexistent home",
         "fix": "pass a resolvable --state-root and --backup-dir"}
+
+
+def test_prune_receives_both_paths_verbatim_and_checks_the_store_first(tmp_path, monkeypatch, capsys):
+    """D-ST3: only the pass expands paths, and a missing store needs no backup directory."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    original = Path.expanduser
+    seen = []
+
+    def expand(path):
+        if str(path) == "~/unused-backup":
+            pytest.fail("expanded the backup directory before finding a store")
+        return original(path)
+
+    def record(root, **options):
+        seen.append((root, options["backup_dir"]))
+        return prune(root, **options)
+
+    monkeypatch.setattr(Path, "expanduser", expand)
+    monkeypatch.setattr(prune_decisions, "prune", record)
+    argv = ["--state-root", "~/missing-store", "--backup-dir", "~/unused-backup", "--no-report", "--json"]
+    assert prune_decisions.main(argv) == 7
+    assert seen == [("~/missing-store", "~/unused-backup")]
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False and result["code"] == 7
+    assert "no store at" in result["message"]
 
 
 def test_a_missing_store_is_refused(tmp_path):

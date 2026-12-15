@@ -242,6 +242,12 @@ class PruneRefused(PruneError):
     code = 7
 
 
+class PrunePathError(PruneError):
+    """A path supplied for the state root or the backup directory cannot be expanded."""
+
+    code = 2
+
+
 class PruneVerificationError(PruneError):
     """A proof did not hold; the pass stops and names the copy to restore from."""
 
@@ -847,6 +853,15 @@ def _read_rows(path: Path) -> tuple[int, str]:
 
 # --- the pass ------------------------------------------------------------------
 
+def _prune_path(value: str | Path) -> Path:
+    """Keep expansion errors distinct from I/O errors opening the store."""
+    try:
+        return Path(value).expanduser()
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise PrunePathError(f"prune decisions: {exc}",
+                             "pass a resolvable --state-root and --backup-dir") from exc
+
+
 def prune(state_root: str | Path, *, apply: bool = False, confirm: bool = False,
           backup_dir: str | Path | None = None, vacuum: bool = False,
           write_report: bool = True, batch_size: int = BATCH_SIZE,
@@ -857,7 +872,8 @@ def prune(state_root: str | Path, *, apply: bool = False, confirm: bool = False,
     `<state root>/decisions-prune-report-<utc>.json`. Without `apply` no row, no
     backup and no VACUUM is written, and no file of this pass's own but that
     report; SQLite still creates its own `-wal` and `-shm` beside the store when
-    it opens one, read-only included. Raises `PruneRefused` (exit 7) for a
+    it opens one, read-only included. Raises `PrunePathError` (exit 2) for an
+    unresolvable path, `PruneRefused` (exit 7) for a
     precondition, `PruneVerificationError` (exit 1) for a proof that did not
     hold, and `PruneStopped` (exit 1) for anything else that came out of the
     pass, each with the report attached once there is one to attach. A report
@@ -865,7 +881,7 @@ def prune(state_root: str | Path, *, apply: bool = False, confirm: bool = False,
     `report.save_error`, and a pass that otherwise finished raises
     `PruneReportUnsaved` (exit 1).
     """
-    state_root = Path(state_root).expanduser()
+    state_root = _prune_path(state_root)
     database = state_root / STORE_NAME
     if not database.is_file():
         raise PruneRefused(f"prune decisions: no store at {database}",
@@ -874,7 +890,7 @@ def prune(state_root: str | Path, *, apply: bool = False, confirm: bool = False,
         raise PruneRefused(
             "prune decisions: --apply deletes rows and was not confirmed",
             "re-run with --apply --i-understand-this-deletes-decisions")
-    backups = Path(backup_dir).expanduser() if backup_dir else state_root / BACKUPS_NAME
+    backups = _prune_path(backup_dir) if backup_dir else state_root / BACKUPS_NAME
     report = PruneReport(str(state_root), str(database), str(backups), not apply, vacuum,
                          now or utc_now())
     version = _schema_version(database)
@@ -1364,14 +1380,8 @@ def _run_prune(args) -> int:
                                         "confirmed",
                      "re-run with --apply --i-understand-this-deletes-decisions", as_json=args.json)
     try:
-        root = str(Path(args.state_root).expanduser())
-        backup = str(Path(args.backup_dir).expanduser()) if args.backup_dir else None
-    except (RuntimeError, ValueError, OSError) as exc:
-        return _fail(2, f"prune decisions: {exc}", "pass a resolvable --state-root and --backup-dir",
-                     as_json=args.json)
-    try:
-        report = prune(root, apply=args.apply, confirm=args.confirm,
-                       backup_dir=backup, vacuum=args.vacuum, write_report=args.report)
+        report = prune(args.state_root, apply=args.apply, confirm=args.confirm,
+                       backup_dir=args.backup_dir, vacuum=args.vacuum, write_report=args.report)
     except PruneError as stop:
         # Every refusal, failed proof, unhandled stop and unsaved report
         # arrives in one shape. A pass that finished still prints its report
