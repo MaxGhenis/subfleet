@@ -228,8 +228,7 @@ class SubmitArgs:
     # C-11.1–2: None takes policy requires; a boolean is an explicit override.
     needs_shell: bool | None = None
     # C-5.1, D-QOS-BOOKED1: `run --qos`, `utility` or `default`; None is `utility`. A
-    # `default` request starts the provider unclamped only at a launch where the job is
-    # `priority` (C-6.16); the daemon decides at each launch, and `why` says which.
+    # `default` request can use priority (C-6.16) or a normal_qos grant at launch.
     provider_qos: str | None = None
     # C-6.21–22: caller identity and the review request. Automatic rounds are
     # assigned only by the daemon's insertion transaction.

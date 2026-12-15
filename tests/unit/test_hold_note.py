@@ -235,7 +235,7 @@ def test_recorded_closure_explanations(tmp_path, monkeypatch, capsys, limited):
         reader.root, reader.store, reader.policy = tmp_path, store, POLICY
         reader._disk = SimpleNamespace(snapshot={"enabled": False})
         reader._liveness = lambda _: None
-        reader._why_qos = lambda _, **_kw: {}
+        reader._why_qos = lambda *_, **_kw: {}
         reader._capacity_waits = {job: {"label": "closed:account", "since": iso(NOW),
                                         "checked_at": iso(NOW), "rechecks": 1}}
         reader._holds = {job: {"reason": "closed:account", "for_good": [f"closed:account:{UNTIL}"],

@@ -37,11 +37,11 @@ def own_priority() -> int:
     return int(out.stdout.split()[0].rstrip("TRSUIZ"))
 
 
-def booked_pair(daemon, monkeypatch) -> dict[str, dict]:
+def booked_pair(daemon, monkeypatch, **admission) -> dict[str, dict]:
     """Run one honoured and one unhonoured `--qos default` job; their reports and receipts."""
     monkeypatch.delenv(guardian.PROVIDER_QOS_ENV, raising=False)
     policy = json.loads((daemon.root / "policy.json").read_text())
-    policy["admission"]["priority_callers"] = [CHOSEN]
+    policy["admission"].update(admission or {"priority_callers": [CHOSEN]})
     (daemon.root / "policy.json").write_text(json.dumps(policy, indent=2) + "\n")
     daemon.start()
     jobs = {"honoured": daemon.submit("qos", caller_session=CHOSEN, provider_qos="default"),
@@ -71,6 +71,15 @@ def test_d_qos_booked1_only_the_honoured_launch_is_given_inherit(daemon, monkeyp
     clamped = found["unhonoured"]["report"]
     assert clamped["child"] == [UTILITY] * len(clamped["child"]), clamped
     assert BACKGROUND < min(clamped["provider"]) and max(clamped["provider"]) <= UTILITY, clamped
+
+
+def test_c5_1_a_grant_reaches_a_real_provider_and_ends_with_it(daemon, monkeypatch):
+    """`admission.normal_qos` from the policy file to the guardian's receipt. The priorities
+    are the test below's: the guardian does the same thing for either rule."""
+    found = booked_pair(daemon, monkeypatch, normal_qos={"callers": [CHOSEN], "max_running": 1})
+    assert found["honoured"]["start"]["provider_qos"] == "inherit"
+    assert found["unhonoured"]["start"]["provider_qos"] == "utility"
+    assert daemon.call("daemon.status")["normal_qos"] == {"in_use": 0, "max_running": 1}
 
 
 def test_d_qos_booked1_the_honoured_provider_reads_the_default_and_the_other_utility(daemon, monkeypatch):

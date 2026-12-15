@@ -157,7 +157,7 @@ def test_named_guardian_regression_kills_ambient_mutant(tmp_path, monkeypatch, r
         guardian_oracle(tmp_path, monkeypatch, relay)
 
 
-@pytest.mark.parametrize("mode,name", [("detached", "_launch"), ("turn", "_launch"),
+@pytest.mark.parametrize("mode,name", [("detached", "_launch_attempt"), ("turn", "_launch_attempt"),
                                       ("probe", "_execute_probe"), ("enrollment", "_enrollment_turn")])
 def test_named_daemon_spawn_regression_kills_ambient_mutant(routing_state, monkeypatch, mode, name):
     monkeypatch.setattr(Daemon, name, mutated(getattr(Daemon, name), spawn_environment=True))

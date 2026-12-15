@@ -66,6 +66,10 @@ def launch_again(daemon, calls, attempt) -> tuple[dict, list[str]]:
     """The job's next attempt, reserved as admission reserves one, then launched."""
     row = {key: value for key, value in daemon.store.get_attempt(attempt["attempt_id"]).items()
            if key in ("job_id", "lane_id", "model_requested", "evidence_json")}
+    # C-5.1: a reservation carries no launch decision; that is made at its own launch.
+    evidence = json.loads(row["evidence_json"])
+    evidence.pop("launch_qos", None)
+    row["evidence_json"] = json.dumps(evidence)
     seq = attempt["seq"] + 1
     daemon.store.update_attempt(attempt["attempt_id"], state="failed")
     daemon.store.add_attempt(row, attempt_id=f"{attempt['job_id']}/a{seq}", seq=seq)
