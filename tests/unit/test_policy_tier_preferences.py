@@ -7,7 +7,9 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 
 from subfleet.policy import DEFAULT_POLICY_PATH, PolicyError, flatten_chain, load_policy
 
-MODELS = tuple(json.loads(DEFAULT_POLICY_PATH.read_text())["models"])
+# C-11.11: only ordinary entries can form the valid background of either property.
+MODELS = tuple(name for name, entry in json.loads(DEFAULT_POLICY_PATH.read_text())["models"].items()
+               if not entry.get("resume_only"))
 ENTRY = st.one_of(st.sampled_from(MODELS),
                   st.lists(st.sampled_from(MODELS), min_size=1, max_size=len(MODELS), unique=True))
 CHAINS = st.lists(ENTRY, min_size=4, max_size=4)
@@ -77,4 +79,5 @@ def test_generated_invalid_lists_are_rejected(tmp_path, chain, tier, fault, mode
     chain[tier] = invalid
     with pytest.raises(PolicyError) as caught:
         load_policy(write_policy(tmp_path, chain))
-    assert caught.value.key.startswith(f"chains.review[{tier}]")
+    offset = "" if fault == "empty" else "[1]"
+    assert caught.value.key == f"chains.review[{tier}]{offset}"

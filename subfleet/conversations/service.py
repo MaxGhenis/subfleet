@@ -105,7 +105,8 @@ def _template_only(exc: ConversationError) -> bool:
 CONVERSATION_SCHEMA = 1
 CAPABILITIES = ("conversations.v1", "events.v1", "approvals.v1", "attachments.v1", "catalog.v1", "watch.v1",
                 protocol.JOBS_KIND_CAPABILITY, "diff.v1", "steer.v1", "runs.v1", "conversation.status.v1",
-                "handoff.v1", "workspace.check.v1", "wake.v1", protocol.PUSH_CAPABILITY, suggestions.CAPABILITY,
+                "handoff.v1", "workspace.check.v1", "workspace.check.model.v1", "wake.v1",
+                protocol.PUSH_CAPABILITY, suggestions.CAPABILITY,
                 protocol.TASKS_IF_NOTE_PREFIX_CAPABILITY, protocol.TASKS_IF_NOTE_PREFIX_V2_CAPABILITY,
                 protocol.TASKS_SANDBOX_CAPABILITY, protocol.REVIEW_SUBJECT_CAPABILITY,
                 protocol.REVIEW_FAMILY_CAPABILITY)
@@ -645,10 +646,16 @@ class ConversationService:
                                     fix="use a new UUID")
         return request_id
 
+    @staticmethod
+    def _create_settings(provider: str, settings: Any) -> dict:
+        if provider not in PROVIDERS:
+            raise ConversationError("bad-provider", "provider is claude or codex")
+        return validate_settings(provider, settings)
+
     def op_conversation_create(self, args, peer) -> dict:
         provider = args.get("provider") or "claude"
         request_id = self._check_request_id(args.get("request_id"))
-        settings = validate_settings(provider, args.get("settings"))
+        settings = self._create_settings(provider, args.get("settings"))
         allow_main = bool(args.get("allow_main"))
         if allow_main or settings["permission"] in ("accept-edits", "bypass"):
             self._person(peer, "starting a conversation on main or above Ask")
@@ -682,13 +689,12 @@ class ConversationService:
         return {"conversation": self._view(conversation), "created": created}
 
     def op_workspace_check(self, args, peer) -> dict:
-        """A read-only preview of create's folder checks, on the same file pool."""
+        """Preview a fresh create. Older clients send only the folder and permission."""
         workspace = args.get("workspace")
         try:
             provider = args.get("provider") or "claude"
-            if provider not in PROVIDERS:
-                raise ConversationError("bad-provider", "provider is claude or codex")
-            settings = validate_settings(provider, {"model": "workspace-check", "permission": args.get("permission") or "ask"})
+            settings = self._create_settings(provider, {"model": args.get("model", "workspace-check"),
+                                                        "permission": args.get("permission", "ask")})
             self._check_codex_policy(provider, settings)
             kind = args.get("workspace_kind") or "in-place"
             planned = not workspace
@@ -697,13 +703,24 @@ class ConversationService:
                     raise ConversationError("bad-workspace", "No folder sessions cannot use a worktree")
                 # Preview the private scratch location without making a folder.
                 workspace = str(self.root / "conversations/workspaces/workspace-check")
-            workspace = self._validate_workspace(provider, workspace, settings,
+            workspace = self._validate_workspace(provider, str(workspace), settings,
                                                  kind=kind, allow_main=bool(args.get("allow_main")), planned=planned)
+            if "model" in args:
+                self._new_model(provider, settings["model"])
             return {"ok": True, "reason": None, "fix": None, "workspace": workspace}
-        except ConversationError as exc:
-            return {"ok": False, "reason": suggestions.scrub_error(exc, prefix=f"{exc.reason}: "),
-                    "fix": suggestions.error_fix(exc),
-                    "workspace": workspace}
+        except (ConversationError, AdapterError) as exc:
+            if isinstance(exc, AdapterError):
+                reason, fix = protocol.refusal_text(exc)
+            elif exc.reason == "protected-workspace":
+                # Only the checked folder label may appear in a preview (C-26.10).
+                reason, fix = suggestions.scrub_error(exc), suggestions.error_fix(exc)
+            else:
+                reason = suggestions.scrubbed_line(f"{exc.reason}: {exc}")
+                fix = suggestions.scrubbed_line(exc.fix) if exc.fix is not None else None
+            result = {"ok": False, "reason": reason, "fix": fix, "workspace": workspace}
+            if exc.reason in ("unknown-model", "resume-only-model"):
+                result["model_refused"] = True  # the folder passed, keep it selected
+            return result
 
     def _validate_workspace(self, provider: str, workspace: str | None, settings: dict, *,
                             kind: str, allow_main: bool, planned: bool = False) -> str:

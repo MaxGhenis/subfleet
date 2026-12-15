@@ -156,7 +156,7 @@ def test_last_successful_retry_clears_only_its_notice(review_probe, tmp_path, wo
                     {"action": "folder", "path": str(world.workspace)}, {"action": "start"},
                     {"action": "relaunch-pump"}])
     support = Path(data["root"]) / "support"
-    settings = world.settings(permission="read-only")
+    settings = world.settings(model="gpt-6-astra", permission="read-only")
     mid, journal = refused_journal(support / "outbox.json", settings)
     journal["entries"] = [e for e in journal["entries"] if e["key"] != "app-first"]
     write_json(support / "outbox.json", journal)

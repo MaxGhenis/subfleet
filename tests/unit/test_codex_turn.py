@@ -498,7 +498,7 @@ def test_c23_6_the_service_passes_the_unified_exec_off_argument_for_network_turn
     lane = SimpleNamespace(provider="codex", lane_id="codex-1", home=str(tmp_path / "home"), credential=None,
                            identity="acct:org", label="me@example.com")
     guard = SimpleNamespace(override="hooks={x}", executable="codex", hooks_hash="h")
-    service = SimpleNamespace(root=tmp_path)
+    service = SimpleNamespace(root=tmp_path, daemon=SimpleNamespace(policy={}))     # no retired model to move
     for n, (permission, network, off) in enumerate([("bypass", True, True), ("bypass", False, False),
                                                     ("ask", True, False), ("accept-edits", True, False)]):
         job = {"job_id": f"j{n}"}

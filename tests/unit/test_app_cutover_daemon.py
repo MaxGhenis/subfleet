@@ -16,6 +16,7 @@ from hypothesis import given, strategies as st
 import pytest
 
 from subfleet import protocol
+from subfleet.adapters.base import AdapterError
 from subfleet.conversations import catalog, suggestions
 from subfleet.conversations.service import ConversationService
 from subfleet.conversations.store import ConversationError
@@ -30,7 +31,7 @@ def create_args(workspace, permission="accept-edits", provider="claude", **extra
 
 def check_args(args):
     return {"workspace": args["workspace"], "provider": args["provider"],
-            "permission": args["settings"]["permission"],
+            "permission": args["settings"]["permission"], "model": args["settings"]["model"],
             **{k: args[k] for k in ("workspace_kind", "allow_main") if k in args}}
 
 
@@ -48,8 +49,45 @@ def accepted(service, args):
 
 def test_workspace_check_is_advertised_and_uses_the_file_pool(svc):
     assert "workspace.check" in protocol.CONVERSATION_OPS
-    assert "workspace.check.v1" in svc.handle("capabilities", {}, None)["capabilities"]
+    assert {"workspace.check.v1", "workspace.check.model.v1"} <= set(svc.handle("capabilities", {}, None)["capabilities"])
     assert svc.pool_for("workspace.check") is svc.files
+
+
+@pytest.mark.parametrize("provider,model,ok", [
+    ("codex", "nonexistent-current", True),
+    ("codex", "nonexistent-id", True),
+    ("codex", "nonexistent-retired", True),
+    ("codex", "opus", False),
+    ("claude", "nonexistent-id", False),
+    ("claude", "nonexistent-unknown", False),
+    ("claude", "", False),
+    ("claude", None, False),
+])
+def test_workspace_check_matches_create_for_the_selected_model(svc, provider, model, ok):
+    policy = svc.daemon.policy
+    policy["models"]["nonexistent-current"] = {"provider": "codex", "id": "nonexistent-id"}
+    policy["retired"] = {"nonexistent-retired": "nonexistent-current"}
+    args = create_args(svc.test_workspace, "read-only", provider)
+    args["settings"]["model"] = model
+    check = svc.handle("workspace.check", check_args(args), None)
+    assert not svc.store.list_conversations()
+    assert check["ok"] is ok
+    assert (check["ok"], check["reason"], check["fix"]) == accepted(svc, args)
+
+
+@pytest.mark.parametrize("model", ["nonexistent-legacy", "nonexistent-legacy-id"])
+def test_workspace_check_returns_creates_resume_only_refusal(svc, model):
+    svc.daemon.policy["models"]["nonexistent-legacy"] = {
+        "provider": "claude", "id": "nonexistent-legacy-id", "resume_only": True}
+    args = create_args(svc.test_workspace, "read-only")
+    args["settings"]["model"] = model
+    check = svc.handle("workspace.check", check_args(args), None)
+    with pytest.raises(AdapterError) as refused:
+        svc.handle("conversation.create", args, None)
+    assert refused.value.reason == "resume-only-model"
+    assert check["ok"] is False
+    assert (check["reason"], check["fix"]) == protocol.refusal_text(refused.value)
+    assert not svc.store.list_conversations()
 
 
 @pytest.mark.parametrize("permission", ["accept-edits", "bypass"])
@@ -102,6 +140,7 @@ def test_workspace_check_and_create_agree_on_invalid_folder_and_worktree(svc, mo
 
 
 @hypothesis.settings(max_examples=100, deadline=None)
+@hypothesis.example(target="home", permission="read-only", provider="codex", spelling="plain")
 @hypothesis.example(target="home", permission="accept-edits", provider="claude", spelling="plain")
 @hypothesis.example(target="state-parent", permission="bypass", provider="claude", spelling="symlink")
 @hypothesis.example(target="claude", permission="accept-edits", provider="claude", spelling="case")
@@ -118,7 +157,7 @@ def test_generated_workspace_check_matches_real_create(target, permission, provi
     identity and Path.home are supplied by the fixture; create validation,
     canonicalization and its store writes are all real.
     """
-    with tempfile.TemporaryDirectory(prefix="sf-cutover-property-", dir="/private/tmp") as raw:
+    with tempfile.TemporaryDirectory(prefix="sf-cutover-property-") as raw:
         base = Path(raw)
         home = base / "Home"
         root = home / ".subfleet" / "state"
