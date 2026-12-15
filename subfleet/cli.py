@@ -526,12 +526,14 @@ def job_row(row: dict[str, Any]) -> dict[str, Any]:
         "workdir": merged.get("workdir"),
         "outcome_class": merged.get("outcome_class"),
         "receipts": merged.get("receipts") or {},
+        "last_activity_at": merged.get("last_activity_at"),
+        "stalled": merged.get("stalled", False),
         "attestation": merged.get("attestation"),
         "name": merged.get("name"),
     }
 
 
-def format_runs(rows: Sequence[dict[str, Any]]) -> str:
+def format_runs(rows: Sequence[dict[str, Any]], *, now: datetime | None = None) -> str:
     """v1's `runs` table, one row per job.
 
     The rc column keeps v1's contract: pollers read a bare state word for a job
@@ -570,7 +572,7 @@ def format_runs(rows: Sequence[dict[str, Any]]) -> str:
             f"{str(row['lane'] or '-'):<12.12} "
             f"{rc:>9.9} {int(as_number(row['out_bytes']) or 0):>9} {duration:>8} "
             f"{str(row['notice'] or '-'):<10.10} {(caller[:8] or '-'):<10.10} "
-            f"{row['workdir'] or '-'}{review_label}"
+            f"{row['workdir'] or '-'}{review_label}{render.activity_text(row, now=now)}"
         )
     return "\n".join(lines)
 
@@ -725,9 +727,11 @@ def format_status(data: dict[str, Any]) -> str:
                      + (f"; {named}" if named else "") + " — subfleet why <job>")
     lines.append(f"running jobs: {len(running)}")
     if running:
-        lines.append(format_runs(running))
+        lines.append(format_runs(running, now=at))
     if turns:
         lines.append(f"conversation turns: {len(turns)} live — {PROG} runs --kind turn")
+        lines.extend(f"  {row.get('job_id')}{label}"
+                     for row in turns if (label := render.activity_text(row, now=at)))
     return "\n".join(lines)
 
 
@@ -818,7 +822,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     """Lanes, readings, closures, and running jobs; from the store when down."""
     try:
         client = _client(args)
-        data = client.call("daemon.status", {})
+        data = client.call("daemon.status", {"activity": True})
         if "lanes" not in data:
             data = dict(data)
             data["lanes"] = (client.call("lanes", _asdict(protocol.LanesArgs()))
@@ -828,13 +832,13 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "readings", _asdict(protocol.ReadingsArgs())).get("readings", [])
         if "running" not in data and "jobs" not in data:
             data["running"] = client.call(
-                "list", _asdict(protocol.ListArgs(running=True, last=50))
+                "list", _asdict(protocol.ListArgs(running=True, last=50)) | {"activity": True}
             ).get("jobs", [])
     except DaemonUnavailable as down:
         _note_offline_reason(down)
         store = _offline(args)
         try:
-            data = store.status()
+            data = store.status(activity=True)
         except OfflineUnavailable as exc:
             return _daemon_down(exc, down)
         _note_schema(store)
@@ -2015,7 +2019,7 @@ def cmd_runs(args: argparse.Namespace) -> int:
             kind=kind, include_turns=include_turns, request_id=wanted))
         if not honoured:
             del request["kind"], request["include_turns"]
-        result = client.call("list", request)
+        result = client.call("list", request | {"activity": True})
         rows = rows_of(result.get("jobs") or result.get("rows"))
         if wanted:
             # A daemon older than the filter lists every job (C-16.2, C-16.3).
@@ -2028,7 +2032,7 @@ def cmd_runs(args: argparse.Namespace) -> int:
             rows = store.list_jobs(session=mine, running=bool(args.running),
                                    last=0 if getattr(args, "request_id", None) else args.last,
                                    kind=kind, include_turns=include_turns,
-                                   request_id=getattr(args, "request_id", None))
+                                   request_id=getattr(args, "request_id", None), activity=True)
         except OfflineUnavailable as exc:
             return _daemon_down(exc, down)
         _note_schema(store)
@@ -2260,13 +2264,13 @@ def cmd_runs_show(args: argparse.Namespace) -> int:
                     "`runs show <id> --out`")
     try:
         client = _client(args)
-        job = client.call("show", _asdict(protocol.ShowArgs(job_id=args.id)))
+        job = client.call("show", _asdict(protocol.ShowArgs(job_id=args.id)) | {"activity": True})
         _ack_notices(client, job)
     except DaemonUnavailable as down:
         _note_offline_reason(down)
         store = _offline(args)
         try:
-            job = store.show_job(args.id)
+            job = store.show_job(args.id, activity=True)
         except OfflineUnavailable as exc:
             return _daemon_down(exc, down)
         except LookupError as exc:
@@ -2300,6 +2304,8 @@ def cmd_runs_show(args: argparse.Namespace) -> int:
     # artifacts are evidence paths on stderr, never result text on stdout.
     # `--out`, `--err` alone, and `--json` are v2's single-artifact forms.
     emit(job)
+    for line in render.attempt_activity(rows_of(job.get("attempts"))):
+        note(line)
     review_line = _review_line(job)
     if review_line:
         note(review_line)
@@ -2902,7 +2908,7 @@ def cmd_why(args: argparse.Namespace) -> int:
         client = _client(args)
         _require_review_capabilities(
             client, family=not args.id and (why.allow_same_family or (args.task == "review" and family is not None)))
-        result = client.call("why", _asdict(why))
+        result = client.call("why", _asdict(why) | {"activity": True})
     except DaemonUnavailable as exc:
         return _daemon_down(exc)
     except DaemonError as exc:
@@ -2931,6 +2937,7 @@ def cmd_why(args: argparse.Namespace) -> int:
     # D-SHUT1: routing fields alone omit why the last attempt was rejected.
     if result.get("attempt_explanation"):
         lines.append(result["attempt_explanation"])
+    lines.extend(render.attempt_activity(rows_of(result.get("attempts"))))
     out("\n".join(lines))
     return int(Exit.OK)
 

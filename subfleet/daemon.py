@@ -49,7 +49,7 @@ from . import __version__
 from . import capacity, dependencies, descriptors, disk, folders, host_push, ids, lanes_transfer, machine, procs, protocol, ramp, render, route_check, scheduler
 from . import daemon_log, refusals, resource_leases, review_subject, task_holds
 from .actions import demand_verdict
-from . import attempt_tmp, worktree_add
+from . import activity, attempt_tmp, worktree_add
 from .attempt_tmp import AttemptTemp, env_value, probe_tmpdir_rows
 from .conversations.store import canonical_native, native_any_case
 from .conversations.peers import peer_token
@@ -4626,6 +4626,9 @@ class Daemon:
             for job in jobs:
                 job["review"] = stored_review_result(job, job.pop("_review_evidence_json"))
             batches = self._batches([row["job_id"] for row in jobs])
+            if args.get("activity") is True:
+                activity.annotate_jobs(self.root, jobs, self.store.query(activity.LIVE),
+                                       admission_settings(self.policy)["stall_notice_s"])
             return {"jobs": [public_job({**row, "batch": batches[row["job_id"]]} if row["job_id"] in batches else row)
                              for row in jobs]}
         if op == "show":
@@ -4641,8 +4644,11 @@ class Daemon:
             mcp = ((self._read_json(self.root / "jobs" / a.job_id / "manifest.json") or {}).get("mcp")
                    if job.get("mcp_servers") not in (None, "[]") else None)
             submitted = self._submitted(a.job_id)
-            attempts = [shell_flags(row) for row in self.store.query(
-                "SELECT * FROM attempts WHERE job_id=? ORDER BY seq", (a.job_id,))]
+            with_activity = args.get("activity") is True
+            query = activity.SHOW if with_activity else "SELECT * FROM attempts WHERE job_id=? ORDER BY seq"
+            attempts = [shell_flags(row) for row in self.store.query(query, (a.job_id,))]
+            if with_activity:
+                activity.annotate_show(self.root, attempts, admission_settings(self.policy)["stall_notice_s"])
             accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
             job["review"] = stored_review_result(job, accepted["evidence_json"] if accepted else None)
             return {"job": public_job(job), "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
@@ -4693,7 +4699,13 @@ class Daemon:
         if op == "why":
             a = protocol.coerce_args(protocol.WhyArgs, args)
             if a.job_id:
-                return self._why_job(self._job(a.job_id))
+                answer = self._why_job(self._job(a.job_id))
+                if args.get("activity") is True:
+                    answer["attempts"] = activity.describe_attempts(
+                        self.root, self.store.query(activity.FOR_JOB, (a.job_id,)),
+                        admission_settings(self.policy)["stall_notice_s"])
+                    answer["text"] = "\n".join([answer["text"], *render.attempt_activity(answer["attempts"])])
+                return answer
             if a.caller_family is not None and (type(a.caller_family) is not str
                                                or a.caller_family not in ("claude", "codex")):
                 raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["caller-family"][0], reason="caller-family")
@@ -4803,6 +4815,14 @@ class Daemon:
         if op == "daemon.status":
             # D-STATUS-SRC1: each closure says what it is (`kind`) and, for a hold, why (`note`).
             view = closure_rows(self._capacity_view(self._desktop_identity()))
+            if args.get("activity") is True:
+                # Don't display a retry started since the capacity snapshot
+                # next to the preceding attempt's id.
+                live_ids = {row["attempt_id"] for row in view["attempts"] if row["state"] in activity.LIVE_STATES}
+                live = ([row for row in self.store.query(activity.LIVE) if row["attempt_id"] in live_ids]
+                        if live_ids else [])
+                activity.annotate_jobs(self.root, view["jobs"], live,
+                                       admission_settings(self.policy)["stall_notice_s"])
             view["disk"] = self._disk_status()
             from .store import RESTRICTED_RUNS_SQL, restricted_window
             view["restricted_runs_24h"] = [row["job_id"] for row in self.store.query(
