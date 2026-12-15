@@ -9,6 +9,7 @@ import json
 import io
 import os
 import socket
+from types import SimpleNamespace
 import threading
 import time
 from pathlib import Path
@@ -36,6 +37,271 @@ def terminal(state: str = "succeeded", **extra) -> dict:
 
 def run_cli(argv: list[str]) -> int:
     return cli.main(argv)
+
+
+# --- JSON refusals (C-17.4) --------------------------------------------------
+
+@pytest.mark.parametrize("error", [ValueError("nonexistent result"), OSError("nonexistent path"),
+                                   BrokenPipeError("nonexistent peer")])
+def test_unexpected_json_error_is_one_object_and_resets_the_mode(error, capsys):
+    def unexpected(args):
+        raise error
+
+    args = cli.build_parser().parse_args(["why", "nonexistent-job", "--json"])
+    assert cli.invoke(args, unexpected) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "ok": False, "code": 1, "message": f"{type(error).__name__}: {error}", "fix": None}
+    assert "Traceback (most recent call last)" in captured.err
+    cli.fail(1, "nonexistent")
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("verb, op, code, message, fix", [
+    (["run", "--dry-run", "-s", "read-only", "-p", __file__, "-m", " mock-orbit"], "submit", 7,
+     "unknown pinned model", "pin a model from the live policy"),
+    (["why", "--task", "build", "--tier", "hard", "-m", " mock-orbit"], "why", 2,
+     "operation: request was refused", None),
+    (["why", "--task", "build", "--tier", "hard", "-m", " mock-orbit"], "why", 0,
+     "operation: request was refused", None),
+    (["wait", "nonexistent-job"], "wait", 2, "unknown job nonexistent-job", None),
+    (["lanes", "list"], "lanes", 7, "nonexistent roster", "check the roster"),
+    (["sessions", "list"], "sessions", 7, "nonexistent session", "check the session"),
+])
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_handlers_read_old_daemon_refusals(daemon, capsys, verb, op, code, message, fix, json_flag):
+    """C-17.3/4. Exercise transport and handlers, including the old pin and why wire forms."""
+    server = daemon({op: lambda req: protocol.fail(req.id, code, message, fix)})
+    assert run_cli([*verb, *json_flag]) == (code or 1)
+    assert server.ops() == [op]
+    captured = capsys.readouterr()
+    expected = message if code else f"{message} (daemon reported code 0)"
+    if json_flag:
+        assert json.loads(captured.out) == {"ok": False, "code": code or 1, "message": expected, "fix": fix}
+    else:
+        assert captured.out == ""
+    assert expected in captured.err
+    if fix:
+        assert f"  fix: {fix}" in captured.err.splitlines()
+
+
+@pytest.mark.parametrize("pin, expected", [("sol", "astra"), ("", ""), (" mock-orbit", " mock-orbit")])
+def test_run_and_why_send_the_same_exact_pin(daemon, capsys, pin, expected):
+    def refused(req):
+        return protocol.fail(req.id, 7, f"unknown pinned model {req.args['pinned_model']!r}",
+                             "pin a model from the live policy")
+
+    server = daemon({"submit": refused, "why": refused})
+    for argv, op in [(["run", "--dry-run", "-p", __file__, "-s", "read-only"], "submit"),
+                     (["run", "-t", "fable", "--dry-run", "-p", __file__, "-s", "read-only"], "submit"),
+                     (["why", "--task", "build", "--tier", "hard"], "why")]:
+        assert run_cli([*argv, "-m", pin, "--json"]) == 7
+        assert server.args(op)["pinned_model"] == expected
+        captured = capsys.readouterr()
+        assert json.loads(captured.out)["message"] == f"unknown pinned model {expected!r}"
+        assert ("retired" in captured.err) == (pin == "sol")
+
+
+@pytest.mark.parametrize("action", ["enroll", "release"])
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_roster_only_is_no_lane_acknowledgement(action, json_flag, capsys):
+    # Exercise response handling alone. No lane operation is issued.
+    args = cli.build_parser().parse_args(["lanes", action, "nonexistent-lane", *json_flag])
+    assert cli.invoke(args, lambda ns: cli._lanes_result(ns, {"lanes": []})) == 69
+    captured = capsys.readouterr()
+    message = f"the daemon did not {action} the lane; it is older than this CLI"
+    if json_flag:
+        assert json.loads(captured.out) == {
+            "ok": False, "code": 69, "message": message, "fix": cli.RESTART_DAEMON}
+    else:
+        assert captured.out == ""
+    assert f"  fix: {cli.RESTART_DAEMON}" in captured.err.splitlines()
+
+
+@pytest.mark.parametrize("timeout", ["nan", "inf", "-inf"])
+@pytest.mark.parametrize("verb", ["wait", "kill"])
+def test_nonfinite_timeout_is_invalid_before_dispatch(verb, timeout, capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.build_parser().parse_args([verb, "nonexistent-job", f"--timeout={timeout}", "--json"])
+    captured = capsys.readouterr()
+    assert error.value.code == 2 and "--timeout must be finite" in captured.err
+    assert json.loads(captured.out) == {"ok": False, "code": 2, "message": "subfleet: invalid arguments",
+                                      "fix": "see subfleet --help"}
+
+
+def test_best_effort_notice_error_preserves_the_wait_result(monkeypatch, tmp_path, capsys):
+    job = {"job_id": "nonexistent-job", "state": "failed", "rc": 5,
+           "notices": [{"notice_id": 123, "state": "pending", "session_id": "nonexistent-session"}]}
+    calls = []
+
+    def reply(self, op, *args, **kwargs):
+        calls.append(op)
+        if op == "wait":
+            return {"jobs": [job]}
+        raise OSError("nonexistent socket")
+
+    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
+    monkeypatch.setenv("SUBFLEET_SESSION_ID", "nonexistent-session")
+    monkeypatch.setattr(cli.Client, "call", reply)
+    assert run_cli(["wait", "nonexistent-job", "--json"]) == 5
+    assert calls == ["wait", "notice.mark"]
+    assert json.loads(capsys.readouterr().out) == job
+
+
+@pytest.mark.parametrize("error", [cli.DaemonError(7, "poll refused", "check the job"),
+                                   RuntimeError("poll failed")])
+def test_attached_run_distinguishes_wait_failure_after_acceptance(tmp_path, monkeypatch, error, capsys):
+    args = cli.build_parser().parse_args(["run", "--attach", "--json"])
+    submit = protocol.SubmitArgs("nonexistent-request", "dispatch", str(tmp_path), "nonexistent", "read-only")
+    accepted = {"job_id": "nonexistent-job", "state": "queued", "created": True}
+
+    def poll(self, op, *args, **kwargs):
+        assert op == "wait"
+        raise error
+
+    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
+    monkeypatch.setattr(cli.Client, "call", poll)
+    code = cli.invoke(args, lambda ns: cli._run_result(ns, submit, accepted, tmp_path, minted=True))
+    ack, refused = map(json.loads, capsys.readouterr().out.splitlines())
+    assert ack["created"] and ack["wait_inline"] and ack["job_id"] == accepted["job_id"]
+    assert ack["request_id"] == submit.request_id
+    assert code == getattr(error, "code", 1)
+    assert refused == {"ok": False, "stage": "wait", "code": code, "job_id": ack["job_id"],
+                       "request_id": ack["request_id"], "fix": getattr(error, "fix", None),
+                       "message": str(error) if code == 7 else "RuntimeError: poll failed"}
+
+
+def test_json_refusal_local_and_parser_errors(capsys):
+    assert run_cli(["why", "--task", "build", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False, "code": 2, "message": "why: --tier is required with --task", "fix": None}
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit) as error:
+        parser.parse_args(["why", "--json", "--tier", "nonexistent-tier"])
+    assert error.value.code == 2
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["ok"] is False and parsed["code"] == 2 and parsed["message"] and parsed["fix"]
+    assert not cli.json_requested(["why", "--", "--json"])
+
+
+def test_legacy_option_cannot_swallow_json_or_another_flag(capsys):
+    from subfleet import compat
+    assert compat.dispatch(["wait", "--interval", "--json", "nonexistent-job"], env={}) == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False, "code": 2, "message": "subfleet wait: --interval requires a value", "fix": None}
+    for rest in ([], ["--mine"], ["-h"]):
+        kept, _, errors = compat.scan_flags(["wait", "--interval", *rest])
+        assert kept == ["wait", *rest] and errors == ["subfleet wait: --interval requires a value"]
+    assert compat.scan_flags(["wait", "--interval=", "--json"])[2]
+    assert not compat.scan_flags(["wait", "--interval", "-1", "--json"])[2]
+
+
+def test_module_entry_uses_the_canonical_json_context(monkeypatch, capsys):
+    import runpy
+    import sys
+    import warnings
+
+    # A local check in another module calls the canonical cli.fail.
+    monkeypatch.setattr(sys, "argv", ["subfleet.cli", "retention", "offload", "--dry-run",
+                                     "--to", "nonexistent-volume", "--limit", "0", "--json"])
+    with warnings.catch_warnings(), pytest.raises(SystemExit) as done:
+        warnings.filterwarnings("ignore", message=".*subfleet.cli.*found in sys.modules.*")
+        runpy.run_module("subfleet.cli", run_name="__main__")
+    assert done.value.code == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False, "code": 2, "message": "retention offload: --limit must be at least 1", "fix": None}
+
+
+@pytest.mark.parametrize("status", ["stopping", "recovering"])
+def test_maintenance_error_keeps_the_timer_and_repair(daemon, capsys, status):
+    from subfleet.timers import Timers
+    timer = object.__new__(Timers)
+    timer._lock, timer.started, timer.cancel = threading.Lock(), False, threading.Event()
+    if status == "stopping":
+        timer.cancel.set()
+    current = timer.request("probe")
+    assert current["ok"] is False and current["code"] == 1 and current["message"] and current["fix"]
+    assert current["status"] == status and current["timer"] == "probe"
+    older = {"status": status, "timer": "probe", "detail": "unavailable", "fix": "try later"}
+    daemon({"operations": lambda request: older})
+    assert run_cli(["watch", "--dry-run", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out) == {**older, "ok": False, "code": 1, "message": "unavailable"}
+
+
+def test_gate_invalid_id_and_recovery_errors_keep_the_gate_status(tmp_path, monkeypatch, capsys):
+    from subfleet.gate import cli as gate_cli, service
+    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
+    assert run_cli(["gate", "continue", "!", "--dry-run", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False, "code": 2, "message": "invalid gate id", "fix": None}
+    daemon = SimpleNamespace(root=tmp_path, store=None)
+    response = service._dispatch(daemon, "gate.poll", {"gate_id": "!"})
+    assert response == {"ok": False, "code": 2, "status": "error", "message": "invalid gate id", "fix": None}
+    daemon._recovery_complete = threading.Event()
+    recovery = service._dispatch(daemon, "gate.poll", {"gate_id": "nonexistent-gate"})
+    assert recovery["ok"] is False and recovery["code"] == 1 and recovery["message"] and recovery["fix"]
+    for older in ({"code": 2, "status": "error", "message": "invalid gate id"},
+                  {"code": 3, "status": "changes_requested", "gate_id": "nonexistent-gate", "round": 1}):
+        gate_cli._emit(older, True)
+        assert json.loads(capsys.readouterr().out) == {
+            **older, "ok": False, "fix": None, "message": older.get("message", older["status"])}
+
+
+@pytest.mark.parametrize("sample", [[], ["--sample", "1"]])
+@pytest.mark.parametrize("newer", [False, True])
+def test_retention_survey_store_errors(tmp_path, monkeypatch, capsys, newer, sample):
+    from subfleet import retention_survey, store
+    monkeypatch.setenv("SUBFLEET_HOME", str(tmp_path))
+    if newer:
+        def bad_store(*a, **kw):
+            raise store.SchemaVersionError("store schema 989 is newer than supported schema 987")
+        monkeypatch.setattr(retention_survey, "Store", bad_store)
+    assert run_cli(["retention", "survey", "--no-holders", "--no-sizes", "--json", *sample]) == 1
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 1 and "Traceback" not in captured.err
+    if newer:
+        assert "989" in result["message"] and "987" in result["message"]
+        assert result["fix"] == "run the survey from the build that wrote the store"
+    else:
+        assert "state.sqlite3" in result["message"] and "SUBFLEET_HOME" in result["fix"]
+
+
+@pytest.mark.parametrize("handler, operation", [(cli.cmd_wake, "conversation.wake"),
+                                                (cli.cmd_run_batch, "_push_unsupported")])
+def test_wake_and_batch_push_probe_use_the_daemon_error_handlers(handler, operation):
+    """C-17.4. Check coverage without issuing wake or batch requests, even to a stub."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(handler))
+    guard, = [node for node in ast.walk(tree) if isinstance(node, ast.Try)
+              and any(operation in ast.unparse(stmt) for stmt in node.body)]
+    for exception, expected in [("ProtocolError", "_protocol_failure"), ("DaemonError", "_daemon_error"),
+                                ("DaemonUnavailable", "_daemon_down")]:
+        branch, = [b for b in guard.handlers if isinstance(b.type, ast.Name) and b.type.id == exception]
+        assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == expected
+                   for node in ast.walk(branch))
+
+
+def test_batch_unresolvable_paths_are_input_errors(monkeypatch):
+    def no_home(path):
+        raise RuntimeError("nonexistent home")
+    monkeypatch.setattr(Path, "expanduser", no_home)
+    with pytest.raises(cli.BatchError, match="nonexistent home"):
+        cli.load_batch("~nonexistent-user/jobs.json")
+    with pytest.raises(cli.BatchError, match="nonexistent home"):
+        cli._batch_values("defaults", {"prompt": "~nonexistent-user/prompt"}, Path("."))
+    assert cli._batch_values("defaults", {"model": ""}, Path(".")) == {"m": ""}
+
+
+def test_json_refusal_before_parser(capsys):
+    from subfleet import compat
+    assert compat.dispatch(["wait", "--cat", "--json", "nonexistent-job"], env={}) == 2
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 2 and result["fix"] is None
+    assert "--cat" in result["message"] and result["message"] in captured.err
 
 
 # --- verb table and aliases (C-17.1) -----------------------------------------
@@ -1381,7 +1647,10 @@ def test_show_json_with_out_is_a_usage_error(daemon, capsys):
     daemon({"show": lambda request: {"job_id": JOB, "state": "succeeded"}})
     assert run_cli(["runs", "show", JOB, "--out", "--json"]) == 2
     captured = capsys.readouterr()
-    assert captured.out == "" and "cannot also stream" in captured.err
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 2
+    assert result["fix"] == "run them separately: `runs show <id> --json` and `runs show <id> --out`"
+    assert "cannot also stream" in result["message"] and result["message"] in captured.err
 
 
 def test_resume_without_a_job_id_is_an_operational_error(daemon, root, capsys):
@@ -1544,13 +1813,21 @@ def test_an_identity_mismatch_names_the_rendering_trap(root, capsys, workdir, mo
     assert "LC_ALL=C and TZ=UTC" in captured
 
 
-def test_run_against_a_daemon_older_than_policy_sandboxes_says_restart(daemon, root, capsys, workdir):
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_run_against_a_daemon_older_than_policy_sandboxes_says_restart(daemon, root, capsys, workdir, json_flag):
     """Review of d261: a daemon that cannot read `policy` is a version signal."""
     daemon({"submit": lambda request: protocol.fail(request.id, Exit.INVALID_INPUT,
                                                     "'policy' is not a valid Sandbox")})
-    assert run_cli(["run", "--task", "build", "--tier", "standard", "-C", str(workdir), "hi"]) == 69
-    err = capsys.readouterr().err
-    assert "daemon restart" in err and "-s read-only" in err
+    assert run_cli(["run", "--dry-run", "--task", "build", "--tier", "standard", "-C", str(workdir),
+                    "-p", __file__, *json_flag]) == 69
+    captured = capsys.readouterr()
+    fix = "subfleet daemon stop && subfleet daemon start"
+    assert f"  fix: {fix}" in captured.err.splitlines()
+    if json_flag:
+        result = json.loads(captured.out)
+        assert result["ok"] is False and result["code"] == 69 and result["fix"] == fix
+    else:
+        assert captured.out == ""
 
 
 # --- a daemon at its connection cap (C-16.1) ----------------------------------

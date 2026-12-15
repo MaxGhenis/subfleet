@@ -192,7 +192,10 @@ def test_cli_json_condition_refusal_preserves_sandbox_details(monkeypatch, capsy
     assert cli.main(["tasks", "release", "--sandbox", SANDBOX,
                      "--if-note-prefix", "other:", "--json"]) == 7
     captured = capsys.readouterr()
-    assert json.loads(captured.out) == {"refused": "task-hold-condition", "task_hold": HOLD}
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 7
+    assert result["message"] in captured.err and result["fix"] is None
+    assert result["refused"] == "task-hold-condition" and result["task_hold"] == HOLD
     assert "sandbox workspace-write" in captured.err and "task-hold-condition" in captured.err
 
 

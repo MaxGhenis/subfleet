@@ -98,7 +98,10 @@ def test_sandbox_condition_refusal_keeps_structured_target(monkeypatch, capsys):
     client_for(monkeypatch, error, capabilities=[protocol.TASKS_IF_NOTE_PREFIX_CAPABILITY, *SANDBOX_CAPABLE])
     assert cli.main([*RELEASE_ARGV, "--if-note-prefix", "other:", "--json"]) == 7
     captured = capsys.readouterr()
-    assert json.loads(captured.out) == {"refused": "task-hold-condition", "task_hold": HOLD}
+    result = json.loads(captured.out)
+    assert result["ok"] is False and result["code"] == 7
+    assert result["message"] in captured.err and result["fix"] is None
+    assert result["refused"] == "task-hold-condition" and result["task_hold"] == HOLD
     assert "task-hold-condition" in captured.err
 
 

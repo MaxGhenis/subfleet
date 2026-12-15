@@ -49,6 +49,7 @@ would be worse than ignoring them.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -83,6 +84,7 @@ class Mapping:
     env: dict[str, str] = field(default_factory=dict)   # variables to export
     exit_code: int | None = None                        # refuse only
     rule: str = ""                                      # which table row fired
+    refusal: tuple[str, str | None] | None = None         # message and fix, apart from environment notes
 
     def as_dict(self) -> dict[str, Any]:
         return {"disposition": self.disposition, "argv": list(self.argv),
@@ -424,10 +426,20 @@ def scan_flags(argv: Sequence[str]) -> tuple[list[str], list[str], list[str]]:
             kept.append(token)
             continue
         flag = flags[name]
-        spelled = "" if "=" in token else (
-            f" {argv[index + 1]}" if flag.takes_value and index + 1 < len(argv) else "")
-        if flag.takes_value and "=" not in token:
-            skip = index + 1 < len(argv)
+        spelled = ""
+        if flag.takes_value:
+            _, attached, value = token.partition("=")
+            if not attached:
+                value = argv[index + 1] if index + 1 < len(argv) else ""
+                # As in argparse, a negative number is a value, not an option.
+                if value.startswith("-") and value != "-" and not re.fullmatch(r"-(?:\d+|\d*\.\d+)", value):
+                    value = ""
+            if not value:
+                refusals.append(f"{PROG} {key}: {name} requires a value")
+                continue
+            if not attached:
+                spelled = f" {value}"
+                skip = True
         line = f"{PROG} {key}: {name} {flag.why}"
         if flag.action == "refuse":
             refusals.append(line)
@@ -617,9 +629,9 @@ def _verb_of(argv: Sequence[str]) -> str:
     return ".".join(parts)
 
 
-def _refusal(verb: str, why: str) -> Mapping:
+def _refusal(verb: str, why: str, fix: str = FRONT_DOOR) -> Mapping:
     return Mapping(disposition="refuse", exit_code=int(Exit.REFUSED), rule=verb,
-                   notes=[f"{PROG}: {why}", f"  fix: {FRONT_DOOR}"])
+                   notes=[f"{PROG}: {why}", f"  fix: {fix}"], refusal=(why, fix))
 
 
 #: The one place a permanent verb's OUTPUT changed rather than its spelling.
@@ -645,7 +657,7 @@ def _runs_show_note(two: tuple[str, ...], kept: list[str]) -> list[str]:
 
 def _flag_refusal(rule: str, refusals: list[str]) -> Mapping:
     return Mapping(disposition="refuse", exit_code=int(Exit.INVALID_INPUT),
-                   rule=rule, notes=refusals)
+                   rule=rule, notes=refusals, refusal=("; ".join(refusals), None))
 
 
 def translate(argv: Sequence[str], env: dict[str, str] | None = None) -> Mapping:
@@ -681,8 +693,7 @@ def translate(argv: Sequence[str], env: dict[str, str] | None = None) -> Mapping
         return finish(_refusal(head, REFUSED[head]))
     if head in RETIRED:
         why, fix = RETIRED[head]
-        return finish(Mapping("refuse", exit_code=int(Exit.REFUSED), rule=f"retired:{head}",
-                              notes=[f"{PROG}: {head}: {why}", f"  fix: {fix}"]))
+        return finish(_refusal(f"retired:{head}", f"{head}: {why}", fix))
     if head in HIDDEN:
         return finish(Mapping("delegate", list(argv), rule=f"hidden:{head}"))
 
@@ -764,7 +775,11 @@ def dispatch(argv: Sequence[str] | None = None, *,
     for name, value in mapping.env.items():
         os.environ[name] = value
     if mapping.disposition == "refuse":
-        return int(mapping.exit_code or Exit.REFUSED)
+        from . import cli
+        code = int(mapping.exit_code or Exit.REFUSED)
+        if mapping.refusal and cli.json_requested(argv):
+            cli.emit(cli.refusal(code, *mapping.refusal))
+        return code
     if mapping.disposition == "delegate":
         return delegate(mapping.argv, stderr=stderr, runner=runner)
     from . import cli

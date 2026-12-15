@@ -579,6 +579,22 @@ def _resume_pin(policy: dict, recorded: Any, model_id: str) -> str:
     return next((short for short, entry in policy["models"].items() if entry["id"] == model_id), model_id)
 
 
+def _pinned_model(policy: dict, pin: str, resume: dict | None = None) -> str:
+    """Resolve the exact pin for both submit and a prospective why (C-17.2)."""
+    try:
+        model = resolve_model(policy, pin)
+    except PolicyError:
+        pass
+    else:
+        if resume is None or policy["models"][model]["id"] == resume["model_id"]:
+            return model
+    choices = {name: entry["id"] for name, entry in policy["models"].items()
+               if not entry.get("resume_only")}
+    details = {"pin": pin, "models": choices, refusals.RESUME_PIN: resume is not None}
+    message, fix = refusals.render("unknown-pinned-model", details)
+    raise AdapterError(message, code=7, fix=fix, reason="unknown-pinned-model", details=details)
+
+
 def imported_external(attempt: dict) -> bool:
     """docs/migration.md principle 3: this attempt belongs to a v1 run, not to v2.
 
@@ -3406,25 +3422,8 @@ class Daemon:
                 # repository inside one). Admission reads retention's fence on each,
                 # and retention keeps a tree any of them is in (`dependencies`).
                 depends = dependencies.record(str(workdir), review_root=review_root, out_path=out)
-                pin = args.pinned_model
-                model = None
-                if pin is not None:
-                    pin_error = None
-                    try:
-                        model = resolve_model(self.policy, pin)
-                    except PolicyError as exc:
-                        pin_error = exc
-                    if model is None or (resume is not None
-                                         and self.policy["models"][model]["id"] != resume["model_id"]):
-                        # C-12.4: a resume's pin is its source attempt's model, which its
-                        # caller cannot change (`_resume_submission`): its repair is a fresh job.
-                        raise AdapterError(f"unknown pinned model {pin!r}; policy models: "
-                                           + ", ".join(self.policy["models"]), code=7,
-                                           fix=refusals.RESUME_PIN_FIX if resume is not None
-                                           else "pin a model from the live policy",
-                                           reason="unknown-pinned-model",
-                                           details={"model": pin, **({refusals.RESUME_PIN: True}
-                                                                     if resume is not None else {})}) from pin_error
+                model = (_pinned_model(self.policy, args.pinned_model, resume)
+                         if args.pinned_model is not None else None)
                 if args.needs_shell is not None and type(args.needs_shell) is not bool:
                     raise ValueError("needs_shell must be true or false")
                 if args.provider_qos is not None and (type(args.provider_qos) is not str
@@ -4711,6 +4710,19 @@ class Daemon:
                 raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["caller-family"][0], reason="caller-family")
             if type(a.allow_same_family) is not bool:
                 raise protocol.ProtocolError("allow_same_family must be true or false", reason="invalid-args")
+            if a.pinned_model is not None:
+                a.pinned_model = _pinned_model(self.policy, a.pinned_model)
+            if a.task is not None and a.task not in self.policy["chains"]:
+                message, fix = refusals.HANDLER_MESSAGES["why-task"]
+                raise protocol.ProtocolError(message, fix=fix, reason="why-task")
+            if a.tier is not None and a.tier not in self.policy["tiers"]:
+                message, fix = refusals.HANDLER_MESSAGES["why-tier"]
+                raise protocol.ProtocolError(message, fix=fix, reason="why-tier")
+            if (a.pinned_model is not None and a.task == "review" and a.caller_family is not None
+                    and not a.allow_same_family
+                    and self.policy["models"][a.pinned_model]["provider"] == a.caller_family):
+                message, fix = refusals.HANDLER_MESSAGES["review-same-family"]
+                raise AdapterError(message, code=7, fix=fix, reason="review-same-family")
             # C-9.6 (review r2 of #263, P3-2): a hold's source as every reader shows it.
             decision = decision_rows(dataclasses.asdict(self._pick(dataclasses.asdict(a),
                                                                    desktop=self._desktop_identity())))

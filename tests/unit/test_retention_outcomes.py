@@ -250,15 +250,20 @@ def test_outcomes_every_entrypoint_reports_a_real_deadline_failure(retired, monk
         argv.append("--json")
     capsys.readouterr()
     if entrypoint == "retention-handler":
-        code = retention_cli.cmd_retention(argparse.Namespace(
-            retention_command="outcomes", session="s-one", json=as_json))
+        args = argparse.Namespace(retention_command="outcomes", session="s-one", json=as_json)
+        code = cli.invoke(args, retention_cli.cmd_retention)
     elif entrypoint == "cli-main":
         code = cli.main(argv)
     else:
         code = compat.dispatch(argv, env={})
     captured = capsys.readouterr()
     assert code == 1
-    assert captured.out == ""
+    if as_json:
+        result = json.loads(captured.out)
+        assert result["ok"] is False and result["code"] == 1 and result["fix"] is None
+        assert "OUTCOMES_LOOKUP_DEADLINE" in result["message"] and result["message"] in captured.err
+    else:
+        assert captured.out == ""
     assert "retention outcomes:" in captured.err
     assert "OUTCOMES_LOOKUP_DEADLINE" in captured.err
     assert "no complete history returned" in captured.err

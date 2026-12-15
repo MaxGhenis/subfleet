@@ -213,7 +213,11 @@ def cmd(args) -> int:
             return cli.fail(getattr(error, 'code', Exit.OPERATIONAL), str(error))
     except (DaemonError, protocol.ProtocolError) as exc:
         return cli.fail(exc.code, str(exc), getattr(exc, 'fix', None))
+    unavailable = result.get('status') in ('stopping', 'recovering')
     if getattr(args, 'json', False):
+        if unavailable:
+            message = result.get('message') or result.get('detail') or f"daemon is {result['status']}"
+            result = {**result, **cli.refusal(Exit.OPERATIONAL, message, result.get('fix'))}
         cli.emit(result)
     elif command == 'cards':
         from . import render
@@ -239,7 +243,7 @@ def cmd(args) -> int:
             cli.out(f"No recorded errors in the last {args.hours:g}h.")
     else:
         cli.emit(result)
-    return int(Exit.OPERATIONAL) if result.get('status') in ('stopping', 'recovering') else int(Exit.OK)
+    return int(Exit.OPERATIONAL if unavailable else Exit.OK)
 
 
 def cmd_uninstall_hooks(args) -> int:
