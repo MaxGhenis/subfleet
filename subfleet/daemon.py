@@ -5022,11 +5022,13 @@ class Daemon:
                          if row["job_id"] == job["job_id"]), None)
             if bump is None:  # Cleared or expired between the two reads.
                 live = dataclasses.replace(live, bumps={})
+        klass = scheduler.priority_class(job, live, policy=self.policy,
+                                         jobs={} if job["kind"] == "turn" else self._priority_jobs([job]))
+        aged_at, ages_at = scheduler.background_aging(
+            klass, job.get("created_at"), admission_settings(self.policy)["background_age_s"],
+            utcnow() if pending else None)
         standing = {"job_id": job["job_id"], "kind": job["kind"], "state": job["state"], "tier": job["tier"],
-                    "bump": bump,
-                    "class": scheduler.priority_class(
-                        job, live, policy=self.policy,
-                        jobs={} if job["kind"] == "turn" else self._priority_jobs([job])),
+                    "bump": bump, "class": klass, "aged_at": aged_at, "ages_at": ages_at,
                     # C-26.12: a turn is named `turn-<conversation id>` (design §3).
                     "conversation_id": (job["name"][len("turn-"):] if job["kind"] == "turn"
                                         and str(job["name"] or "").startswith("turn-") else None),
@@ -8836,8 +8838,8 @@ class Daemon:
         # an uncapped pool is never full.
         saturated: dict[str, bool] = {}
         turns_cap = turn_cap(self.policy.get("conversations"), "max_active_turns")
-        # C-6.9, C-6.16: attended, priority, session, background. Priority is
-        # FIFO across tiers; the other classes keep tier then FIFO.
+        # C-6.9, C-6.16, C-6.26: aging affects order alone. Holds and limits
+        # below still use each job's actual class.
         # C-11.10: the operator's task holds, read once and again only after a hold
         # or release commits (the epoch is read first, so a commit after the read
         # is read at the next job).
@@ -8853,8 +8855,8 @@ class Daemon:
                 self._pin_stale.update(job["job_id"] for job in queued
                                        if self._pin_episodes.get(job["job_id"], {}).get("open"))
         episodes_after_commits(task_hold_read[0])
-        ordered = scheduler.ordered_jobs(self.policy, queued, liveness, ancestors=priority_jobs)
         now = utcnow()
+        ordered = scheduler.ordered_jobs(self.policy, queued, liveness, ancestors=priority_jobs, now=now)
         default_tier = "standard" if "standard" in self.policy["tiers"] else self.policy["tiers"][0]
         # A waiter behind a protected start can also run as soon as that
         # protection ends, even when its own clock is still in the future.
