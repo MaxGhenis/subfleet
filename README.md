@@ -47,8 +47,9 @@ bin/sf2 --help
 ```
 
 The default suite uses temporary stores and fake providers. Real-provider tests
-require explicit opt-in. GitHub Actions runs the suite on macOS with Python 3.12
-and 3.14; process containment is tested on the same operating system as deployment.
+require explicit opt-in. GitHub Actions runs the suite on macOS: with Python 3.14 on a
+pull request, and with Python 3.12 on each push to `main` or a release line. Process
+containment is tested on the same operating system as deployment.
 `bin/sf2` uses this checkout's environment and ignores inherited Python paths from
 v1. Keep it separate from the installed `subfleet` command during validation.
 

@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
 
 permissions:
@@ -36,7 +36,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.14"]
+        # A pull request runs on 3.14, the interpreter releases are installed with; each
+        # push to main or a release line runs on 3.12, the oldest we support. In the 143
+        # runs from 2026-11-28 to 2026-12-15, 509 shards finished on both. 3.12 alone failed
+        # three: two speed ratios and a file-descriptor limit. With both versions on every
+        # pull request, 79 half-hour jobs were waiting for about five runners on 2026-12-15.
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.14"]' || '["3.12"]') }}
         # Every entry is I/N for one N, I = 1..N (tests/unit/test_ci_shard_plugin.py checks).
         shard: ["1/7", "2/7", "3/7", "4/7", "5/7", "6/7", "7/7"]
     env:
