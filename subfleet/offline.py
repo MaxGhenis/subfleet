@@ -23,7 +23,7 @@ from .alerts import LATCH_QUERY, active_alerts, load_latches
 from .client import same_process
 from .contracts import READING_TTL_S, Exit, JobState
 from . import activity as job_activity
-from . import task_holds
+from . import bumps, task_holds
 from .policy import PolicyError, admission_settings, load_policy
 from .protocol import CALLER_ATTRIBUTION_KEYS
 from .quota_projection import weekly_projections
@@ -427,6 +427,8 @@ class Offline:
             # below shows 50, and a count read from it would stop there (C-17.4).
             held_jobs = (task_holds.waiting_counts(conn.execute(task_holds.WAITING_SQL).fetchall())
                          if holds and "jobs" in tables else {})
+            live_bumps = (bumps.listing(conn.execute, at.isoformat(timespec="seconds").replace("+00:00", "Z"))
+                          if {"leases", "jobs", "events"} <= tables else [])
         for lane in lanes:
             lane["in_flight"] = in_flight.get(lane.get("lane_id"), 0)
         for reading in readings:
@@ -456,6 +458,7 @@ class Offline:
             "alerts": active_alerts(latches),
             "claude_cards": self._cards_view(),     # C-9.10: the last snapshot the daemon wrote
             "task_holds": task_holds.listing(holds, waiting=held_jobs),
+            "bumps": live_bumps,
         }
 
     def _cards_view(self) -> dict[str, Any]:

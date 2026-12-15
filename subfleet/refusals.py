@@ -365,6 +365,10 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "release-limits-none": ("lanes release --limits: no open provider-limit or credits closures", None),
     "release-limits-reported": ("lanes release --limits: reported clock; provider clocks cannot be released by hand",
                                 None),
+    "bump-not-allowed": ("bump: this caller is not allowed by admission.bump_callers", None),
+    "bump-unknown-job": ("bump: no such job", None),
+    "bump-not-waiting": ("bump: only a queued or waiting detached job can be bumped", None),
+    "bump-cap": ("bump: two jobs already have live priority bumps", None),
     # Tasks: an operator's hold on one task at admission (C-11.10, D-TASKHOLD1).
     "unknown-task": ("tasks: unknown task {task}",
                      "name a task the policy's chains route; subfleet run --help lists them"),

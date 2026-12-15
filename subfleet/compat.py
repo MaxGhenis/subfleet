@@ -130,6 +130,7 @@ PERMANENT: dict[tuple[str, ...], list[str]] = {
     ("wake",): ["wake"],
     ("suggest",): ["suggest"],                          # C-25.7, not v1
     ("kill",): ["kill"],
+    ("bump",): ["bump"],
     ("resume",): ["resume"],
     ("resume-codex",): ["resume"],
     ("notify",): ["ping"],

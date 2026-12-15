@@ -934,3 +934,20 @@ def test_c5_12_the_control_loop_forgets_the_inspection_clock_of_an_attempt_that_
     daemon._control()                                          # one tick
     assert daemon._inspect_next == {ATTEMPT: 5.0}
     assert ATTEMPT in scheduled and ended not in scheduled
+
+
+@pytest.mark.parametrize("census, message", [
+    (Containment(group_pids=frozenset({910001, 910002}), marker_pids=frozenset({910002, 910003})),
+     "worktree add still has processes: 3 live (group 2, marked 2)"),
+    (Containment(unverifiable=True, markers_unread=frozenset({910004, 910005}),
+                 errors=tuple(daemon_module.procs.marker_unread(pid) for pid in (910004, 910005))),
+     "worktree add census unverifiable: 2 processes unreadable"),
+    (Containment(errors=("fixture private diagnostic",)), "worktree add census unverifiable: 1 error"),
+])
+def test_worktree_add_census_reports_only_counts(census, message):
+    core = object.__new__(Daemon)
+    core._add_census = lambda job: census
+    with pytest.raises(daemon_module.SalvageError) as raised:
+        core._require_add_empty({"job_id": "fixture-add"})
+    assert raised.value.transient and str(raised.value) == message
+    assert core._workspace_error(raised.value) == (True, {"error_type": "SalvageError", "error": message})
