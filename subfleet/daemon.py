@@ -9126,7 +9126,7 @@ class Daemon:
             backoff = self._probe_backoffs.get(job["job_id"])
             own_probe = bool(backoff and backoff["hold"]["next_check_at"] > utcnow())
             competing = (index < last_due if klass == "priority" else
-                         known and (known["lane_wait"] or probing) and index < due_by_tier.get(tier, -1))
+                         known and (known.get("lane_wait") or probing) and index < due_by_tier.get(tier, -1))
             if (kind == "detached" and not due and not hurried and job["wait_reason"] == "capacity"
                     and (known or not previous or previous[-1]["outcome_class"] != "transient")
                     and (competing or (klass == "priority" and not known)
