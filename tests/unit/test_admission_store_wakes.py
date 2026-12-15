@@ -140,7 +140,12 @@ def test_admission_wake_wait_clocks_readings_and_unchanged_capacity_are_silent(w
 def test_admission_wake_triggers_are_connection_local_and_callback_replaceable(watched):
     store, old_notices = watched
     assert not store.query("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'admission_%'")
-    assert len(store.query("SELECT name FROM sqlite_temp_master WHERE type='trigger' AND name LIKE 'admission_%'")) == 9
+    names = {row["name"] for row in store.query(
+        "SELECT name FROM sqlite_temp_master WHERE type='trigger' AND name LIKE 'admission_%'")}
+    assert names == {"admission_jobs_insert", "admission_jobs_update", "admission_leases_delete",
+                     *(f"admission_{table}_{operation}" for table in ("closures", "lanes")
+                       for operation in ("insert", "delete", "update")),
+                     "admission_bump_ended"}                # C-6.25: clears a finished job's bump; wakes nothing
     new_notices = []
     store.watch_admission(new_notices.append)
     add_job(store, "new")

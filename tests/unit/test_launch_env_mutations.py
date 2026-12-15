@@ -323,13 +323,13 @@ class JsonRowsUnscrubbed(ast.NodeTransformer):
     unscrubbed; the text listing still scrubs."""
     found = False
 
-    def visit_Call(self, node):
+    def visit_ListComp(self, node):
+        # The JSON listing is the only list of objects built from `rows`; the text one is a loop.
         self.generic_visit(node)
-        if isinstance(node.func, ast.Name) and node.func.id == "emit":
-            for inner in ast.walk(node):
-                if isinstance(inner, ast.comprehension) and isinstance(inner.iter, ast.Name) and inner.iter.id == "rows":
-                    inner.iter = ast.Name("found", ast.Load())
-                    self.found = True
+        for inner in node.generators:
+            if isinstance(node.elt, ast.Dict) and isinstance(inner.iter, ast.Name) and inner.iter.id == "rows":
+                inner.iter = ast.Name("found", ast.Load())
+                self.found = True
         return node
 
 
