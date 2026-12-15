@@ -19,6 +19,10 @@ from ..contracts import (
 )
 from ..sessions.transcripts import NotRegularFile, open_regular
 
+STDOUT_NAME = "stdout"
+RAW_STREAM_NAME = "stream.jsonl"
+FROZEN_STREAM_NAME = "stream.frozen-{}.jsonl"
+
 
 def stream_path(attempt_dir: Path, launch: Launch | None = None) -> Path:
     """C-4.3: the first existing stream candidate, even empty or non-regular.
@@ -26,12 +30,12 @@ def stream_path(attempt_dir: Path, launch: Launch | None = None) -> Path:
     Only an absent object permits fallback. Inspect the directory entry so a
     dangling symlink is authoritative too; never follow a frozen-path link.
     """
-    candidates = [launch.raw_stream_path if launch else None, attempt_dir / "stream.jsonl",
-                  launch.stdout_path if launch else None, attempt_dir / "stdout"]
+    candidates = [launch.raw_stream_path if launch else None, attempt_dir / RAW_STREAM_NAME,
+                  launch.stdout_path if launch else None, attempt_dir / STDOUT_NAME]
     for candidate in candidates:
         if candidate and os.path.lexists(candidate):
             return Path(candidate)
-    return attempt_dir / "stdout"
+    return attempt_dir / STDOUT_NAME
 
 
 def open_stream(path: Path, mode: str = "rb", **kwargs):

@@ -691,6 +691,9 @@ class Retirement:
         if existing is not None:
             if existing != text:
                 raise Defer("registration locked by someone else", DEFER_PERMANENT_S, existing.strip()[:200])
+            # Recovery can see our marker after either flush failed.
+            rfs.sync_path(path)
+            rfs.sync_path(reg.admin)
             self.save(state="locked", lock={"path": str(path), "text": text, "created": True})
             return
         self.save(state="locking", lock={"path": str(path), "text": text, "created": True})
@@ -1104,14 +1107,15 @@ class Retirement:
         if not os.path.lexists(target):
             (self.root / "archive").mkdir(mode=0o700, exist_ok=True)
             os.rename(self.building, target)
-            rfs.sync_path(self.root / "archive")
-            rfs.sync_path(self.work)
+        # A retry can see either rename even if its directory sync failed.
+        rfs.sync_path(self.root / "archive")
+        rfs.sync_path(self.work)
         try:
             os.replace(target / PROGRESS, self.work / PROGRESS)
-            rfs.sync_path(self.work)
-            rfs.sync_path(target)
         except FileNotFoundError:
             pass
+        rfs.sync_path(self.work)
+        rfs.sync_path(target)
         self.save(state="published")
 
     # --- step 8: verified deletion ---------------------------------------------------------

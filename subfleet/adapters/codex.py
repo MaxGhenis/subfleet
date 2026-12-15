@@ -18,7 +18,7 @@ from typing import Callable, Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..launch_env import build_environment, codex_shell_args, foreign_credentials
-from .base import Adapter, AdapterError, open_stream, stream_path
+from .base import RAW_STREAM_NAME, STDOUT_NAME, Adapter, AdapterError, open_stream, stream_path
 from ..guardian import atomic_publish
 from ..sessions.transcripts import NotRegularFile, open_regular, read_regular
 from ..contracts import (
@@ -676,8 +676,8 @@ class CodexAdapter(Adapter):
         sent_path = attempt_dir / "prompt.sent.md"
         atomic_publish(sent_path, read_regular(prompt_path))
         return protect_launch(job, Launch(tuple(argv), env, ("CODEX_API_KEY", "OPENAI_API_KEY"), job.workdir,
-                      str(sent_path), str(attempt_dir / "stdout"), str(attempt_dir / "stderr"),
-                      str(attempt_dir / "stream.jsonl"), session_id, lane.lane_id, notes={"capability": launch_capability("codex", sandbox).value, "sandbox": sandbox.value,
+                      str(sent_path), str(attempt_dir / STDOUT_NAME), str(attempt_dir / "stderr"),
+                      str(attempt_dir / RAW_STREAM_NAME), session_id, lane.lane_id, notes={"capability": launch_capability("codex", sandbox).value, "sandbox": sandbox.value,
                              **({"full_access": True} if full_access else {})}), attempt_dir)
 
     def build_launch(self, job: JobSpec, attempt_id: str, attempt_dir: Path, lane: Lane,

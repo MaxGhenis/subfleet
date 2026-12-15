@@ -1,8 +1,8 @@
 """Settled retention archives on another volume and back (C-8.8, D-ARCHIVE-OFFLOAD1).
 
-Every archive here is a real one: a `retention_world.World` job retired by
-`retention.maintenance`, so manifests, summaries, stored-file names and bundles
-are the retention builder's own. Stand-in volumes are folders in the test's
+Each archive starts as a `retention_world.World` job retired by
+`retention.maintenance`. For jobs without a worktree the fixture also records
+the World's source repository in the manifest. Stand-in volumes are folders in the test's
 temporary directory, behind the one seam for volume identity,
 `retention_volume.volumes` (`Volumes` below). Crashes are injected through
 `retention_offload.HOOK`, which the code calls at each named step.
@@ -25,20 +25,17 @@ The brief's invariants, each with what holds it:
 5. A rerun after a crash at any step ends where an uninterrupted run ends:
    `test_a_crash_at_any_offload_step_then_a_rerun_ends_the_same`,
    `test_a_crash_at_any_recall_step_then_a_rerun_ends_the_same`. The steps are
-   `retention_offload.HOOK`'s, `ledger-first` (inside the first ledger write)
-   among them. Not covered, and not true: any interruption, an error or a
-   kill, between an external entry's exclusive creation and its ledger record
-   leaves an entry the ledger does not name, which every rerun refuses. That
-   window holds `_copy_into`'s `os.utime` (after the `O_EXCL` open, before
-   `created()`), `_copy_all`'s flush of the external folder and its opening of
-   `files/` (after `files/` is made, before `Owner.claim`), and every ledger
-   write after the first. It is review r3's second P2, left for the hub.
+   `retention_offload.HOOK`'s, including the steps within staging, journal
+   writes, publication and compaction. `test_retention_offload_r4.py` also
+   sends SIGKILL at each offload step so the interrupted process cannot run
+   its cleanup.
 6. `--dry-run` writes nothing: `test_dry_run_writes_nothing`.
 
 `OFFLOAD_PROP_EXAMPLES` raises the property example count.
 """
 from __future__ import annotations
 
+import binascii
 import ctypes
 import hashlib
 import json
@@ -69,7 +66,8 @@ PROPERTY = settings(max_examples=EXAMPLES, deadline=None,
                     suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
 EXT_UUID = "6A1E0F7C-0FF1-4AD5-9C3B-5D2B7E0A1B2C"
 INTERNAL = rvol.Volume(uuid="B863062A-EC68-4C4A-8B8D-CE3815995D30", name="Macintosh HD", mount=Path("/"),
-                       fstype="apfs", local=True, owners=True, readonly=False, free=10 ** 15, encrypted=True)
+                       fstype="apfs", local=True, owners=True, readonly=False, free=10 ** 15,
+                       block_size=4096, encrypted=True)
 VOLATILE = ("started_at", "updated_at", "verified_at", "offloaded_at")
 
 
@@ -88,7 +86,7 @@ class Volumes:
 
     def mount(self, folder: Path, **overrides) -> rvol.Volume:
         fields = dict(uuid=EXT_UUID, name="Backup ☃", mount=Path(os.path.realpath(folder)), fstype="apfs",
-                      local=True, owners=True, readonly=False, free=10 ** 12, encrypted=True)
+                      local=True, owners=True, readonly=False, free=10 ** 12, block_size=4096, encrypted=True)
         fields.update(overrides)
         volume = rvol.Volume(**fields)
         self.mounted = [v for v in self.mounted if v.uuid != volume.uuid or v is INTERNAL] + [volume]
@@ -111,7 +109,8 @@ class Volumes:
 DIRS = ["", "d", "d/e", "ö", "日本"]
 NAMES = ["a", "b.txt", "é", "sp ace", "empty"]
 rel_path = st.tuples(st.sampled_from(DIRS), st.sampled_from(NAMES)).map(lambda t: f"{t[0]}/{t[1]}" if t[0] else t[1])
-content = st.binary(max_size=3000) | st.just(b"")
+# Arbitrary leading bytes can identify an opaque container or a loose Git object.
+content = st.binary(max_size=1500).map(binascii.hexlify) | st.just(b"")
 files = st.lists(st.tuples(rel_path, content), max_size=5, unique_by=lambda f: f[0])
 SHAPES = st.fixed_dictionaries({
     "job": files,                     # the job directory's files
@@ -137,8 +136,10 @@ class Archives:
         self.count += 1
         job_id = f"job-{self.count}"
         w = self.world
-        job_files = {p: data for p, data in shape["job"]} or None
+        job_files = dict(shape["job"]) or {"prompt.md": b"nonexistent prompt"}
         wt = w.job(job_id, worktree=shape["worktree"], files=job_files)
+        # The shared World's placeholder /prompt is outside the archived job.
+        w.store.update_job(job_id, prompt_path=str(w.root / "jobs" / job_id / next(iter(job_files))))
         if wt is not None:
             for p, data in shape["tree"]:
                 (wt / p).parent.mkdir(parents=True, exist_ok=True)
@@ -156,6 +157,18 @@ class Archives:
                                        holders=lambda watches, **_: {}, clock=Clock())
         assert result["pruned"] == [job_id], result
         archive = w.root / "archive" / job_id
+        if wt is None:
+            # A job-only archive normally has no recorded repository and must
+            # stay local. Give this no-bundle fixture its actual source.
+            manifest = archive / "manifest.json"
+            doc = json.loads(manifest.read_bytes())
+            doc["git"]["common"] = str((w.repo / ".git").resolve())
+            raw = rarch._canonical(doc)
+            manifest.write_bytes(raw)
+            summary = archive / "summary.json"
+            totals = json.loads(summary.read_bytes())
+            totals["manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+            summary.write_bytes(rarch._canonical(totals))
         self.cache[key] = archive
         return archive
 
@@ -173,6 +186,7 @@ def quick_flushes():
     folder is flushed is `test_every_external_file_and_folder_is_flushed`."""
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(rfs, "fullsync", os.fsync)
+        mp.setattr(rfs, "flush_drive", os.fsync)  # Synthetic target capability probe.
         mp.setenv("GIT_CONFIG_COUNT", "1")
         mp.setenv("GIT_CONFIG_KEY_0", "core.fsync")
         mp.setenv("GIT_CONFIG_VALUE_0", "none")
@@ -201,6 +215,10 @@ class Env:
     target: Path            # DIR, on the stand-in volume
     volume: rvol.Volume
 
+    @property
+    def cleared(self) -> Path:
+        return self.base / "cleared.json"
+
     def archive(self, name: str) -> Path:
         return self.root / "archive" / name
 
@@ -221,6 +239,8 @@ def fresh(parent: Path, volumes: Volumes, **volume) -> Env:
 def install(src: Path, env: Env, name: str | None = None) -> str:
     name = name or src.name
     shutil.copytree(src, env.archive(name), symlinks=True)
+    common = json.loads((src / "manifest.json").read_bytes())["git"]["common"]
+    env.cleared.write_text(json.dumps({"repositories": [common]}))
     return name
 
 
@@ -268,7 +288,7 @@ def final_state(env: Env, name: str) -> dict:
 
 
 def offload(env: Env, **kwargs) -> dict:
-    return rof.offload(env.root, env.target, **kwargs)
+    return rof.offload(env.root, env.target, cleared=env.cleared, **kwargs)
 
 
 def outcomes(report: dict) -> dict[str, str]:
@@ -459,7 +479,7 @@ def test_dry_run_writes_nothing(archives, volumes, tmp_path, shapes, keep, limit
 # --- example tests ------------------------------------------------------------------------------------
 
 RICH = {"job": [("a", b"alpha\n"), ("d/e/b.txt", b"nested\n"), ("ö/é", "ünïcödé".encode()), ("empty", b""),
-                ("d/sp ace", os.urandom(5000))],
+                ("d/sp ace", bytes(range(250)) * 20)],
         "worktree": True, "tree": [("b.txt", b"untracked\n"), ("日本/a", b"\x00\x01binary")],
         "commit": True, "hardlink": True}
 PLAIN = {"job": [("a", b"only the job directory\n")], "worktree": False, "tree": [], "commit": False,
@@ -498,16 +518,31 @@ def test_the_stub_moves_copying_verified_offloaded(archives, env, monkeypatch):
     assert [(r["op"], r["archive"], r["outcome"]) for r in log] == [("offload", name, "offloaded")]
 
 
-def test_every_external_file_and_folder_is_flushed(archives, env, monkeypatch):
-    """Each file and folder offload creates on the target gets `rfs.fullsync`
-    (`F_FULLFSYNC`), as does the stub's folder."""
-    name = install(archives.build(RICH), env)
+def record_flushes(monkeypatch) -> set[tuple[int, int]]:
+    """Credit fsynced payloads only once the group receives a full sync."""
     flushed: set[tuple[int, int]] = set()
+    pending: set[tuple[int, int]] = set()
+
+    def hand_over(fd: int) -> None:
+        st = os.fstat(fd)
+        pending.add((st.st_dev, st.st_ino))
 
     def record(fd: int) -> None:
         st = os.fstat(fd)
         flushed.add((st.st_dev, st.st_ino))
+        if (st.st_dev, st.st_ino) in pending:
+            flushed.update(pending)
+            pending.clear()
+    monkeypatch.setattr(os, "fsync", hand_over)
     monkeypatch.setattr(rfs, "fullsync", record)
+    monkeypatch.setattr(rfs, "flush_drive", record)   # The group flush, strict on macOS.
+    return flushed
+
+
+def test_every_external_file_and_folder_is_flushed(archives, env, monkeypatch):
+    """Directories, the marker and the stub's folder still get full syncs."""
+    name = install(archives.build(RICH), env)
+    flushed = record_flushes(monkeypatch)
     assert outcomes(offload(env)) == {name: "offloaded"}
     made = [env.external(name), env.target / rof.FOLDER, env.archive(name)]
     made += [Path(d) / n for d, dirs, names in os.walk(env.external(name)) for n in dirs + names]
@@ -536,12 +571,13 @@ def test_a_copy_that_does_not_read_back_stops_with_the_internal_copy_untouched(a
     original = rof._copy_into
 
     def spoiled(src_dir_fd, n, dst_dir_fd, dst_name, mode, **kwargs):
-        original(src_dir_fd, n, dst_dir_fd, dst_name, mode, **kwargs)
+        identity = original(src_dir_fd, n, dst_dir_fd, dst_name, mode, **kwargs)
         fd = os.open(dst_name, os.O_WRONLY | os.O_APPEND, dir_fd=dst_dir_fd)
         try:
             os.write(fd, b"!")        # a bad drive: one byte too many
         finally:
             os.close(fd)
+        return identity
     monkeypatch.setattr(rof, "_copy_into", spoiled)
     report = offload(env)
     assert outcomes(report) == {name: "failed"} and "did not read back" in report["results"][0]["error"]
@@ -587,7 +623,7 @@ def test_a_damaged_external_copy_with_nothing_left_inside_fails_loudly(archives,
     victim.write_bytes(b"damaged after the internal copy went")
     report = offload(env)
     assert outcomes(report) == {name: "failed"}
-    assert "no internal copy is left" in report["results"][0]["error"]
+    assert report["results"][0]["rule"] == "integrity"
     stub = rof.read_stub(env.root, name)
     assert stub["state"] == "verified" and stub["removing"]
     assert not rarch.check_archive(env.root, name)["ok"]
@@ -669,7 +705,7 @@ def test_an_offload_in_progress_to_another_target_is_left_for_that_target(archiv
     other = tmp_path / "vol-b"
     other.mkdir()
     volumes.mount(other, uuid="0D9C0A44-6E21-4C44-8F5B-4B1C2B0B6E11", name="Other")
-    report = rof.offload(env.root, other)
+    report = rof.offload(env.root, other, cleared=env.cleared)
     assert "run it with that target" in skips(report)[name] and report["results"] == []
 
 
@@ -736,8 +772,13 @@ def test_refused_targets_write_nothing(archives, volumes, tmp_path, overrides, p
 def test_free_space_must_cover_the_batch_plus_ten_percent(archives, volumes, tmp_path):
     src = archives.build(RICH)
     probe = fresh(tmp_path, volumes)
-    install(src, probe)
-    need = offload(probe, dry_run=True)["batch_bytes"]
+    name = install(src, probe)
+    found = rof.plan(probe.root, name)
+    block = probe.volume.block_size
+    sizes = [size for size, _ in found.stores.values()]
+    if found.bundle:
+        sizes.append(found.bundle_bytes)
+    need = sum((max(1, (size + block - 1) // block) + 1) * block for size in sizes)
     env = fresh(tmp_path, volumes, free=need + need // 10 - 1)
     name = install(src, env)
     assert any("plus 10%" in r for r in offload(env)["refused"])
@@ -758,7 +799,7 @@ def test_the_state_roots_own_volume_and_a_missing_folder_are_refused(archives, e
     volumes.reset()                  # the target folder is now on the state root's volume
     report = offload(env)
     assert any("state root's own volume" in r for r in report["refused"])
-    report = rof.offload(env.root, env.base / "missing")
+    report = rof.offload(env.root, env.base / "missing", cleared=env.cleared)
     assert report["refused"] == [f"{env.base / 'missing'} is not an existing folder"]
 
 
@@ -924,10 +965,11 @@ def test_cli_offload_list_check_recall(archives, env, monkeypatch, capsys):
     from subfleet import cli
     name = install(archives.build(RICH), env)
     monkeypatch.setenv("SUBFLEET_HOME", str(env.root))
-    assert cli.main(["retention", "offload", "--to", str(env.target), "--dry-run", "--json"]) == 0
+    options = ["retention", "offload", "--cleared", str(env.cleared), "--to", str(env.target)]
+    assert cli.main([*options, "--dry-run", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert [b["archive"] for b in report["batch"]] == [name] and report["dry_run"]
-    assert cli.main(["retention", "offload", "--to", str(env.target)]) == 0
+    assert cli.main(options) == 0
     text = capsys.readouterr().out
     assert f"target {os.path.realpath(env.target)} on volume Backup ☃ ({EXT_UUID})" in text
     assert f"{name}: offloaded" in text
@@ -943,7 +985,7 @@ def test_cli_offload_list_check_recall(archives, env, monkeypatch, capsys):
     assert cli.main(["retention", "recall"]) == 2
     capsys.readouterr()
     monkeypatch.setattr(rvol, "volumes", Volumes())     # the target is now the state root's own volume
-    assert cli.main(["retention", "offload", "--to", str(env.target)]) == 7
+    assert cli.main(options) == 7
     assert "refused:" in capsys.readouterr().out
 
 

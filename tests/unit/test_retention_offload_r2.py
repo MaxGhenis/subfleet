@@ -128,9 +128,9 @@ def test_the_copying_stub_records_the_bundle_checksum_before_any_copy(archives, 
     assert seen["external"] is False
 
 
-def test_a_resumed_copy_from_a_damaged_internal_bundle_stops_naming_it(archives, env, monkeypatch):
+def test_a_resumed_copy_from_a_damaged_internal_bundle_stops_at_screening(archives, env, monkeypatch):
     """Crash before the bundle is copied, then the internal bundle changes:
-    no good copy exists, and the run stops naming the bundle."""
+    no good copy exists, and screening fails before resuming the copy."""
     name = install(archives.build(RICH), env)
     found = rof.plan(env.root, name)
     outside = _interrupted(env, name, monkeypatch, "copy-file")
@@ -143,7 +143,7 @@ def test_a_resumed_copy_from_a_damaged_internal_bundle_stops_naming_it(archives,
     report = offload(env)
 
     assert outcomes(report) == {name: "failed"}
-    assert found.bundle in report["results"][0]["error"]
+    assert report["results"][0]["rule"] == "integrity"
     assert not (outside / found.bundle).exists()
     assert tree_state(env.archive(name)) == internal_before
     assert rof.read_stub(env.root, name)["state"] == "copying"
@@ -160,7 +160,7 @@ def test_a_copying_archive_whose_target_is_gone_is_recalled(archives, env, volum
     other = tmp_path / "vol-b"
     other.mkdir()
     volumes.mount(other, uuid=OTHER_UUID, name="Other")
-    assert "run it with that target" in skips(rof.offload(env.root, other))[name]
+    assert "run it with that target" in skips(rof.offload(env.root, other, cleared=env.cleared))[name]
 
     report = rof.recall(env.root, name)
 
@@ -264,7 +264,7 @@ def test_a_target_below_a_folder_named_subfleet_archive_keeps_its_modes(archives
     for folder in (user, inner):
         folder.chmod(0o755)
 
-    report = rof.offload(env.root, inner)
+    report = rof.offload(env.root, inner, cleared=env.cleared)
 
     assert outcomes(report) == {name: "offloaded"}, report
     assert {p.name: oct(stat.S_IMODE(p.stat().st_mode)) for p in (user, inner)} == \
@@ -343,7 +343,7 @@ def test_a_state_root_with_a_new_device_number_keeps_its_source(archives, env, m
     assert os.stat(env.root / "archive").st_dev != os.stat(env.target).st_dev
 
     assert rof._source(env.root) == source
-    report = rof.offload(env.root, env.target, limit=1)          # resumes, not skipped
+    report = rof.offload(env.root, env.target, cleared=env.cleared, limit=1)          # resumes, not skipped
     assert outcomes(report) == {name: "offloaded"}, report
     report = rof.recall(env.root, all_on=env.target, drop_external=True)
     assert outcomes(report) == {name: "recalled", other: "recalled"}, report

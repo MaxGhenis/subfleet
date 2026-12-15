@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 from typing import BinaryIO
 
-from .adapters.base import open_stream
+from .adapters.base import FROZEN_STREAM_NAME, RAW_STREAM_NAME, STDOUT_NAME, open_stream
 from .contracts import Launch
 from .guardian import atomic_copy, stream_digest
 from .sessions.transcripts import NotRegularFile
@@ -147,7 +147,7 @@ def _cleanup_copies(adir: Path, receipt: dict | None, expected_file: str | None 
         verdict = None
     if isinstance(verdict, dict) and isinstance(verdict.get("stream"), str):
         named.add(verdict["stream"])
-    for pattern in ("stream.frozen-*.jsonl", ".stream.frozen-*"):
+    for pattern in (FROZEN_STREAM_NAME.format("*"), ".stream.frozen-*"):
         for abandoned in adir.glob(pattern):
             if abandoned.name in named:
                 continue
@@ -182,14 +182,14 @@ def freeze_stream(adir: Path, launch: Launch, publish: Callable[[str, Path, byte
     if _entry_exists(adir / "stream.freeze.json"):
         raise InvalidFrozenStream(errno.ESTALE, "recorded frozen stream is missing or invalid", str(adir))
     raw = Path(launch.raw_stream_path) if launch.raw_stream_path else None
-    source = next((path for path in (raw, adir / "stream.jsonl")
+    source = next((path for path in (raw, adir / RAW_STREAM_NAME)
                    if path is not None and _entry_exists(path)), None)
     if source is None:
-        source = next((Path(path) for path in (launch.stdout_path, adir / "stdout")
+        source = next((Path(path) for path in (launch.stdout_path, adir / STDOUT_NAME)
                        if path and _entry_exists(Path(path))), None)
     if source is None:
         # Freeze absence too, so a later live entry cannot supply new events.
-        source = adir / "stream.jsonl"
+        source = adir / RAW_STREAM_NAME
     events, aliases = True, []
     try:
         stream = opener(source)
@@ -204,7 +204,7 @@ def freeze_stream(adir: Path, launch: Launch, publish: Callable[[str, Path, byte
             before = os.fstat(stream.fileno())
             aliases = _writable_aliases(stream, source, launch)
         for _ in range(3):
-            path = adir / f"stream.frozen-{uuid4().hex}.jsonl"
+            path = adir / FROZEN_STREAM_NAME.format(uuid4().hex)
             accepted = False
             try:
                 stream.seek(0)
