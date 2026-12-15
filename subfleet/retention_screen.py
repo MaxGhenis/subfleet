@@ -60,6 +60,15 @@ _NAMES = (
     "household longitudinal study", "british household panel survey", "labour force survey",
     "annual survey of hours and earnings", "uk data service", "secure lab",
 )
+#: Three of the names are everyday words in a prompt, a transcript or a commit message: "was",
+#: "ons" (add-ons) and "lfs" (Git LFS). There, and only there, each must look like the survey:
+#: in capitals, or as part of a path or file name ("/was/", "was_2018", "ons.csv"), and LFS
+#: not as Git's. A path, file, ref or folder name still matches in any case.
+_PROSE = {
+    "was": r"(?-i:WAS)|(?<=[_/])was|was(?=[\d_/]|[-.]\d|\.[a-z])",
+    "ons": r"(?-i:ONS)|(?<=[_/])ons|ons(?=[\d_/]|[-.]\d|\.[a-z])",
+    "lfs": r"(?<!git)(?<!git[\W_])(?<!=)lfs",
+}
 _PARTS = re.compile(r"[^\W_]+")
 _RECORD = re.compile(r"(?:^|[^a-z0-9])(?:prompt|launch|command|cmd|argv|cwd|workdir|working.directory)s?(?![a-z0-9])", re.I)
 
@@ -121,6 +130,7 @@ class Policy:
     sha256: str
     repositories: frozenset[str]
     names: re.Pattern[str]
+    prose: re.Pattern[str]
 
     def confirm(self) -> None:
         try:
@@ -130,8 +140,8 @@ class Policy:
             pass
         raise Hold("changed")
 
-    def check(self, text: str, rule: str) -> None:
-        if self.names.search(text):
+    def check(self, text: str, rule: str, *, prose: bool = False) -> None:
+        if (self.prose if prose else self.names).search(text):
             raise Hold(rule)
 
 
@@ -144,16 +154,21 @@ def load(path: Path | None) -> Policy:
         repos, extra = obj["repositories"], obj.get("patterns", [])
         _require(isinstance(repos, list) and all(map(_absolute, repos)))
         _require(isinstance(extra, list) and len(extra) <= 128)
-        expressions = []
-        for phrase in (*_NAMES, *extra):
+        names, prose = [], []
+        for index, phrase in enumerate((*_NAMES, *extra)):
             _require(isinstance(phrase, str) and 0 < len(phrase) <= 128)
             parts = _PARTS.findall(phrase)
             _require(parts)
-            expressions.append(r"[\W_]*".join(map(re.escape, parts)))
-        # Underscores, punctuation, slashes and case changes between versions
-        # of the same survey name must not defeat a whole-part match.
-        names = re.compile(r"(?<![^\W_])(?:" + "|".join(expressions) + r")(?![^\W_])", re.I)
-        return Policy(path, hashlib.sha256(raw).hexdigest(), frozenset(repos), names)
+            names.append(r"[\W_]*".join(map(re.escape, parts)))
+            # The operator's own patterns match in any case everywhere.
+            prose.append(_PROSE.get(phrase, names[-1]) if index < len(_NAMES) else names[-1])
+
+        def whole(expressions: list[str]) -> re.Pattern[str]:
+            # Underscores, punctuation, slashes, case changes and a year on the end
+            # ("frs2019") must not defeat a whole-part match.
+            return re.compile(r"(?<![^\W_])(?:" + "|".join(expressions) + r")\d{0,8}(?![^\W_])", re.I)
+
+        return Policy(path, hashlib.sha256(raw).hexdigest(), frozenset(repos), whole(names), whole(prose))
     except Exception:
         raise Hold("policy") from None
 
@@ -175,12 +190,13 @@ class _Scan:
                  and time.monotonic() < self.deadline, "limit")
 
     def strings(self, obj: Any, rule: str) -> None:
+        prose = rule == "records"
         if isinstance(obj, str):
-            self.policy.check(obj, rule)
+            self.policy.check(obj, rule, prose=prose)
         elif isinstance(obj, dict):
             self.tick()
             for key, value in obj.items():
-                self.policy.check(key, rule)
+                self.policy.check(key, rule, prose=prose)
                 self.strings(value, rule)
         elif isinstance(obj, list):
             for value in obj:
@@ -252,12 +268,14 @@ class _Scan:
                     if path == "index":
                         self.index(data, plan.manifest["git"].get("object_format") or "sha1")
                     else:
-                        self.policy.check(data.decode("utf-8", "surrogateescape"), "history")
+                        # Reflogs and COMMIT_EDITMSG hold messages; the rest are refs and paths.
+                        message = path.split("/")[0] == "logs" or leaf.endswith(("_editmsg", "_msg"))
+                        self.policy.check(data.decode("utf-8", "surrogateescape"), "history", prose=message)
                 elif data.startswith(b"DIRC"):
                     raise Hold("git")
                 if record:
                     _require(size <= _RECORD_LIMIT, "limit")
-                    self.policy.check(data.decode(), "records")
+                    self.policy.check(data.decode(), "records", prose=True)
                     if stream:
                         for line in data.splitlines():
                             self.tick()
@@ -624,7 +642,7 @@ class _Bundle:
             elif kind == b"blob":
                 self.scan.container("", data)
             else:
-                self.scan.policy.check(data.decode("utf-8"), "history")
+                self.scan.policy.check(data.decode("utf-8"), "history", prose=True)
                 headers, sep, _ = data.partition(b"\n\n")
                 _require(sep and len(headers) <= 1 << 20 and b"\0" not in data, "git")
                 lines = headers.split(b"\n")
@@ -647,8 +665,9 @@ class _Bundle:
     def check(self, data: bytes) -> None:
         header, sep, pack = data.partition(b"\n\n")
         _require(sep and len(header) <= 1 << 20, "git")
-        self.scan.policy.check(header.decode("utf-8", "surrogateescape"), "history")
         signature, *lines = header.split(b"\n")
+        for line in lines:          # a prerequisite line ends with its commit's subject
+            self.scan.policy.check(line.decode("utf-8", "surrogateescape"), "history", prose=line.startswith(b"-"))
         _require(signature in (b"# v2 git bundle", b"# v3 git bundle"), "git")
         heads = {}
         for line in lines:

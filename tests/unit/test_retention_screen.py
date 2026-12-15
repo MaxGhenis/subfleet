@@ -251,6 +251,70 @@ def test_history_including_unreferenced_trees(synthetic, kwargs):
     held(a, "history", "FRS-2019")
 
 
+#: Everyday words that are also survey names. Every prompt, transcript or message has some.
+ORDINARY = ("The build was red.", "it was\nslow", "three add-ons", "git lfs pull", "GIT_LFS_SKIP_SMUDGE=1",
+            "filter=lfs diff=lfs")
+SURVEYS = ("the WAS", "WAS round 7", "/nonexistent/was/person.tab", "was_2018.tab", "was-2018", "was.csv",
+           "an ONS table", "ons_population.csv", "LFS microdata", "the lfs quarter", "Wealth and assets survey",
+           "frs2019.csv", "lcfs2021_22.dta")
+
+
+@pytest.mark.parametrize("text", ORDINARY)
+def test_everyday_words_in_prose_do_not_keep_an_archive_here(synthetic, text):
+    a = synthetic()
+    stored(a, "prompt.md", text.encode())
+    history(a, message=text.encode(), tag=text.encode())
+    assert dry(a)["batch_archives"] == 1
+    stored(a, "attempt/stream.jsonl", json.dumps({"text": text}).encode() + b"\n")
+    assert dry(a)["batch_archives"] == 1
+    (a.internal / "rows.json").write_text(json.dumps(a.rows(other=text)))
+    assert dry(a)["batch_archives"] == 1
+
+
+@pytest.mark.parametrize("text", SURVEYS)
+def test_surveys_in_prose_still_keep_an_archive_here(synthetic, text):
+    a = synthetic()
+    stored(a, "prompt.md", b"neutral")
+    history(a)
+    assert dry(a)["batch_archives"] == 1
+    stored(a, "prompt.md", text.encode())
+    held(a, "records", text)
+    stored(a, "prompt.md", b"neutral")
+    history(a, message=text.encode())
+    held(a, "history", text)
+
+
+@pytest.mark.parametrize("path", ["was.txt", "notes/what-was-wrong.md", "add-ons/list.md", "lfs/pointer", "frs2019.csv"])
+def test_paths_match_every_name_in_any_case(synthetic, path):
+    a = synthetic(1, bundle=False)
+    stored(a, path, b"neutral")
+    held(a, "name", path)
+
+
+def test_an_operators_own_pattern_is_strict_in_prose_too(synthetic):
+    a = synthetic(1, bundle=False)
+    stored(a, "prompt.md", b"The build was red.")
+    assert dry(a)["batch_archives"] == 1
+    a.cleared.write_text(json.dumps({"repositories": [manifest(a)["git"]["common"]], "patterns": ["was"]}))
+    held(a, "records", "was red")
+
+
+@pytest.mark.parametrize("path, rule", [("logs/HEAD", None), ("COMMIT_EDITMSG", None), ("HEAD", "history")])
+def test_a_registrations_messages_are_prose_and_its_refs_are_not(synthetic, path, rule):
+    a = synthetic(1, bundle=False)
+    doc = manifest(a)
+    doc["trees"]["admin"] = doc["trees"].pop("job")
+    data = b"commit: say what was wrong\n" if rule is None else b"ref: refs/heads/what-was-wrong\n"
+    entry = doc["trees"]["admin"]["entries"][0]
+    entry.update(p=path, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    (a.internal / "files" / entry["store"]).write_bytes(data)
+    update(a, doc)
+    if rule:
+        held(a, rule, "what-was-wrong")
+    else:
+        assert dry(a)["batch_archives"] == 1
+
+
 def test_extra_ref_in_header_only(synthetic):
     a = synthetic()
     history(a)
