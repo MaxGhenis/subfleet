@@ -769,6 +769,8 @@ def test_c11_4_the_probe_directory_warning_returns_after_a_success(fleet, monkey
 
         probes.chmod(0o500)
         service.store.update_job(job_id, next_check_at=None)
+        # The answered probe keeps its own deadline apart from the job's clock (C-6.10): end both.
+        assert service._probe_backoffs.pop(job_id)
         service._wake_admission()
         admission_pass(service)
         assert log_text(service).count(warning) == 2
