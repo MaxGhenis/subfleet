@@ -1,6 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 00:12:08Z slot A load 
-START test_invariants_index 2026-10-31T00:12:13.980419+00:00 load=(28.92138671875, 36.537109375, 40.73583984375)
-.........................                                                [100%]
-============================ Hypothesis Statistics =============================
-25 passed in 7.91s

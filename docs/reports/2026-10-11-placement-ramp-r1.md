@@ -59,7 +59,7 @@ A non-priority detached placement of any accepted non-turn job kind (`dispatch`,
 
 With free capacity, no continuing priority arrivals and a wall clock that eventually advances, every unchanged eligible finite queue eventually places in admission order. The following time bounds assume no backwards clock corrections; such corrections can delay expiry.
 
-Evidence: [baseline](2026-10-11-placement-ramp-r1-baseline.json), [fixed suites and statistics](2026-10-11-placement-ramp-r1-suite.json), [four mutations](2026-10-11-placement-ramp-r1-mutations.json).
+Evidence: [baseline](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-11-placement-ramp-r1-baseline.json), [fixed suites and statistics](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-11-placement-ramp-r1-suite.json), [four mutations](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-11-placement-ramp-r1-mutations.json).
 
 Unrun: the full repository suite, `test_admission_ramp_retention`, and separate `test_disk*` modules, outside this round’s permitted scope. Nothing requested within the permitted list remains unrun. Forward clock jumps that exceed real elapsed time are outside a UTC-only ledger’s guarantee; arbitrary backwards corrections are covered.
 

@@ -36,7 +36,7 @@ Git **2.55.0** was executed against every listed spelling. The unit comparisons 
 | Quoted entry followed by a separator and another entry | first directory is read; next entry also parsed | same parse, including missing-path evidence |
 | Unknown escape, short octal, octal above `377` | rejects quoted spelling | incomplete discovery, conservative pin |
 
-The initial additional invalid-UTF-8-byte fixture could not create byte `0xff` in this sandbox. It was replaced before the quote fix commit by a pure raw-byte decoder assertion; executed non-ASCII Git comparisons still cover UTF-8 octal bytes. This changes no imported review test or hub decision. [Probe output](2026-10-29-retention-pins-fix-r1-data/git-compare.json) and the committed comparison tests retain the inputs.
+The initial additional invalid-UTF-8-byte fixture could not create byte `0xff` in this sandbox. It was replaced before the quote fix commit by a pure raw-byte decoder assertion; executed non-ASCII Git comparisons still cover UTF-8 octal bytes. This changes no imported review test or hub decision. [Probe output](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-29-retention-pins-fix-r1-data/git-compare.json) and the committed comparison tests retain the inputs.
 
 ## Red and green development evidence
 
@@ -135,7 +135,7 @@ Every replacement matches exactly once, compiles, and is observed loading its ta
 | `review-alternates-cap-restored` | `tests/fake/test_retention_dependency_review_r1.py::test_c8_4_large_valid_alternates_file_keeps_the_tree_git_reads` | 0/1/0/0 | 05:58:15.821 | 37.76 |
 | `review-job-directory-pin-removed` | `tests/unit/test_retention_job_dependencies.py::test_c8_4_job_directory_dependencies_are_rechecked_atomically[census-out_path]` | 0/1/0/0 | 05:59:21.247 | 43.98 |
 
-[Exact definitions and target hashes](2026-10-29-retention-pins-fix-r1-data/mutant-definitions.json), [observed results](2026-10-29-retention-pins-fix-r1-data/mutants.json). Ten are the requested continuation 4b replays; four isolate this round's decisions.
+[Exact definitions and target hashes](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-29-retention-pins-fix-r1-data/mutant-definitions.json), [observed results](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-29-retention-pins-fix-r1-data/mutants.json). Ten are the requested continuation 4b replays; four isolate this round's decisions.
 
 ## Observed ordinary implementation holds
 

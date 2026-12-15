@@ -1,1 +1,0 @@
-{"label": "dependency-property-2", "queued": "2026-10-31T06:00:47.024892+00:00", "args": ["tests/unit/test_retention_dependency_properties.py::test_live_dependents_are_monotone_and_the_last_ending_allows_retirement"]}

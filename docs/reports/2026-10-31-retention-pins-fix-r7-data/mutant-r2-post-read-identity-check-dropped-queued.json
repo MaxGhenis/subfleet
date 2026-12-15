@@ -1,8 +1,0 @@
-{
-  "queued": "2026-10-31T02:42:26.699668+00:00",
-  "args": [
-    "--mutant",
-    "r2-post-read-identity-check-dropped",
-    "tests/fake/test_retention_dependency_review_r2.py::test_c8_4_changed_alternates_do_not_retire_the_tree_git_now_reads[replace]"
-  ]
-}

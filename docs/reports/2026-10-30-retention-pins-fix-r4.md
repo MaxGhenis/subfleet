@@ -37,7 +37,7 @@ The preserved driver invokes one pytest per shared hold with `uv run --no-sync`,
 - **Invariants:** C-6.5, C-6.11, C-8.3, C-8.4 and I16; filesystem discovery outside transactions, database reads and strings inside them. Swap-back, timestamp and later-dependency observation bounds remain documented.
 - **Next:** Obtain approving review and complete CI before merge or re-enablement. No live PR or CI status was read or changed this round.
 
-- **Evidence for this round:** Review r4 red **48 passed / 5 failed** at `5b94fd32a815` → green **53 passed**; **851 distinct ordinary passes** and **nine named mutants killed**. The [report](2026-10-30-retention-pins-fix-r4.md) and [complete ledger](2026-10-30-retention-pins-fix-r4-data/ledger.json) supply per-file counts, UTC starts and loads.
+- **Evidence for this round:** Review r4 red **48 passed / 5 failed** at `5b94fd32a815` → green **53 passed**; **851 distinct ordinary passes** and **nine named mutants killed**. The [report](2026-10-30-retention-pins-fix-r4.md) and [complete ledger](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r4-data/ledger.json) supply per-file counts, UTC starts and loads.
 
 ## Exact-list oracle correction
 

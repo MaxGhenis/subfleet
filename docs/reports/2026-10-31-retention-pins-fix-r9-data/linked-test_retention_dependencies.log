@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 10:05:23Z slot A load 
-..............................                                           [100%]
-30 passed in 42.48s
-{"name": "linked-test_retention_dependencies", "start": "2026-10-31T10:05:24.205991+00:00", "load": [31.15869140625, 33.73681640625, 35.14111328125], "seconds": 43.377761167001154, "exit": 0}

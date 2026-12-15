@@ -278,7 +278,7 @@ Not run: the deselected live `lsof` case, the full suite, the live frontend file
 left to CI, broader regression files on Python 3.12, or CI status/job logs.
 Every requested non-live file/selection was exercised. Full arguments, sources,
 logs, exception details and file hashes are in the
-[r3 fix evidence JSON](2026-10-29-walk-descriptors-r3-fix-evidence.json).
+[r3 fix evidence JSON](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-29-walk-descriptors-r3-fix-evidence.json).
 
 
 ## Review r4 and fix round r4

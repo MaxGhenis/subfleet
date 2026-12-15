@@ -1,8 +1,0 @@
-{
-  "queued": "2026-10-31T03:39:40.226949+00:00",
-  "args": [
-    "--mutant",
-    "r7-unused-parent-pointer-probing-restored",
-    "tests/fake/test_retention_dependency_review_r7.py::test_unused_parent_pointer_must_not_globally_pin_trees"
-  ]
-}

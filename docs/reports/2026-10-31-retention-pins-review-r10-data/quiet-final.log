@@ -1,7 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 10:46:52Z slot B load 
-......                                                                   [100%]
-6 passed in 6.12s
-{"name": "quiet-final", "start": "2026-10-31T10:46:54.439951+00:00", "load": [38.3876953125, 39.0986328125, 37.5791015625], "seconds": 6.755576500003372, "exit": 0}

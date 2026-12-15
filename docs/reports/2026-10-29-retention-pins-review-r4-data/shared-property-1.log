@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 03:18:41Z slot A load 
-START shared-property-1 2026-10-30T03:18:41.566939+00:00 load=(22.90380859375, 25.7177734375, 25.708984375)
-.                                                                        [100%]
-1 passed in 2.70s

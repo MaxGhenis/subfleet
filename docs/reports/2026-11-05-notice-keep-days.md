@@ -563,7 +563,7 @@ and `UV_CACHE_DIR="$TMPDIR/uv-cache"`; each test invocation gets a fresh basetem
   - `--phase after --samples 5 --lookup-mib 1024 --output "$E/after.json"`
   - `--phase interleaved --compare-ref 6382a8abaf52 --samples 5 --output "$E/interleaved.json"`
   - `--phase populated-lookup --lookup-only --lookup-mib 1024 --output "$E/populated-lookup.json"`
-- Final selection: `uv run --no-sync --with 'pytest-xdist>=3.6' pytest -q -n 4 --timeout=540 --durations=15 --basetemp "$TMPDIR/final-r2-1" --junitxml "$E/regression.xml"` with all 16 requested files plus `tests/unit/test_pin_notice_identity.py`: **1,046 passed in 1,385.48 s**, exit 0. The [exact command](2026-11-05-notice-keep-r2-data/regression-command.txt), [log](2026-11-05-notice-keep-r2-data/regression.log) and [JUnit receipt](2026-11-05-notice-keep-r2-data/regression.xml) are retained. The whole suite was left to CI.
+- Final selection: `uv run --no-sync --with 'pytest-xdist>=3.6' pytest -q -n 4 --timeout=540 --durations=15 --basetemp "$TMPDIR/final-r2-1" --junitxml "$E/regression.xml"` with all 16 requested files plus `tests/unit/test_pin_notice_identity.py`: **1,046 passed in 1,385.48 s**, exit 0. The [exact command](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r2-data/regression-command.txt), [log](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r2-data/regression.log) and [JUnit receipt](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r2-data/regression.xml) are retained. The whole suite was left to CI.
 - `git diff --check` and explicit contract/source checks passed. Searches of tests for `state_root_files`, `read_only_scope` and `outcome_sha256` found only the relevant lookup/retention assertions; removed-key checks now assert absence. No event fields or new refusals were added. Handler refusals are in the final selection.
 
 ### Mutation verification
@@ -657,7 +657,7 @@ both statement types; deadline expiry after a completed page; elapsed busy/I/O
 errors; and expiry during archive reconstruction. The delayed reader hit the named statement deadline after **1.048569 s**
 with **30 rows fetched**, **one writer commit** and **one checkpoint backlog**;
 its snapshot stayed below five seconds and the subsequent TRUNCATE checkpoint
-completed with `(0,0,0)`. See the [isolated log](2026-11-05-notice-keep-r3-data/final-r3-17-test_retention_outcome_pages.log).
+completed with `(0,0,0)`. See the [isolated log](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/final-r3-17-test_retention_outcome_pages.log).
 
 **Question 19: closed store in a read-only folder.**
 [retention_notices.py:320](../../subfleet/retention_notices.py#L320) translates
@@ -684,7 +684,7 @@ text and JSON modes: exit **1**, named deadline on stderr, empty stdout.
 **Measurements.** Fixture construction was excluded. Three serial samples
 per size requested a session with no matching events; all **12 lookups
 succeeded, 0 failed**. Seconds below come from
-[measurements.json](2026-11-05-notice-keep-r3-data/measurements.json).
+[measurements.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/measurements.json).
 
 | Retirement events | Complete lookup median | Complete lookup range | Query materialization median | Slowest page |
 | ---: | ---: | ---: | ---: | ---: |
@@ -705,7 +705,7 @@ reported separately from the 12 completed measurements. Listing was untouched
 and not benchmarked; question 18 remains out of scope.
 
 **Mutants.** The
-[runner receipts](2026-11-05-notice-keep-r3-data/mutants/summary.json) show
+[runner receipts](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/mutants/summary.json) show
 **4 passing controls, 4 kills, 0 survivors, 0 invalid**, exit **0**. Each fault
 was applied alone to a private source copy, restored from pristine bytes and
 checked byte-for-byte and by SHA-256. Worktree source hashes stayed unchanged;
@@ -730,7 +730,7 @@ the permitted `sf-nk-f3` cache fallback exited **0**, installing **9 packages**
 with **Python 3.15.2**. Seven files passed `py_compile`; `git diff --check`
 passed. Final explicit-cache sync, eight-file compilation, ten-file whitespace
 checks, source-hash verification and contiguous-changelog checks also passed;
-see [final-checks.json](2026-11-05-notice-keep-r3-data/final-checks.json).
+see [final-checks.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/final-checks.json).
 Initial page tests: **8 passed in 119.11 s**, exit **0**.
 
 ```sh
@@ -743,7 +743,7 @@ All three commands exited **0**. The final regression passed **1,065 tests in
 2,025.12 s (33m45s)**, with **0 failures, 0 errors and 0 skips**. It runs the brief's **16 files**, `test_pin_notice_identity.py`
 and the two new modules, **19 files individually**, at most four workers,
 with fresh permitted basetemps. Its
-[generated exact commands/results](2026-11-05-notice-keep-r3-data/final-r3-commands.json)
+[generated exact commands/results](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/final-r3-commands.json)
 link each log and JUnit receipt. Whole-suite execution remains CI's job.
 
 | File | Passed | Seconds | Exit |
@@ -771,12 +771,12 @@ link each log and JUnit receipt. Whole-suite execution remains CI's job.
 
 **Deviations and commits.** No test state root outside permitted scratch was needed. Framework caches
 were created in the worktree outside scratch; all 13 paths are recorded in
-[worktree-cache-cleanup.json](2026-11-05-notice-keep-r3-data/worktree-cache-cleanup.json)
+[worktree-cache-cleanup.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/worktree-cache-cleanup.json)
 before relocation to guarded `sf-nk-f3` names and deletion. Scratch cleanup completed with guarded `shutil.rmtree`, asserting `sf-nk-f3`
 in the path and its exact basename/parent. Its first attempt exited **1**
 because an archive fixture left a directory read-only; restoring owner
 permissions on that one owned directory allowed retry exit **0**.
-[cleanup.json](2026-11-05-notice-keep-r3-data/cleanup.json) records both attempts.
+[cleanup.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/cleanup.json) records both attempts.
 All owned test, benchmark, mutation and cleanup processes were waited to
 completion. Permanent evidence remains in the assigned worktree under
 `docs/reports/2026-11-05-notice-keep-r3-data/`. Execution deviations were the denied default cache, framework caches outside
@@ -786,7 +786,7 @@ staging each exited **128**, denied at
 `/Users/maxghenis/subfleet-v2/.git/worktrees/20261113-070657-nk-fix-r3/index.lock`.
 The runtime commit attempt exited **1** because unstaged new files were unknown
 pathspecs. Final named report/evidence staging also exited **128** at the same lock;
-[final-stage.json](2026-11-05-notice-keep-r3-data/final-stage.json) records the
+[final-stage.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/final-stage.json) records the
 explicit file list and error. Git has produced no commit. Changes remain in the assigned workspace; no live
 state, push or history rewrite was involved.
 

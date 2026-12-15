@@ -1,8 +1,0 @@
-[
-  {
-    "module": "subfleet.dependencies",
-    "path": "/Users/maxghenis/.subfleet/worktrees/20261029-064635-pr272-fix-r2/subfleet/dependencies.py",
-    "original_sha256": "02db9bc7392e5300886c0ae05af2f73897309cb1179862fe618e3a776bd34c41",
-    "mutated_sha256": "024cb03dc0daec4b2dddee84bcdd05b8117d9867e592ea441190017250c38d38"
-  }
-]

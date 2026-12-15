@@ -1,1 +1,0 @@
-{"label": "mutant-r5-gitfile-whitespace-stripping-restored", "queued": "2026-10-31T06:34:34.364357+00:00", "args": ["tests/fake/test_retention_dependency_review_r5.py::test_pointer_path_whitespace_keeps_the_storage_git_reads[live-gitfile-leading]"], "pid": 48627}

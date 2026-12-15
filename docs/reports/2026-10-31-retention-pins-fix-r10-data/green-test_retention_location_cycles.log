@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 11:42:26Z slot A load 
-....................                                                     [100%]
-20 passed in 110.41s (0:01:50)
-{"name": "green-test_retention_location_cycles", "start": "2026-10-31T11:42:34.146672+00:00", "load": [68.3505859375, 60.5478515625, 53.7919921875], "seconds": 117.25145508300193, "exit": 0}

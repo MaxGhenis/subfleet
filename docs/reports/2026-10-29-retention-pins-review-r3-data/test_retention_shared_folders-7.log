@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 14:20:33Z slot A load 
-{"start": "2026-10-29T14:20:35.592920+00:00", "load": [31.47607421875, 28.28369140625, 27.65234375], "name": "test_retention_shared_folders-7"}
-............                                                             [100%]
-12 passed in 135.76s (0:02:15)

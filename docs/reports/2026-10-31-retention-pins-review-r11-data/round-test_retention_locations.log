@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 16:30:55Z slot A load 
-......................                                                   [100%]
-22 passed in 25.59s
-{"name": "round-test_retention_locations", "start": "2026-10-31T16:31:00.084412+00:00", "load": [52.03857421875, 86.3916015625, 100.75244140625], "seconds": 30.40639966699382, "exit": 0}

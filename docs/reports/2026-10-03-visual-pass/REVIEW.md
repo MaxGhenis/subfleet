@@ -13,23 +13,23 @@ The renderer replays the same frozen progress fixture. The additional question s
 
 | Reviewed render | Updated render |
 | --- | --- |
-| ![Live before](review-before/live-dark.png) | ![Live after](after/live-dark.png) |
-| ![Finished before](review-before/finished-dark.png) | ![Finished after](after/finished-dark.png) |
-| ![Live before, light](review-before/live-light.png) | ![Live after, light](after/live-light.png) |
-| ![Finished before, light](review-before/finished-light.png) | ![Finished after, light](after/finished-light.png) |
+| ![Live before](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/review-before/live-dark.png) | ![Live after](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-dark.png) |
+| ![Finished before](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/review-before/finished-dark.png) | ![Finished after](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/finished-dark.png) |
+| ![Live before, light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/review-before/live-light.png) | ![Live after, light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-light.png) |
+| ![Finished before, light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/review-before/finished-light.png) | ![Finished after, light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/finished-light.png) |
 
 | Scene | Dark | Light |
 | --- | --- | --- |
-| Sidebar | [dark](after/sidebar-dark.png) | [light](after/sidebar-light.png) |
-| Finished | [dark](after/finished-dark.png) | [light](after/finished-light.png) |
-| Live approval | [dark](after/live-dark.png) | [light](after/live-light.png) |
-| Expanded live work | [dark](after/live-expanded-dark.png) | [light](after/live-expanded-light.png) |
-| Blocked | [dark](after/blocked-dark.png) | [light](after/blocked-light.png) |
-| New conversation | [dark](after/new-dark.png) | [light](after/new-light.png) |
-| Refused folder | [dark](after/refused-dark.png) | [light](after/refused-light.png) |
-| Widened permission | [dark](after/permission-dark.png) | [light](after/permission-light.png) |
-| Empty | [dark](after/empty-dark.png) | [light](after/empty-light.png) |
-| Question | [dark](after/question-dark.png) | [light](after/question-light.png) |
+| Sidebar | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/sidebar-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/sidebar-light.png) |
+| Finished | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/finished-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/finished-light.png) |
+| Live approval | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-light.png) |
+| Expanded live work | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-expanded-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/live-expanded-light.png) |
+| Blocked | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/blocked-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/blocked-light.png) |
+| New conversation | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/new-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/new-light.png) |
+| Refused folder | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/refused-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/refused-light.png) |
+| Widened permission | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/permission-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/permission-light.png) |
+| Empty | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/empty-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/empty-light.png) |
+| Question | [dark](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/question-dark.png) | [light](https://raw.githubusercontent.com/MaxGhenis/subfleet/review-data-2026-12-14/docs/reports/2026-10-03-visual-pass/after/question-light.png) |
 
 The [initial report](README.md) retains the original baseline comparison and initial full-suite validation. Its after images now point to these reviewed renders. The original baseline images remain unchanged.
 

@@ -197,11 +197,11 @@ Started approximately **19:43Z**; **23:42Z** stops new holds and steps conservat
 
 ### Fixture verdict
 
-The only imported-file edit replaces the obsolete firmlink-prefix assertion with recorded canonical identity and the fixture's folded canonical identity. **TURN, READER and writer pass all behavioral assertions (3 passed)**; the other **34 cases pass**. Observed string examples: **500 passing / 217 invalid**; real-volume examples: **150 passing / 17 invalid** ([statistics](2026-10-27-retention-dependency-pins-data/c3-folded-statistics.txt)). **WIP `454ed9528` is subsumed. Its `retention.py` change was not ported.** No production source changed in this continuation.
+The only imported-file edit replaces the obsolete firmlink-prefix assertion with recorded canonical identity and the fixture's folded canonical identity. **TURN, READER and writer pass all behavioral assertions (3 passed)**; the other **34 cases pass**. Observed string examples: **500 passing / 217 invalid**; real-volume examples: **150 passing / 17 invalid** ([statistics](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-folded-statistics.txt)). **WIP `454ed9528` is subsumed. Its `retention.py` change was not ported.** No production source changed in this continuation.
 
 ### Mutation results
 
-Each mutant has its own hold. Selectors were adapted to the final implementation, including folded `dependencies.fences`, and every replacement was statically checked to apply exactly once and parse. The original 29 and four additions are all defined in [c3-mutant-definitions.json](2026-10-27-retention-dependency-pins-data/c3-mutant-definitions.json). [c3-mutants.json](2026-10-27-retention-dependency-pins-data/c3-mutants.json) joins planned tests to actual failures; the table names observed killers only.
+Each mutant has its own hold. Selectors were adapted to the final implementation, including folded `dependencies.fences`, and every replacement was statically checked to apply exactly once and parse. The original 29 and four additions are all defined in [c3-mutant-definitions.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-definitions.json). [c3-mutants.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutants.json) joins planned tests to actual failures; the table names observed killers only.
 
 The first four mutation holds used normal Hypothesis settings. Later mutation holds keep the same strategies, seed 217 and configured maximum examples, but use explicit/generate phases with no shrinking and stop at the first counterexample. Head correctness uses normal settings. Mutant bodies serialize, including the survivor replay.
 
@@ -247,7 +247,7 @@ The first four mutation holds used normal Hypothesis settings. Later mutation ho
 
 ### Measurement
 
-**Zero timing runs.** Build order and the four-hour cutoff leave step 3 unbuilt. The pending tool was adapted statically to the final owner query, `live()`/`users()` loop and the original old SQL, but has not had its required final revalidation or execution. The updated [pending tool](2026-10-27-retention-dependency-pins-data/pending/measure_retention_pins.py.txt) is preparation only. No query-plan or speed claim is made.
+**Zero timing runs.** Build order and the four-hour cutoff leave step 3 unbuilt. The pending tool was adapted statically to the final owner query, `live()`/`users()` loop and the original old SQL, but has not had its required final revalidation or execution. The updated [pending tool](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/pending/measure_retention_pins.py.txt) is preparation only. No query-plan or speed claim is made.
 
 | Scale | Old query | New query | Host load | Query plan |
 |---|---|---|---|---|
@@ -272,52 +272,52 @@ Step 4 is **unbuilt**; no contract/decision sentences were edited and no clause 
 
 ### Correctness and per-hold evidence
 
-The [coverage join](2026-10-27-retention-dependency-pins-data/c3-coverage.json) covers continuation 2's actual 356-node collection plus the validated added node: **354 passed, 0 failed, 3 incomplete, 0 unstarted**. [Remaining nodes](2026-10-27-retention-dependency-pins-data/c3-remaining-nodes.txt) names every open test. [c3-check-results.py](2026-10-27-retention-dependency-pins-data/c3-check-results.py) reproduces the join; `--allow-open` is required until the list is empty. Mutant failures never count as head failures.
+The [coverage join](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-coverage.json) covers continuation 2's actual 356-node collection plus the validated added node: **354 passed, 0 failed, 3 incomplete, 0 unstarted**. [Remaining nodes](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-remaining-nodes.txt) names every open test. [c3-check-results.py](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-check-results.py) reproduces the join; `--allow-open` is required until the list is empty. Mutant failures never count as head failures.
 
-A capped hold credits only nodes with passing setup, call and teardown. Selection safety and the detached oracle finished before their respective later cases capped; no terminal generated-example count is claimed for those capped holds. The fence property completed 24 generated passing / 0 invalid examples, plus its explicit example. The standalone detached interleaving retry passed with 12 generated passing / 0 invalid examples. Short [property statistics](2026-10-27-retention-dependency-pins-data/c3-property-statistics.txt) retain terminal proof. Reference and monotonicity caps are unfinished checks, not assertion failures. Prior continuation 2 results remain historical evidence.
+A capped hold credits only nodes with passing setup, call and teardown. Selection safety and the detached oracle finished before their respective later cases capped; no terminal generated-example count is claimed for those capped holds. The fence property completed 24 generated passing / 0 invalid examples, plus its explicit example. The standalone detached interleaving retry passed with 12 generated passing / 0 invalid examples. Short [property statistics](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-property-statistics.txt) retain terminal proof. Reference and monotonicity caps are unfinished checks, not assertion failures. Prior continuation 2 results remain historical evidence.
 
 Each row links to actual per-phase evidence. Counts are **passed / failed / unfinished** among that hold's selected nodes; expected mutation failures are included. Start/load are recorded inside the test process, after admission (1-minute load from `os.getloadavg()`); the wrapper's denied `sysctl` output is not used. Queue time is excluded from the 1,140-second execution cap. “Outside” means that hold's own lock waiter admitted nothing for 30 minutes and the supplied fallback was then used. All holds contain one pytest, with at most four pytest workers executing concurrently.
 
 | Hold | Test start UTC | 1-min load | P / F / unfinished | Lock | Outcome |
 |---|---|---:|---:|---|---|
-| [c3-firmlink](2026-10-27-retention-dependency-pins-data/c3-firmlink.json) | 19:50:02 | 113.0 | 3 / 0 / 0 | locked | exit 0 |
-| [c3-mutant-submit-records-nothing](2026-10-27-retention-dependency-pins-data/c3-mutant-submit-records-nothing.json) | 20:10:39 | 184.8 | 0 / 1 / 1 | locked | exit 1 |
-| [c3-mutant-live-ignores-depends](2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-depends.json) | 20:15:25 | 135.2 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-units](2026-10-27-retention-dependency-pins-data/c3-units.json) | 20:22:17 | 136.6 | 17 / 0 / 0 | locked | exit 0 |
-| [c3-mutant-live-ignores-row-places](2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-row-places.json) | 20:23:56 | 121.7 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-dependencies](2026-10-27-retention-dependency-pins-data/c3-dependencies.json) | 20:32:42 | 89.2 | 44 / 0 / 0 | locked | exit 0 |
-| [c3-mutant-live-ignores-recorded-folder](2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-recorded-folder.json) | 20:33:03 | 107.2 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-mutant-live-ignores-spelled-folder](2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-spelled-folder.json) | 20:41:40 | 166.6 | 1 / 0 / 0 | locked | exit 0 |
-| [c3-mutant-live-ignores-exports](2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-exports.json) | 20:46:18 | 87.9 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-mutant-exports-only-recorded-path](2026-10-27-retention-dependency-pins-data/c3-mutant-exports-only-recorded-path.json) | 20:47:18 | 102.8 | 0 / 1 / 1 | locked | exit 1 |
-| [c3-mutant-no-fold](2026-10-27-retention-dependency-pins-data/c3-mutant-no-fold.json) | 20:50:32 | 144.1 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-mutant-within-not-prefix-boundary](2026-10-27-retention-dependency-pins-data/c3-mutant-within-not-prefix-boundary.json) | 20:51:40 | 132.3 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-folded](2026-10-27-retention-dependency-pins-data/c3-folded.json) | 20:52:31 | 124.6 | 34 / 0 / 0 | locked | exit 0 |
-| [c3-properties-selection](2026-10-27-retention-dependency-pins-data/c3-properties-selection.json) | 21:01:39 | 113.2 | 1 / 0 / 1 | locked | capped; complete prefix only |
-| [c3-mutant-pin-ignores-unrecorded-tree](2026-10-27-retention-dependency-pins-data/c3-mutant-pin-ignores-unrecorded-tree.json) | 21:16:32 | 100.2 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-mutant-pin-counts-own-places](2026-10-27-retention-dependency-pins-data/c3-mutant-pin-counts-own-places.json) | 21:21:15 | 133.4 | 1 / 0 / 0 | locked | exit 0 |
-| [c3-properties-reference](2026-10-27-retention-dependency-pins-data/c3-properties-reference.json) | 21:28:25 | 140.8 | 0 / 0 / 1 | locked | capped; complete prefix only |
-| [c3-mutant-selection-no-dependents](2026-10-27-retention-dependency-pins-data/c3-mutant-selection-no-dependents.json) | 21:46:43 | 91.3 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-mutant-commit-no-dependents](2026-10-27-retention-dependency-pins-data/c3-mutant-commit-no-dependents.json) | 21:47:40 | 78.3 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-properties-monotone](2026-10-27-retention-dependency-pins-data/c3-properties-monotone.json) | 21:51:03 | 71.9 | 0 / 0 / 1 | locked | capped; complete prefix only |
-| [c3-detached-basic-a](2026-10-27-retention-dependency-pins-data/c3-detached-basic-a.json) | 22:10:24 | 126.0 | 28 / 0 / 0 | locked | exit 0 |
-| [c3-mutant-no-legacy-evidence](2026-10-27-retention-dependency-pins-data/c3-mutant-no-legacy-evidence.json) | 22:18:39 | 65.5 | 0 / 1 / 0 | outside after 30 minutes | exit 1 |
-| [c3-detached-basic-b](2026-10-27-retention-dependency-pins-data/c3-detached-basic-b.json) | 22:23:25 | 65.6 | 59 / 0 / 0 | locked | exit 0 |
-| [c3-properties-fence](2026-10-27-retention-dependency-pins-data/c3-properties-fence.json) | 22:24:38 | 69.5 | 1 / 0 / 0 | outside after 30 minutes | exit 0 |
-| [c3-writer-rediscovery](2026-10-27-retention-dependency-pins-data/c3-writer-rediscovery.json) | 22:29:49 | 78.4 | 40 / 0 / 0 | locked | exit 0 |
-| [c3-shared-basic-a](2026-10-27-retention-dependency-pins-data/c3-shared-basic-a.json) | 22:39:06 | 71.5 | 20 / 0 / 0 | locked | exit 0 |
-| [c3-guards-plan](2026-10-27-retention-dependency-pins-data/c3-guards-plan.json) | 22:40:23 | 105.2 | 63 / 0 / 0 | outside after 30 minutes | exit 0 |
-| [c3-mutant-live-ignores-spelled-folder-red](2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-spelled-folder-red.json) | 22:42:17 | 137.3 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-killing-tests-green](2026-10-27-retention-dependency-pins-data/c3-killing-tests-green.json) | 22:47:21 | 101.3 | 1 / 0 / 0 | locked | exit 0 |
-| [c3-mutant-legacy-admission-reads-nothing](2026-10-27-retention-dependency-pins-data/c3-mutant-legacy-admission-reads-nothing.json) | 22:49:29 | 134.0 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-detached-generated](2026-10-27-retention-dependency-pins-data/c3-detached-generated.json) | 22:50:47 | 124.0 | 1 / 0 / 1 | locked | capped; complete prefix only |
-| [c3-shared-basic-b](2026-10-27-retention-dependency-pins-data/c3-shared-basic-b.json) | 23:12:51 | 113.7 | 18 / 0 / 21 | locked | capped; complete prefix only |
-| [c3-shared-reservation](2026-10-27-retention-dependency-pins-data/c3-shared-reservation.json) | 23:22:57 | 100.3 | 0 / 0 / 1 | locked | capped; complete prefix only |
-| [c3-mutant-early-look-folder-only](2026-10-27-retention-dependency-pins-data/c3-mutant-early-look-folder-only.json) | 23:23:34 | 106.8 | 0 / 1 / 0 | outside after 30 minutes | exit 1 |
-| [c3-detached-interleavings](2026-10-27-retention-dependency-pins-data/c3-detached-interleavings.json) | 23:43:15 | 39.0 | 1 / 0 / 0 | outside after 30 minutes | exit 0 |
-| [c3-shared-generated](2026-10-27-retention-dependency-pins-data/c3-shared-generated.json) | 23:44:17 | 47.6 | 2 / 0 / 0 | locked | exit 0 |
-| [c3-mutant-transaction-no-needs-blockers](2026-10-27-retention-dependency-pins-data/c3-mutant-transaction-no-needs-blockers.json) | 23:45:07 | 51.7 | 0 / 1 / 0 | locked | exit 1 |
-| [c3-shared-basic-b-resume](2026-10-27-retention-dependency-pins-data/c3-shared-basic-b-resume.json) | 23:55:47 | 32.9 | 21 / 0 / 0 | locked | exit 0 |
+| [c3-firmlink](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-firmlink.json) | 19:50:02 | 113.0 | 3 / 0 / 0 | locked | exit 0 |
+| [c3-mutant-submit-records-nothing](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-submit-records-nothing.json) | 20:10:39 | 184.8 | 0 / 1 / 1 | locked | exit 1 |
+| [c3-mutant-live-ignores-depends](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-depends.json) | 20:15:25 | 135.2 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-units](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-units.json) | 20:22:17 | 136.6 | 17 / 0 / 0 | locked | exit 0 |
+| [c3-mutant-live-ignores-row-places](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-row-places.json) | 20:23:56 | 121.7 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-dependencies](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-dependencies.json) | 20:32:42 | 89.2 | 44 / 0 / 0 | locked | exit 0 |
+| [c3-mutant-live-ignores-recorded-folder](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-recorded-folder.json) | 20:33:03 | 107.2 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-mutant-live-ignores-spelled-folder](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-spelled-folder.json) | 20:41:40 | 166.6 | 1 / 0 / 0 | locked | exit 0 |
+| [c3-mutant-live-ignores-exports](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-exports.json) | 20:46:18 | 87.9 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-mutant-exports-only-recorded-path](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-exports-only-recorded-path.json) | 20:47:18 | 102.8 | 0 / 1 / 1 | locked | exit 1 |
+| [c3-mutant-no-fold](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-no-fold.json) | 20:50:32 | 144.1 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-mutant-within-not-prefix-boundary](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-within-not-prefix-boundary.json) | 20:51:40 | 132.3 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-folded](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-folded.json) | 20:52:31 | 124.6 | 34 / 0 / 0 | locked | exit 0 |
+| [c3-properties-selection](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-properties-selection.json) | 21:01:39 | 113.2 | 1 / 0 / 1 | locked | capped; complete prefix only |
+| [c3-mutant-pin-ignores-unrecorded-tree](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-pin-ignores-unrecorded-tree.json) | 21:16:32 | 100.2 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-mutant-pin-counts-own-places](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-pin-counts-own-places.json) | 21:21:15 | 133.4 | 1 / 0 / 0 | locked | exit 0 |
+| [c3-properties-reference](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-properties-reference.json) | 21:28:25 | 140.8 | 0 / 0 / 1 | locked | capped; complete prefix only |
+| [c3-mutant-selection-no-dependents](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-selection-no-dependents.json) | 21:46:43 | 91.3 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-mutant-commit-no-dependents](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-commit-no-dependents.json) | 21:47:40 | 78.3 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-properties-monotone](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-properties-monotone.json) | 21:51:03 | 71.9 | 0 / 0 / 1 | locked | capped; complete prefix only |
+| [c3-detached-basic-a](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-detached-basic-a.json) | 22:10:24 | 126.0 | 28 / 0 / 0 | locked | exit 0 |
+| [c3-mutant-no-legacy-evidence](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-no-legacy-evidence.json) | 22:18:39 | 65.5 | 0 / 1 / 0 | outside after 30 minutes | exit 1 |
+| [c3-detached-basic-b](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-detached-basic-b.json) | 22:23:25 | 65.6 | 59 / 0 / 0 | locked | exit 0 |
+| [c3-properties-fence](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-properties-fence.json) | 22:24:38 | 69.5 | 1 / 0 / 0 | outside after 30 minutes | exit 0 |
+| [c3-writer-rediscovery](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-writer-rediscovery.json) | 22:29:49 | 78.4 | 40 / 0 / 0 | locked | exit 0 |
+| [c3-shared-basic-a](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-shared-basic-a.json) | 22:39:06 | 71.5 | 20 / 0 / 0 | locked | exit 0 |
+| [c3-guards-plan](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-guards-plan.json) | 22:40:23 | 105.2 | 63 / 0 / 0 | outside after 30 minutes | exit 0 |
+| [c3-mutant-live-ignores-spelled-folder-red](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-live-ignores-spelled-folder-red.json) | 22:42:17 | 137.3 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-killing-tests-green](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-killing-tests-green.json) | 22:47:21 | 101.3 | 1 / 0 / 0 | locked | exit 0 |
+| [c3-mutant-legacy-admission-reads-nothing](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-legacy-admission-reads-nothing.json) | 22:49:29 | 134.0 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-detached-generated](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-detached-generated.json) | 22:50:47 | 124.0 | 1 / 0 / 1 | locked | capped; complete prefix only |
+| [c3-shared-basic-b](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-shared-basic-b.json) | 23:12:51 | 113.7 | 18 / 0 / 21 | locked | capped; complete prefix only |
+| [c3-shared-reservation](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-shared-reservation.json) | 23:22:57 | 100.3 | 0 / 0 / 1 | locked | capped; complete prefix only |
+| [c3-mutant-early-look-folder-only](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-early-look-folder-only.json) | 23:23:34 | 106.8 | 0 / 1 / 0 | outside after 30 minutes | exit 1 |
+| [c3-detached-interleavings](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-detached-interleavings.json) | 23:43:15 | 39.0 | 1 / 0 / 0 | outside after 30 minutes | exit 0 |
+| [c3-shared-generated](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-shared-generated.json) | 23:44:17 | 47.6 | 2 / 0 / 0 | locked | exit 0 |
+| [c3-mutant-transaction-no-needs-blockers](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-mutant-transaction-no-needs-blockers.json) | 23:45:07 | 51.7 | 0 / 1 / 0 | locked | exit 1 |
+| [c3-shared-basic-b-resume](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c3-shared-basic-b-resume.json) | 23:55:47 | 32.9 | 21 / 0 / 0 | locked | exit 0 |
 
 The supplied environment sync ran once. Tests use the same locked Python 3.14.7 environment, private TMPDIR and Hypothesis roots. Early holds invoked that environment's Python directly; later holds use `uv run --no-sync` with the same environment/cache. A green-waiter JSON preflight race was fixed with atomic writes and tolerant reads before the successful retry; the failed preflight started no pytest and receives no test credit. Only compact results, actual failure traces, definitions, coverage/checking data and short statistics proof are retained. Scratch was sampled at 391 MiB, below 2 GB; no host-load generator was started. All tool-owned test sessions have ended. The verified ordered bundle is retained at the worktree root, and scratch is removed with the supplied guarded cleanup after delivery verification.
 
@@ -374,22 +374,22 @@ Start times below are the pytest process's recorded start inside each hold, on 2
 
 | Hold | Start UTC | Result | Lock | 1-min load | Recorded runtime |
 |---|---|---|---|---:|---:|
-| [c2-folded](2026-10-27-retention-dependency-pins-data/c2-folded.json) | 17:08:20 | 34 passed, 3 failed | locked | 95.2 | 562.5 s |
-| [c2-folded-firmlink](2026-10-27-retention-dependency-pins-data/c2-folded-firmlink.json) | 17:18:55 | 3 failed | locked | 124.0 | 151.6 s |
-| [c2-spelling-not-ready](2026-10-27-retention-dependency-pins-data/c2-spelling-not-ready.json) | 17:24:13 | 0 tests (exit 4) | locked | 52.0 | 17.0 s |
-| [c2-spelling-sketch](2026-10-27-retention-dependency-pins-data/c2-spelling-sketch.json) | 17:25:21 | 4 passed, 12 failed | locked | 48.7 | 110.0 s |
-| [c2-spelling-red](2026-10-27-retention-dependency-pins-data/c2-spelling-red.json) | 17:29:07 | 16 failed | locked | 91.4 | 108.3 s |
-| [c2-spelling-green](2026-10-27-retention-dependency-pins-data/c2-spelling-green.json) | 17:31:36 | 124 passed | locked | 54.6 | 646.3 s |
-| [c2-properties-selection](2026-10-27-retention-dependency-pins-data/c2-properties-selection.json) | 17:48:33 | 3 passed | locked | 108.9 | 714.6 s |
-| [c2-properties-fence-import](2026-10-27-retention-dependency-pins-data/c2-properties-fence-import.json) | 18:01:23 | 1 failed | locked | 88.1 | 41.7 s |
-| [c2-properties-fence](2026-10-27-retention-dependency-pins-data/c2-properties-fence.json) | 18:03:26 | 1 passed | locked | 95.4 | 136.7 s |
-| [c2-writer-rediscovery](2026-10-27-retention-dependency-pins-data/c2-writer-rediscovery.json) | 18:07:36 | 40 passed | locked | 56.4 | 215.6 s |
-| [c2-detached-basic](2026-10-27-retention-dependency-pins-data/c2-detached-basic.json) | 18:11:48 | 87 passed | locked | 56.4 | 432.3 s |
-| [c2-detached-generated](2026-10-27-retention-dependency-pins-data/c2-detached-generated.json) | 18:23:11 | 2 passed | locked | 48.7 | 281.3 s |
-| [c2-shared-basic](2026-10-27-retention-dependency-pins-data/c2-shared-basic.json) | 18:30:30 | 59 passed | locked | 92.0 | 707.1 s |
-| [c2-shared-generated](2026-10-27-retention-dependency-pins-data/c2-shared-generated.json) | 18:42:45 | 2 passed | locked | 21.4 | 326.3 s |
-| [c2-shared-reservation](2026-10-27-retention-dependency-pins-data/c2-shared-reservation.json) | 18:48:26 | 1 passed | locked | 58.5 | 564.9 s |
-| [c2-guards-plan](2026-10-27-retention-dependency-pins-data/c2-guards-plan.json) | 18:58:01 | 63 passed | locked | 63.3 | 112.8 s |
+| [c2-folded](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-folded.json) | 17:08:20 | 34 passed, 3 failed | locked | 95.2 | 562.5 s |
+| [c2-folded-firmlink](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-folded-firmlink.json) | 17:18:55 | 3 failed | locked | 124.0 | 151.6 s |
+| [c2-spelling-not-ready](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-spelling-not-ready.json) | 17:24:13 | 0 tests (exit 4) | locked | 52.0 | 17.0 s |
+| [c2-spelling-sketch](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-spelling-sketch.json) | 17:25:21 | 4 passed, 12 failed | locked | 48.7 | 110.0 s |
+| [c2-spelling-red](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-spelling-red.json) | 17:29:07 | 16 failed | locked | 91.4 | 108.3 s |
+| [c2-spelling-green](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-spelling-green.json) | 17:31:36 | 124 passed | locked | 54.6 | 646.3 s |
+| [c2-properties-selection](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-properties-selection.json) | 17:48:33 | 3 passed | locked | 108.9 | 714.6 s |
+| [c2-properties-fence-import](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-properties-fence-import.json) | 18:01:23 | 1 failed | locked | 88.1 | 41.7 s |
+| [c2-properties-fence](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-properties-fence.json) | 18:03:26 | 1 passed | locked | 95.4 | 136.7 s |
+| [c2-writer-rediscovery](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-writer-rediscovery.json) | 18:07:36 | 40 passed | locked | 56.4 | 215.6 s |
+| [c2-detached-basic](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-detached-basic.json) | 18:11:48 | 87 passed | locked | 56.4 | 432.3 s |
+| [c2-detached-generated](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-detached-generated.json) | 18:23:11 | 2 passed | locked | 48.7 | 281.3 s |
+| [c2-shared-basic](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-shared-basic.json) | 18:30:30 | 59 passed | locked | 92.0 | 707.1 s |
+| [c2-shared-generated](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-shared-generated.json) | 18:42:45 | 2 passed | locked | 21.4 | 326.3 s |
+| [c2-shared-reservation](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-shared-reservation.json) | 18:48:26 | 1 passed | locked | 58.5 | 564.9 s |
+| [c2-guards-plan](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c2-guards-plan.json) | 18:58:01 | 63 passed | locked | 63.3 | 112.8 s |
 
 The compact `c2-*.json` files retain node lists, outcomes and observed statistics. Earlier normal-exit holds retain calls and every non-passing phase; later holds retain all three phases. `c2-check-results.py` requires normal completion or passing teardown before crediting a node and independently joins the final collection to its latest outcome. Full passing logs, runner PIDs, claims and admission markers are not committed.
 
@@ -431,34 +431,34 @@ Loads are observed 1-minute admission loads. Counts below describe each hold, in
 | c1b remaining-01 | 20 passed | locked | 50.3 | 158.1 s wall |
 | c1b remaining-02 | 6 passed | locked | 122.7 | 107.5 s wall |
 | c1b remaining-03 | 1 passed | locked | 136.9 | 274.2 s wall |
-| [c1c-remaining-02](2026-10-27-retention-dependency-pins-data/c1c-remaining-02.log) | 50 passed | locked | 104.6 | 289.50 s |
-| [c1c-remaining-03](2026-10-27-retention-dependency-pins-data/c1c-remaining-03.log) | 50 passed | locked | 93.4 | 552.95 s |
-| [c1c-remaining-01](2026-10-27-retention-dependency-pins-data/c1c-remaining-01.log) | 7 passed, 1 incomplete | locked | 106.3 | interrupted before 20 min |
-| [c1c-remaining-05](2026-10-27-retention-dependency-pins-data/c1c-remaining-05.log) | 50 passed | locked | 86.8 | 537.80 s |
-| [c1c-remaining-07](2026-10-27-retention-dependency-pins-data/c1c-remaining-07.log) | 50 passed | locked | 74.6 | 795.48 s |
-| [c1c-remaining-04](2026-10-27-retention-dependency-pins-data/c1c-remaining-04.log) | 49 passed, 1 failed | outside after 30 min | 93.1 | 780.95 s |
-| [c1c-remaining-09](2026-10-27-retention-dependency-pins-data/c1c-remaining-09.log) | 52 passed, 4 skipped, 1 incomplete | locked | 77.5 | interrupted before 20 min |
-| [c1c-remaining-04-resume-2](2026-10-27-retention-dependency-pins-data/c1c-remaining-04-resume-2.log) | 1 failed | locked | 18.3 | 472.81 s |
-| [c1c-remaining-14](2026-10-27-retention-dependency-pins-data/c1c-remaining-14.log) | 49 passed, 1 incomplete | locked | 79.6 | interrupted before 20 min |
-| [c1c-release-oracle](2026-10-27-retention-dependency-pins-data/c1c-release-oracle.log) | 1 passed | locked | 23.5 | 106.11 s |
-| [c1c-remaining-11](2026-10-27-retention-dependency-pins-data/c1c-remaining-11.log) | 51 passed, 2 failed | outside after 30 min | 177.6 | 800.02 s |
-| [c1c-remaining-14-resume-2](2026-10-27-retention-dependency-pins-data/c1c-remaining-14-resume-2.log) | 59 passed, 1 failed | locked | 84.1 | 1022.28 s |
-| [c1c-remaining-13](2026-10-27-retention-dependency-pins-data/c1c-remaining-13.log) | 43 passed, 1 incomplete | outside after 30 min | 130.1 | interrupted before 20 min |
-| [c1c-remaining-11-resume-2](2026-10-27-retention-dependency-pins-data/c1c-remaining-11-resume-2.log) | 9 passed | locked | 94.8 | 797.99 s |
-| [c1c-remaining-13-resume-2](2026-10-27-retention-dependency-pins-data/c1c-remaining-13-resume-2.log) | 8 passed | locked | 80.0 | 880.46 s |
-| [c1c-remaining-04-resume-4](2026-10-27-retention-dependency-pins-data/c1c-remaining-04-resume-4.log) | 53 passed, 1 failed, 1 incomplete | outside after 30 min | 93.0 | 1128.66 s |
-| [c1c-remaining-14-resume-3](2026-10-27-retention-dependency-pins-data/c1c-remaining-14-resume-3.log) | 21 passed, 1 incomplete | locked | 94.3 | interrupted before 20 min |
-| [c1c-remaining-47](2026-10-27-retention-dependency-pins-data/c1c-remaining-47.log) | 1 passed | outside after 30 min | 110.0 | 136.88 s |
-| [c1c-remaining-48](2026-10-27-retention-dependency-pins-data/c1c-remaining-48.log) | 53 passed | outside after 30 min | 54.9 | 702.59 s |
-| [c1c-remaining-49](2026-10-27-retention-dependency-pins-data/c1c-remaining-49.log) | 53 passed | outside after 30 min | 54.9 | 961.32 s |
-| [c1c-remaining-06](2026-10-27-retention-dependency-pins-data/c1c-remaining-06.log) | 9 passed, 1 incomplete | outside after 30 min | 23.9 | interrupted before 20 min |
-| [c1c-remaining-58](2026-10-27-retention-dependency-pins-data/c1c-remaining-58.log) | 1 passed | outside after 30 min | 57.5 | 936.37 s |
-| [c1c-remaining-51](2026-10-27-retention-dependency-pins-data/c1c-remaining-51.log) | 3 passed | outside after 30 min | 98.6 | 354.19 s |
-| [c1c-remaining-32](2026-10-27-retention-dependency-pins-data/c1c-remaining-32.log) | 2 passed, 1 incomplete | locked | 69.0 | interrupted before 20 min |
-| [c1c-remaining-50](2026-10-27-retention-dependency-pins-data/c1c-remaining-50.log) | 2 passed, 1 incomplete | outside after 30 min | 64.4 | 1123.44 s |
-| [c1c-remaining-60](2026-10-27-retention-dependency-pins-data/c1c-remaining-60.log) | 1 passed | locked | 39.4 | 520.37 s |
-| [c1c-remaining-62](2026-10-27-retention-dependency-pins-data/c1c-remaining-62.log) | 1 passed | outside after 30 min | 64.1 | 459.57 s |
-| [c1c-remaining-61](2026-10-27-retention-dependency-pins-data/c1c-remaining-61.log) | 1 passed | outside after 30 min | 64.3 | 900.22 s |
+| [c1c-remaining-02](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-02.log) | 50 passed | locked | 104.6 | 289.50 s |
+| [c1c-remaining-03](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-03.log) | 50 passed | locked | 93.4 | 552.95 s |
+| [c1c-remaining-01](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-01.log) | 7 passed, 1 incomplete | locked | 106.3 | interrupted before 20 min |
+| [c1c-remaining-05](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-05.log) | 50 passed | locked | 86.8 | 537.80 s |
+| [c1c-remaining-07](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-07.log) | 50 passed | locked | 74.6 | 795.48 s |
+| [c1c-remaining-04](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-04.log) | 49 passed, 1 failed | outside after 30 min | 93.1 | 780.95 s |
+| [c1c-remaining-09](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-09.log) | 52 passed, 4 skipped, 1 incomplete | locked | 77.5 | interrupted before 20 min |
+| [c1c-remaining-04-resume-2](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-04-resume-2.log) | 1 failed | locked | 18.3 | 472.81 s |
+| [c1c-remaining-14](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-14.log) | 49 passed, 1 incomplete | locked | 79.6 | interrupted before 20 min |
+| [c1c-release-oracle](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-release-oracle.log) | 1 passed | locked | 23.5 | 106.11 s |
+| [c1c-remaining-11](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-11.log) | 51 passed, 2 failed | outside after 30 min | 177.6 | 800.02 s |
+| [c1c-remaining-14-resume-2](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-14-resume-2.log) | 59 passed, 1 failed | locked | 84.1 | 1022.28 s |
+| [c1c-remaining-13](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-13.log) | 43 passed, 1 incomplete | outside after 30 min | 130.1 | interrupted before 20 min |
+| [c1c-remaining-11-resume-2](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-11-resume-2.log) | 9 passed | locked | 94.8 | 797.99 s |
+| [c1c-remaining-13-resume-2](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-13-resume-2.log) | 8 passed | locked | 80.0 | 880.46 s |
+| [c1c-remaining-04-resume-4](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-04-resume-4.log) | 53 passed, 1 failed, 1 incomplete | outside after 30 min | 93.0 | 1128.66 s |
+| [c1c-remaining-14-resume-3](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-14-resume-3.log) | 21 passed, 1 incomplete | locked | 94.3 | interrupted before 20 min |
+| [c1c-remaining-47](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-47.log) | 1 passed | outside after 30 min | 110.0 | 136.88 s |
+| [c1c-remaining-48](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-48.log) | 53 passed | outside after 30 min | 54.9 | 702.59 s |
+| [c1c-remaining-49](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-49.log) | 53 passed | outside after 30 min | 54.9 | 961.32 s |
+| [c1c-remaining-06](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-06.log) | 9 passed, 1 incomplete | outside after 30 min | 23.9 | interrupted before 20 min |
+| [c1c-remaining-58](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-58.log) | 1 passed | outside after 30 min | 57.5 | 936.37 s |
+| [c1c-remaining-51](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-51.log) | 3 passed | outside after 30 min | 98.6 | 354.19 s |
+| [c1c-remaining-32](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-32.log) | 2 passed, 1 incomplete | locked | 69.0 | interrupted before 20 min |
+| [c1c-remaining-50](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-50.log) | 2 passed, 1 incomplete | outside after 30 min | 64.4 | 1123.44 s |
+| [c1c-remaining-60](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-60.log) | 1 passed | locked | 39.4 | 520.37 s |
+| [c1c-remaining-62](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-62.log) | 1 passed | outside after 30 min | 64.1 | 459.57 s |
+| [c1c-remaining-61](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/c1c-remaining-61.log) | 1 passed | outside after 30 min | 64.3 | 900.22 s |
 
 All foreground test drivers have ended. The latest hold was queued at **2026-10-28T11:44:52.916289+00:00**, before the 11:46Z cutoff; its later admission does not represent a newly created hold. Queued-only cancellations ran no tests. Final unique outcomes for this process: **728 passed, 4 skipped, 0 unfinished**. `c1c-completion-summary.json` and the independent per-node evidence join agree.
 
@@ -473,7 +473,7 @@ Shared Git metadata rejected `ORIG_HEAD.lock` with `Operation not permitted`. Th
 1. `c1c1f6b0d`: merge release/217, retaining the Python dependency pin and every release fence behavior.
 2. `6997e2127`: canonical legacy folder discovery outside transactions, output-lease identity assertions, the closed Unicode pin expectation, and the unique unit module basename.
 
-Every checkpoint has the requested co-author footer. [The complete file manifest](2026-10-27-retention-dependency-pins-data/commit-order.txt) lists changes in commit order. The unit file is now `tests/unit/test_retention_dependency_units.py`; its old basename duplicated the fake module and failed the required module-name guard.
+Every checkpoint has the requested co-author footer. [The complete file manifest](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/commit-order.txt) lists changes in commit order. The unit file is now `tests/unit/test_retention_dependency_units.py`; its old basename duplicated the fake module and failed the required module-name guard.
 
 ## Verified behavior and red runs
 
@@ -489,21 +489,21 @@ Loads below are the observed 1-minute load at admission, except the original fak
 
 | Hold | Result | Lock | Load | Admission-to-exit wall |
 |---|---|---|---:|---:|
-| [red-fake](2026-10-27-retention-dependency-pins-data/red-fake.log) | 25 failed, 3 passed in 348.13s (0:05:48) | locked | unavailable (queue 24.4; end 125.5) | not recorded |
-| [merge-core](2026-10-27-retention-dependency-pins-data/merge-core.log) | 2 failed, 58 passed in 1150.39s (0:19:10) | locked | 84.3 | 1190.4 s |
-| [retention-archive-a](2026-10-27-retention-dependency-pins-data/retention-archive-a.log) | 15 passed, 42 deselected in 339.58s (0:05:39) | locked | 124.6 | not recorded |
-| [red-unit](2026-10-27-retention-dependency-pins-data/red-unit.log) | 1 error in 34.25s | outside | 95.2 | 57.1 s |
-| [merge-fixes](2026-10-27-retention-dependency-pins-data/merge-fixes.log) | 1 failed, 85 passed in 959.48s (0:15:59) | locked | 96.5 | 1010.4 s |
-| [admission-a](2026-10-27-retention-dependency-pins-data/admission-a.log) | interrupted: 162 passing markers, 1 intended xfail; final 2 nodes scheduled separately | locked | 93.2 | not recorded |
-| [retention-light](2026-10-27-retention-dependency-pins-data/retention-light.log) | 37 passed in 1077.07s (0:17:57) | locked | 106.3 | 1100.6 s |
-| [retention-archive-1](2026-10-27-retention-dependency-pins-data/retention-archive-1.log) | 22 passed, 87 deselected in 300.91s (0:05:00) | locked | 51.6 | 315.7 s |
-| [legacy-fold-green](2026-10-27-retention-dependency-pins-data/legacy-fold-green.log) | 3 passed, 14 deselected in 18.59s | outside | 69.7 | 29.1 s |
-| [retention-archive-3](2026-10-27-retention-dependency-pins-data/retention-archive-3.log) | 21 passed, 88 deselected in 212.49s (0:03:32) | locked | 61.8 | 221.6 s |
-| [admission-a-tail](2026-10-27-retention-dependency-pins-data/admission-a-tail.log) | 2 passed in 156.30s (0:02:36) | outside | 61.7 | 171.7 s |
-| [retention-rest-1](2026-10-27-retention-dependency-pins-data/retention-rest-1.log) | 12 passed in 185.78s (0:03:05) | outside | 217.4 | 769.7 s |
-| [admission-b-1](2026-10-27-retention-dependency-pins-data/admission-b-1.log) | 21 passed, 276 deselected in 767.14s (0:12:47) | locked | 174.9 | 1120.4 s |
-| [retention-archive_properties](2026-10-27-retention-dependency-pins-data/retention-archive_properties.log) | 2 passed in 332.69s (0:05:32) | outside | 64.4 | 341.1 s |
-| [salvage-small-a](2026-10-27-retention-dependency-pins-data/salvage-small-a.log) | 62 passed, 54 deselected in 899.31s (0:14:59) | outside | 13.6 | 1024.9 s |
+| [red-fake](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/red-fake.log) | 25 failed, 3 passed in 348.13s (0:05:48) | locked | unavailable (queue 24.4; end 125.5) | not recorded |
+| [merge-core](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/merge-core.log) | 2 failed, 58 passed in 1150.39s (0:19:10) | locked | 84.3 | 1190.4 s |
+| [retention-archive-a](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/retention-archive-a.log) | 15 passed, 42 deselected in 339.58s (0:05:39) | locked | 124.6 | not recorded |
+| [red-unit](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/red-unit.log) | 1 error in 34.25s | outside | 95.2 | 57.1 s |
+| [merge-fixes](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/merge-fixes.log) | 1 failed, 85 passed in 959.48s (0:15:59) | locked | 96.5 | 1010.4 s |
+| [admission-a](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/admission-a.log) | interrupted: 162 passing markers, 1 intended xfail; final 2 nodes scheduled separately | locked | 93.2 | not recorded |
+| [retention-light](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/retention-light.log) | 37 passed in 1077.07s (0:17:57) | locked | 106.3 | 1100.6 s |
+| [retention-archive-1](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/retention-archive-1.log) | 22 passed, 87 deselected in 300.91s (0:05:00) | locked | 51.6 | 315.7 s |
+| [legacy-fold-green](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/legacy-fold-green.log) | 3 passed, 14 deselected in 18.59s | outside | 69.7 | 29.1 s |
+| [retention-archive-3](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/retention-archive-3.log) | 21 passed, 88 deselected in 212.49s (0:03:32) | locked | 61.8 | 221.6 s |
+| [admission-a-tail](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/admission-a-tail.log) | 2 passed in 156.30s (0:02:36) | outside | 61.7 | 171.7 s |
+| [retention-rest-1](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/retention-rest-1.log) | 12 passed in 185.78s (0:03:05) | outside | 217.4 | 769.7 s |
+| [admission-b-1](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/admission-b-1.log) | 21 passed, 276 deselected in 767.14s (0:12:47) | locked | 174.9 | 1120.4 s |
+| [retention-archive_properties](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/retention-archive_properties.log) | 2 passed in 332.69s (0:05:32) | outside | 64.4 | 341.1 s |
+| [salvage-small-a](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-27-retention-dependency-pins-data/salvage-small-a.log) | 62 passed, 54 deselected in 899.31s (0:14:59) | outside | 13.6 | 1024.9 s |
 
 The admission slice's expected failure is intentional and pre-existing: `test_c6_10_a_wait_of_another_kind_does_not_record_the_same_verdict_again` documents C-6.10's wait-kind reset gap. It is not closed by retention pins. Queued wrappers that were cancelled or resized before admission did not run tests and are omitted above.
 

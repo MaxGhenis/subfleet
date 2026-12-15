@@ -152,7 +152,7 @@ write amplification. Durable receipt history remains for replay guarantees.
 
 The mutation runner restores every edit in `finally`, reaps its own child process,
 and counts only assertion failures as kills (not collection/setup/compile errors).
-[Machine-readable mutation evidence](2026-10-04-continuation-review-mutations.json)
+[Machine-readable mutation evidence](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-04-continuation-review-mutations.json)
 records **30 killed, 0 survivors**, the precise test nodes and their output.
 Extra controls cover cross-store repair crashes, 501 queued repairs, satisfied
 alternative triggers, real wait receipts and known prompt UUIDs.
@@ -176,7 +176,7 @@ summed across overlapping suites.
 
 All **8,424 tests collect without errors** (7,134 unit, 836 fake, 85 end-to-end,
 302 frontend, 62 process and 5 live). This is collection, not a claim that the full
-suite passed. [Validation evidence](2026-10-04-continuation-review-validation.json)
+suite passed. [Validation evidence](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-04-continuation-review-validation.json)
 lists the selected files, every slice, head failures and base comparison nodes.
 
 Every remaining failure is classified against f832e6b8:

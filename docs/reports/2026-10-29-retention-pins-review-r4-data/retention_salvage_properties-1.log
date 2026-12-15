@@ -1,7 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 03:03:34Z slot B load 
-START retention_salvage_properties-1 2026-10-30T03:03:35.135105+00:00 load=(21.021484375, 22.86279296875, 24.52587890625)
-.                                                                        [100%]
-1 passed in 95.40s (0:01:35)

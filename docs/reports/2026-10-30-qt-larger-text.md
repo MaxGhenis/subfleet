@@ -129,7 +129,7 @@ The base shrink hold began at 16:21:54 (queued load 24.63; native landed loads 1
 
 All mutation setup/order checks execute outside the expected assertion failure. Both larger-text shrink replays and the landed mutant report actual scale 1.728, independently of the helper's default layout label. The original bad landed CI capture is still rejected by the final release assertion.
 
-All passing final validation runs used the shared lock. One earlier direct hold followed over 30 minutes without admission; it encountered the now-corrected remount setup failure and contributes no kill. Two build-only workers warmed the six exact-source/flag cache entries with a 1,800 s build watchdog; no product or probe readiness deadline was extended. Their compiler maxima, all run starts/loads, source hashes, test phases, native red/green schedules, CI traces, and resource/cleanup audit are in [the evidence JSON](2026-10-30-qt-larger-text-evidence.json).
+All passing final validation runs used the shared lock. One earlier direct hold followed over 30 minutes without admission; it encountered the now-corrected remount setup failure and contributes no kill. Two build-only workers warmed the six exact-source/flag cache entries with a 1,800 s build watchdog; no product or probe readiness deadline was extended. Their compiler maxima, all run starts/loads, source hashes, test phases, native red/green schedules, CI traces, and resource/cleanup audit are in [the evidence JSON](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-qt-larger-text-evidence.json).
 
 An initial development property assertion wrongly required a new confirmation
 for a no-op resize at the minimum height. That attempt passed three items and
@@ -321,7 +321,7 @@ the index lock. Commits use `.git-local` in this worktree on
 `docs/reports/qt-larger-text-217-r1b.bundle`, based on `98924e35c1fd`.
 The assigned checkout's shared HEAD remains at that inherited commit.
 
-The [evidence JSON](2026-10-30-qt-larger-text-r1b-evidence.json) retains source
+The [evidence JSON](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-qt-larger-text-r1b-evidence.json) retains source
 hashes, collection counts, each test result, actual native inputs and reduced
 native outputs. The [full body draft](qt-larger-text-r1b/pr-body-draft.md),
 runner and diagnostic sources are retained in the worktree.

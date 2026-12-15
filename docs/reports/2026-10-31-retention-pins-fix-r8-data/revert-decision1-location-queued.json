@@ -1,8 +1,0 @@
-{
-  "queued": "2026-10-31T07:30:46.178111+00:00",
-  "args": [
-    "tests/unit/test_retention_location_inputs.py::test_location_inputs_keep_the_places_real_git_traverses"
-  ],
-  "tmpdir": "/private/tmp/sf-fix272r8/link-tmp/revert-decision1-location",
-  "linked": true
-}

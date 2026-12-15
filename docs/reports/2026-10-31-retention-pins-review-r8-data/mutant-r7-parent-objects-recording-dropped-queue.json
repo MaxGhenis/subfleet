@@ -1,1 +1,0 @@
-{"label": "mutant-r7-parent-objects-recording-dropped", "queued": "2026-10-31T06:45:03.184274+00:00", "args": ["tests/fake/test_retention_parent_hint.py::test_inferred_parent_objects_keeps_its_resolved_storage"], "pid": 933}

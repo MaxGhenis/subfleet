@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 14:37:20Z slot A load 
-{"start": "2026-10-29T14:37:20.896338+00:00", "load": [35.60400390625, 35.23974609375, 36.57470703125], "name": "test_detached_retention_fence-5"}
-..........................                                               [100%]
-26 passed in 26.06s

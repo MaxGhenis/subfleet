@@ -14,7 +14,7 @@ Base: `b2a357b6c66559db3feb354bb6bb0ccf16f3c031`, including review r6's unchange
 
 ## Installed Git outcomes
 
-Git **2.55.0** executed **115 inputs**: **43 owner-only commit reads and 72 rejections**. Of the 43 reads, **32 recorded the actual storage without incompleteness** and **11 reported incomplete evidence** for oversized pointers. Thirteen rejected cases also recorded incomplete evidence. No accepted input omitted readable storage without incomplete evidence, and no additional P2 or other discovery defect appeared. Exact executed input vectors, pointer lengths, Git paths, return codes and outcomes are in [git-inputs.json](2026-10-30-retention-pins-fix-r6-data/git-inputs.json); the committed property defines their byte-for-byte construction.
+Git **2.55.0** executed **115 inputs**: **43 owner-only commit reads and 72 rejections**. Of the 43 reads, **32 recorded the actual storage without incompleteness** and **11 reported incomplete evidence** for oversized pointers. Thirteen rejected cases also recorded incomplete evidence. No accepted input omitted readable storage without incomplete evidence, and no additional P2 or other discovery defect appeared. Exact executed input vectors, pointer lengths, Git paths, return codes and outcomes are in [git-inputs.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r6-data/git-inputs.json); the committed property defines their byte-for-byte construction.
 
 | Generated class | Executed Git behavior and discovery assertion |
 |---|---|
@@ -29,7 +29,7 @@ The initial property attempt stopped at Hypothesis's function-scoped-fixture hea
 
 ## Red and green
 
-At base with `--runxfail`: **11 passed / 5 failed**, all at the intended owner-retirement assertions after successful real-Git setup. At repaired source without those marks: **16 passed**. The extra pointer-read file gives **7 passed**, including real retirement for the vanished target. [Source audit](2026-10-30-retention-pins-fix-r6-data/source-audit.json) verifies the sole mark removals, unchanged contract/readers, read bound and trial departures.
+At base with `--runxfail`: **11 passed / 5 failed**, all at the intended owner-retirement assertions after successful real-Git setup. At repaired source without those marks: **16 passed**. The extra pointer-read file gives **7 passed**, including real retirement for the vanished target. [Source audit](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r6-data/source-audit.json) verifies the sole mark removals, unchanged contract/readers, read bound and trial departures.
 
 ## Run results
 
@@ -37,7 +37,7 @@ At base with `--runxfail`: **11 passed / 5 failed**, all at the intended owner-r
 
 There were **91 pytest holds**, all using the shared lock: the 90 runs in the ledger plus the initial property health-check attempt. Peak owned pytest concurrency was **two**; peak recorded pytest RSS was **319.53 MiB**. No hold waited thirty minutes, and none ran outside the lock. The red hold started **2026-10-30 22:10:14 UTC**, load **12.66 / 13.83 / 17.44**; the green r6 hold started **22:12:30 UTC**, load **17.76 / 14.96 / 17.33**.
 
-`F/` means `tests/fake/`; `U/` means `tests/unit/`. Counts are unique completed nodes. Starts and loads are the first ordinary selection for each file, including an interrupted attempt where applicable. All dates/times are UTC; full attempt details are in [ledger.json](2026-10-30-retention-pins-fix-r6-data/ledger.json).
+`F/` means `tests/fake/`; `U/` means `tests/unit/`. Counts are unique completed nodes. Starts and loads are the first ordinary selection for each file, including an interrupted attempt where applicable. All dates/times are UTC; full attempt details are in [ledger.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r6-data/ledger.json).
 
 | File | Passed | First start UTC | Load (1/5/15 min) |
 |---|---:|---|---|

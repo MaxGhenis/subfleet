@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 10:36:49Z slot A load 
-..........                                                               [100%]
-10 passed in 14.50s
-{"name": "r10-end-to-end", "start": "2026-10-31T10:36:50.875113+00:00", "load": [39.00634765625, 37.4287109375, 35.67431640625], "seconds": 15.320988542000123, "exit": 0}

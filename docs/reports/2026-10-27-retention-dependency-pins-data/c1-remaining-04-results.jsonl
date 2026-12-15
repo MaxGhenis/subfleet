@@ -1,3 +1,0 @@
-{"nodeid": "tests/fake/test_admission_ramp.py::test_disabled_absent_matches_frozen_pre_change_pass", "when": "setup", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/fake/test_admission_ramp.py::test_disabled_absent_matches_frozen_pre_change_pass", "when": "call", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/fake/test_admission_ramp.py::test_disabled_absent_matches_frozen_pre_change_pass", "when": "teardown", "outcome": "passed", "xfail": null}
