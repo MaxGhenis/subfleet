@@ -124,6 +124,15 @@ def test_the_workflow_matrix_names_every_shard_of_one_count_once():
     assert 'ci_retry_known_flakes.py --shard "$SHARD"' in text
 
 
+def test_every_supported_python_runs_before_a_release():
+    """Pull requests run on the installed interpreter, and release lines on the oldest supported one."""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    [line] = re.findall(r"^ +python: (.*)$", text, re.MULTILINE)
+    assert line == """${{ fromJSON(github.event_name == 'pull_request' && '["3.14"]' || '["3.12"]') }}"""
+    assert re.search(r'^  push:\n    branches: \[main, "release/\*\*"\]\n  pull_request:\n', text, re.MULTILINE)
+    assert 'requires-python = ">=3.12"' in (REPO / "pyproject.toml").read_text(encoding="utf-8")
+
+
 def test_the_checked_in_map_fits_the_workflow_limit():
     """Keep ten minutes of runner margin, and never project more than 35 minutes."""
     millis, groups = shard_plugin.validate_map(json.loads(MAP.read_text(encoding="utf-8")))
