@@ -300,6 +300,7 @@ def test_c17_7_batch_reports_a_retired_parent(archived, as_json, capsys):
             "batch": batch, "label": batch, "index": 1, "name": child.name, "workdir": child.workdir,
             "request_id": child.request_id, "job_id": None, "outcome": "refused",
             "error": f"unknown job {ARCHIVED}", "rc": 2,
+            "ok": False, "code": 2, "message": f"unknown job {ARCHIVED}",
             "fix": fix, "details": {"job_id": ARCHIVED, "retired_at": PRUNED, "state": "failed", "rc": 23}}
     else:
         assert not out and err.splitlines() == [
