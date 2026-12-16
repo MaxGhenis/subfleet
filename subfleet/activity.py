@@ -6,9 +6,11 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 
 from . import procs
 from .contracts import attempt_dir
+from .conversations import peers
 from .quota_projection import instant
 from .state_files import open_no_links
 
@@ -47,6 +49,13 @@ def _event_time(event: dict) -> datetime | None:
     return None
 
 
+def _tail(stream: BinaryIO, size: int) -> bytes:
+    start = max(0, size - TAIL_BYTES)
+    stream.seek(start)
+    tail = stream.read(size - start)
+    return tail.partition(b"\n")[2] if start else tail  # discard a potentially split record
+
+
 def _codex(directory: Path) -> datetime:
     # Exec and app-server write stdout. An explicit stream takes precedence,
     # just as in adapters.base.stream_path. Only absence permits fallback.
@@ -56,11 +65,7 @@ def _codex(directory: Path) -> datetime:
         stream = open_no_links(directory / "stdout")
     with stream:
         info = os.fstat(stream.fileno())
-        start = max(0, info.st_size - TAIL_BYTES)
-        stream.seek(start)
-        tail = stream.read(info.st_size - start)
-    if start:
-        tail = tail.partition(b"\n")[2]  # discard a potentially split event
+        tail = _tail(stream, info.st_size)
     failures = 0
     for line in reversed(tail.splitlines()):
         if not line.startswith(b"{"):
@@ -104,8 +109,17 @@ def _claude(directory: Path, attempt: dict) -> datetime | None:
             or candidate.suffix != ".jsonl" or candidate.stem != session):
         return None
     with open_no_links(candidate) as transcript:
-        info = os.fstat(transcript.fileno())
-    return datetime.fromtimestamp(info.st_mtime, timezone.utc)
+        tail = _tail(transcript, os.fstat(transcript.fileno()).st_size)
+    for line in reversed(tail.split(b"\n")):
+        if not line.lstrip().startswith(b"{"):
+            continue
+        try:
+            record = json.loads(line)
+            if isinstance(record, dict) and isinstance(record.get("timestamp"), str):
+                return instant(record["timestamp"])
+        except (ValueError, OverflowError, RecursionError):
+            continue  # a partial record or unreadable timestamp
+    return None
 
 
 def _last_activity(root: Path, attempt: dict) -> tuple[datetime | None, str]:
@@ -134,9 +148,8 @@ def _last_activity(root: Path, attempt: dict) -> tuple[datetime | None, str]:
 
 
 def _persistent_helper(provider: procs.KernelProcess, child: procs.KernelProcess) -> bool:
-    # The kernel wrapper has no executable name. Codex's code-mode host
-    # starts with the provider and stays for the turn. Only discount a
-    # direct, early leaf: even that helper can have tools below it.
+    # Codex's code-mode host starts beside the provider and stays for the
+    # turn. An early shell can stay just as long. Compare only this pair.
     if child.ppid != provider.pid:
         return False
     if not provider.proc_start or not child.proc_start:
@@ -146,7 +159,17 @@ def _persistent_helper(provider: procs.KernelProcess, child: procs.KernelProcess
         delay = datetime.strptime(child.proc_start, fmt) - datetime.strptime(provider.proc_start, fmt)
     except ValueError:
         return False
-    return 0 <= delay.total_seconds() <= 60
+    if not 0 <= delay.total_seconds() <= 60:
+        return False
+
+    def directory(pid: int) -> str | None:
+        path = peers.executable_path(pid)
+        if not path or not os.path.isabs(path) or "\ufffd" in path:  # lossy decoding
+            return None
+        return os.path.dirname(os.path.realpath(path, strict=True))
+
+    folder = directory(provider.pid)
+    return folder is not None and directory(child.pid) == folder
 
 
 def _alone(table: procs.OperatorProcesses, attempt: dict) -> bool:
@@ -164,7 +187,7 @@ def _alone(table: procs.OperatorProcesses, attempt: dict) -> bool:
             return False
         descendants = table.live_descendants(provider.pid)
         first = next(descendants, None)
-        return first is None or (_persistent_helper(provider, first) and next(descendants, None) is None)
+        return first is None or (next(descendants, None) is None and _persistent_helper(provider, first))
     except (procs.InspectionError, OSError, OverflowError):
         # A denied read says nothing about other attempts in the snapshot.
         return False

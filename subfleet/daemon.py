@@ -773,11 +773,9 @@ HEADLESS_PREAMBLE = (
     "autonomously, preserve the caller's work, and return a final deliverable.\n\n"
 )
 
-#: C-5.10, C-5.11: what `_process_attempt` returns when it is the retry of an
-#: inspection that raised and could not inspect this time (another attempt's
-#: `ps` read was running, or the table, its boot identity or the guardian could
-#: not be read). `_schedule` counts it as neither a success, which would clear
-#: the key's failure count, nor a failure. `_retention` returns it for a delete
+#: C-5.10, C-5.11: a worker skipped a turn pass, inspection or census, even
+#: if it completed other work. `_schedule` counts it as neither a success, which
+#: would clear the key's failure count, nor a failure. `_retention` returns it for a delete
 #: step it took while the hourly pass was due (C-8.7, d3085), and `_wake_callers`
 #: returns it when its scan gate is closed.
 DEFERRED = object()
@@ -8692,7 +8690,7 @@ class Daemon:
                 return None, desktop
         return None, desktop
 
-    def _admit(self) -> None:
+    def _admit(self) -> object:
         """One admission pass over turns, then one over detached jobs (C-26.9).
 
         The control loop also runs the turn pass alone (`_admit_turns`), beside
@@ -8700,16 +8698,16 @@ class Daemon:
         by the next turn pass, not after it. A turn pass already running on the
         other worker is not waited for: that pass is looking at the turns."""
         try:
-            self._admit_kind("turn", wait=False)
+            return self._admit_kind("turn", wait=False)
         finally:
             # A store error in the turn half is the pass's (C-6.12), raised for
             # C-5.10 to retry, but only once the detached half has run: a turn's
             # trouble never stops detached jobs.
             self._admit_kind("detached")
 
-    def _admit_turns(self) -> None:
+    def _admit_turns(self) -> object:
         """C-26.9: the turn pass alone, on its own worker: a person is waiting."""
-        self._admit_kind("turn", wait=False)
+        return self._admit_kind("turn", wait=False)
 
     def _wake_admission(self, source: str = "wake") -> None:
         """End the detached rest after a committed change, never a due look.
@@ -8736,10 +8734,9 @@ class Daemon:
                 self._admission_rest_until = 0.0
             return time.monotonic() >= min(self._admission_rest_until, self._admission_closure_due)
 
-    def _admit_kind(self, kind: str, *, wait: bool = True) -> None:
+    def _admit_kind(self, kind: str, *, wait: bool = True) -> object:
         if kind != "detached":
-            self._admit_kind_once(kind, wait=wait)
-            return
+            return DEFERRED if self._admit_kind_once(kind, wait=wait) is None else None
         started = time.monotonic()
         started_at = utcnow()
         with self._admission_pace_lock:
@@ -8782,7 +8779,7 @@ class Daemon:
             # No turn to look at and none held by the last turn pass: nothing to
             # place or report. The control loop offers this pass every tick, and
             # a daemon held to a few percent of a core has no tick to spare.
-            return
+            return 0  # A completed empty pass, distinct from a missed lock.
         lock = self._pass_locks[kind]
         if not lock.acquire(blocking=wait):
             return
@@ -11946,8 +11943,8 @@ class Daemon:
             return None
 
     def _process_attempt(self, aid: str) -> object:
-        """One pass over a live attempt; `DEFERRED` when it is the retry of an
-        inspection that raised and could not inspect this time (C-5.11), else None."""
+        """One pass over a live attempt. A skipped retry, start grace wait or
+        paced-out cwd census preserves the worker's count (C-5.10, C-5.11)."""
         a = self.store.get_attempt(aid)
         if not a or a["state"] not in LIVE:
             self._inspect_next.pop(aid, None)
@@ -11968,8 +11965,7 @@ class Daemon:
         job = self._job(a["job_id"])
         adir = attempt_dir(self.root, a["job_id"], a["seq"])
         if a["state"] == "finalizing":
-            self._finalize(a)
-            return
+            return self._finalize(a)
         start = self._read_json(adir / "start.json")
         receipt = self._read_json(adir / "exit.json")
         if start and a["state"] == "starting":
@@ -12005,7 +12001,8 @@ class Daemon:
         # a pass that does not inspect is no recovery, so C-5.10's count stands.
         retry = aid in self._inspect_retry
         if now < due:
-            return DEFERRED if retry else None
+            # Start grace's census can raise outside the inspection below.
+            return DEFERRED if retry or a["state"] == "starting" else None
         try:
             inspected = self._inspect_running(a, adir, due)
         except BaseException:
@@ -12015,6 +12012,8 @@ class Daemon:
             self._inspect_next.pop(aid, None)
             self._inspect_retry.add(aid)
             raise
+        if inspected is DEFERRED:
+            return DEFERRED
         if inspected:
             self._inspect_retry.discard(aid)
             # Inspection may have settled a loss or read a newly arrived receipt.
@@ -12034,10 +12033,8 @@ class Daemon:
             if aid not in self._starting_deadlines:
                 self.__dict__.setdefault("_starting_first_look", set()).add(aid)    # a restarted daemon's first look
             deadline = self._starting_deadlines.setdefault(aid, time.monotonic() + self.start_grace_s)
-            if time.monotonic() < deadline:
-                return
-            if not self._cwd_census_due(a):
-                return
+            if time.monotonic() < deadline or not self._cwd_census_due(a):
+                return DEFERRED
             began = time.monotonic()
             census = self._contain(a)
             # The guardian writes start.json, runs the provider, writes exit.json
@@ -12222,12 +12219,13 @@ class Daemon:
                                    "start_grace_s": self.start_grace_s,
                                    "start_grace_max_s": getattr(self, "start_grace_max_s", START_GRACE_MAX_S)})
 
-    def _inspect_running(self, a: dict, adir: Path, due: float) -> bool:
+    def _inspect_running(self, a: dict, adir: Path, due: float) -> object:
         """The paced half of `_process_attempt` (C-5.12): is the guardian still ours?
 
         False when it could not say this time (another attempt's read is running,
         or the table, its boot identity or the guardian cannot be read), which a
-        retry after a raise must not count as recovery (C-5.11)."""
+        retry after a raise must not count as recovery (C-5.11). DEFERRED when
+        the guardian is gone but the loss census is not due yet."""
         aid = a["attempt_id"]
         shared = self._process_table(due)
         if shared is None:
@@ -12290,7 +12288,7 @@ class Daemon:
         # censuses a pass, and an `attempt.lost_end` on each). The clock runs from
         # when this inspection fell due, so the next one finds the census due.
         if not self._cwd_census_due(a):
-            return True
+            return DEFERRED
         census = self._contain(a)
         if not census.containment_empty:
             self._kill_attempt(a, lost=True)
@@ -13677,14 +13675,14 @@ class Daemon:
         return freeze_stream(adir, launch, self._publish, self.publish_hook, open_stream)
 
     def _finalize(self, a: dict, *, lost: bool = False, census: procs.Containment | None = None,
-                  began: float | None = None) -> None:
+                  began: float | None = None) -> object:
         job = self._job(a["job_id"])
         actual = self.store.get_attempt(a["attempt_id"])
         current = self.store.one("SELECT MAX(seq) n FROM attempts WHERE job_id=?", (a["job_id"],))["n"]
         if job["state"] in TERMINAL or job["accepted_attempt_id"] or current != a["seq"] or actual["state"] not in ("starting", "running", "finalizing"):
             return
         if census is None and not self._cwd_census_due(a):
-            return
+            return DEFERRED
         adir = attempt_dir(self.root, a["job_id"], a["seq"])
         adir.mkdir(mode=0o700, exist_ok=True)
         if census is None:

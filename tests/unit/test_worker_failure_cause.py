@@ -267,6 +267,118 @@ def test_caller_wake_scan_gate_preserves_failure_streak(monkeypatch):
     assert str(causes(service)[-1].exc_info[1]) == "caller wake scan 35 failed"
 
 
+@pytest.mark.parametrize("key", ["admission", "admission:turns"])
+@pytest.mark.parametrize("recover", [False, True], ids=["fails-again", "recovers"])
+def test_turn_lock_preserves_failure_streak(monkeypatch, key, recover):
+    service = core()
+    now = 100.0
+    monkeypatch.setattr(daemon_module, "time", SimpleNamespace(monotonic=lambda: now))
+    service._holds_by_kind = {"turn": {}, "detached": {}}
+    service._pass_locks = {kind: threading.Lock() for kind in service._holds_by_kind}
+    service._pass_seq = {"turn": 0, "detached": 0}
+    service._pass_holds, service._capacity_change_retry = {}, set()
+    service._admission_lock, service._note_lock = threading.Lock(), threading.Lock()
+    service._unrun_offered, service._placed_unnoted = set(), 0
+    service._note_admission = lambda *args: None
+    service.conversations = SimpleNamespace(note_holds=lambda *args, **kwargs: None)
+    service.store.one = lambda *args: {"due": None}
+    worker = service._admit if key == "admission" else service._admit_turns
+
+    def admit(holds, tally, *, kind):
+        if kind == "detached":
+            tally["placed"] = 1  # useful work even when the turn lock is held
+        elif now == 100.0 or not recover:
+            fail()
+
+    service._admit_pass = admit
+    service._schedule(key, worker, paced=True)
+    assert service._worker_retry_at == {key: 100.5}
+    now = 100.5
+    with service._pass_locks["turn"]:
+        service._schedule(key, worker, paced=True)
+    assert service._pass_seq == {"turn": 1, "detached": 2 if key == "admission" else 0}
+    assert service._worker_failures == {key: 1} and not service._worker_retry_at
+    now = 100.6
+    service._schedule(key, worker, paced=True)
+    assert service._pass_seq["turn"] == 2
+    assert service._worker_failures == ({} if recover else {key: 2})
+    assert service._worker_retry_at == ({} if recover else {key: 101.6})
+    assert [str(record.exc_info[1]) for record in causes(service)] == ["fixture failure cause"]
+
+
+def test_empty_turn_queue_completes_the_retry(monkeypatch):
+    service = core()
+    now = 100.0
+    monkeypatch.setattr(daemon_module, "time", SimpleNamespace(monotonic=lambda: now))
+    service._holds_by_kind = {"turn": {}}
+    service.store.one = lambda *args: fail() if now == 100.0 else None
+    service._schedule("admission:turns", service._admit_turns, paced=True)
+    assert service._worker_failures == {"admission:turns": 1}
+    now = 100.5
+    service._schedule("admission:turns", service._admit_turns, paced=True)
+    assert not service._worker_failures and not service._worker_retry_at
+
+
+@pytest.mark.parametrize("gate", ["grace", "inspection", "starting", "finalizing", "loss"])
+@pytest.mark.parametrize("recover", [False, True], ids=["fails-again", "recovers"])
+def test_attempt_gate_preserves_failure_streak(monkeypatch, tmp_path, gate, recover):
+    service = core()
+    now = 100.0
+    monkeypatch.setattr(daemon_module, "time", SimpleNamespace(monotonic=lambda: now))
+    aid = "nonexistent-job/a1"
+    state = {"loss": "running", "finalizing": "finalizing"}.get(gate, "starting")
+    attempt = dict(attempt_id=aid, job_id="nonexistent-job", seq=1, state=state,
+                   guardian_pid=99999999, boot_id="fixture", proc_start="fixture", finished_at="fixture")
+    job = dict(kind="turn", state="running", accepted_attempt_id=None, cancel_requested_at=None)
+    service.root, service._children = tmp_path, {}
+    (tmp_path / "jobs" / attempt["job_id"]).mkdir(parents=True)
+    service.store.get_attempt = lambda _: attempt
+    service.store.one = lambda *args: {"n": 1}
+    service._job = lambda _: job
+    service._inspect_next, service._inspect_retry = {}, set()
+    service._starting_deadlines = {aid: 101.0 if gate == "grace" else 99.0}
+    service.start_grace_s = service.inspect_interval_s = 1.0
+    service._start_extends = lambda *args: True
+    service._enforce_wall = lambda *args: False
+    table = SimpleNamespace(is_process=lambda *args, **kwargs: gate != "loss")
+    service._process_table = lambda due: (table, now + (1.0 if gate == "inspection" else 0.5))
+    monkeypatch.setattr(daemon_module.procs, "liveness", lambda *args: "dead")
+    calls = []
+
+    def work(*args):
+        calls.append(now)
+        if now == 100.0 or not recover:
+            fail()
+        return SimpleNamespace(containment_empty=True, cwd_pids={99999998})
+
+    service._record_owned = work if gate == "grace" else lambda *args: None
+    service._contain = (lambda _: None) if gate == "grace" else work
+
+    def offer(at):
+        nonlocal now
+        now = at
+        service._schedule(aid, service._process_attempt, aid, paced=True)
+        assert aid not in service._busy
+
+    offer(100.0)
+    assert service._worker_retry_at == {aid: 100.5}
+    if gate == "grace":
+        # No table on the retry. Start grace still has half a second to run.
+        service._process_table = lambda due: None if now < 101.0 else (table, now + 0.5)
+    elif gate != "inspection":
+        service._cwd_wait_next = {aid: 101.0}
+    offer(100.5)
+    assert calls == [100.0]
+    assert service._worker_failures == {aid: 1} and not service._worker_retry_at
+    if gate == "loss":
+        assert aid in service._inspect_retry
+    offer(101.0)
+    assert calls == [100.0, 101.0]
+    assert service._worker_failures == ({} if recover else {aid: 2})
+    assert service._worker_retry_at == ({} if recover else {aid: 102.0})
+    assert [str(record.exc_info[1]) for record in causes(service)] == ["fixture failure cause"]
+
+
 def test_done_notifies_only_for_store_generation_and_always_releases_key():
     service = core()
     schedule(service)

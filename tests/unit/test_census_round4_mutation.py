@@ -43,7 +43,7 @@ MUTANTS = {
         (NO_LAUNCH, "        self._cleanup_attempt_tmpdir(a, census)\n" + NO_LAUNCH)]),
     # r4: survived. Only the gate: inspections alone pace it when one attempt reads its own table.
     "no-pacing-gate": ("_inspect_running", [(
-        "        if not self._cwd_census_due(a):\n            return True\n        census = self._contain(a)\n",
+        "        if not self._cwd_census_due(a):\n            return DEFERRED\n        census = self._contain(a)\n",
         "        census = self._contain(a)\n")]),
     # Found by the test above with a 254 ms census: the clock from the lagging due time alone.
     "clock-from-due-alone": ("_cwd_wait", [(

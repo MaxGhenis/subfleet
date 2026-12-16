@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from subfleet import activity, cli, doctor, procs, protocol, render, state_files
+from subfleet.conversations import peers
 from subfleet.contracts import attempt_dir
 from subfleet.sessions import registry
 from subfleet.offline import Offline
@@ -84,6 +85,7 @@ def listing(monkeypatch, request):
 
     monkeypatch.setattr(os, "kill", no_signal)
     monkeypatch.setattr(os, "killpg", no_signal)
+    monkeypatch.setattr(peers, "executable_path", lambda pid: pytest.fail("unexpected executable lookup"))
     kernel = FakeKernel()
     monkeypatch.setattr(kernel, "parent_pids", parent_pids, raising=False)
     monkeypatch.setattr(kernel, "pids", pids)
@@ -198,10 +200,14 @@ def test_each_new_codex_event_is_visible_without_a_process_read(tmp_path, direct
     assert not listing[1]
 
 
-def test_app_server_tail_is_bounded_and_partial_last_record_is_ignored(tmp_path, directory, monkeypatch):
-    stream = directory / "stdout"
-    stream.write_bytes(b"x" * 200_000 + b'\n{"method":"item/completed","params":{"timestamp":"'
-                       + OLD.encode() + b'"}}\n{"method":')
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_tail_is_bounded_and_partial_last_record_is_ignored(tmp_path, directory, transcript, monkeypatch, provider):
+    row = attempt(provider=provider, lane_home=str(tmp_path), native_session_id=SESSION,
+                  transcript_path=str(transcript))
+    stream = directory / "stdout" if provider == "codex" else transcript
+    record = (json.dumps({"method": "item/completed", "params": {"timestamp": OLD}}) + "\n"
+              if provider == "codex" else event(OLD))
+    stream.write_bytes(b"x" * 200_000 + b"\n" + record.encode() + b'{"timestamp":"2001-12-01T16:59:59Z",')
     opened = activity.open_no_links
     reads = []
 
@@ -223,7 +229,7 @@ def test_app_server_tail_is_bounded_and_partial_last_record_is_ignored(tmp_path,
             return self.handle.read(size)
 
     monkeypatch.setattr(activity, "open_no_links", Counted)
-    assert observe(tmp_path)["last_activity_at"] == OLD
+    assert observe(tmp_path, row)["last_activity_at"] == OLD
     assert reads == [(stream.stat().st_size - 65536, 65536)]
 
 
@@ -274,12 +280,15 @@ def test_claude_transcript_write_with_stored_or_launch_path(tmp_path, directory,
         row["transcript_path"] = str(transcript)
     else:
         (directory / "launch.json").write_text(json.dumps({"notes": {"transcript_path": str(transcript)}}))
-    for age in (3600, 10):
-        stamp = NOW - timedelta(seconds=age)
-        os.utime(transcript, (stamp.timestamp(), stamp.timestamp()))
+    for stamp in (1, NOW.timestamp()):
+        os.utime(transcript, (stamp, stamp))
         assert observe(tmp_path, row) == {
-            "last_activity_source": "claude-transcript", "stalled": age > 1800,
-            "last_activity_at": stamp.isoformat().replace("+00:00", "Z")}
+            "last_activity_source": "claude-transcript", "stalled": True, "last_activity_at": OLD}
+    fresh = "2001-12-01T16:59:50Z"
+    with transcript.open("a") as output:
+        output.write(event(fresh) + '{"timestamp":"invalid"}\n{"type":"summary"}\n')
+    assert observe(tmp_path, row) == {
+        "last_activity_source": "claude-transcript", "stalled": False, "last_activity_at": fresh}
     transcript.unlink()
     transcript.symlink_to(directory / "stdout")
     (directory / "stdout").write_text(event(OLD))
@@ -312,7 +321,21 @@ def test_claude_rejects_untrusted_launch_path(tmp_path, directory, transcript, k
     assert not listing[1]
 
 
-@pytest.mark.parametrize("provider,contents", [("claude", ""), ("claude", "earlier turn"),
+@pytest.mark.parametrize("contents", ["", "earlier turn", '{"timestamp":"bad"}\n',
+                                      json.dumps({"params": {"timestamp": OLD}, "ts": OLD}) + "\n",
+                                      "incomplete" + event(OLD).rjust(65536),
+                                      event(OLD) + json.dumps({"padding": "x" * 65536, "timestamp": OLD}) + "\n"],
+                         ids=["empty", "noise", "invalid", "not-own-timestamp", "split", "oversized"])
+def test_claude_unknown_without_a_timed_record_in_the_tail(tmp_path, transcript, listing, contents):
+    row = attempt(provider="claude", lane_home=str(tmp_path), native_session_id=SESSION,
+                  transcript_path=str(transcript), started_at=OLD)
+    transcript.write_text(contents)
+    os.utime(transcript, (1, 1))
+    assert observe(tmp_path, row) == {"last_activity_at": None, "last_activity_source": "none", "stalled": False}
+    assert not listing[1]
+
+
+@pytest.mark.parametrize("provider,contents", [("claude", event(OLD)),
                                                ("codex", ""), ("codex", event(OLD))])
 def test_stale_file_never_predates_attempt_start(tmp_path, directory, transcript, provider, contents, listing):
     start = "2001-12-01T16:50:00Z"
@@ -331,7 +354,7 @@ def test_stale_file_never_predates_attempt_start(tmp_path, directory, transcript
 
 
 def test_ended_attempt_never_opens_shared_transcript_or_stream(tmp_path, transcript, monkeypatch):
-    transcript.write_text("nonexistent-new-turn")
+    transcript.write_text(event(OLD))
     current = attempt(provider="claude", lane_home=str(tmp_path), native_session_id=SESSION,
                       transcript_path=str(transcript), seq=2, attempt_id=f"{JOB}/a2")
     assert observe(tmp_path, current)["last_activity_source"] == "claude-transcript"
@@ -401,7 +424,18 @@ def test_live_child_prevents_notice_zombie_does_not(tmp_path, directory, listing
 
 
 @pytest.fixture
-def quiet_tree(directory, listing):
+def executables(tmp_path, monkeypatch):
+    folder = tmp_path / "nonexistent-bin"
+    folder.mkdir()
+    paths = {PROVIDER: folder / "codex", HELPER: folder / "codex-code-mode-host", TOOL: tmp_path / "sh"}
+    for path in paths.values():
+        path.touch()
+    monkeypatch.setattr(peers, "executable_path", lambda pid: str(paths[pid]) if paths[pid] else None)
+    return paths
+
+
+@pytest.fixture
+def quiet_tree(directory, listing, executables):
     (directory / "stdout").write_text(event(OLD))
     table, _ = listing
     table.rows[PROVIDER] = (GROUP, GROUP, "S", START)
@@ -428,19 +462,53 @@ def test_unrelated_denied_pid_does_not_hide_a_stall(tmp_path, quiet_tree, monkey
 
 
 @pytest.mark.parametrize("started", [EARLY, "Sat Dec  1 16:00:00 2001"])
-def test_quiet_tree_with_only_the_persistent_helper_is_stalled(tmp_path, quiet_tree, started):
+def test_quiet_tree_with_only_the_persistent_helper_is_stalled(tmp_path, quiet_tree, executables, started):
     quiet_tree[HELPER] = (PROVIDER, HELPER, "S", started)
     assert observe(tmp_path)["stalled"]
     # A common group neither turns the helper into work nor makes a stranger a descendant.
     quiet_tree[HELPER] = (PROVIDER, GROUP, "S", started)
     quiet_tree[TOOL] = (1, GROUP, "S", LATE)
     assert observe(tmp_path)["stalled"]
+    # The real directory decides, including when the provider was reached via a link.
+    alias = tmp_path / "codex-link"
+    alias.symlink_to(executables[PROVIDER])
+    executables[PROVIDER] = alias
+    assert observe(tmp_path)["stalled"]
+
+
+@pytest.mark.parametrize("missing", [PROVIDER, HELPER])
+def test_unreadable_executable_is_work(tmp_path, quiet_tree, executables, missing):
+    path = executables[missing]
+    lossy = path.with_name("unreadable-\ufffd")
+    lossy.touch()
+    for value in (os.path.relpath(path), lossy, path.with_name("vanished"), None):
+        executables[missing] = value
+        assert not observe(tmp_path)["stalled"]
+
+
+def test_early_shell_beside_provider_only_by_symlink_is_work(tmp_path, quiet_tree, executables):
+    alias = executables[PROVIDER].parent / "sh"
+    alias.symlink_to(executables[TOOL])
+    executables[HELPER] = alias
+    assert not observe(tmp_path)["stalled"]
+
+
+def test_only_the_provider_and_its_eligible_child_need_paths(tmp_path, quiet_tree, executables, monkeypatch):
+    quiet_tree[TOOL] = (1, GROUP, "S", EARLY)
+    lookup = peers.executable_path
+    reads = []
+    monkeypatch.setattr(peers, "executable_path", lambda pid: reads.append(pid) or lookup(pid))
+    assert observe(tmp_path)["stalled"]
+    assert reads == [PROVIDER, HELPER]
+    del quiet_tree[HELPER]
+    assert observe(tmp_path)["stalled"]
+    assert reads == [PROVIDER, HELPER]
 
 
 @pytest.mark.parametrize("provider", ["codex", "claude"])
 @pytest.mark.parametrize("recorded", [None, PROVIDER])
 def test_quiet_tree_with_long_command_in_its_own_group(tmp_path, quiet_tree, transcript, provider, recorded):
-    transcript.touch()
+    transcript.write_text(event(OLD))
     os.utime(transcript, (1, 1))
     row = attempt(provider=provider, child_pid=recorded, lane_home=str(tmp_path),
                   native_session_id=SESSION, transcript_path=str(transcript))
@@ -459,13 +527,15 @@ def test_quiet_tree_with_nested_groups_below_an_early_child(tmp_path, quiet_tree
     assert not observe(tmp_path)["stalled"]
 
 
-def test_quiet_tree_with_a_second_early_leaf_is_working(tmp_path, quiet_tree):
+def test_quiet_tree_with_a_second_early_leaf_is_working(tmp_path, quiet_tree, monkeypatch):
+    monkeypatch.setattr(peers, "executable_path", lambda pid: pytest.fail("multiple descendants"))
     quiet_tree[TOOL] = (PROVIDER, TOOL, "S", EARLY)
     assert not observe(tmp_path)["stalled"]
 
 
 @pytest.mark.parametrize("started", [LATE, "Sat Dec  1 15:58:59 2001", "", "unreadable"])
-def test_quiet_tree_never_discounts_a_late_or_unknown_leaf(tmp_path, quiet_tree, started):
+def test_quiet_tree_never_discounts_a_late_or_unknown_leaf(tmp_path, quiet_tree, started, monkeypatch):
+    monkeypatch.setattr(peers, "executable_path", lambda pid: pytest.fail("ineligible child"))
     del quiet_tree[HELPER]
     quiet_tree[TOOL] = (PROVIDER, TOOL, "S", started)
     assert not observe(tmp_path)["stalled"]
@@ -547,6 +617,39 @@ def seed(service, job_id, group, *, state="running", kind="dispatch"):
     (directory / "stdout").write_text(event(OLD))
 
 
+def notice_state(service):
+    return ({name: service.store.query(f"SELECT * FROM {name}") for name in (
+        "jobs", "attempts", "lanes", "leases", "decisions", "events", "notices", "closures")},
+        copy.deepcopy((service._admission, service._holds, service._capacity_waits)))
+
+
+@pytest.mark.parametrize("case", ["shell", "helper", "touch", "partial", "oversized"])
+def test_stall_observation_is_advisory(state_daemon, listing, executables, tmp_path, transcript, case):
+    service, _ = state_daemon
+    seed(service, JOB, GROUP)
+    table, _ = listing
+    table.rows[PROVIDER] = (GROUP, GROUP, "S", START)
+    if case in ("shell", "helper"):
+        child = TOOL if case == "shell" else HELPER
+        table.rows[child] = (PROVIDER, child, "S", EARLY)
+    else:
+        with service.store.transaction("test.lane") as conn:
+            conn.execute("UPDATE lanes SET provider='claude', home=? WHERE lane_id='codex-1'", (str(tmp_path),))
+        service.store.update_attempt(f"{JOB}/a1", native_session_id=SESSION, transcript_path=str(transcript))
+        transcript.write_text(event(OLD))
+        if case == "partial":
+            with transcript.open("a") as output:
+                output.write('{"timestamp":"2001-12-01T16:59:59Z",')
+        elif case == "oversized":
+            transcript.write_text(json.dumps({"padding": "x" * 65536, "timestamp": OLD}) + "\n")
+        transcript.touch()
+    before = notice_state(service)
+    [row] = service.dispatch("show", {"job_id": JOB, "activity": True})["attempts"]
+    assert notice_state(service) == before
+    assert row["last_activity_at"] == (None if case == "oversized" else OLD)
+    assert row["stalled"] is (case in ("helper", "touch", "partial"))
+
+
 def test_inspection_never_acts_and_runs_json_lines_keep_the_job_fields(state_daemon, monkeypatch, capsys, listing):
     service, _ = state_daemon
     seed(service, JOB, GROUP)
@@ -563,12 +666,7 @@ def test_inspection_never_acts_and_runs_json_lines_keep_the_job_fields(state_dae
     monkeypatch.setattr(cli, "session_id", lambda: None)
     monkeypatch.setattr(procs, "snapshot", lambda: pytest.fail("no ps on operator reads"))
 
-    def state():
-        return ({name: store.query(f"SELECT * FROM {name}") for name in (
-            "jobs", "attempts", "lanes", "leases", "decisions", "events", "notices", "closures")},
-            copy.deepcopy((service._admission, service._holds, service._capacity_waits)))
-
-    before = state()
+    before = notice_state(service)
     for argv in (["runs", "show", JOB], ["why", JOB]):
         assert cli.main([*argv, "--json"]) == 0
         [row] = json.loads(capsys.readouterr().out)["attempts"]
@@ -597,7 +695,7 @@ def test_inspection_never_acts_and_runs_json_lines_keep_the_job_fields(state_dae
     offline = Offline(service.root)
     assert offline.show_job(JOB, activity=True)["attempts"][0]["stalled"]
     assert offline.status(activity=True)["running"][0]["stalled"]
-    assert state() == before
+    assert notice_state(service) == before
 
 
 def test_one_process_lookup_and_only_running_attempts_on_the_returned_page(state_daemon, monkeypatch, listing):
@@ -747,7 +845,7 @@ def test_ledger_binds_claude_path_and_start_to_attempt(state_daemon, listing):
     home = service.root / "nonexistent-lane"
     transcript = home / "projects" / "nonexistent-project" / f"{SESSION}.jsonl"
     transcript.parent.mkdir(parents=True)
-    transcript.touch()
+    transcript.write_text(event("2001-12-01T15:59:59Z"))
     os.utime(transcript, (1, 1))
     with service.store.transaction("test.lane") as conn:
         conn.execute("UPDATE lanes SET provider='claude', home=? WHERE lane_id='codex-1'", (str(home),))
@@ -819,8 +917,10 @@ def test_denied_descendant_is_not_a_vanished_process(tmp_path, quiet_tree, quiet
     assert listing[1] == ["parents"] and inspected == [TOOL]
 
 
-def test_vanished_helper_cannot_hide_its_live_descendant(tmp_path, quiet_tree, monkeypatch):
-    quiet_tree[TOOL] = (HELPER, TOOL, "S", LATE)
+@pytest.mark.parametrize("started", [EARLY, LATE])
+def test_vanished_helper_cannot_hide_its_live_descendant(tmp_path, quiet_tree, monkeypatch, started):
+    quiet_tree[TOOL] = (HELPER, TOOL, "S", started)
+    monkeypatch.setattr(peers, "executable_path", lambda pid: pytest.fail("indirect child"))
     original = procs.kernel.process
 
     def process(pid, *, require_access):
