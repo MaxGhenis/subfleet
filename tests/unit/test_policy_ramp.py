@@ -22,8 +22,9 @@ def test_shipped_policy_preserves_raw_hash_and_disabled_ramp_defaults():
     # model and effort, and D-REVIEW-FAMILY1 updates the shipped reviewer
     # choices. C-11.11 adds fable51_resume for existing Fable 5.1 sessions and
     # C-6.27 adds the stall notice interval; #432 turns the mirror's Ultracode default off.
+    # #461 adds probe_reading_age_s.
     # Loading ramp defaults still changes no bytes.
-    before = "dfe1ddb921af62915e3523086e609db0a9fbe59ee59e6b63af3e229bec7d8577"
+    before = "aa8363a14b1dc685e42075c3d6e9898c72e071d4840bd2b0edcc4fb5ab2dc1ca"
     assert "ramp" not in json.loads(DEFAULT_POLICY_PATH.read_bytes())["admission"]
     assert policy_hash(DEFAULT_POLICY_PATH) == before
     loaded = load_policy(DEFAULT_POLICY_PATH)
