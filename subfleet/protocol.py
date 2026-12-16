@@ -111,6 +111,15 @@ class ProtocolError(Exception):
         self.details = details
 
 
+class InvalidWaitingSession(ProtocolError):
+    """C-6.28, C-25.7. Name the flag on the wire without echoing its value."""
+
+    MESSAGE = "args: --for-session requires a canonical Claude Code session UUID on a fresh dispatch"
+
+    def __init__(self):
+        super().__init__(self.MESSAGE, reason="invalid-args")
+
+
 def request_error(reason: str, code: Exit = Exit.INVALID_INPUT) -> ProtocolError:
     return ProtocolError(REFUSAL_MESSAGES[reason], code, reason=reason)
 
@@ -233,6 +242,8 @@ class SubmitArgs:
     # Claude Code session id, `codex` for a Codex thread or session id, None
     # for any other (or an older client). It decides the Codex writer exemption.
     caller_session_kind: str | None = None
+    # C-6.28: run --for-session names a waiter for admission only.
+    waiting_session: str | None = None
 
 
 @dataclass
@@ -645,6 +656,8 @@ def refusal_text(error: BaseException, *, reason: str = "invalid-args") -> tuple
     template; a handler refusal reads its own by reason and checked details
     (`refusals`). Exception messages, args and optional repair text are never inputs.
     """
+    if isinstance(error, InvalidWaitingSession):
+        return InvalidWaitingSession.MESSAGE, None
     if isinstance(error, ProtocolError) and type(error.reason) is str and error.reason in REFUSAL_MESSAGES:
         return REFUSAL_MESSAGES[error.reason], None
     if isinstance(error, ProtocolError) or hasattr(error, "code"):
@@ -670,6 +683,8 @@ def refuse(req_id: str, error: BaseException, *, reason: str = "invalid-args") -
     condition = error_reason == "task-hold-condition"
     hold_details = task_hold_condition_details(getattr(error, "details", None)) if condition else None
     public_reason = "task-hold-condition" if condition else None
+    if isinstance(error, InvalidWaitingSession):
+        public_reason = "invalid-args"
     if type(error_reason) is str and (error_reason in PUBLIC_REVIEW_REFUSALS or error_reason in (
             "bump-not-allowed", "bump-unknown-job", "bump-not-waiting", "bump-cap",
             "full-access-kind", "full-access-isolated", "full-access-review",

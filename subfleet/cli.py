@@ -719,7 +719,7 @@ def format_status(data: dict[str, Any]) -> str:
         lines.append("closures")
         for closure in closures:
             lane = next((row for row in lanes if row.get("lane_id") == closure.get("lane_id")), closure)
-            lines.append("  " + render.closure_line(closure, home=render.lane_home(lane)))
+            lines.append("  " + render.closure_line(closure, home=render.lane_home(lane), readings=readings, now=at))
     holds = rows_of(data.get("task_holds"))
     if holds:
         # C-11.10: the operator's holds, each with the jobs it keeps waiting.
@@ -748,8 +748,9 @@ def format_status(data: dict[str, Any]) -> str:
     admission = data.get("admission")
     if isinstance(admission, dict) and admission.get("idle_for_s") is not None:
         # C-6.11: jobs are pending and admission has placed none of them.
-        reasons = admission.get("reasons") if isinstance(admission.get("reasons"), dict) else {}
-        named = ", ".join(f"{reason} x{count}" for reason, count in
+        reasons = admission.get("reasons_text", admission.get("reasons"))
+        reasons = reasons if isinstance(reasons, dict) else {}
+        named = ", ".join(f"{render.admission_reason(reason)} x{count}" for reason, count in
                           sorted(reasons.items(), key=lambda item: (-int(as_number(item[1]) or 0), item[0])))
         open_lanes = admission.get("open_lanes")
         lines.append(f"admission: {admission.get('pending')} pending, none placed for "
@@ -908,9 +909,15 @@ def cmd_pick(args: argparse.Namespace) -> int:
             for lane in data["ranked"][1:]:
                 note(f"  next: {lane[key]}")
     else:
-        note(f"{PROG} pick: no dispatchable {args.family} lane"
-             + (f" (earliest reset {data['earliest_reset']})" if data.get("earliest_reset") else ""))
+        # Older daemons supplied a scheduling deadline with no usage source.
+        reset, source = data.get("earliest_reset"), data.get("earliest_reset_clock_source")
+        clock = f"earliest reset {reset} ({source} clock)" if reset and source else "no reset is known"
+        note(f"{PROG} pick: no dispatchable {args.family} lane ({clock})")
         note("  use --model MODEL for exact scope, or subfleet run for supervised admission")
+    if not args.json:
+        for lane in data.get("excluded", ()):
+            if lane.get("closures"):
+                note(f"  {lane['lane_id']}: {lane['reason_text']}")
     if not args.json and (args.no_handicap or args.handicap != 10):
         note(f"{PROG} pick: legacy handicap flags do not override desktop protection")
     # V1's picker has its own permanent boolean shell contract (unlike run).
@@ -1141,6 +1148,7 @@ def _prepare_submit(args: argparse.Namespace,
         sandbox=sandbox,
         needs_shell=getattr(args, "needs_shell", None),
         provider_qos=getattr(args, "qos", None),
+        waiting_session=getattr(args, "for_session", None),
         task=args.task,
         tier=args.tier,
         pinned_model=args.m,
@@ -1376,10 +1384,13 @@ BATCH_KEYS: dict[str, tuple[str, str]] = {
     "push_branch": ("push_branch", "str"),
     "needs_shell": ("needs_shell", "bool"),
     "qos": ("qos", "str"),
+    "for_session": ("for_session", "str"),
 }
 BATCH_CHOICES = {"task": TASK_CHOICES, "tier": TIER_CHOICES,
                  "sandbox": SANDBOX_CHOICES, "qos": protocol.PROVIDER_QOS_REQUESTS}
 BATCH_MAX = 256
+# Match Daemon.submit's waiting_session check for fresh dispatches (C-6.28).
+_BATCH_SESSION = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
 class BatchError(ValueError):
@@ -1455,6 +1466,34 @@ def load_batch(path: str | Path) -> tuple[str, dict[str, Any], list[dict[str, An
     return label, defaults, [_batch_values(f"jobs[{n}]", job, base) for n, job in enumerate(jobs, 1)]
 
 
+def _batch_options(args: argparse.Namespace) -> tuple[str, list[dict[str, Any]]]:
+    """Check the effective options for every job before staging any prompts."""
+    label, defaults, entries = load_batch(args.batch)
+    if defaults.get("p") and defaults.get("prompt"):
+        raise BatchError("defaults may name prompt or prompt_text, not both")
+    merged = []
+    for index, entry in enumerate(entries, 1):
+        # entry, then the manifest's defaults, then this command line's own flags
+        options = {**vars(args), **defaults, **entry}
+        job = f"jobs[{index}]"
+        if options.get("m") == "":
+            where = "defaults" if "m" in defaults and "m" not in entry else job
+            message, _ = refusals.render("unknown-pinned-model", {"pin": ""})
+            raise BatchError(f"{where}: {message}")
+        waiting = options.get("for_session")
+        if waiting is not None and not _BATCH_SESSION.fullmatch(waiting):
+            where = "defaults" if "for_session" in defaults and "for_session" not in entry else job
+            raise BatchError(f"{where}: for_session must be a canonical Claude Code session UUID")
+        if (entry.get("p") and entry.get("prompt")) or not (options.get("p") or options.get("prompt")):
+            raise BatchError(f"{job} needs exactly one of prompt or prompt_text")
+        if entry.get("prompt"):
+            options["p"] = None
+        elif entry.get("p"):
+            options["prompt"] = None
+        merged.append(options)
+    return label, merged
+
+
 def cmd_run_batch(args: argparse.Namespace) -> int:
     """C-17.7: several `run`s from one manifest, in one call, labelled as one batch.
 
@@ -1470,11 +1509,9 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
     if args.dry_run or args.why:
         return fail(Exit.INVALID_INPUT, "run --batch: --dry-run and --why explain one job; run them per entry")
     try:
-        label, defaults, entries = load_batch(args.batch)
+        label, entries = _batch_options(args)
     except BatchError as exc:
         return fail(Exit.INVALID_INPUT, f"run --batch: {exc}")
-    if defaults.get("p") and defaults.get("prompt"):
-        return fail(Exit.INVALID_INPUT, "run --batch: defaults may name prompt or prompt_text, not both")
     batch_id = args.request_id or str(uuid.uuid4())
     if len(f"{batch_id}-{len(entries)}") > REQUEST_ID_MAX:
         return fail(Exit.INVALID_INPUT,
@@ -1482,15 +1519,7 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
                     f"would exceed {REQUEST_ID_MAX} characters (C-1.5)",
                     "pass a shorter --request-id")
     prepared: list[tuple[str, protocol.SubmitArgs]] = []
-    for index, entry in enumerate(entries, 1):
-        # entry, then the manifest's defaults, then this command line's own flags
-        options = {**vars(args), **defaults, **entry}
-        if (entry.get("p") and entry.get("prompt")) or not (options.get("p") or options.get("prompt")):
-            return fail(Exit.INVALID_INPUT, f"run --batch: jobs[{index}] needs exactly one of prompt or prompt_text")
-        if entry.get("prompt"):
-            options["p"] = None
-        elif entry.get("p"):
-            options["prompt"] = None
+    for index, options in enumerate(entries, 1):
         options["name"] = options.get("name") or (
             Path(options["p"]).stem if options.get("p")
             else f"{re.sub(r'[^A-Za-z0-9._-]+', '-', label).strip('-') or 'batch'}-{index}")
@@ -1644,13 +1673,14 @@ def _format_ranking_usage(detail: dict[str, Any], *, now: str | None = None) -> 
         return "unknown" if value is None else f"{100 * value:.1f}%"
     from .scheduler import ranking_reading_age
     age = ranking_reading_age(detail, now) if now else detail.get("reading_age_s")
+    reset = render.future_reset(detail.get("seven_day_reset") or detail.get("weekly_reset_at"), now)
     return (f"reserve={detail.get('reserve_class', 'unknown')} "
             f"usage={'measured' if detail.get('measured') else 'unmeasured'} "
             f"ranking={'measured' if detail.get('ranking_measured', detail.get('measured')) else 'unmeasured'} "
             f"renewal={'pending' if detail.get('reading_renewed') else 'none'} "
             f"admission-headroom={percent('headroom')} "
             f"weekly-scope={detail.get('weekly_scope') or 'unknown'} "
-            f"weekly-reset={detail.get('seven_day_reset') or detail.get('weekly_reset_at') or 'unknown'} "
+            f"weekly-reset={reset or 'unknown'} "
             f"weekly-headroom={percent('weekly_headroom')} "
             f"five-hour-headroom={percent('five_hour_headroom')} "
             f"reading-age={'unknown' if age is None else f'{age:.1f}s'}")
@@ -1667,9 +1697,10 @@ def _format_decision(decision: dict[str, Any]) -> str:
         for identity in evaluation.get("candidates") or ():
             lines.append(f"    + {identity}: {_format_ranking_usage(details.get(identity) or {}, now=evaluation.get('evaluated_at'))}")
         for rejected in rows_of(evaluation.get("rejections", evaluation.get("rejected"))):
-            lines.append(f"    - {rejected.get('lane_id')}: {rejected.get('reason')}")
+            reasons = render.rejection_reasons(rejected, evaluation)
+            lines.append(f"    - {rejected.get('lane_id')}: {', '.join(reasons)}")
     lines.append(f"chosen: {decision.get('chosen_model') or '-'} on "
-                 f"{decision.get('chosen_lane') or '-'} — {decision.get('reason') or '-'}")
+                 f"{decision.get('chosen_lane') or '-'} — {render.decision_summary(decision) or '-'}")
     if decision.get("policy_hash"):
         lines.append(f"policy: {decision['policy_hash']}")
     return "\n".join(lines)
@@ -2360,6 +2391,17 @@ def cmd_runs_show(args: argparse.Namespace) -> int:
     # nothing after it when no result was accepted (C-12.6). Unaccepted
     # artifacts are evidence paths on stderr, never result text on stdout.
     # `--out`, `--err` alone, and `--json` are v2's single-artifact forms.
+    # Only the bare display expands scheduler labels. --json keeps the codes.
+    decision = job.get("decision") or {}
+    if decision.get("reason"):
+        decision["reason"] = render.decision_summary(decision)
+    for evaluation in rows_of(decision.get("evaluations")):
+        for key in ("rejections", "rejected"):
+            for rejected in rows_of(evaluation.get(key)):
+                labels = rejected.get("reasons") or [rejected.get("reason")]
+                if any(str(label).startswith("closed:") for label in labels):
+                    reasons = render.rejection_reasons(rejected, evaluation)
+                    rejected.update(reason=reasons[0], reasons=reasons)
     emit(job)
     for line in render.attempt_activity(rows_of(job.get("attempts"))):
         note(line)
@@ -4174,6 +4216,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="the provider's QoS (default: utility, C-5.1); default starts it unclamped, "
                             "but only at a launch where this job's caller, or an ancestor's, is in "
                             "admission.priority_callers (C-6.16) or the job has a live bump (C-6.25)")
+    p_run.add_argument("--for-session", metavar="ID",
+                       help="count this job as session work while the named Claude Code session "
+                            "(UUID) is live, without changing caller identity (C-6.28)")
     p_run.add_argument("-x", "--exclude", action="append", default=[], metavar="EMAIL",
                        help="never pick this account (repeatable)")
     p_run.add_argument("--allow-desktop", action="store_true",

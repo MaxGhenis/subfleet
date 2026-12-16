@@ -8,8 +8,7 @@ import sqlite3
 import pytest
 
 from subfleet.store import (FULL_ACCESS_MIGRATION, NOTICE_WAKE_MIGRATION, REVIEW_FAMILY_MIGRATION,
-                            REVIEW_SUBJECT_MIGRATION,
-                            SCHEMA_VERSION, Store)
+                            REVIEW_SUBJECT_MIGRATION, SCHEMA_VERSION, WAITING_SESSION_MIGRATION, Store)
 
 from test_store_migration_2 import _migration_adding, _schema_before_migration
 
@@ -47,7 +46,8 @@ def test_review_subject_metadata_is_the_next_nullable_migration():
     assert REVIEW_SUBJECT_MIGRATION == 12
     assert REVIEW_FAMILY_MIGRATION == 13
     # C-12.12 (D-FULL-ACCESS1) took slot 14 after #330's.
-    assert SCHEMA_VERSION == FULL_ACCESS_MIGRATION == 14
+    assert FULL_ACCESS_MIGRATION == 14
+    assert WAITING_SESSION_MIGRATION == 15 <= SCHEMA_VERSION
     assert {_migration_adding(field) for field in FIELDS} == {REVIEW_SUBJECT_MIGRATION}
 
 
@@ -62,20 +62,19 @@ def test_i6_migration_preserves_every_existing_row_and_adds_only_null_job_fields
     after = rows(path)
     assert after.keys() - before.keys() == {"caller_wake_sessions"}
     assert after["caller_wake_sessions"] == []
-    assert after["jobs"] == [{**job, **dict.fromkeys(FIELDS), "allow_same_family": 0, "full_access": 0}
+    assert after["jobs"] == [{**job, **dict.fromkeys(FIELDS), "allow_same_family": 0, "full_access": 0,
+                              "waiting_session": None}
                              for job in before["jobs"]]
     for table in before.keys() - {"jobs", "schema_version", "events"}:
         assert after[table] == before[table], table
-    assert after["schema_version"][:-4] == before["schema_version"]
-    assert [row["version"] for row in after["schema_version"][-4:]] == [
-        NOTICE_WAKE_MIGRATION, REVIEW_SUBJECT_MIGRATION, REVIEW_FAMILY_MIGRATION, FULL_ACCESS_MIGRATION]
+    steps = [NOTICE_WAKE_MIGRATION, REVIEW_SUBJECT_MIGRATION, REVIEW_FAMILY_MIGRATION,
+             FULL_ACCESS_MIGRATION, WAITING_SESSION_MIGRATION]
+    assert after["schema_version"][:-len(steps)] == before["schema_version"]
+    assert [row["version"] for row in after["schema_version"][-len(steps):]] == steps
     assert after["schema_version"][-1]["version"] == SCHEMA_VERSION
     assert after["events"][:len(before["events"])] == before["events"]
     assert [(event["kind"], json.loads(event["data_json"])) for event in after["events"][len(before["events"]):]] == [
-        ("schema.migrated", {"version": NOTICE_WAKE_MIGRATION}),
-        ("schema.migrated", {"version": REVIEW_SUBJECT_MIGRATION}),
-        ("schema.migrated", {"version": REVIEW_FAMILY_MIGRATION}),
-        ("schema.migrated", {"version": FULL_ACCESS_MIGRATION}),
+        *(("schema.migrated", {"version": step}) for step in steps),
         ("schema.applied", {"version": SCHEMA_VERSION}),
     ]
     with Store(path):

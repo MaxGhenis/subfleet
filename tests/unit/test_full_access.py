@@ -427,7 +427,7 @@ def _claude_lane():
 
 def test_full_access_is_slot_14_and_an_older_job_asked_for_none(tmp_path):
     # Slot 14: #330 merged first and took slot 13.
-    assert _migration_adding("full_access") == FULL_ACCESS_MIGRATION == SCHEMA_VERSION == 14
+    assert _migration_adding("full_access") == FULL_ACCESS_MIGRATION == 14 <= SCHEMA_VERSION
     path = tmp_path / "old.sqlite3"
     with sqlite3.connect(path) as conn:
         _schema_before_migration(conn, FULL_ACCESS_MIGRATION)
@@ -439,7 +439,7 @@ def test_full_access_is_slot_14_and_an_older_job_asked_for_none(tmp_path):
         # A read-only handle on a schema-13 store it may not migrate.
         assert old.get_job("old")["full_access"] is False
     with Store(path) as store:
-        assert store.one("SELECT MAX(version) AS v FROM schema_version")["v"] == 14
+        assert store.one("SELECT MAX(version) AS v FROM schema_version")["v"] == SCHEMA_VERSION
         assert store.one("SELECT full_access FROM jobs WHERE job_id='old'") == {"full_access": 0}
         assert store.get_job("old")["full_access"] is False
         with pytest.raises(sqlite3.IntegrityError):

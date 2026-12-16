@@ -78,7 +78,7 @@ def test_d_qos_booked1_a_job_record_reads_null_and_a_missing_column_as_utility()
     which attempt rows take, adds no job field."""
     # C-12.12: a row from before migration 14 asked for no full access.
     null_review = {"caller_family": None, "review_subject": None, "review_round": None,
-                   "allow_same_family": False, "full_access": False}
+                   "allow_same_family": False, "full_access": False, "waiting_session": None}
     assert job_flags({"job_id": "j"}) == {"job_id": "j", "provider_qos": "utility", **null_review}
     assert job_flags({"job_id": "j", "provider_qos": None})["provider_qos"] == "utility"
     assert job_flags({"provider_qos": "default", "needs_shell": 1}) == {

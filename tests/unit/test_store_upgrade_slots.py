@@ -15,7 +15,7 @@ import subprocess
 
 import pytest
 
-from subfleet.store import FULL_ACCESS_MIGRATION, MIGRATIONS, NOTICE_WAKE_PREDATES, SCHEMA_VERSION, Store
+from subfleet.store import MIGRATIONS, NOTICE_WAKE_PREDATES, SCHEMA_VERSION, Store
 
 
 FIXTURES = Path(__file__).parents[1] / "fixtures/store/review-upgrade"
@@ -64,7 +64,8 @@ def test_real_historical_store_upgrades_to_current_and_reopens_unchanged(tmp_pat
         job = upgraded.one("SELECT * FROM jobs WHERE job_id='historic-review'")
         # Slots 13 and 14 each add one NOT NULL DEFAULT 0 column; a layout that already
         # has one keeps its value.
-        assert job == {**dict.fromkeys(REVIEW_FIELDS), **dict.fromkeys(FAMILY_FIELDS | ACCESS_FIELDS, 0), **old_job}
+        assert job == {**dict.fromkeys(REVIEW_FIELDS), **dict.fromkeys(FAMILY_FIELDS | ACCESS_FIELDS, 0),
+                       "waiting_session": None, **old_job}
         expected_notices = []
         for old_notice in old_notices:
             wake = dict.fromkeys(WAKE_FIELDS)
@@ -147,7 +148,7 @@ def test_failed_schema_script_rolls_back_upgrade_and_next_open_retries(tmp_path,
         assert snapshot(reopened) == after
 
 
-@pytest.mark.parametrize("recorded", [12, 13, 14])
+@pytest.mark.parametrize("recorded", range(12, SCHEMA_VERSION + 1))
 @pytest.mark.parametrize("revision,partial_wake", [
     pytest.param("review-subject-old-v11", False, id="old-314"),
     pytest.param("review-subject-old-v11", True, id="old-314-with-wake-state"),
@@ -165,6 +166,7 @@ def test_recorded_version_repairs_missing_slot_columns(tmp_path, revision, parti
         before = snapshot(source)
     with Store(path) as repaired:
         assert REVIEW_FIELDS | FAMILY_FIELDS | ACCESS_FIELDS <= repaired.get_job("historic-review").keys()
+        assert repaired.one("SELECT waiting_session FROM jobs") == {"waiting_session": None}
         notice = repaired.one("SELECT * FROM notices WHERE job_id='historic-review'")
         assert WAKE_FIELDS <= notice.keys()
         if "wake_state" in before["notices"][0]:
@@ -180,7 +182,7 @@ def test_recorded_version_repairs_missing_slot_columns(tmp_path, revision, parti
             assert [{key: row[key] for key in original} for row, original in zip(after[table], original_rows)] == original_rows
             added = after[table][len(original_rows):]
             # Each step past the recorded version adds its version row and migrated
-            # event (slots 13 and 14 after a recorded 12); a current-version repair adds none.
+            # event. A current-version repair adds none.
             steps = list(range(recorded + 1, SCHEMA_VERSION + 1))
             if not steps or table not in ("schema_version", "events"):
                 assert added == [], table

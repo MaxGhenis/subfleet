@@ -66,7 +66,7 @@ from .contracts import (
     WALL_EXEMPT_OUTCOME_CLASSES,
     Reading, ReadingLabel, Sandbox, attempt_dir, hold_note, hold_source,
 )
-from .status_json import closure_row, closure_rows, decision_rows, timestamp
+from .status_json import closure_row, closure_rows, decision_rows, lane_verdict, shown_decision, timestamp
 from .review_record import is_review_job, stored_review_result
 from .review_result import parse_review_deliverable
 from .credentials import (env_references, ignored_hooks, reference_repair, resolve_credential, startup_lanes,
@@ -3347,6 +3347,13 @@ class Daemon:
         if args.caller_session_kind is not None and (type(args.caller_session_kind) is not str or
                                                      args.caller_session_kind not in ("claude", "codex")):
             raise protocol.ProtocolError("caller_session_kind must be claude, codex or null", reason="invalid-args")
+        if args.waiting_session is not None:
+            import re
+            if (args.kind != "dispatch" or not isinstance(args.waiting_session, str)
+                    or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+                                        args.waiting_session)):
+                raise protocol.InvalidWaitingSession()
+            args = dataclasses.replace(args, waiting_session=args.waiting_session.lower())
         if ((args.review_subject is not None or args.review_round is not None) and args.task != "review"
                 or args.review_round is not None and args.review_subject is None):
             raise protocol.ProtocolError(refusals.HANDLER_MESSAGES["review-fields"][0], reason="review-fields")
@@ -3654,7 +3661,8 @@ class Daemon:
                     round_lease=args.round_lease, resume=resume,
                     unmeasured_reserve_reason=reason, mcp_servers=mcp_servers,
                     push_branch=args.push_branch, push_remote=push_remote, needs_shell=needs_shell,
-                    provider_qos=args.provider_qos, review_subject=args.review_subject, review_round=args.review_round,
+                    provider_qos=args.provider_qos, waiting_session=args.waiting_session,
+                    review_subject=args.review_subject, review_round=args.review_round,
                     allow_same_family=args.allow_same_family)
                 if turn is not None:
                     # C-6.2 for turns: the message digest, not HEAD or the policy
@@ -4861,6 +4869,8 @@ class Daemon:
             mcp = ((self._read_json(self.root / "jobs" / a.job_id / "manifest.json") or {}).get("mcp")
                    if job.get("mcp_servers") not in (None, "[]") else None)
             submitted = self._submitted(a.job_id)
+            recorded = self.store.one("SELECT decision_json FROM decisions WHERE job_id=? "
+                                      "ORDER BY evaluated_at DESC, decision_id DESC LIMIT 1", (a.job_id,))
             with_activity = args.get("activity") is True
             query = activity.SHOW if with_activity else "SELECT * FROM attempts WHERE job_id=? ORDER BY seq"
             attempts = [shell_flags(row) for row in self.store.query(query, (a.job_id,))]
@@ -4869,6 +4879,7 @@ class Daemon:
             accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
             job["review"] = stored_review_result(job, accepted["evidence_json"] if accepted else None)
             return {"job": public_job(job), "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
+                    "decision": shown_decision(recorded),
                     **{key: submitted[key] for key in protocol.CALLER_ATTRIBUTION_KEYS if key in submitted},
                     "uncommitted": submitted.get("uncommitted"),
                     "cancel": self._cancel_info(a.job_id),
@@ -5068,6 +5079,8 @@ class Daemon:
             view["task_holds"] = task_holds.listing(
                 self._task_holds_now(), waiting=task_holds.waiting_counts(self.store.query(task_holds.WAITING_SQL)))
             return {**view, "jobs": [public_job(job) for job in view["jobs"]],
+                    "lanes": [{**lane, "probe_verdict": lane.get("verdict"), "verdict": lane_verdict(lane)}
+                              for lane in view["lanes"]],
                     "status": render.status(view), "pid": os.getpid(), "version": __version__, "state_root": str(self.root),
                     "timers": self.timers.status(), "alerts": self.timers.alerts.active(),  # C-18.4
                     "claude_cards": self.timers.cards_view(),  # C-9.10
@@ -5202,8 +5215,20 @@ class Daemon:
         routing it would get and the reason it has not had it.
         """
         row = self.store.one("SELECT decision_json,evaluated_at FROM decisions WHERE job_id=? ORDER BY decision_id DESC LIMIT 1", (job["job_id"],))
-        decision, source = (json.loads(row["decision_json"]), "recorded") if row else (None, None)
+        decision = shown_decision(row)
+        source = "recorded" if decision is not None else None
         pending = job["state"] in ("queued", "waiting") and not job["cancel_requested_at"]
+        hold = self._holds.get(job["job_id"]) if pending else None
+        wait = self._capacity_waits.get(job["job_id"]) if pending else None
+        # C-6.10 coalesces verdicts by rejection code, which omits the cause.
+        # An unprepared look writes no decision at all. Explain the walk that
+        # actually found the closure, including its readings, on every surface.
+        if row and hold and wait and wait.get("lane_wait") and (look := wait.get("look")):
+            def causes(evaluations):
+                return [(c.get("lane_id"), c.get("scope"), c.get("until_at"), c.get("reason"), c.get("source_event"))
+                        for item in evaluations for c in render.evidence_rows(item.get("closures"))]
+            if hold.get("unprepared") or causes(look.evaluations) != causes((decision or {}).get("evaluations", ())):
+                decision, source = decision_rows(dataclasses.asdict(look)), "last-look"
         route_error = refused = None
         if job["state"] == "failed":
             event = self.store.one("SELECT ts,kind,data_json FROM events WHERE kind IN "
@@ -5214,19 +5239,29 @@ class Daemon:
                 # C-11.8: a job failed for a pin no lane could ever admit says which and why.
                 refused = (render.pin_failure(record, record.get("since")) if event["kind"] == "job.pin_refused"
                            else f"{record.get('error_type')}: {record.get('error')}")
-        if decision is None and pending:
+        if row is None and pending:
             try:
                 route = self._admission_model(job)
-                decision, source = dataclasses.asdict(self._pick(route, desktop=self._desktop_identity())), "evaluated-now"
+                decision = decision_rows(dataclasses.asdict(self._pick(route, desktop=self._desktop_identity())))
+                source = "evaluated-now"
             except (*ROUTE_ERRORS, Unroutable, AdapterError) as exc:
                 # C-6.12: on 2026-09-22 this was swallowed and the answer read
                 # "No decision recorded." for five jobs that stopped admission.
                 route_error = f"{type(exc).__name__}: {exc}"
                 self.log.debug("why %s: evaluation failed: %s", job["job_id"], type(exc).__name__)
-        decision = decision_rows(decision)          # C-9.6 (review r2 of #263, P3-2)
-        hold = self._holds.get(job["job_id"]) if pending else None
-        wait = self._capacity_waits.get(job["job_id"]) if pending else None
+        # Project a copy. Admission owns the pin evidence and turn summary.
+        if hold and hold.get("closures"):
+            hold = {**hold, "closures": [closure_row(row) for row in render.evidence_rows(hold["closures"])]}
+        if hold and (summary := hold.get("lanes")) and summary.get("holds"):
+            holds = [closure_row(row) for row in render.evidence_rows(summary["holds"])]
+            hold = {**hold, "lanes": {**summary, "holds": holds}}
+        if hold and hold.get("reason", "").startswith("closed:"):
+            hold = {**hold, "reason_text": render.admission_reason(hold["reason"], decision)}
+        if hold and hold.get("for_good"):
+            hold = {**hold, "for_good_text": [render.admission_reason(code, decision) for code in hold["for_good"]]}
         recheck = ({key: wait[key] for key in ("rechecks", "since", "checked_at", "label")} if wait else None)
+        if recheck and recheck["label"].startswith("closed:"):
+            recheck["label_text"] = render.admission_reason(recheck["label"], decision)
         live = None if job["kind"] == "turn" else self._liveness([job])
         bump = None
         if live and job["job_id"] in live.bumps:
@@ -5239,14 +5274,18 @@ class Daemon:
         aged_at, ages_at = scheduler.background_aging(
             klass, job.get("created_at"), admission_settings(self.policy)["background_age_s"],
             utcnow() if pending else None)
+        waiting = job.get("waiting_session")
         standing = {"job_id": job["job_id"], "kind": job["kind"], "state": job["state"], "tier": job["tier"],
                     "bump": bump, "class": klass, "aged_at": aged_at, "ages_at": ages_at,
+                    "waiting_session": waiting,
+                    "waiting_session_live": (waiting in live.sessions
+                                             if waiting and live and live.sessions is not None else None),
                     # C-26.12: a turn is named `turn-<conversation id>` (design §3).
                     "conversation_id": (job["name"][len("turn-"):] if job["kind"] == "turn"
                                         and str(job["name"] or "").startswith("turn-") else None),
                     "wait_reason": job["wait_reason"], "next_check_at": job["next_check_at"],
                     "hold": hold, "recheck": recheck, "decision_source": source,
-                    "decided_at": row["evaluated_at"] if row else None,
+                    "decided_at": row["evaluated_at"] if source == "recorded" else None,
                     "qos": self._why_qos(job, bumped=bool(bump))}
         queue = render.why_queue(standing)
         # C-6.12: a refusal comes first; a decision recorded before it is the last walk it had.
@@ -5280,8 +5319,13 @@ class Daemon:
         state = self._admission                       # one read: admission replaces it whole
         since = state["idle_since"]
         idle = None if since is None else round(time.monotonic() - since)
+        reasons_text = {}
+        for code, count in state["reasons"].items():
+            label = render.admission_reason(code)
+            reasons_text[label] = reasons_text.get(label, 0) + count
         return {"pending": state["pending"], "placed_at": state["placed_at"], "idle_for_s": idle,
                 "idle_since": state["idle_since_at"], "reasons": dict(state["reasons"]),
+                "reasons_text": reasons_text,
                 "open_lanes": capacity.open_lanes(view, self.policy["caps"]),
                 # C-6.3, since the daemon started: reservation checks that kept the
                 # early decision's lane (`reused`) or chose again from the lanes
@@ -8604,7 +8648,7 @@ class Daemon:
             self._route_evaluations = totals
 
     def _capacity_wait(self, job_id: str, signature: str, hold: dict, *, expedite: bool = True,
-                       blocked: Iterable[str] = (), lane_wait: bool = False) -> int:
+                       blocked: Iterable[str] = (), lane_wait: bool = False, look=None) -> int:
         """C-6.10: how many times in a row this job's wait has reached this verdict.
 
         The count follows the verdict; what is reported follows the latest look
@@ -8627,7 +8671,9 @@ class Daemon:
             "signature": signature, "rechecks": wait["rechecks"] + 1 if same else 0,
             "since": wait["since"] if same else now, "checked_at": now,
             "label": hold["reason"], "hold": dict(hold), "expedite": expedite, "blocked": tuple(blocked),
-            "lane_wait": lane_wait}
+            "lane_wait": lane_wait,
+            # Only a repeated or unprepared walk can differ from the stored row.
+            "look": look if lane_wait and (same or hold.get("unprepared")) else None}
         return self._capacity_waits[job_id]["rechecks"]
 
     def _audit_wait(self, opened: tuple, job: dict, rechecks: int | None, hold: dict, next_check: str | None, *,
@@ -8851,7 +8897,7 @@ class Daemon:
                     and now - state["logged_at"] < ADMISSION_IDLE_REPEAT_EXPECTED_S):
                 return
             state["logged_at"] = now
-            summary = ", ".join(f"{reason} x{n}" for reason, n in
+            summary = ", ".join(f"{render.admission_reason(reason)} x{n}" for reason, n in
                                 sorted(reasons.items(), key=lambda item: (-item[1], item[0])))
             self.log.log(logging.WARNING if warn else logging.INFO,
                          "admission: %d jobs pending, none placed for %d s; %s lanes open (%s); %s; first in line %s",
@@ -9581,7 +9627,7 @@ class Daemon:
                             **({"for_good": for_good} if for_good else {})}
                     # No lane would take it: C-23.16's demand, as the look it skipped would have found.
                     rechecks = self._capacity_wait(job["job_id"], "unprepared:" + scheduler.verdict_signature(waiting_decision), hold,
-                                                   lane_wait=True)
+                                                   lane_wait=True, look=waiting_decision)
                     next_check = scheduler.waiting_metadata(
                         waiting_decision, rechecks=rechecks,
                         ceiling_s=scheduler.capacity_recheck_ceiling(waiting_decision),
@@ -10154,7 +10200,7 @@ class Daemon:
                             # replaces, so `why` reports them; as part of the key they
                             # recorded an unchanged verdict again on each fleet turnover.
                             rechecks = self._capacity_wait(job["job_id"], scheduler.verdict_signature(decision), hold,
-                                                           lane_wait=not decision.chosen_lane)
+                                                           lane_wait=not decision.chosen_lane, look=decision)
                             waiting = scheduler.waiting_metadata(
                                 decision, rechecks=rechecks, ceiling_s=scheduler.capacity_recheck_ceiling(decision),
                                 capacity_steer=decision_job.get("capacity_steer"))
@@ -11065,7 +11111,7 @@ class Daemon:
                                (fail_at or _later(now, CAPACITY_RECHECK_CEILING_S), job_id))
             self.log.warning("job %s: %s can never admit it (%s); %s", job_id,
                              "every candidate lane" if stuck.get("all_lanes") else f"pinned lane {stuck['lane_id']}",
-                             ", ".join(stuck["reasons"]),
+                             render.pin_refusals(stuck),
                              render.pin_ends(fail_at) if held is None else "its grace is paused while its task is held")
             if held is not None:
                 self._held_at_pin(job_id)
@@ -11090,7 +11136,7 @@ class Daemon:
                 return
             self.log.warning("job %s failed: %s could never admit it (%s)", job_id,
                              "every candidate lane" if stuck.get("all_lanes") else f"pinned lane {stuck['lane_id']}",
-                             ", ".join(stuck["reasons"]))
+                             render.pin_refusals(stuck))
             self._discard_fresh_worktree(job_id)
             self._pin_episodes.pop(job_id, None)
             return

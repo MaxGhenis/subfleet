@@ -74,8 +74,9 @@ def test_migration_preserves_old_jobs_without_authorizing_them(version_4_store):
         assert set(after) - set(before) == {"unmeasured_reserve_reason", "mcp_servers", "push_branch", "push_remote",
                                             "push_default_branch", "push_sha", "push_error", "needs_shell",
                                             "provider_qos", "caller_family", "review_subject", "review_round",
-                                            "allow_same_family", "full_access"}
+                                            "allow_same_family", "full_access", "waiting_session"}
         assert after["full_access"] is False         # C-12.12: migration 14; an old job asked for none
+        assert after["waiting_session"] is None       # C-6.28: migration 15; nor named a waiting session
         store.add_job(job_id="authorized", request_id="new-request", payload_digest="new",
                       kind="dispatch", workdir="/work", prompt_path="/prompt", sandbox="read-only",
                       pinned_model="fable", pinned_lane="claude-1", unmeasured_reserve_reason=REASON)

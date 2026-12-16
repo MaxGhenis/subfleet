@@ -72,7 +72,15 @@ def test_c11_6_submitted_research_records_astra_promotion_and_why(routing_state)
     assert attempt["lane_id"] == "codex-1"
     assert service.store.list_leases(attempt["attempt_id"])
     response = service.dispatch("why", {"job_id": job_id})
-    assert response["decision"] == json.loads(record["decision_json"])
+    expected = json.loads(record["decision_json"])
+    for evaluation in expected["evaluations"]:
+        for closure in evaluation["closures"] + evaluation["stranding_closures"]:
+            closure.update(kind="limit", note=None)
+    for evaluation in response["decision"]["evaluations"]:
+        for key in ("rejections", "rejected"):
+            for rejection in evaluation[key]:
+                assert "closed:" not in rejection.pop("reason_text")
+    assert response["decision"] == expected
     assert "opus: no candidate lanes after exclusions; promoted" in response["text"]
     assert "astra" in response["text"]
 

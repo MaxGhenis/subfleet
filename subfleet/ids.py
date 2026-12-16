@@ -108,6 +108,7 @@ def payload_digest(prompt: bytes | Mapping[str, Any], *, workdir: str | Path | N
                    mcp_servers: Collection[str] = (), push_branch: str | None = None,
                    push_remote: str | None = None, needs_shell: bool = False,
                    provider_qos: str | None = None,
+                   waiting_session: str | None = None,
                    review_subject: str | None = None, review_round: int | None = None,
                    allow_same_family: bool = False) -> str:
     """Hash the exact C-6.2 payload, excluding caller identity and display name.
@@ -148,6 +149,8 @@ def payload_digest(prompt: bytes | Mapping[str, Any], *, workdir: str | Path | N
         if provider_qos == "default":
             # D-QOS-BOOKED1: likewise; `utility` and no request are one request, the clamp.
             payload["provider_qos"] = provider_qos
+        if waiting_session is not None:
+            payload["waiting_session"] = waiting_session
         if push_branch is not None:
             payload.update(push_branch=push_branch, push_remote=push_remote)
         if review_subject is not None:

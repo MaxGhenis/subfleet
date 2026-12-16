@@ -48,7 +48,8 @@ REVIEW_SUBJECT_MIGRATION = 12
 REVIEW_FAMILY_MIGRATION = 13
 # C-12.12, D-FULL-ACCESS1: after #330 took slot 13 (merged first).
 FULL_ACCESS_MIGRATION = 14
-SCHEMA_VERSION = FULL_ACCESS_MIGRATION
+WAITING_SESSION_MIGRATION = 15
+SCHEMA_VERSION = WAITING_SESSION_MIGRATION
 #: C-15.9: `wake_reason` of a notice already unread when the store migrated.
 NOTICE_WAKE_PREDATES = "before-migration"
 #: C-12.4: jobs whose attempts in the last 24 h had no shell or no writes. A
@@ -184,6 +185,9 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     FULL_ACCESS_MIGRATION: (
         "ALTER TABLE jobs ADD COLUMN full_access INTEGER NOT NULL DEFAULT 0 CHECK (full_access IN (0,1))",
     ),
+    WAITING_SESSION_MIGRATION: (
+        "ALTER TABLE jobs ADD COLUMN waiting_session TEXT",
+    ),
 }
 
 
@@ -209,7 +213,7 @@ def job_flags(row: Mapping[str, Any]) -> Row:
         value["provider_qos"] = "utility"
     value["allow_same_family"] = bool(value.get("allow_same_family", False))
     # A read-only handle may open an older store without migrating it.
-    for key in ("caller_family", "review_subject", "review_round"):
+    for key in ("caller_family", "review_subject", "review_round", "waiting_session"):
         value.setdefault(key, None)
     # C-12.12: a job from before `full_access` asked for none.
     value.setdefault("full_access", False)

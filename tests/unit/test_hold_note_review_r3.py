@@ -57,9 +57,9 @@ def test_exact_review_input_is_byte_identical_at_both_conversation_entries(tmp_p
             pinned = waits.hold_reason({"reason": "pin-unadmittable", **pin}, describe=str, who=str)
             assert ordinary == waits.lanes_reason(summary, scheduler.dominant_rejection(decision))
             for text in (ordinary, pinned):
-                assert f"held by the operator: {NOTE} (until {END} at the latest)" in text
-            assert "closed until 2026-10-26 23:55 UTC at the earliest" in ordinary
-            assert f"provider-limit) until {RESET}" in pinned
+                assert f"held (operator-hold) until at most {END} - {NOTE}" in text
+            assert "1 provider-limited (reset unknown)" in ordinary
+            assert f"provider-limit, window unknown), reset unknown, closure until {RESET} (reported clock)" in pinned
             answers.append((ordinary.encode(), pinned.encode()))
             print(json.dumps({"hold_first": hold_first, "ordinary": ordinary, "pinned": pinned}))
     assert answers[0] == answers[1]
@@ -118,4 +118,4 @@ def test_present_pin_sources_have_no_gap_between_absent_and_invalid(source, with
     assert ("[note withheld: it would carry a credential]" in text) == withheld
     row.pop("source_event")
     text = render.pin_refusals(pin)
-    assert "withheld" not in text and "held by the operator (until" in text
+    assert "withheld" not in text and f"held (operator-hold) until at most {END}" in text

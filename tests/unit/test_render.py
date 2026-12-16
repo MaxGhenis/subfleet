@@ -130,8 +130,8 @@ def test_why_unmeasured_candidate_is_words_even_with_headroom():
     assert "%" not in result
 
 
-def test_why_no_lane_retains_earliest_reset_and_closure_evidence():
-    """C-9.6, C-11.5, C-17.3: a failed pin explains its closure and earliest reset."""
+def test_why_no_lane_retains_guessed_closure_evidence_without_inventing_a_reset():
+    """C-9.6, C-11.5, C-17.3: a legacy decision's guessed deadline has no usage evidence."""
     reset = "2026-09-06T00:00:00Z"
     decision = Decision(("opus",), ({"model": "opus", "candidates": [], "closures": [
         {"lane_id": "claude-1", "scope": "account", "until_at": reset,
@@ -139,7 +139,8 @@ def test_why_no_lane_retains_earliest_reset_and_closure_evidence():
         None, None, f"no candidate lanes; earliest reset {reset}", "hash")
     result = why(decision)
     assert "Chosen: no lane" in result
-    assert f"earliest reset {reset}" in result
+    assert "earliest reset unknown" in result
+    assert f"closure until {reset}" in result
     assert "guessed clock" in result and "event=e" in result
 
 

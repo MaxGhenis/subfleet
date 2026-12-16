@@ -35,16 +35,15 @@ def test_every_lane_busy_is_capacity_and_counts_them():
     assert text == "capacity: no Claude lane has room for it yet (2 busy; 1 at its usage floor)"
 
 
-def test_closed_accounts_name_the_first_reset_and_are_never_capacity():
+def test_legacy_labels_without_closure_evidence_are_never_capacity_or_resets():
     text = reason_of([("c1", ["closed:account:2026-09-29T14:05:00Z", "no-slot"]),
                       ("c2", ["closed:account:2026-09-29T13:00:00Z"]), ("c3", ["disabled"])], "closed:account")
-    assert text == ("closed: every Claude lane that could take it is closed until 2026-09-29 13:00 UTC at the "
-                    "earliest (2 closed; 1 disabled)")
+    assert text == "no-lane: no Claude lane can take it (2 unavailable for an unknown reason; 1 disabled)"
 
 
-def test_a_closed_lane_beside_a_busy_one_waits_for_room_and_says_when_the_other_reopens():
+def test_an_unknown_reason_beside_a_busy_lane_waits_for_room():
     text = reason_of([("c1", ["no-slot"]), ("c2", ["closed:account:2026-09-29T13:00:00Z"])])
-    assert text == "capacity: no Claude lane has room for it yet (1 busy; 1 closed until 2026-09-29 13:00 UTC)"
+    assert text == "capacity: no Claude lane has room for it yet (1 busy; 1 unavailable for an unknown reason)"
 
 
 def test_standing_refusals_are_no_lane_and_stale_usage_is_its_own_kind():
@@ -83,11 +82,12 @@ def test_a_lane_a_codex_conversation_keeps_that_can_never_take_it_is_named_with_
     into account the message read "every lane that can take it is pin-unadmittable"."""
     closed = "closed:account:2027-01-01T00:00:00Z"
     hold = {"reason": "pin-unadmittable", "lane_id": "codex-2", "reasons": ["disabled", closed],
-            "closures": [{"scope": "account", "until_at": "2027-01-01T00:00:00Z", "reason": "usage"}],
+            "closures": [{"scope": "account", "until_at": "2027-01-01T00:00:00Z", "reason": "provider-limit"}],
             "since": "2026-10-01T08:00:00Z", "fail_at": None}
     assert waits.hold_reason(hold, describe=str, who=str) == (
-        "no-lane: this conversation's lane codex-2 cannot take it (codex-2 is disabled; codex-2 is closed for "
-        "account (usage) until 2027-01-01T00:00:00Z); it waits until that changes")
+        "no-lane: this conversation's lane codex-2 cannot take it (codex-2 is disabled; "
+        "codex-2: account reached its limit (provider-limit, window unknown), reset unknown, "
+        "closure until 2027-01-01T00:00:00Z); it waits until that changes")
 
 
 HOLDS = st.one_of(
@@ -129,7 +129,7 @@ def test_i3_no_lane_is_capacity_exactly_when_some_lane_waits_only_for_room(rows,
     """The hold is built as admission builds it: its label is `scheduler.dominant_rejection`'s
     and a turn cap marks every lane `no-slot`. The kind is `capacity` exactly when some
     lane's standing reason (the first that is not `no-slot`, else `no-slot`) is room or
-    usage; a closed-only fleet names its first reset."""
+    usage. A scope and deadline without any closure facts cannot establish a provider reset."""
     from subfleet import scheduler
     if pool_cap:
         rows = [(lane, [*reasons, "no-slot"]) for lane, reasons in rows]
@@ -142,7 +142,6 @@ def test_i3_no_lane_is_capacity_exactly_when_some_lane_waits_only_for_room(rows,
     standing = [waits.lane_label(reasons) for _, reasons in rows]
     assert (kind == "capacity") == any(each in ROOM for each in standing), (rows, label, text)
     if standing and all(each.startswith("closed:") for each in standing):
-        first = min(each.split(":", 2)[2] for each in standing)
-        assert kind == "closed" and waits.when(first) in text, text
+        assert kind == "no-lane" and "UTC" not in text, text
     if not rows:
         assert kind == "no-lane"

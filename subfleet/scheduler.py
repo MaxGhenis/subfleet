@@ -234,8 +234,8 @@ def priority_class(job: Any, live: Liveness | None = None, *,
     parents end the walk, and a visited set terminates cycles.
     Otherwise a gate round is `session`: a gate is always waited on
     by the `subfleet gate` that asked for it. Any other job is `session` while its
-    caller's Claude Code session is live (a validated registry row names
-    `caller_session`) or its parent job is unfinished; otherwise `background`. A
+    caller's Claude Code session or its own named waiting session (C-6.28)
+    is live, or its parent job is unfinished; otherwise `background`. A
     caller's pid alone is not evidence: a live pid proves a process, not the
     caller. With no liveness to read (`live` None) every other detached job is
     `session`, which orders as before when priority callers are unset.
@@ -263,6 +263,8 @@ def priority_class(job: Any, live: Liveness | None = None, *,
         return "session"
     session = str(job.get("caller_session") or "").strip().lower()
     if session and session in live.sessions:
+        return "session"
+    if job.get("waiting_session") in live.sessions:
         return "session"
     if job.get("parent_job_id") and job["parent_job_id"] in live.jobs:
         return "session"
@@ -1207,6 +1209,7 @@ def pin_unadmittable(policy: Mapping[str, Any], view: Mapping[str, Any], job: An
     # Explanations retain the stored hold source, through #263's strict reader;
     # neither the source nor the lane's display name participates in judgment.
     held = [{"scope": row["scope"], "until_at": row["until_at"], "reason": row.get("reason"),
+             **({"clock_source": row["clock_source"]} if "clock_source" in row else {}),
              **({"source_event": hold_source_shown(row.get("source_event"))}
                 if row.get("reason") == "operator-hold" else {})}
             for row in closures if f"closed:{row['scope']}:{row['until_at']}" in found]
