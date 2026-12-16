@@ -867,7 +867,8 @@ class _Pass:
             return
         current = self.ctx.history_fingerprint(Path(journal["common"]))
         if current is not None and current != journal.get("history_fingerprint"):
-            retirement.save(defer_until=None)
+            # The saved bundle size was measured against the old refs.
+            retirement.save(defer_until=None, history_bytes=None)
             self.state.deferred.pop(job_id, None)
             self.progress["deferred"].pop(job_id, None)
 

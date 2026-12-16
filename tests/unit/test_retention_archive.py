@@ -1807,7 +1807,7 @@ def history_jobs(tmp_path, monkeypatch):
     for job_id in ("job-first", "job-second"):
         w.job(job_id)
     common = w.repo / ".git"
-    refs = {"tip": "b" * 40, "reads": 0, "estimate": 200}
+    refs = {"tip": "b" * 40, "reads": 0, "estimate": 200, "measurements": 0, "bundle": 200}
 
     def fingerprint(repository, remotes, **kwargs):
         assert repository == common and set(remotes) == {"origin"}
@@ -1816,9 +1816,13 @@ def history_jobs(tmp_path, monkeypatch):
             raise rgit.GitError("unavailable")
         return refs["tip"]
 
+    def measure(*args, **kwargs):
+        refs["measurements"] += 1
+        return refs["estimate"]
+
     def bundle(builder, reg, repository, fmt):
         path = builder.dir / "fake.bundle"
-        path.write_bytes(b"x" * 200)
+        path.write_bytes(b"x" * refs["bundle"])
         builder._over_the_limit(path, repository, ["--glob=refs/remotes/origin/*"])
         path.unlink()
         return {}
@@ -1828,7 +1832,7 @@ def history_jobs(tmp_path, monkeypatch):
     monkeypatch.setattr(rgit, "network_remotes", lambda *a, **k: {"origin": "https://example.invalid/missing"})
     monkeypatch.setattr(rgit, "held_state", fingerprint)
     monkeypatch.setattr(rgit, "baseline_held", lambda repo, baseline, held, **k: baseline == refs["tip"])
-    monkeypatch.setattr(rgit, "history_bytes", lambda *a, **k: refs["estimate"])
+    monkeypatch.setattr(rgit, "history_bytes", measure)
     monkeypatch.setattr(rgit, "scratch_reason", lambda *a, **k: None)
     monkeypatch.setattr(rarch._Builder, "_git", bundle)
 
@@ -1861,40 +1865,138 @@ def test_changed_tracking_refs_wake_history_jobs(history_jobs, restart, post_bun
         state = retention.RetentionState()
     unchanged = attempt(state)
     assert not unchanged["pruned"] and not unchanged["progressed"] and refs["reads"] == 2
+    assert refs["measurements"] == 1
     assert set(state.deferred) == jobs and rarch.load_journal(w.root, "job-first") == original
     refs["tip"] = "a" * 40
     assert set(attempt(state)["pruned"]) == jobs
     assert not state.deferred and refs["reads"] == 3
 
 
-def test_unheld_baseline_defers_again_on_new_refs(history_jobs):
+def test_unchanged_refs_keep_the_bundle_measurement_when_the_wait_expires(history_jobs):
     w, refs, attempt = history_jobs
     state = retention.RetentionState()
+    refs["estimate"] = 1
     attempt(state)
-    refs["tip"] = "c" * 40
+    w.clock.advance(rarch.DEFER_PERMANENT_S)
+    retry = attempt(state)
+    assert retry["deferred"]["job-first"].startswith("remote-less-history: 200 bytes")
+    assert retry["listings"] == 0  # The saved size stopped selection before another bundle.
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_smaller_unheld_history_archives_next_pass_and_retires_after_check2(history_jobs, restart):
+    w, refs, _ = history_jobs
+    state = retention.RetentionState()
+    checks = []
+
+    def holders(watches, **kwargs):
+        checks.append(bool(watches["job-first"].inodes))
+        return {}
+
+    def one_pass():
+        return retention.maintenance.real(w.store, w.root, state=state, clock=w.clock, deadline=w.clock() + 180,
+                                          max_jobs=0, max_bytes=0, holders=holders, remote_less_history_bytes=100,
+                                          referenced_job_ids=["job-second"])
+
+    refs["estimate"] = 1
+    assert "job-first" in one_pass()["deferred"]
+    assert rarch.load_journal(w.root, "job-first")["history_bytes"] == 200
+    refs.update(tip="c" * 40, estimate=40, bundle=50)  # The baseline is still "a" * 40.
+    if restart:
+        state = retention.RetentionState()
+    w.clock.advance(60)
+    archived = one_pass()
+    assert archived["awaiting_check2"] == ["job-first"] and not archived["pruned"]
+    assert not state.deferred and refs["measurements"] == 2
+    assert checks == [False, False] and w.store.get_job("job-first")
+    stamp = rarch.load_journal(w.root, "job-first")["archived_stamp"]
+    w.clock.advance(59)
+    early = one_pass()
+    assert early["listing_wait"] and early["listings"] == 0 and not early["pruned"]
+    w.clock.advance(1)
+    retired = one_pass()
+    assert retired["listing"]["second"] == {"job-first": stamp} and stamp < retired["listing"]["stamp"]
+    assert checks == [False, False, True] and retired["pruned"] == ["job-first"]
+
+
+@pytest.mark.parametrize("after", [False, True], ids=["before-replace", "after-replace"])
+def test_history_wait_and_bundle_size_change_atomically(history_jobs, monkeypatch, after):
+    w, refs, attempt = history_jobs
+    state = retention.RetentionState()
+    refs["estimate"] = 1
+    attempt(state)
+    original = rarch.load_journal(w.root, "job-first")
+    assert original["defer_until"] and original["history_bytes"] == 200
+    refs.update(tip="c" * 40, bundle=50)
+
+    class Crash(BaseException):
+        pass
+
+    replace = os.replace
+
+    def crash(src, dst, *args, **kwargs):
+        if dst == rarch.journal_path(w.root, "job-first"):
+            if after:
+                replace(src, dst, *args, **kwargs)
+            raise Crash
+        return replace(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", crash)
+        with pytest.raises(Crash):
+            attempt(state)
+    idle = rarch.load_journal(w.root, "job-first")
+    if after:
+        assert idle["state"] == "idle" and idle["defer_until"] is None and idle.get("history_bytes") is None
+    else:
+        assert idle == original
+    assert set(attempt(retention.RetentionState())["pruned"]) == {"job-first", "job-second"}
+
+
+@pytest.mark.parametrize("post_bundle", [False, True])
+def test_unheld_baseline_defers_again_on_new_refs(history_jobs, post_bundle):
+    w, refs, attempt = history_jobs
+    state = retention.RetentionState()
+    if post_bundle:
+        refs["estimate"] = 1
+    attempt(state)
+    refs.update(tip="c" * 40, estimate=1 if post_bundle else 150, bundle=150)
     changed = attempt(state, referenced_job_ids=["job-second"])
     assert changed["deferred"]["job-first"].startswith("remote-less-history:")
     assert state.deferred["job-first"][0] == w.clock() + rarch.DEFER_PERMANENT_S
-    assert rarch.load_journal(w.root, "job-first")["history_fingerprint"] == refs["tip"]
+    idle = rarch.load_journal(w.root, "job-first")
+    assert idle["history_fingerprint"] == refs["tip"]
+    if post_bundle:
+        assert idle["history_bytes"] == 150
+    else:
+        assert idle["reason"].startswith("remote-less-history: 150 bytes")
     # A pin prevents selection, but the old deferral must be gone even after restart.
     assert "job-second" not in state.deferred
     assert rarch.load_journal(w.root, "job-second")["defer_until"] is None
+    assert rarch.load_journal(w.root, "job-second").get("history_bytes") is None
     assert refs["reads"] == 2
 
 
-def test_unreadable_refs_and_other_reasons_keep_their_deferrals(history_jobs):
+@pytest.mark.parametrize("post_bundle", [False, True])
+def test_unreadable_refs_and_other_reasons_keep_their_deferrals(history_jobs, post_bundle):
     w, refs, attempt = history_jobs
     state = retention.RetentionState()
+    if post_bundle:
+        refs["estimate"] = 1
     attempt(state)
+    original = rarch.load_journal(w.root, "job-first")
     other = rarch.Retirement(rarch.Context(w.root, w.store), "job-second")
     other.save(reason="registration: fixture")
     state = retention.RetentionState()
     refs["tip"] = None
     assert not attempt(state)["progressed"] and refs["reads"] == 2
+    assert refs["measurements"] == 1 and rarch.load_journal(w.root, "job-first") == original
     refs["tip"] = "a" * 40
     assert attempt(state)["pruned"] == ["job-first"]
     assert state.deferral("job-second", w.clock()) == "registration: fixture"
     assert rarch.load_journal(w.root, "job-second")["defer_until"] == other.journal["defer_until"]
+    if post_bundle:
+        assert rarch.load_journal(w.root, "job-second")["history_bytes"] == 200
 
 
 def test_the_history_limit_is_for_repositories_without_a_network_remote(world):
