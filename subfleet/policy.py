@@ -390,6 +390,9 @@ def lane_slot_cap(caps: Mapping[str, Any] | None, measured: bool) -> int | None:
 #: number of seconds from 1 to 900, never a float: `deadline_at` is compared as
 #: a string with `utcnow()`'s whole seconds, and 0.5 s (`...00.500000Z`) sorted
 #: before `...00Z`, so its probe stopped at its reservation (review of #269).
+#: `probe_reading_age_s` lets an unpinned Codex job skip a usage probe on
+#: older provider evidence (C-11.4). Null keeps the usual measured-lane
+#: rule based on `caps.reading_ttl_s`. Only the probe can use the longer age.
 MACHINE_GUARD_PROPOSAL: dict[str, dict[str, Any]] = {
     "background": {"cpu_idle_min": .15, "memory_pressure": "warn"},
     "session": {"cpu_idle_min": .05, "memory_pressure": "critical"},
@@ -437,6 +440,7 @@ ADMISSION_DEFAULTS: dict[str, Any] = {
     "prove_idle_s": 900,
     "prove_wait_s": 300,
     "probe_deadline_s": 180,
+    "probe_reading_age_s": None,
 }
 
 
@@ -927,6 +931,10 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     deadline = settings["probe_deadline_s"]
     if not isinstance(deadline, int) or isinstance(deadline, bool) or not 1 <= deadline <= 900:
         fail("admission.probe_deadline_s", "must be a whole number of seconds from 1 to 900")
+    probe_age = settings["probe_reading_age_s"]
+    if probe_age is not None and (type(probe_age) is not int or not caps["reading_ttl_s"] <= probe_age <= 3600):
+        fail("admission.probe_reading_age_s", "must be null or a whole number of seconds from "
+             f"caps.reading_ttl_s ({caps['reading_ttl_s']}) to 3600")
     value["admission"] = settings
 
     floor = value.get("headroom_floor", HEADROOM_FLOOR)

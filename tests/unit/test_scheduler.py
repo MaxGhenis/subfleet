@@ -6,7 +6,7 @@ from dataclasses import asdict, replace
 
 import pytest
 
-from subfleet.capacity import build_view
+from subfleet.capacity import build_view, fresh_provider
 from subfleet.contracts import Exit
 from subfleet.policy import DEFAULT_POLICY_PATH, PolicyError, load_policy
 from tests.caps import capped
@@ -234,6 +234,117 @@ def test_admission_observed_does_not_grant_measured_capacity(policy):
     snapshot = view([lane()], [reading("claude-1", None, label="admission-observed")])
     spec = job(pinned_model="opus", sandbox="workspace-write")
     assert probe_required(evaluate(policy, snapshot, spec), spec)
+
+
+PROBE_LANE = "codex-nonexistent"
+TEN_MINUTES_AGO = "2026-09-05T10:23:00Z"
+
+
+@pytest.fixture
+def probe_policy(policy):
+    policy["admission"]["probe_reading_age_s"] = 1800
+    policy["headroom_floor"] = .15
+    return policy
+
+
+@pytest.mark.parametrize("scope", ["account", "model"])
+@pytest.mark.parametrize("tier,sandbox", [("hard", "workspace-write"), ("standard", "workspace-write"),
+                                          ("hard", "read-only")])
+def test_probe_age_skips_only_the_probe(probe_policy, scope, tier, sandbox):
+    from subfleet import cli, render
+
+    spec = job(pinned_model="astra", tier=tier, sandbox=sandbox)
+    scope = probe_policy["models"]["astra"]["id"] if scope == "model" else scope
+    row = reading(PROBE_LANE, scope=scope, observed_at=TEN_MINUTES_AGO)
+    snapshot = view([lane(PROBE_LANE)], [row])
+    decision = evaluate(probe_policy, snapshot, spec)
+    assert decision.chosen_lane == PROBE_LANE
+    assert not probe_required(decision, spec)
+    detail = decision.evaluations[0]["candidate_details"][PROBE_LANE]
+    assert not detail["measured"] and not detail["ranking_measured"] and detail["headroom"] is None
+    assert snapshot["readings"][0]["label"] == "stale-provider"
+    assert not snapshot["lanes"][0]["measured"] and not fresh_provider(row, now=NOW)
+    for explanation in (render.why(decision), cli._format_decision(asdict(decision))):
+        assert "no usage probe needed" in explanation and "1800s" in explanation
+    busy = view([lane(PROBE_LANE)], [row], attempts=[attempt(PROBE_LANE)])
+    assert evaluate(probe_policy, busy, spec).chosen_lane is None
+
+
+@pytest.mark.parametrize("identity,model,changes,expected", [
+    (PROBE_LANE, "astra", {"pinned_lane": PROBE_LANE}, True),
+    ("claude-nonexistent", "opus", {}, True),
+    (PROBE_LANE, "astra", {"kind": "revive"}, True),
+    (PROBE_LANE, "astra", {"kind": "turn"}, False),  # C-26.9 already exempts turns
+    (PROBE_LANE, "astra", {"pinned_lane": PROBE_LANE, "unmeasured_reserve_reason": "fixture"}, True),
+])
+def test_probe_age_preserves_other_jobs(probe_policy, identity, model, changes, expected):
+    spec = job(pinned_model=model, sandbox="workspace-write", tier="hard", **changes)
+    snapshot = view([lane(identity)], [reading(identity, observed_at=TEN_MINUTES_AGO)])
+    decision = evaluate(probe_policy, snapshot, spec)
+    assert decision.chosen_lane == identity
+    assert probe_required(decision, spec) is expected
+    assert "probe_reading_age_s" not in decision.evaluations[0]["candidate_details"][identity]
+    if changes.get("unmeasured_reserve_reason"):
+        measured = evaluate(probe_policy, view([lane(identity)], [reading(identity)]), spec)
+        assert probe_required(measured, spec)
+
+
+@pytest.mark.parametrize("changes", [
+    {"observed_at": "2026-09-05T10:02:59Z"}, {"observed_at": "2026-09-05T10:33:01Z"},
+    {"reset": NOW}, {"reset": "2026-09-05T10:32:59Z"}, {"scope": "nonexistent-model"},
+    {"label": "admission-observed"}, {"label": "unknown"}, {"utilization": None},
+    {"utilization": float("nan")}, {"utilization": -.1}, {"utilization": False},
+    {"utilization": .85}, {"utilization": .99},
+])
+def test_probe_age_needs_usable_evidence(probe_policy, changes):
+    spec = job(pinned_model="astra", tier="hard", sandbox="workspace-write")
+    row = reading(PROBE_LANE, **{"observed_at": TEN_MINUTES_AGO, **changes})
+    decision = evaluate(probe_policy, view([lane(PROBE_LANE)], [row]), spec)
+    assert decision.chosen_lane == PROBE_LANE  # older evidence cannot reject the lane
+    assert probe_required(decision, spec)
+
+
+def test_probe_age_binds_the_worst_applicable_window(probe_policy):
+    spec = job(pinned_model="astra", tier="hard")
+    boundary = reading(PROBE_LANE, observed_at="2026-09-05T10:03:00Z", reset=None)
+    other = reading(PROBE_LANE, .85, scope="nonexistent-model", observed_at=TEN_MINUTES_AGO)
+    snapshot = view([lane(PROBE_LANE)], [boundary, other])
+    assert not probe_required(evaluate(probe_policy, snapshot, spec), spec)
+    other["scope"] = probe_policy["models"]["astra"]["id"]
+    snapshot = view([lane(PROBE_LANE)], [boundary, other])
+    assert probe_required(evaluate(probe_policy, snapshot, spec), spec)
+    elsewhere = view([lane(PROBE_LANE)], [reading("codex-absent", observed_at=TEN_MINUTES_AGO)])
+    assert probe_required(evaluate(probe_policy, elsewhere, spec), spec)
+
+
+def test_probe_age_ignores_invalid_windows_and_keeps_measured_decisions(probe_policy):
+    spec = job(task="build", tier="hard", sandbox="workspace-write")
+    invalid = reading(PROBE_LANE, float("nan"), window="five_hour", observed_at=TEN_MINUTES_AGO)
+    good = reading(PROBE_LANE, observed_at=TEN_MINUTES_AGO)
+    snapshot = view([lane(PROBE_LANE)], [invalid, good])
+    decision = evaluate(probe_policy, snapshot, spec)
+    assert decision.chosen_lane == PROBE_LANE and not probe_required(decision, spec)
+    # The exception only applies to unmeasured choices. A fresh window
+    # still wins over stale evidence, and a fresh floor still refuses.
+    old = {**invalid, "utilization": 1.0}
+    for utilization, chosen in ((.2, PROBE_LANE), (.85, None)):
+        snapshot = view([lane(PROBE_LANE)], [old, reading(PROBE_LANE, utilization)])
+        decision = evaluate(probe_policy, snapshot, spec)
+        assert decision.chosen_lane == chosen and not probe_required(decision, spec)
+        assert "no usage probe" not in decision.reason
+
+
+def test_probe_age_never_satisfies_or_overrides_reserve(probe_policy):
+    probe_policy["reserve"]["models"] = ["terra"]
+    reserved_id = probe_policy["models"]["terra"]["id"]
+    spec = job(pinned_model="astra", tier="hard")
+    rows = [reading(PROBE_LANE, observed_at=TEN_MINUTES_AGO, source="oauth-usage")]
+    assert evaluate(probe_policy, view([lane(PROBE_LANE)], rows), spec).chosen_lane is None
+    snapshot = view([lane(PROBE_LANE)], rows, [closure(PROBE_LANE, reserved_id)])
+    decision = evaluate(probe_policy, snapshot, spec)
+    assert decision.chosen_lane == PROBE_LANE and probe_required(decision, spec)
+    assert "no usage probe" not in decision.reason
+    assert evaluate(probe_policy, snapshot, {**spec, "kind": "turn"}).chosen_lane is None
 
 
 def test_provider_label_without_numeric_window_does_not_grant_second_slot(policy):

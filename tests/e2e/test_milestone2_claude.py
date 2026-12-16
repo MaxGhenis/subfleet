@@ -96,10 +96,11 @@ def test_credits_rejection_closes_model_and_retry_explains_exclusion(e2e):
     """C-4.5, C-9.1, C-9.4, C-9.6, C-9.8, C-11.5: rejected Fable retries with evidence."""
     scenario = "rejected-credits-fable"
     want = expected(scenario)
-    # Both fake lanes replay the rejection; two attempts give a terminal result.
+    # Both fake lanes replay the rejection. The first costs the job nothing (C-4.5),
+    # so one charged attempt on the second lane gives a terminal result.
     policy_path = e2e.root / "policy.json"
     policy = json.loads(policy_path.read_text())
-    policy["caps"]["max_attempts"] = 2
+    policy["caps"]["max_attempts"] = 1
     policy_path.write_text(json.dumps(policy))
     e2e.start(scenario=scenario)
     result = e2e.cli(*e2e.run_args("fable", "--wait"))

@@ -607,6 +607,7 @@ def core(tmp_path, monkeypatch):
     root = world.root
     (root / "jobs").mkdir(parents=True)
     daemon = object.__new__(Daemon)
+    daemon.stopping = threading.Event()
     daemon.root, daemon.store = root, Store(root / "state.sqlite3")
     daemon.policy, daemon.policy_digest = load_policy(DEFAULT_POLICY_PATH), "test"
     daemon._submit_lock = threading.Lock()
