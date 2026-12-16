@@ -271,7 +271,19 @@ def fresh_until(readings: Iterable[Mapping[str, Any]], *, now: str | datetime,
     return min(ends, default=None)
 
 
-def lane_horizons(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TTL_S) -> dict[str, datetime]:
+def probe_reading_until(reading: Mapping[str, Any], *, now: datetime, probe_reading_age_s: int) -> datetime | None:
+    """C-11.4: lifetime of usable provider evidence for the admission probe alone.
+
+    Undo latest_readings' TTL label on a copy. Keep fresh_provider's numeric,
+    observation and reset checks, and use the same end for C-6.3's recheck.
+    """
+    if reading.get("label") == "stale-provider":
+        reading = {**reading, "label": "provider"}
+    return fresh_until([reading], now=now, reading_ttl_s=probe_reading_age_s)
+
+
+def lane_horizons(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TTL_S,
+                  probe_reading_age_s: int | None = None) -> dict[str, datetime]:
     """C-6.3: per lane, the first instant after the view's `now` at which the
     clock alone may change how `scheduler.evaluate` judges that lane on the
     view's rows; a lane with no such instant is left out.
@@ -282,8 +294,8 @@ def lane_horizons(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TTL_S
     only that lane's readings and closures. So before its horizon a lane is
     judged as the view judged it: until one of its readings turns fresh (a
     future `observed_at`) or stops being fresh (`fresh_until`), a latest provider
-    window renews within its TTL or its renewal uncertainty ages out, or one
-    of its closures ends (`until_at`).
+    window renews within its TTL or its renewal uncertainty ages out, an
+    optional C-11.4 probe reading ages out or resets, or a closure ends (`until_at`).
     A window expired at its own observation is already unusable, so its reset
     before that observation adds no clock. Either can close a lane, not only open one (a
     reported closure on a reserved model gives its lane slack behind a probe,
@@ -308,6 +320,8 @@ def lane_horizons(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TTL_S
         row = _row(item)
         observed = _time(row["observed_at"])
         note(row["lane_id"], fresh_until([row], now=instant, reading_ttl_s=reading_ttl_s))
+        if probe_reading_age_s is not None:
+            note(row["lane_id"], probe_reading_until(row, now=instant, probe_reading_age_s=probe_reading_age_s))
         # C-11.3's renewal uncertainty and explanatory evidence both use the
         # recent-reading set. Even a stale-labelled row with no reset can
         # change reading_observed_at when it enters or leaves that set.
@@ -327,6 +341,7 @@ def lane_horizons(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TTL_S
 
 
 def decision_horizon(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TTL_S,
+                     probe_reading_age_s: int | None = None,
                      ends: Iterable[str | datetime] = ()) -> datetime | None:
     """C-6.3: the first instant after the view's `now` at which a routing decision
     taken on the view's rows may change with no row changing; None when nothing
@@ -335,8 +350,8 @@ def decision_horizon(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TT
     `scheduler.evaluate` judges and ranks through `fresh_provider`, C-11.3's
     renewed-window guard, and a closure's `until_at`, so its decision on these rows is the same at every
     instant before the earliest of: a reading turning fresh (its future
-    `observed_at`) or no longer fresh (`fresh_until`), a provider window's reset
-    even after its TTL, a closure ending (its
+    `observed_at`) or no longer fresh (`fresh_until`), a C-11.4 probe reading
+    reaching its own age limit or reset even after its TTL, a closure ending (its
     `until_at`), and each of `ends` (a confirmed override's `weekly_reset_at`,
     which puts the readings it held out back). Any of them can close a lane,
     not only open one: an override that ends shows a reading below the floor,
@@ -344,7 +359,8 @@ def decision_horizon(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TT
     probe (C-11.7) that turns `unmeasured` when the closure ends (review of
     f48df54). It is the earliest of every lane's own (`lane_horizons`) and of
     `ends`; C-6.3's check reads the lanes' own, never this fleet-wide one."""
-    clocks = [*lane_horizons(view, reading_ttl_s=reading_ttl_s).values(), *(_time(end) for end in ends)]
+    lanes = lane_horizons(view, reading_ttl_s=reading_ttl_s, probe_reading_age_s=probe_reading_age_s)
+    clocks = [*lanes.values(), *(_time(end) for end in ends)]
     return min(clocks, default=None)
 
 

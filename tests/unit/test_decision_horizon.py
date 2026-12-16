@@ -118,6 +118,88 @@ def decision(case: dict, instant: datetime) -> tuple:
              for row in made.evaluations])
 
 
+def old_probe_required(decision, job):
+    """C-11.4 at aa764dc70, frozen for valid generated jobs."""
+    if not decision.chosen_lane:
+        return False
+    if job.get("unmeasured_reserve_reason") or job.get("kind") == "revive":
+        return True
+    if job.get("kind") == "turn":
+        return False
+    evaluation = next(row for row in decision.evaluations if row["model"] == decision.chosen_model)
+    detail = evaluation["candidate_details"][decision.chosen_lane]
+    if (detail.get("reserve") or {}).get("requires_probe"):
+        return True
+    if not (job.get("sandbox") == "workspace-write" or job.get("tier") == "hard"):
+        return False
+    return not detail["measured"]
+
+
+def old_horizons(view):
+    """The clocks at aa764dc70, including recent evidence with a stale label."""
+    found = {}
+
+    def note(row, instant):
+        identity = row["lane_id"]
+        found[identity] = min(instant, found.get(identity, instant))
+
+    for row in view["readings"]:
+        if row["label"] not in ("provider", "stale-provider") or row["utilization"] is None:
+            continue
+        observed = capacity._time(row["observed_at"])
+        expiry = observed + timedelta(seconds=TTL)
+        if observed > T0:
+            note(row, observed)
+        elif T0 <= expiry:
+            note(row, expiry)
+        if row.get("resets_at") and max(T0, observed) < (reset := capacity._time(row["resets_at"])) <= expiry:
+            note(row, reset)
+    for row in view["closures"]:
+        if not row.get("released_at") and (until := capacity._time(row["until_at"])) > T0:
+            note(row, until)
+    return found
+
+
+def test_null_probe_age_keeps_the_decision_probe_and_both_clocks():
+    legacy = {**POLICY, "admission": dict(POLICY["admission"])}
+    legacy["admission"].pop("probe_reading_age_s")
+    outcomes = set()
+    for seed in range(400):
+        rng = random.Random(seed)
+        case = fleet(rng)
+        view, ends = view_at(case, T0)
+        job = dict(case["job"], sandbox=rng.choice(("workspace-write", "read-only")),
+                   kind=rng.choice(("dispatch", "dispatch", "turn", "revive")))
+        if seed % 10 == 0:
+            job.update(pinned_lane="codex-1", pinned_model="astra", kind="dispatch",
+                       unmeasured_reserve_reason="fixture")
+        made = scheduler.evaluate(POLICY, view, job)
+        assert made == scheduler.evaluate(legacy, view, job), seed
+        needed = scheduler.probe_required(made, job)
+        assert needed == old_probe_required(made, job), seed
+        outcomes.add(needed)
+        lanes = old_horizons(view)
+        assert capacity.lane_horizons(view, probe_reading_age_s=None) == lanes, seed
+        assert capacity.decision_horizon(view, probe_reading_age_s=None, ends=ends) == min(
+            [*lanes.values(), *ends], default=None), seed
+    assert outcomes == {False, True}
+
+
+def test_probe_age_and_reset_bound_both_horizons_after_ttl():
+    identity = "codex-nonexistent"
+    for reset_in, seconds in ((None, 1200), (1300, 1200), (3, 3)):
+        row = {"lane_id": identity, "scope": "account", "window": "seven_day", "utilization": .3,
+               "observed_at": iso(T0 - timedelta(minutes=10)), "label": "provider",
+               "resets_at": iso(T0 + timedelta(seconds=reset_in)) if reset_in else None}
+        view = capacity.build_view([lane(identity, "codex")], [row], now=T0)
+        assert capacity.lane_horizons(view) == {}
+        assert capacity.decision_horizon(view) is None
+        end = T0 + timedelta(seconds=seconds)
+        assert capacity.lane_horizons(view, probe_reading_age_s=1800) == {identity: end}
+        assert capacity.decision_horizon(view, probe_reading_age_s=1800) == end
+        assert capacity.decision_horizon(view, probe_reading_age_s=1800, ends=[T0]) == T0
+
+
 def clocks(case: dict, instant: datetime) -> tuple:
     """Every clock the evaluation reads, at `instant`."""
     return (tuple(capacity.fresh_provider(row, now=instant, reading_ttl_s=TTL) for row in case["readings"]),
