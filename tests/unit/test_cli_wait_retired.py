@@ -189,7 +189,13 @@ def test_c15_10_an_error_exit_still_says_what_it_skipped(scripted_cli, capsys, s
 
 
 @pytest.mark.parametrize("skip", sorted(SKIPS))
-def test_c15_10_restart_keeps_skipped_jobs_and_resets_the_window(scripted_cli, capsys, skip):
+def test_c15_10_restart_keeps_skipped_jobs_and_resets_the_window(scripted_cli, capsys, skip, monkeypatch):
+    # Each outage fits the window, but their combined pauses do not.
+    now = [0.0]
+    monkeypatch.setattr(client, "RESTART_WINDOW_S", 1.0)
+    monkeypatch.setattr(cli, "busy_pause", lambda streak: .75)
+    monkeypatch.setattr(cli.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
     scripted_cli["client"] = Scripted(client.ResponseLost("dropped"), SKIPS[skip](),
                                      DaemonUnavailable("gone"), {"jobs": [ended(LIVE, "failed", 3)]})
     assert run_cli(["wait", "--mine"]) == 3
@@ -432,21 +438,49 @@ def test_c15_10_property_wait_mine_waits_exactly_on_the_live_jobs(ledger_cli, ca
                         f"from the store while this wait ran: {shown}{more}")
 
 
+@pytest.mark.parametrize("as_json", [True, False])
+def test_c15_10_named_retired_outcome_counts_beside_a_live_job(scripted_cli, capsys, as_json):
+    saved = {**ended(OLD, "failed", 3), "retired": True}
+    scripted_cli["client"] = Scripted({"jobs": [saved, ended(LIVE, "running", None)], "timeout": True},
+                                      {"jobs": [ended(LIVE)], "timeout": False})
+    assert run_cli(["wait", OLD, LIVE] + (["--json"] if as_json else [])) == 3
+    out, err = capsys.readouterr()
+    assert not skipped_lines(err)
+    if as_json:
+        assert list(map(json.loads, out.splitlines())) == [saved, ended(LIVE)]
+    else:
+        assert not out
+        assert any(f"{OLD} FAILED rc=3" in line and " · retired" in line for line in err.splitlines())
+        assert f"{LIVE} SUCCEEDED" in err
+
+
 @given(live=LIVE_JOBS.filter(bool), plan=PLANS.filter(bool), fixed=st.booleans(), data=st.data())
 @settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-def test_c15_10_property_a_named_retired_job_exits_2(ledger_cli, capsys, live, plan, fixed, data):
-    """C-15.10, C-17.3 naming a job retention retired is exit 2 with its id, with or without
-    `--mine`, from either daemon; the CLI never skips a job its caller named."""
+def test_c15_10_property_named_wait_fails_exactly_for_missing_outcomes(ledger_cli, capsys, live, plan, fixed, data):
+    """C-15.10, C-17.3 only a job with no recorded outcome is unknown, even beside --mine."""
     n = next(EXAMPLES)
     jobs = [ended(f"20261102-120000-q{n}-live{k}", state, rc) for k, (state, rc) in enumerate(live)]
     ledger = Ledger(jobs, [], fixed=fixed)
     gone = [f"20261006-000000-q{n}-old{k}" for k in range(sum(plan))]
+    if fixed:
+        for job_id in gone:
+            if data.draw(st.booleans()):
+                state, rc = data.draw(st.sampled_from(live))
+                ledger.rows[job_id] = {**ended(job_id, state, rc), "retired": True}
     ledger_cli["ledger"] = ledger
     named = data.draw(st.lists(st.sampled_from(gone + [job["job_id"] for job in jobs]), min_size=1, unique=True)
                       .filter(lambda ids: any(job_id in gone for job_id in ids)))
     argv = ["wait", *named] + (["--mine"] if data.draw(st.booleans()) else [])
     capsys.readouterr()
-    assert run_cli(argv) == 2
+    code = run_cli(argv)
     err = capsys.readouterr().err
-    assert any(f"subfleet: unknown job {job_id}" in err for job_id in named if job_id in gone)
+    missing = set(named) - ledger.rows.keys()
+    if missing:
+        assert code == 2
+        assert any(f"subfleet: unknown job {job_id}" in err for job_id in missing)
+    else:
+        assert code == max(cli.exit_for_job(ledger.rows[j], quiet=True) for j in named)
+        lines = [line for line in err.splitlines() if line.startswith("subfleet wait: 2026")]
+        assert sorted(line.split()[2] for line in lines) == sorted(named)
+        assert {line.split()[2] for line in lines if "retired" in line} == set(named) & set(gone)
     assert not skipped_lines(err)

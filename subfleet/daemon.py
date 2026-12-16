@@ -124,6 +124,13 @@ def _helper_environment(function):
     return scoped
 
 
+def _prune_event(store: Store, job_id: str) -> dict | None:
+    return store.one(
+        "SELECT ts, CASE WHEN json_valid(data_json) THEN json_extract(data_json,'$.archive') END AS archive "
+        "FROM events WHERE job_id=? AND kind='retention.pruned' ORDER BY event_id DESC LIMIT 1",
+        (job_id,))
+
+
 def _explain_retirement(function):
     """Look for an archive only after the handler's store transaction has unwound."""
     @functools.wraps(function)
@@ -137,10 +144,7 @@ def _explain_retirement(function):
                 job_id = exc.details.get("job_id")
                 if refusals.checked("job_id", job_id):
                     from .retention_offload import retired_job
-                    event = self.store.one(
-                        "SELECT ts, CASE WHEN json_valid(data_json) THEN json_extract(data_json,'$.archive') END AS archive "
-                        "FROM events WHERE job_id=? AND kind='retention.pruned' ORDER BY event_id DESC LIMIT 1",
-                        (job_id,))
+                    event = _prune_event(self.store, job_id)
                     details = refusals.retired_job_details(retired_job(self.root, job_id, event))
                     if details and details["job_id"] == job_id:
                         message, fix = refusals.render(exc.reason, details)
@@ -5745,8 +5749,8 @@ class Daemon:
         job_ids = args.job_ids
         # C-15.10: ids this poll resolves itself (`--mine`, `--last`) were rows when
         # `list` read them, and retention (C-8.4) may retire one before the poll
-        # ends. Such a job is skipped and named in `retired`; an id the caller
-        # named is still unknown when its row is gone (`_job`).
+        # ends. Such a job is skipped and named in `retired`. Only caller-named
+        # jobs can be answered from a saved outcome.
         retired: set[str] | None = None
         if not job_ids:
             job_ids = [j["job_id"] for j in self.dispatch("list", {"mine": args.mine, "last": 1 if args.last else None})["jobs"]]
@@ -5795,11 +5799,22 @@ class Daemon:
         """The answer to a `wait` if every job has ended and every export is done.
 
         With `retired`, the poll resolved its own ids (C-15.10): a listed job whose
-        row retention has since deleted is added to it and left out. Without, a
-        missing row is an unknown job (exit 2)."""
+        row retention has since deleted is added to it and left out. A named
+        job needs either a row or a recorded terminal outcome."""
+        prunes = {}
         with self.store.snapshot():         # one committed state for the whole answer
             if retired is None:
-                jobs = [self._job(j) for j in job_ids]
+                jobs = []
+                for job_id in job_ids:
+                    try:
+                        jobs.append(self._job(job_id))
+                    except protocol.ProtocolError as exc:
+                        if exc.reason != "unknown-job" or not refusals.checked("job_id", job_id):
+                            raise
+                        event = _prune_event(self.store, job_id)
+                        if event is None:
+                            raise
+                        prunes[job_id] = event, exc
             else:
                 rows = {j: self.store.get_job(j) for j in job_ids}
                 retired.update(j for j, row in rows.items() if row is None)
@@ -5808,13 +5823,29 @@ class Daemon:
             pending_exports = any(self.store.one("SELECT 1 FROM leases WHERE holder=? AND (lease_key LIKE 'out:%' "
                                                  "OR lease_key LIKE 'push:%')", (j["job_id"],))
                                   for j in jobs if j["state"] == "succeeded")
-            if not all(j["state"] in TERMINAL for j in jobs) or pending_exports:
-                return None
-            for job in jobs:
-                attempt = self.store.one(
-                    "SELECT * FROM attempts WHERE job_id=? ORDER BY seq DESC LIMIT 1", (job["job_id"],))
-                job["attempt"] = shell_flags(attempt) if attempt is not None else None
-                job["notices"] = self.store.query("SELECT * FROM notices WHERE job_id=? ORDER BY notice_id", (job["job_id"],))
+            complete = all(j["state"] in TERMINAL for j in jobs) and not pending_exports
+            if complete:
+                for job in jobs:
+                    attempt = self.store.one(
+                        "SELECT * FROM attempts WHERE job_id=? ORDER BY seq DESC LIMIT 1", (job["job_id"],))
+                    job["attempt"] = shell_flags(attempt) if attempt is not None else None
+                    job["notices"] = self.store.query("SELECT * FROM notices WHERE job_id=? ORDER BY notice_id", (job["job_id"],))
+        # Release the snapshot (and its reader or store lock) before filesystem
+        # I/O. Validate every missing id even if another job is still running.
+        if prunes:
+            rows = {job["job_id"]: job for job in jobs}
+            for job_id, (event, unknown) in prunes.items():
+                try:
+                    from .retention_offload import retired_job
+                    saved = retired_job(self.root, job_id, event)
+                except Exception:
+                    raise unknown from None
+                if not saved or saved.get("job_id") != job_id or saved.get("state") not in TERMINAL:
+                    raise unknown
+                rows[job_id] = {"job_id": job_id, "state": saved["state"], "rc": saved["rc"], "retired": True}
+            jobs = [rows[j] for j in job_ids]
+        if not complete:
+            return None
         return {"jobs": [public_job(job) for job in jobs], "timeout": False, **_retired_field(retired)}
 
     def _running_s(self, job_id: str, *, finishing_attempt_id: str | None = None) -> float:

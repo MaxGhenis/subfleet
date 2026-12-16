@@ -11,7 +11,7 @@ replays that against the archive driver's own retirement and fails on the base.
 
 Now a poll that resolved its own ids skips a job whose row is gone and names it
 in the answer's `retired`, on a timeout as on an answer. An id the caller named
-is still unknown (exit 2). `runs --mine` reads its rows in one statement, so it
+needs a row or a verified saved outcome. `runs --mine` reads its rows in one statement, so it
 lists only what the store holds and has nothing to skip.
 
 Invariants, each executed below for every mix of job fates Hypothesis draws:
@@ -20,8 +20,8 @@ Invariants, each executed below for every mix of job fates Hypothesis draws:
 * its answer names exactly the session's live detached jobs, never a retired
   job, a turn, or another session's job;
 * `retired` is exactly the resolved jobs retired during the poll;
-* a wait that names a retired job raises `unknown-job`, exit 2, and one that
-  names only live jobs never does.
+* a named wait raises `unknown-job`, exit 2, exactly when it names a missing
+  job with no recorded outcome.
 """
 
 from __future__ import annotations
@@ -51,8 +51,8 @@ from tests.fake.test_turn_listing import add
 pytestmark = pytest.mark.retention_catch_up
 
 TERMINAL = ("succeeded", "failed", "cancelled", "lost")
-OLD = "20261006-004417-pr127-review-r6"
-LIVE = "20261102-115300-live-review"
+OLD = "20261006-004417-nonexistent-old"
+LIVE = "20261102-115300-nonexistent-live"
 HUB = "sess-hub"
 
 
@@ -122,7 +122,8 @@ def hub_session(state_daemon):  # noqa: F811
     """The hub's shape: an old finished job and a live one, both dispatched by one session."""
     daemon, _ = state_daemon
     add(daemon, OLD, created_at="2026-10-06T00:44:17Z", session=HUB)
-    add(daemon, LIVE, state="running", created_at="2026-11-02T11:53:00Z", session=HUB)
+    add(daemon, LIVE, state="running", created_at="2026-11-02T11:53:00Z", session=HUB,
+        workdir="/nonexistent-wait-repository")
     return daemon
 
 
@@ -161,19 +162,24 @@ def test_c15_10_real_retention_then_the_live_job_ends_answers_it_alone(hub_sessi
     assert answer["timeout"] is False and answer["retired"] == [OLD]
 
 
-def test_c15_10_real_retention_under_a_named_wait_is_still_an_unknown_job(hub_session):
-    """C-15.10, C-17.3 an id the caller named is the caller's word: once retention retires
-    it, the wait says so, exit 2, as it always did."""
+def test_c15_10_real_retention_under_a_named_wait_answers_both_jobs(hub_session):
+    """A job pruned while its neighbour runs still contributes its outcome."""
     daemon = hub_session
-    thread, out = in_thread(lambda: daemon.dispatch("wait", {"job_ids": [OLD, LIVE], "deadline_s": 2}))
+    thread, out = in_thread(lambda: daemon.dispatch("wait", {"job_ids": [OLD, LIVE], "deadline_s": 30}))
     until_watched(daemon)
     assert retire_everything_finished(daemon)["pruned"] == [OLD]
+    assert thread.is_alive()
+    daemon.store.update_job(LIVE, state="failed", rc=3, finished_at="2026-11-02T11:59:00Z")
+    daemon._notify()
     thread.join(15)
     assert not thread.is_alive()
-    error = out.get("error")
-    assert isinstance(error, protocol.ProtocolError), out
-    assert error.reason == "unknown-job" and int(error.code) == 2
-    assert str(error) == f"unknown job {OLD}"
+    assert "error" not in out, out
+    answer = out["answer"]
+    assert answer["timeout"] is False and "retired" not in answer
+    old, live = answer["jobs"]
+    assert old == {"job_id": OLD, "state": "succeeded", "rc": 0, "retired": True}
+    assert (live["job_id"], live["state"], live["rc"]) == (LIVE, "failed", 3)
+    assert "retired" not in live
 
 
 def test_c15_10_runs_mine_lists_only_what_the_store_holds_after_retention(hub_session):
@@ -253,7 +259,7 @@ def refusal(daemon, op="show", job_id=ARCHIVED):
     return json.loads(protocol.encode(protocol.refuse("example", caught.value)))["error"]
 
 
-@pytest.mark.parametrize("op", ["show", "why", "wait"])
+@pytest.mark.parametrize("op", ["show", "why"])
 def test_c17_1_retired_job_keeps_the_old_message_and_shows_the_restore_fix(archived, op, capsys):
     """C-15.10, C-16.2: old clients project just code, message and fix."""
     summary = retention_offload.read_summary(archived.root, ARCHIVED)
@@ -276,6 +282,73 @@ def test_c17_1_retired_job_keeps_the_old_message_and_shows_the_restore_fix(archi
         f"subfleet: unknown job {ARCHIVED}",
         f"  This job was retired by retention at {PRUNED} (failed, rc=23). Its work is archived.",
         f"  fix: {old.fix}"]
+
+
+def test_c15_10_named_wait_reads_summary_outside_store_and_waits_for_live_job(archived, monkeypatch):
+    (archived.root / "archive" / ARCHIVED / "rows.json").unlink()
+    add(archived, LIVE, state="running", created_at=PRUNED, session=HUB)
+    entered, release = threading.Event(), threading.Event()
+    read = retention_offload.retired_job
+    held = []
+
+    def slow_read(*args):
+        store = archived.store
+        held.append(store._holds_writer() or bool(getattr(store._local, "snapshot", None)))
+        entered.set()
+        assert release.wait(10)
+        return read(*args)
+
+    monkeypatch.setattr(retention_offload, "retired_job", slow_read)
+    thread, out = in_thread(lambda: archived.dispatch("wait", {"job_ids": [LIVE, ARCHIVED], "deadline_s": 30}))
+    try:
+        assert entered.wait(5)
+        other, listing = in_thread(lambda: archived.dispatch("list", {"mine": HUB}))
+        other.join(5)
+        assert not other.is_alive() and listing["answer"]["jobs"][0]["job_id"] == LIVE
+        assert held == [False]
+    finally:
+        release.set()
+    archived.store.update_job(LIVE, state="succeeded", rc=0, finished_at=PRUNED_AGAIN)
+    archived._notify()
+    thread.join(15)
+    assert not thread.is_alive() and "error" not in out, out
+    live, old = out["answer"]["jobs"]
+    assert live["job_id"] == LIVE and live["state"] == "succeeded"
+    assert old == {"job_id": ARCHIVED, "state": "failed", "rc": 23, "retired": True}
+
+
+@pytest.mark.parametrize("bad", ["no-event", "other-event", "missing", "unreadable", "wrong-id", "running", "error"])
+def test_c15_10_no_recorded_outcome_refuses_before_waiting(archived, bad, monkeypatch):
+    add(archived, LIVE, state="running", created_at=PRUNED)
+    path = archived.root / "archive" / ARCHIVED / "summary.json"
+    if bad == "no-event":
+        forget_prunes(archived)
+    elif bad == "other-event":
+        with archived.store.transaction() as conn:
+            conn.execute("UPDATE events SET job_id=? WHERE kind='retention.pruned'", (LIVE,))
+    elif bad == "missing":
+        path.unlink()
+    elif bad == "unreadable":
+        path.write_text("{")
+    elif bad == "error":
+        def unavailable(*args):
+            raise OSError("archive unavailable")
+        monkeypatch.setattr(retention_offload, "retired_job", unavailable)
+    else:
+        change = {"job_id": LIVE} if bad == "wrong-id" else {"state": "running"}
+        path.write_text(json.dumps({**json.loads(path.read_bytes()), **change}))
+    with pytest.raises(protocol.ProtocolError) as error:
+        archived.dispatch("wait", {"job_ids": [LIVE, ARCHIVED], "deadline_s": 10},
+                          client_gone=lambda: pytest.fail("waited before validating all ids"))
+    assert error.value.reason == "unknown-job" and int(error.value.code) == 2
+    assert str(error.value) == f"unknown job {ARCHIVED}"
+
+
+def test_c15_10_a_current_row_takes_precedence_over_a_prune(archived, monkeypatch):
+    add(archived, ARCHIVED, state="succeeded", created_at=PRUNED_AGAIN)
+    monkeypatch.setattr(retention_offload, "retired_job", lambda *a: pytest.fail("read an older archive"))
+    job, = archived.dispatch("wait", {"job_ids": [ARCHIVED]})["jobs"]
+    assert job["state"] == "succeeded" and job["rc"] == 0 and "retired" not in job
 
 
 @pytest.mark.parametrize("as_json", [True, False])
@@ -325,10 +398,13 @@ def test_c17_1_latest_prune_selects_the_archive_and_restore_name(reused):
     assert error["details"] == {"job_id": ARCHIVED, "archive": name, "retired_at": PRUNED_AGAIN,
                                 "state": "succeeded", "rc": 0}
     assert DaemonError(**error).fix == f"subfleet retention restore {name} --to <folder>"
+    answer = reused.dispatch("wait", {"job_ids": [ARCHIVED]})
+    assert answer["jobs"] == [{"job_id": ARCHIVED, "state": "succeeded", "rc": 0, "retired": True}]
     # A mismatched summary must never send the caller to the earlier job.
     path = reused.root / "archive" / name / "summary.json"
     path.write_text(json.dumps({**json.loads(path.read_bytes()), "job_id": "nonexistent-other"}))
     assert refusal(reused) == {"code": 2, "message": f"unknown job {ARCHIVED}", "fix": None}
+    assert refusal(reused, "wait") == refusal(reused)
 
 
 def forget_prunes(daemon):
@@ -379,12 +455,14 @@ def legacy(archived):
 def test_c17_1_older_summary_uses_prune_time_or_labels_archive_time(legacy, capsys):
     outcome = {"job_id": ARCHIVED, "state": "failed", "rc": 23}
     assert refusal(legacy)["details"] == {**outcome, "retired_at": PRUNED}
+    assert legacy.dispatch("wait", {"job_ids": [ARCHIVED]})["jobs"] == [{**outcome, "retired": True}]
     forget_prunes(legacy)
     # Even the only remaining archive can have a collision suffix.
     folder = legacy.root / "archive" / ARCHIVED
     name = f"{ARCHIVED}.3"
     folder.rename(folder.with_name(name))
     error = refusal(legacy)
+    assert refusal(legacy, "wait") == error
     assert error["details"] == {**outcome, "archived_at": BUILT, "archive": name}
     assert error["fix"] == f"subfleet retention restore {name} --to <folder>"
     assert cli._daemon_error(DaemonError(**error)) == 2
@@ -400,6 +478,7 @@ def test_c17_1_bad_saved_outcome_keeps_the_archive_hint(legacy, outcome):
         saved["rows"]["jobs"] = [{"job_id": ARCHIVED, **outcome}]
     path.write_text(json.dumps(saved) if outcome is not None else "[]")
     error = refusal(legacy)
+    assert refusal(legacy, "wait") == error
     assert error["details"] == {"job_id": ARCHIVED, "retired_at": PRUNED, "state": None, "rc": None}
     assert error["fix"] == f"subfleet retention restore {ARCHIVED} --to <folder>"
 
@@ -450,7 +529,7 @@ def test_c15_10_a_job_retired_before_the_poll_is_neither_listed_nor_named(state_
 
 @pytest.mark.parametrize("beside", [{}, {"mine": HUB}, {"last": True}], ids=["alone", "beside-mine", "beside-last"])
 @pytest.mark.parametrize("when", ["before", "during"])
-def test_c15_10_a_named_retired_job_is_still_unknown(state_daemon, beside, when):  # noqa: F811
+def test_c15_10_a_named_job_without_an_archive_is_still_unknown(state_daemon, beside, when):  # noqa: F811
     """C-15.10, C-17.3 a named id is never skipped, whatever resolver rides beside it, and
     whether its row went before the poll or during it."""
     daemon, _ = state_daemon
@@ -529,22 +608,29 @@ def test_c15_10_property_wait_mine_waits_exactly_on_the_live_jobs(state_daemon, 
     assert answered == {job_id: states[job_id] for job_id in by_fate["ended"]}
 
 
-@given(fates=JOBS.filter(bool), picks=st.lists(st.booleans(), min_size=8, max_size=8))
+@given(fates=JOBS.filter(bool), picks=st.lists(st.booleans(), min_size=8, max_size=8),
+       recorded=st.lists(st.booleans(), min_size=8, max_size=8))
 @settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-def test_c15_10_property_a_named_wait_fails_exactly_when_it_names_a_retired_job(state_daemon, fates, picks):  # noqa: F811
-    """C-15.10, C-17.3 for any named set: unknown-job (exit 2) when it names a job retired
-    before or during the poll, and an answer or a timeout when every named job is live."""
+def test_c15_10_property_named_wait_fails_exactly_for_missing_outcomes(state_daemon, fates, picks, recorded):  # noqa: F811
+    """C-15.10, C-17.3 each missing row needs its own recorded outcome."""
     daemon, _ = state_daemon
     session, by_fate, states = lay_out(daemon, fates, [])
     every = [job_id for fate in FATES for job_id in by_fate[fate]]
     named = [job_id for job_id, pick in zip(sorted(every), picks) if pick] or sorted(every)[:1]
     gone = set(by_fate["retired-before"]) | set(by_fate["retired-during"])
+    saved = {j for j, keep in zip(sorted(gone), recorded) if keep}
+    for job_id in saved:
+        folder = daemon.root / "archive" / job_id
+        folder.mkdir(parents=True)
+        (folder / "summary.json").write_text(json.dumps(
+            {"job_id": job_id, "created_at": BUILT, "state": states[job_id], "rc": None}))
+    missing = (gone - saved) & set(named)
     with retiring(daemon, by_fate["retired-during"]):
-        if gone & set(named):
+        if missing:
             with pytest.raises(protocol.ProtocolError) as error:
                 daemon.dispatch("wait", {"job_ids": named, "mine": session, "deadline_s": 0})
             assert error.value.reason == "unknown-job" and int(error.value.code) == 2
-            assert str(error.value).removeprefix("unknown job ") in gone & set(named)
+            assert str(error.value).removeprefix("unknown job ") in missing
             return
         answer = daemon.dispatch("wait", {"job_ids": named, "mine": session, "deadline_s": 0})
     assert "retired" not in answer
@@ -552,3 +638,5 @@ def test_c15_10_property_a_named_wait_fails_exactly_when_it_names_a_retired_job(
         assert answer == {"timeout": True}
     else:
         assert {job["job_id"] for job in answer["jobs"]} == set(named)
+        assert {job["job_id"]: job["state"] for job in answer["jobs"]} == {j: states[j] for j in named}
+        assert {job["job_id"] for job in answer["jobs"] if job.get("retired")} == saved & set(named)

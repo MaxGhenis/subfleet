@@ -15,12 +15,9 @@ each run checked against `reference`, an independent statement of the rule:
 
 * W1 the exit is 0 only when every requested job was answered terminal and
   succeeded; once all were answered, the exit is theirs;
-* W2 with `--timeout T` the wait ends by T plus one poll budget (in fact by T
-  plus the under-0.2 s poll an immediate answer's pause may follow), and exits
-  124 only once T has passed;
+* W2 with `--timeout T` the wait ends by T and exits 124 only once T has passed;
 * W3 the wait stops at the first poll the rule stops it at, so never inside the
-  restart window, and a daemon gone for good ends it within the window, one
-  poll budget and one pause of when the outage's first failed poll failed;
+  restart window, and no poll or pause runs past the end of that window;
 * W4 no job outside the requested set changes the exit, the polls or the time
   (C-17.3);
 * W5 nothing is sent but `wait`, for requested jobs only;
@@ -399,6 +396,9 @@ def test_c15_4_each_outage_has_its_own_window(fake, capsys, monkeypatch):
     at the first poll each outage fails. Two outages of 1.2 s against a 2 s window
     pass; one window across both would have run out."""
     monkeypatch.setattr(client_module, "RESTART_WINDOW_S", 2.0)
+    # Leave time for the daemon's .2 s answer inside each window. Random
+    # backoff can otherwise put the first reconnect just before expiry.
+    monkeypatch.setattr(cli, "busy_pause", lambda streak: .1)
     fake.start(original_process())
     fake.hold = .2
 
@@ -436,27 +436,29 @@ def test_c15_4_a_daemon_gone_for_good_ends_the_wait_after_the_window(fake, capsy
     assert wait(JOB) == int(Exit.DAEMON_UNAVAILABLE)
     ended = time.monotonic()
     joined()
-    # The window, then at most one pause (C-16.7's 1 s cap) and some scheduling slack.
-    assert 1.5 <= ended - stopped[0] <= 1.5 + 1.0 + 2.0, ended - stopped[0]
+    # The window and scheduling slack.
+    assert 1.5 <= ended - stopped[0] <= 1.5 + 2.0, ended - stopped[0]
     err = capsys.readouterr().err
     assert err.splitlines()[-1] == f"subfleet wait: the job's state is unknown. Check with subfleet runs show {JOB}"
     assert "the 1.5s restart window from its first failed poll has passed" in err
     assert "no daemon at" in err and "subfleet daemon start" in err
+    assert "jobs may still be running" in err
     assert not LINE.findall(err)
 
 
 def test_c15_4_a_daemon_that_drops_every_poll_ends_the_wait_after_the_window(fake, capsys, monkeypatch):
-    """Lost answers past the window end the wait as a lost answer always did: exit 1."""
+    """Repeated lost answers also exhaust the restart window with exit 69."""
     monkeypatch.setattr(client_module, "RESTART_WINDOW_S", 1.5)
     fake.drop = True
     fake.start(original_process())
     started = time.monotonic()
-    assert wait(JOB) == int(Exit.OPERATIONAL)
-    assert 1.5 <= time.monotonic() - started <= 1.5 + 1.0 + 2.0
+    assert wait(JOB) == int(Exit.DAEMON_UNAVAILABLE)
+    assert 1.5 <= time.monotonic() - started <= 1.5 + 2.0
     err = capsys.readouterr().err
     assert err.splitlines()[-1] == f"subfleet wait: the job's state is unknown. Check with subfleet runs show {JOB}"
     assert "the 1.5s restart window from its first failed poll has passed" in err
     assert "the daemon closed the connection without a response" in err
+    assert "jobs may still be running" in err
     assert fake.polls() >= 3 and only_waits_for(fake, [JOB])
 
 
@@ -676,6 +678,88 @@ def scripted_wait(monkeypatch, replies, *, ids=(JOB,), **options):
 
 
 STILL_RUNNING = {"timeout": True, "jobs": [{"job_id": JOB, "state": "running"}]}
+
+
+def test_c15_4_wait_mine_resolves_again_after_reconnect(monkeypatch, capsys):
+    first = {"job_id": JOBS[1], "state": "succeeded", "rc": 0}
+    new = {"job_id": JOBS[0], "state": "failed", "rc": 3}
+    code, polls = scripted_wait(monkeypatch, [
+        {"jobs": [first, *STILL_RUNNING["jobs"]], "timeout": True}, ResponseLost(LOST),
+        {"timeout": True}, {"jobs": [new], "timeout": False}],
+        ids=(), mine="nonexistent-session", timeout=200, json=True)
+    out, err = capsys.readouterr()
+    assert code == 3 and list(map(json.loads, out.splitlines())) == [new, first]
+    assert [p["job_ids"] for p in polls] == [[], [JOB], [], []]
+    assert all(p["mine"] == "nonexistent-session" for p in polls)
+    assert LINE.findall(err) == ["answered again"]
+
+
+def test_c15_4_wait_mine_still_times_out_after_partial_progress_and_reconnect(monkeypatch, capsys):
+    first = {"job_id": JOBS[0], "state": "succeeded", "rc": 0}
+    code, _ = scripted_wait(monkeypatch, [
+        {"jobs": [first, *STILL_RUNNING["jobs"]], "timeout": True}, ResponseLost(LOST),
+        {"timeout": True}], ids=(), mine="nonexistent-session", timeout=80, json=True)
+    job, outstanding = map(json.loads, capsys.readouterr().out.splitlines())
+    assert code == 124 and job == first and outstanding["timeout"]
+
+
+def test_c15_4_wait_reports_a_job_finished_before_restart_once(monkeypatch, capsys):
+    first = {"job_id": JOBS[0], "state": "failed", "rc": 3}
+    last = {"job_id": JOB, "state": "succeeded", "rc": 0}
+    code, polls = scripted_wait(monkeypatch, [
+        {"jobs": [first], "timeout": True}, ResponseLost(LOST), {"jobs": [first, last]}],
+        ids=(JOB, JOBS[0]), json=True)
+    out, err = capsys.readouterr()
+    assert code == 3 and list(map(json.loads, out.splitlines())) == [first, last]
+    assert [p["job_ids"] for p in polls] == [[JOBS[0], JOB], [JOB], [JOB]]
+    assert LINE.findall(err) == ["answered again"]
+
+
+@pytest.mark.parametrize("window,timeout,expected", [
+    (.01, None, 69), (.01, .01, 124), (3.0, .01, 124), (3.0, None, 69),
+    (3.0, 2.0, 124), (3.0, 3.0, 124), (3.0, 4.0, 69)])
+def test_c15_4_reconnect_bounds_each_pause_and_poll(monkeypatch, capsys, window, timeout, expected):
+    clock, polls = Clock(), []
+
+    def call(op, args, *, timeout, **kwargs):
+        polls.append((clock.now, timeout))
+        if len(polls) > 1:
+            clock.sleep(timeout)
+        raise ResponseLost(LOST)
+
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cli, "busy_pause", lambda streak: .25)
+    monkeypatch.setattr(client_module, "RESTART_WINDOW_S", window)
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    code = cli.wait_jobs(SimpleNamespace(), [JOB], timeout=timeout)
+    end = min(window, timeout) if timeout is not None else window
+    assert clock.now == end
+    assert polls[1:] == ([] if end <= .25 else [(.25, end - .25)])
+    assert code == expected
+    err = capsys.readouterr().err
+    assert ("jobs may still be running" in err) == (expected == 69)
+    assert ("restart window" in err) == (expected == 69)
+
+
+def test_c15_4_an_answer_just_after_the_restart_window_counts(monkeypatch, capsys):
+    """The daemon answered, so the wait must not say that it hasn't."""
+    clock, done = Clock(), {"jobs": [{"job_id": JOB, "state": "succeeded", "rc": 0}]}
+    replies = iter([ResponseLost(LOST), done])
+
+    def call(op, args, *, timeout, **kwargs):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        clock.sleep(timeout + .01)
+        return reply
+
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cli, "busy_pause", lambda streak: .25)
+    monkeypatch.setattr(client_module, "RESTART_WINDOW_S", 3.0)
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    assert cli.wait_jobs(SimpleNamespace(), [JOB], timeout=None) == 0
+    err = capsys.readouterr().err
+    assert f"{JOB} SUCCEEDED" in err and "restart window" not in err
 
 
 def test_c15_4_a_timeout_during_an_outage_does_not_say_running(monkeypatch, capsys):
@@ -909,7 +993,7 @@ class ModelDaemon:
 FAILED_CONNECT = {"refused": REFUSED, "respawned": REFUSED, "gone": GONE}
 
 
-def reference(log, *, reached: bool, alive, timeout, window: float, hook: bool = False) -> dict:
+def reference(log, *, reached: bool, alive, timeout, window: float, hook: bool = False, elapsed=None) -> dict:
     """C-15.4 and C-16.7 restated, in three passes over what each poll got, apart
     from the loop's own branches: what the wait must have done, and every line
     about the daemon it must have printed (CLI only; the hook prints none).
@@ -921,8 +1005,8 @@ def reference(log, *, reached: bool, alive, timeout, window: float, hook: bool =
        busy daemon, and alive, or unknown under `--timeout`; the hook asks only
        that the lock not say dead), or `fail`.
     2. An outage is a run of `fail`s with no `answer` between; it starts when its
-       first fail failed. A fail more than `window` after that start gives up,
-       unless `--timeout` has passed as well, which then wins.
+       first fail failed. The CLI gives up at the window boundary even between
+       polls. The hook checks on failures. A simultaneous timeout wins.
     3. The wait stops at the first `absent`, `cut`, give-up, or answer after which
        every requested job has been reported; or at `--timeout` between polls.
     """
@@ -951,7 +1035,10 @@ def reference(log, *, reached: bool, alive, timeout, window: float, hook: bool =
             verdicts.append(kind)
             continue
         start = at if start is None else start
-        if at - start <= window:
+        if not hook and (timeout is None or start + window < timeout) and (
+                at >= start + window or len(verdicts) == len(log) - 1 and elapsed >= start + window):
+            verdicts.append("give-up")
+        elif at - start <= window:
             verdicts.append("fail")
         elif timeout is not None and at >= timeout and not hook:
             verdicts.append("timeout")
@@ -972,7 +1059,8 @@ def reference(log, *, reached: bool, alive, timeout, window: float, hook: bool =
         elif verdict in ("fail", "give-up", "timeout"):
             failing, busy_then = kind, False
         if verdict == "give-up":
-            lines.append(f"subfleet wait: the daemon has not answered for {at - answered_then:.0f}s, "
+            end = at if hook else elapsed
+            lines.append(f"subfleet wait: the daemon has not answered for {end - answered_then:.0f}s, "
                          f"and the {window:g}s restart window from its first failed poll has passed")
         if verdict in ("give-up", "absent"):
             lines += ([f"subfleet: {LOST}"] if kind == "lost"
@@ -1023,7 +1111,7 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
     code, model, elapsed, err = run_wait(script, tail, alive, outcomes, count, timeout,
                                          reached, window, outsiders=True)
     requested = model.requested
-    expected = reference(model.log, reached=reached, alive=alive, timeout=timeout, window=window)
+    expected = reference(model.log, reached=reached, alive=alive, timeout=timeout, window=window, elapsed=elapsed)
     verdicts, stop = expected["verdicts"], expected["stop"]
     last = len(model.log) - 1
 
@@ -1038,11 +1126,11 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
     assert stop is None or stop == last, (stop, last, verdicts)
     lines = list(expected["lines"])
     if stop is not None and verdicts[stop] in ("absent", "give-up"):
-        assert code == (int(Exit.OPERATIONAL) if model.log[stop][1] == "lost"
-                        else int(Exit.DAEMON_UNAVAILABLE))
+        assert code == int(Exit.DAEMON_UNAVAILABLE)
         if verdicts[stop] == "absent":
             assert stop == 0                                     # C-17.5: at once
         else:
+            assert "jobs may still be running" in err
             assert "state is unknown" in err.splitlines()[-1] and "subfleet runs" in err.splitlines()[-1]
     else:
         # W1: once every requested job was answered, the exit is theirs; else 124.
@@ -1072,15 +1160,18 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
 
     # W2: `--timeout` bounds every path.
     if timeout is not None:
-        assert elapsed <= timeout + POLL_BUDGET_S
-        assert elapsed <= timeout + .2 + 1e-6, (elapsed, timeout)
-    # W3: a daemon gone for good ends the wait within the window of its outage, counted
-    # from when the outage's first failed poll failed.
-    if timeout is None and tail != "done" and model.tail_started is not None:
-        starts = [model.log[index][0] for index, verdict in enumerate(verdicts)
-                  if verdict == "fail" and (index == 0 or verdicts[index - 1] != "fail")]
-        if starts:
-            assert elapsed <= starts[-1] + window + POLL_BUDGET_S + 1.0 + EPS, (elapsed, starts)
+        assert elapsed <= timeout + 1e-9, (elapsed, timeout)
+    # W3: every outage is bounded, even if the next poll would have succeeded.
+    end = None
+    for (at, *_), verdict in zip(model.log, verdicts):
+        if end is not None:
+            assert at <= end + 1e-9
+        if verdict == "answer":
+            end = None
+        elif verdict in ("fail", "give-up") and end is None:
+            end = at + window
+    if end is not None:
+        assert elapsed <= end + 1e-9
 
     # W4: the outsiders the daemon mentioned changed nothing.
     alone = run_wait(script, tail, alive, outcomes, count, timeout, reached, window, outsiders=False)
