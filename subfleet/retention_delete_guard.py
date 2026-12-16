@@ -203,8 +203,13 @@ class GitReadGuard:
         Validate those paths as well as ordinary Git storage before it runs.
         An excluded or unprovable pointer refuses this candidate; it never
         silently removes a live job from the dependency census.
+
+        The normal census also discovers a finished job while its export is
+        pending. That export needs only the place it is written to (C-8.4), so
+        here no checkout of a finished job is read, and one in an excluded
+        repository refuses nothing: its outputs are told apart by path.
         """
-        rows = list(read(dependencies._DISCOVERING, ()))
+        rows = list(read(dependencies._LIVE, ()))
         for row in rows:
             if dependencies.needed(dependencies._loads(row["submitted"])) is not None or not row["workdir"]:
                 continue
@@ -243,7 +248,14 @@ class GitReadGuard:
         def prepared(sql: str, params: tuple):
             return rows if sql == dependencies._DISCOVERING else read(sql, params)
 
-        return dependencies.legacy(prepared)
+        found = dependencies.legacy(prepared)
+        for row in read(dependencies._EXPORTING, ()):
+            if dependencies.needed(dependencies._loads(row["submitted"])) is not None:
+                continue                    # submit recorded where it goes, as resolved then
+            for path in (row["job_out_path"], row["out_path"]):     # the job's row and its lease can differ
+                if path:
+                    found.outputs[dependencies.key(path)] = self.excluder.place(path)
+        return found
 
     def discover(self, cwd: Path) -> Path | None:
         current = self.resolve(cwd)

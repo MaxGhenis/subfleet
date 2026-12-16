@@ -530,6 +530,10 @@ class Places(dict):
     def __init__(self):
         super().__init__()
         self.incomplete: dict[str, list[dict[str, str]]] = {}
+        #: For the operator's delete alone (`GitReadGuard.legacy`): each place a
+        #: legacy job's pending export is written to, as recorded -> as resolved,
+        #: or None where only a read in an excluded place could settle it.
+        self.outputs: dict[str, str | None] = {}
 
 
 def legacy(read: Read) -> Places:

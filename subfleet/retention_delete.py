@@ -277,18 +277,39 @@ class Excluder:
     and the root's own entry, never what is in it."""
 
     def __init__(self, roots: Iterable[str]):
-        spellings: set[str] = set()
+        #: Each spelling -> where it is, or None for a root whose links cannot be followed.
+        self.places: dict[str, str | None] = {}
         for root in roots:
-            spellings.add(folders.fold(os.path.normpath(root)))
+            spelled = folders.fold(os.path.normpath(root))
+            self.places[spelled] = None
             try:
-                spellings.add(folders.fold(os.path.realpath(root)))
+                real = folders.fold(os.path.realpath(root))
+                self.places.setdefault(real, None)
+                try:
+                    os.path.realpath(root, strict=True)     # raises for a loop, which the call above spells as given
+                except FileNotFoundError:
+                    pass                                    # nothing is there, so no link to follow
             except (OSError, ValueError):
-                pass
-        self.roots = tuple(sorted(spellings))
+                continue
+            self.places[spelled] = self.places[real] = real
+        self.roots = tuple(sorted(self.places))
 
     def covers(self, path: str) -> bool:
         folded = folders.fold(os.path.normpath(path))
         return any(folders.within(folded, root) for root in self.roots)
+
+    def place(self, path: str) -> str | None:
+        """Where `path` is, folded, or None where only a read in an excluded
+        place could settle it. In an excluded root that is where the root is and
+        the rest as spelled: nothing in there is read, so no link in there is seen."""
+        if not os.path.isabs(path) or ".." in path.split("/"):
+            return None
+        folded = _key(path)
+        for root, real in self.places.items():
+            if folders.within(folded, root):
+                return None if real is None else real + folded[len(root):]
+        where, _ = self.resolve(path, "/")
+        return None if where is None else _key(where)
 
     def resolve(self, text: str, base: str) -> tuple[str | None, str | None]:
         """(`text` resolved, None), or (None, why): `excluded`, or why it could
@@ -1735,6 +1756,9 @@ class DeletePath:
             legacy = guard.legacy(self.store.query) if guard is not None else dependencies.legacy(self.store.query)
         except (rgit.GitError, OSError) as exc:
             return f"dependency-incomplete: {exc}"
+        for path, place in legacy.outputs.items():
+            if place is None or _inside(place, folder):     # inside as spelled: `dependents` below
+                return f"pending-export: a finished job's answer goes to {path}, which is or may be in this tree"
         reason = ret._pin_reasons(self.store, self.explicit, None, pins=self.pins, turn_keep_s=self.turn_keep_s,
                                   only=job_id, hosted=hosted, root=self.root, legacy=legacy).get(job_id)
         if reason is not None:
