@@ -267,7 +267,7 @@ def test_everyday_words_in_prose_do_not_keep_an_archive_here(synthetic, text):
     assert dry(a)["batch_archives"] == 1
     stored(a, "attempt/stream.jsonl", json.dumps({"text": text}).encode() + b"\n")
     assert dry(a)["batch_archives"] == 1
-    (a.internal / "rows.json").write_text(json.dumps(a.rows(other=text)))
+    (a.internal / "rows.json").write_text(json.dumps(a.rows(message=text)))
     assert dry(a)["batch_archives"] == 1
 
 
@@ -313,6 +313,418 @@ def test_a_registrations_messages_are_prose_and_its_refs_are_not(synthetic, path
         held(a, rule, "what-was-wrong")
     else:
         assert dry(a)["batch_archives"] == 1
+
+
+@pytest.fixture
+def policy(tmp_path):
+    path = tmp_path / "nonexistent-cleared"
+    path.write_text('{"repositories":[]}')
+    return screen.load(path)
+
+
+# Each input is the sole evidence in a free-text body. The controls also
+# pin the Unicode boundaries, deliberate omissions and conservative holds.
+@pytest.mark.parametrize("ordinary,evidence", [
+    ("The build was red.", "the was round 7 microdata"),
+    ("it was\nslow", "use ons weights"), ("Was it?", "Was wave 2"),
+    ("three add-ons", "oNs data"), ("it was fine", "was’s weights"),
+    ("the build was ready", "was's files"), ("onset", "ons's files"),
+    ("add-ons", "ons's survey"), ("it was blank", "the ons 2021 release"),
+    ("Was it ready?", "the was data from 2021"), ("it was green", "dataset from the was"),
+    ("it was green", "was raw input weights"), ("it was red", "release from was"),
+    ("it was clear", "microdata from was"), ("it was clear", "was sample survey"),
+    ("it was clear", "the was round"), ("it was clear", "was 3 more words wave"),
+    ("it was clear", "'was'"), ("add-ons", "(ons)"), ("Was it?", "[was]"),
+    ("Was it?", "**was**"), ("wasp", "$was"), ("add-ons", "${ons}"),
+    ('{"wasp":"raw"}', '{"was":"raw"}'), ('{"source":"one"}', '{"source":"ons"}'),
+    ("WASs", "WAS"), ("onss", "ONS"), ("LFSs", "the lfs quarter"),
+    ("wasData", "WAS’s weights"), ("myONS", "ons"), ("rawWas2019", "$lfs"),
+    ("FRSFile", "LFS pointer"), ("wasp-wave7.tab", "was-wave7.tab"),
+    ("one-release.csv", "ons-release.csv"), ("nonexistent-r7.dta", "was-r7.dta"),
+    ("nonexistent-round-7.dta", "was-round-7.dta"), ("neutral.w7.tab", "was.w7.tab"),
+    ("wasp-2018", "was-2018"), ("wasp_2018.tab", "was_2018.tab"),
+    ("/nonexistent/", "/was/"), ("file_one", "file_ons"),
+    ("/data/raw-wasp-v2.csv", "/data/raw-was-v2.csv"), ("/tmp/raw-wasp", "/tmp/raw-was"),
+    (r"C:\data\wasp\person.tab", r"C:\data\was\person.tab"),
+    ("/data/one-release.csv", "/data/ons-release.csv"), ("/tmp/raw-wasp/", "/tmp/raw-was/"),
+    (r"C:\wasp.csv", r"C:\was.csv"), ("C:wasp", "C:was"),
+    ("cd wasp", "cd was"), ("cd 'wasp'", "cd 'was'"), ("cd wasp", 'cd "was"'),
+    ("nonexistent", "was-file"), ("nonexistent", "was_file"), ("nonexistent", "raw-was"),
+    ("nonexistent", "raw_was"), ("nonexistent", "was.txt"), ("nonexistent", "was/child"),
+    ("nonexistent", "/tmp/was"), ("nonexistent", r"was\foo"), ("nonexistent", r"dir\was"),
+    ("nonexistent", "/data/was-wave7.tab"), ("nonexistent", "add-ons.csv"),
+    ("https://x/neutral", "https://x/raw-ons-wave2.csv"), ("https://x/", "https://x/?survey=ons"),
+    ("[raw](neutral.tab)", "[raw](was-wave7.tab)"), ("https://x/neutral", "https://x/was/raw"),
+    ("one.gov.uk", "ons.gov.uk"), ("[raw](neutral)", "[raw](was)"),
+    ("git lfs pull", "--survey=LFS"), ("git-lfs", "DATA=lfs.csv"),
+    ("GIT_LFS_SKIP_SMUDGE=1", "digit-LFS.csv"), ("filter=lfs diff=lfs", "git\nLFS microdata"),
+    ("git lfs", "git\nLFS"), ("git-lfs pull", "legit lfs survey"),
+    ("git  lfs pull", "git/lfs/source.csv"), ("merge=lfs", "source=LFS2021"),
+    ("git lfs", "git LFS2021"), ("git-lfs", "git-lfs.csv"), ("filter=lfs", "filter=lfs.csv"),
+    ("diff=lfs", "mydiff=lfs"), ("git-lfs", "digit-LFS"), ("git lfs", "legit lfs"),
+    ("git lfs", "git/lfs/"), ("git lfs", "git—lfs"), ("git lfs", "git_lfs"),
+    ("git lfs", "git lfs/raw"), ("git-lfs", "/nonexistent/git-lfs"),
+    ("GIT_LFS_PATH", "NOTGIT_LFS_PATH"), ("git-lfs", "GIT_LFS_"),
+    ("git lfs pull", "git -C repo lfs pull"), ("git lfs", "filter.lfs.smudge"),
+    ("frs123456789", "frs1"), ("frs123456789", "frs12345678"), ("2019frs", "frs20192020"),
+    ("frsFile", "frs_2019_20"), ("frsFile", "FRS-2019/20"), ("frsFile", "frs-2021v2.csv"),
+    ("frsFile", "frs1920"), ("frsFile", "frs19_20"), ("frsFile", "frs2019.csv"),
+    ("lcfsFile", "lcfs2021_22.dta"), ("wasp7.tab", "was7.tab"), ("onss", "ons42"),
+    ("hbai2021v222", "hbai2021v2"), ("frs2021v2data", "frs2021v2.csv"),
+    ("lfs2021q5", "lfs2021q1"), ("frs19q0", "frs19q1"), ("WASwave1", "wasW7.tab"),
+    ("WAS7abc", "WAS7a"), ("frs²", "frs９９"), ("éFRS", "frs٢٠١٩"),
+    ("FRSé", "frſ"), ("ｗａｓ", "WAſ"), ("wa\ns", "ſpi"), ("FR\nS", "spı"),
+    ("F.R.S.", "e\u0301FRS"), ("F-R-S", "Family\nResources Survey"),
+    ("wealth of nations", "wealth and\nassets survey"), ("wealth of nations", "Wealth & Assets Survey"),
+    ("wealth of nations", "Wealth&Assets\nSurvey"), ("living expenses", "Living Costs & Food Survey"),
+    ("living expenses", "Living Costs and Food Survey"), ("hours", "Annual Survey of Hours & Earnings"),
+    ("hours", "Annual Survey of Hours and Earnings"), ("family", "Family Resource Survey"),
+    ("APS", "Annual Population Survey"), ("HSE", "Health Survey for England"),
+    ("ELSA", "English Longitudinal Study of Ageing"), ("NCDS", "Families and Children Study"),
+    ("MCS", "Families & Children Study"), ("CSEW", "QLFS"), ("UK-HLS", "UKLFS"),
+    ("SRS", "APSP"), ("APPS", "apsp"), ("/dev/spi0", "spi2019"),
+    ("spi1", "spi201920"), ("spi0.0", "spi20192020"), ("SPI12345678", "SPI bus"),
+    ("java.util.Service", "java.util.spi.ToolProvider"), ("character", "ETB character"),
+    ("Amazon store", "Amazon EFS"), ("cache", "SLC cache"), ("NAND", "SLC NAND"),
+    ("app.tmp", "app.dwp"), ("data centre", "UK data centre"),
+])
+def test_prose_pairs(policy, ordinary, evidence):
+    policy.check(ordinary, "records", prose=True)
+    with pytest.raises(screen.Hold, match="excluded job record"):
+        policy.check(evidence, "records", prose=True)
+
+
+@pytest.mark.parametrize("text,pattern", [
+    ("it was fine", "was"), ("three add-ons", "ons"), ("git lfs", "lfs"), ("spi1", "spi"),
+])
+def test_operator_overrides_every_exception(policy, text, pattern):
+    policy.check(text, "records", prose=True)
+    policy.path.write_text(json.dumps({"repositories": [], "patterns": [pattern]}))
+    with pytest.raises(screen.Hold, match="excluded job record"):
+        screen.load(policy.path).check(text, "records", prose=True)
+
+
+@pytest.mark.parametrize("key", ["prompt", "message", "text", "note", "notes"])
+def test_only_free_text_values_allow_prose(policy, key):
+    scan = screen._Scan(policy)
+    scan.strings({key: "it was fine"}, "records")
+    for record in ({key: "was-wave7.tab"}, {"other": "it was fine"}, {"was": "neutral"},
+                   {key: {"argv": ["was"]}}, {"command": [{key: "was"}]}, {"push_branch": {key: "was"}},
+                   {"arguments": [{key: "was"}]}, {key: ["was"]}):
+        with pytest.raises(screen.Hold, match="excluded job record"):
+            scan.strings(record, "records")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("workdir", "/project/raw-was-wave7"), ("worktree", "/w/uk-ons-data"), ("cwd", "/repo/uk-ons-data"),
+    ("push_branch", "import-was-data"), ("command", "read was-wave7.tab"), ("argv", ["cat", "ons-table.csv"]),
+    ("unknown", "was"), ("prompt_path", "was"), ("source", "ons"),
+])
+def test_structured_rows_are_strict(synthetic, field, value):
+    a = synthetic(1, bundle=False)
+    rows = a.internal / "rows.json"
+    rows.write_text(json.dumps(a.rows(provider={field: "neutral"})))
+    assert dry(a)["batch_archives"] == 1
+    for datum in (value, ["was"] if field == "argv" else "was"):
+        rows.write_text(json.dumps(a.rows(provider={field: datum})))
+        held(a, "records")
+
+
+@pytest.mark.parametrize("leaf", ["launch.json", "stdout", "stream.jsonl", "stream.frozen-nonexistent.jsonl"])
+def test_nested_provider_fields(synthetic, leaf):
+    a = synthetic(1, bundle=False)
+    for key in ("text", "command", "unknown", "cwd", "argv"):
+        value = ["was"] if key == "argv" else "it was fine"
+        raw = json.dumps({"item": {"notes": [{key: value}]}}).replace("was", r"w\u0061s")
+        stored(a, "attempt/" + leaf, raw.encode())
+        if key == "text":
+            assert dry(a)["batch_archives"] == 1
+        else:
+            held(a, "records")
+
+
+@pytest.mark.parametrize("leaf", ["command.txt", "cmd", "argv", "cwd", "workdir", "working-directory", "launch"])
+def test_standalone_command_and_directory_records(synthetic, leaf):
+    a = synthetic(1, bundle=False)
+    for path in ("prompt.md", leaf):
+        stored(a, path, b"it was fine")
+        if path == leaf:
+            held(a, "records")
+        else:
+            assert dry(a)["batch_archives"] == 1
+
+
+def test_chunk_boundaries_and_deadline(policy, monkeypatch):
+    scan = screen._Scan(policy)
+    pad = "x " * (screen._CHUNK // 2 - 1)
+    for token in ("frsX", "it was fine", "git lfs", "frs123456789"):
+        scan.check(pad + token, "records", prose=True)
+    for token in ("frs", "WAS", "was_2019", "Family" + "-" * (screen._CHUNK * 2) + "Resources Survey"):
+        with pytest.raises(screen.Hold, match="excluded job record"):
+            scan.check(pad + token, "records", prose=True)
+    edge = "x " * (screen._CHUNK // 2 - 2) + " "
+    scan.check(edge + "frsX", "records", prose=True)
+    scan.check("x" * (screen._CHUNK - 160) + "frs" + "x" * 157 + " neutral", "records", prose=True)
+    for suffix in ("-" * screen._CHUNK, ".csv"):
+        with pytest.raises(screen.Hold, match="excluded job record"):
+            scan.check(edge + "frs" + suffix, "records", prose=True)
+    clock = iter((scan.deadline - 1, scan.deadline + 1))
+    monkeypatch.setattr(screen.time, "monotonic", lambda: next(clock))
+    with pytest.raises(screen.Hold, match="screening limit"):
+        scan.check("-" * screen._CHUNK + "frs", "records", prose=True)
+
+
+@pytest.mark.parametrize("leaf", ["command.json", "workdir.json", "argv.jsonl"])
+def test_standalone_structured_commands_are_strict(synthetic, leaf):
+    a = synthetic(1, bundle=False)
+    for body in (b'{"text":"it was fine"}', br'{"text":"it w\u0061s fine"}'):
+        stored(a, "launch.json", body)
+        assert dry(a)["batch_archives"] == 1
+        stored(a, leaf, body)
+        held(a, "records")
+
+
+def test_wire_phrases_and_separate_decoded_bodies(synthetic):
+    a = synthetic(1, bundle=False)
+    stored(a, "stdout", b'{"text":"it was fine"}\n{"text":"git lfs"}')
+    assert dry(a)["batch_archives"] == 1
+    stored(a, "stdout", b'{"family":"resources survey"}')
+    held(a, "records")
+
+
+def test_referenced_prompt_and_standalone_command_overlap(synthetic):
+    a = synthetic(1, bundle=False)
+    doc = manifest(a)
+    doc["trees"]["job"]["original"] = "/nonexistent-job"
+    update(a, doc)
+    for leaf in ("notes", "command.txt"):
+        (a.internal / "rows.json").write_text(json.dumps(a.rows(prompt_path="/nonexistent-job/" + leaf)))
+        stored(a, leaf, b"it was fine")
+        if leaf == "notes":
+            assert dry(a)["batch_archives"] == 1
+        else:
+            held(a, "records")
+
+
+def test_archive_name_and_locked_skips(synthetic, monkeypatch):
+    a = synthetic(1, bundle=False)
+    assert dry(a)["batch_archives"] == 1
+    original = a.internal
+    a.name = "nonexistent-add-ons"
+    original.rename(a.internal)
+    held(a, "name", a.name)
+    b = synthetic(1, bundle=False)
+    on_lock(monkeypatch, lambda _: monkeypatch.setattr(off, "_offload_skip", lambda *args: ("it was fine", None)))
+    result = b.offload()
+    assert result["rule"] == "name" and "it was fine" not in json.dumps(result)
+
+
+def test_skip_after_copy_keeps_strict_names(synthetic, monkeypatch):
+    a = synthetic(1, bundle=False)
+
+    def change(step):
+        if step == "verified":
+            monkeypatch.setattr(off, "_offload_skip", lambda *args: ("it was fine", None))
+
+    monkeypatch.setattr(off, "HOOK", change)
+    result = a.offload()
+    assert result["rule"] == "name" and "it was fine" not in json.dumps(result)
+
+
+def test_strict_suffixes_and_context_limits(policy):
+    for clear, hold in (("spi0.0", "spi2019"), ("spi1", "spi202021"), ("frs123456789", "frs12345678"),
+                        ("frsX", "frs1"), ("frs19q5", "frs19q4"), ("wasp", "wasW7.tab"),
+                        ("frs2021v222", "frs2021v2.csv")):
+        policy.check(clear, "name")
+        with pytest.raises(screen.Hold, match="excluded archive"):
+            policy.check(hold, "name")
+    for value in ("cd" + " " * 300 + "was", "was" + " " * 300 + "wave", "it was fine\nLFS"):
+        with pytest.raises(screen.Hold, match="excluded job record"):
+            policy.check(value, "records", prose=True)
+
+
+@pytest.mark.parametrize("path", [
+    "COMMIT_EDITMSG", "MERGE_MSG", "SQUASH_MSG", "TAG_EDITMSG", "EDIT_DESCRIPTION",
+    "rebase-apply/message", "rebase-merge/message",
+])
+def test_exact_admin_messages(policy, path):
+    scan = screen._Scan(policy)
+    scan.admin(path, "it was fine")
+    for strict in ("refs/worktree/" + path, "refs/worktree/other_msg", "HEAD", "refs/heads/nonexistent",
+                   "OTHER_EDITMSG", "OTHER_MSG", "commit_editmsg", "other/" + path):
+        with pytest.raises(screen.Hold, match="excluded Git"):
+            scan.admin(strict, "it was fine")
+    with pytest.raises(screen.Hold, match="excluded Git"):
+        scan.admin(path, "was-wave7.tab")
+
+
+@pytest.mark.parametrize("line", [
+    "checkout: moving from raw-was-data to main", "checkout: moving from was to main",
+    "checkout: moving from main to was", "merge was", "branch: Created from was",
+    "Branch: renamed was to main", "rename main to was", "reset: moving to was", "unknown: it was fine",
+    "unknown\tcommit: it was fine",
+])
+def test_reflog_routes(policy, line):
+    scan = screen._Scan(policy)
+    prefix = "0" * 40 + " " + "a" * 40 + " nonexistent <nonexistent@example.invalid> 0 +0000\t"
+    scan.admin("logs/HEAD", prefix + "commit: it was fine\n")
+    scan.admin("logs/refs/heads/nonexistent", prefix + "commit (amend): three add-ons\n")
+    for bad in (line, prefix + line, prefix + "commit: was-wave7.tab",
+                prefix.replace("nonexistent <", "was <") + "commit: OK"):
+        with pytest.raises(screen.Hold, match="excluded Git"):
+            scan.admin("logs/HEAD", bad)
+
+
+@pytest.mark.parametrize("line", [
+    "# Changes to be committed:\n#   modified:   was", "modified:   raw-was-data.csv",
+    "modified:   was", "new file: was", "renamed: was to neutral", "deleted: was",
+    "Merge branch 'uk-ons-import'", "Merge branch was", "# Changes to be committed: was",
+])
+def test_generated_message_lines(policy, line):
+    scan = screen._Scan(policy)
+    for path, prefix in (("MERGE_MSG", ""), ("logs/HEAD", "commit: ")):
+        scan.admin(path, prefix + "it was fine")
+        with pytest.raises(screen.Hold, match="excluded Git"):
+            scan.admin(path, prefix + line)
+
+
+@pytest.mark.parametrize("kind,header", [
+    ("commit", "author was"), ("commit", "mergetag was"), ("commit", "mergetag object 0\n tag was"),
+    ("tag", "tag ons-release"), ("tag", "tag was"), ("tag", "tagger was"),
+    ("tag", "object was"), ("tag", "type was"),
+])
+def test_object_headers_and_messages(policy, kind, header):
+    bundle = screen._Bundle(screen._Scan(policy), {})
+    target = b"t" * 20
+    obj = b"o" * 20
+    bundle.objects[target] = b"tree", b""
+    first = ("tree " + target.hex() if kind == "commit" else "object " + target.hex() + "\ntype tree")
+
+    def inspect(field, body):
+        bundle.objects[obj] = kind.encode(), f"{first}\n{field}\n\n{body}".encode()
+        bundle.inspect({obj})
+
+    inspect("tag neutral", "it was fine")
+    for field, body in [(header, "neutral"), ("tag neutral", "was-wave7.tab"), ("tag neutral", "modified: was")]:
+        with pytest.raises(screen.Hold, match="excluded Git"):
+            inspect(field, body)
+
+
+@pytest.mark.parametrize("pattern", ["v2 git bundle", "alpha " + "a" * 40])
+def test_original_bundle_header_operator_check(policy, pattern):
+    header = b"# v2 git bundle\n-" + b"b" * 40 + b" it was fine alpha\n" + b"a" * 40 + b" refs/heads/main\n\n"
+    # The neutral header reaches the missing repository before any Git call.
+    for literal, error in (("absent", FileNotFoundError), (pattern, screen.Hold)):
+        policy.path.write_text(json.dumps({"repositories": [], "patterns": [literal]}))
+        bundle = screen._Bundle(screen._Scan(screen.load(policy.path)),
+                                {"common": "/nonexistent-screen-repo", "bundle_heads": {}})
+        with pytest.raises(error) as exc:
+            bundle.check(header)
+        if error is screen.Hold:
+            assert exc.value.rule == "history"
+
+
+@pytest.mark.parametrize("line", [
+    b"@" + b"was", b"a" * 40 + b" was", b"-" + b"b" * 40 + b" modified: was",
+    b"-" + b"b" * 40 + b" raw-was.csv",
+])
+def test_bundle_line_routes(policy, line):
+    git = {"common": "/nonexistent-screen-repo", "bundle_heads": {}}
+    neutral = b"# v3 git bundle\n@object-format=sha1\n-" + b"b" * 40 + b" it was fine\n"
+    head = b"a" * 40 + b" refs/heads/main\n\n"
+    with pytest.raises(FileNotFoundError):
+        screen._Bundle(screen._Scan(policy), git).check(neutral + head)
+    with pytest.raises(screen.Hold, match="excluded Git"):
+        screen._Bundle(screen._Scan(policy), git).check(neutral + line + b"\n" + head)
+
+
+@pytest.mark.parametrize("mode", [b"100644", b"120000"])
+def test_tree_name_or_symlink_target_is_strict(policy, mode):
+    bundle = screen._Bundle(screen._Scan(policy), {})
+    oid = b"x" * 20
+    for value in (b"neutral", b"was"):
+        name, body = (value, b"neutral") if mode == b"100644" else (b"neutral", value)
+        bundle.objects[oid] = b"blob", body
+        entry = mode + b" " + name + b"\0" + oid
+        if value == b"neutral":
+            bundle.tree(entry)
+        else:
+            with pytest.raises(screen.Hold, match="excluded Git"):
+                bundle.tree(entry)
+
+
+@pytest.mark.parametrize("route", ["zip", "tar", "link", "pax"])
+def test_container_metadata_is_strict(policy, route):
+    scan = screen._Scan(policy)
+    for value in ("neutral", "was"):
+        if route == "zip":
+            data = nested_zip(value)
+        else:
+            raw = io.BytesIO()
+            with tarfile.open(fileobj=raw, mode="w") as archive:
+                item = tarfile.TarInfo(value if route == "tar" else "neutral")
+                if route == "link":
+                    item.linkname = value
+                if route == "pax":
+                    item.pax_headers = {"text": value}
+                archive.addfile(item)
+            data = raw.getvalue()
+        if value == "neutral":
+            scan.container("nonexistent.tar", data)
+        else:
+            with pytest.raises(screen.Hold, match="excluded container"):
+                scan.container("nonexistent.tar", data)
+
+
+@pytest.mark.parametrize("route", ["summary", "original", "link", "ref"])
+def test_manifest_and_summary_stay_strict(synthetic, route):
+    a = synthetic(1, bundle=False)
+    assert dry(a)["batch_archives"] == 1
+    doc = manifest(a)
+    if route == "summary":
+        summary = a.internal / "summary.json"
+        summary.write_text(json.dumps({**json.loads(summary.read_bytes()), "text": "it was fine"}))
+    else:
+        if route == "original":
+            doc["trees"]["job"]["original"] = "/nonexistent/three add-ons"
+        elif route == "link":
+            doc["trees"]["job"]["entries"].append({"p": "neutral", "sig": {"t": "l"}, "link": "was"})
+        else:
+            doc["git"]["bundle_heads"] = {"was": "a" * 40}
+        update(a, doc)
+    held(a, "name")
+
+
+@pytest.mark.parametrize("source", ["failure", "log"])
+@pytest.mark.parametrize("detail", [
+    "files/raw-was-data.csv: refusing an external entry this offload did not create",
+    "[Errno 13] Permission denied: 'ons-release'", "nonexistent: it was fine",
+])
+def test_error_details_are_strict(synthetic, monkeypatch, source, detail):
+    a = synthetic(1, bundle=False)
+    for message in ("neutral failure", detail):
+        def fail(*args):
+            raise OSError(message)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(off, "_offload_one", fail if source == "failure" else lambda *args: {"outcome": "verified"})
+            if source == "log":
+                patch.setattr(off, "_log", fail)
+            result = a.offload()
+        key = "error" if source == "failure" else "log_error"
+        assert result[key] == (screen.REASONS["unreadable"] if message == detail else message)
+        log = a.internal.parent / off.LOG
+        assert detail not in json.dumps(result) + (log.read_text() if log.exists() else "")
+
+
+def test_skip_reasons_are_strict(synthetic, monkeypatch):
+    a = synthetic(1, bundle=False)
+    for reason in ("neutral", "it was fine"):
+        monkeypatch.setattr(off, "_offload_skip", lambda *args: (reason, None))
+        if reason == "neutral":
+            assert dry(a)["skipped"][0]["reason"] == reason
+        else:
+            held(a, "name", reason)
 
 
 def test_extra_ref_in_header_only(synthetic):
@@ -823,7 +1235,7 @@ def test_delta_compressed_tree_is_also_enumerated(synthetic, by_offset):
 
 def test_staged_name_in_worktree_registration(synthetic):
     a = synthetic(1, bundle=False)
-    for path in (b"neutral.csv", b"SPI.csv"):
+    for path in (b"neutral.csv", b"was", b"SPI.csv"):
         entry = bytes(40) + _oid("blob", b"neutral") + struct.pack(">H", len(path)) + path + b"\0"
         index = struct.pack(">4sII", b"DIRC", 2, 1) + entry + bytes(-len(entry) % 8)
         index += hashlib.sha1(index).digest()

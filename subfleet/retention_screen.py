@@ -12,6 +12,7 @@ import os
 import re
 import select
 import stat
+import string
 import struct
 import subprocess
 import tarfile
@@ -59,18 +60,142 @@ _NAMES = (
     "family expenditure survey", "expenditure and food survey", "understanding society",
     "household longitudinal study", "british household panel survey", "labour force survey",
     "annual survey of hours and earnings", "uk data service", "secure lab",
+    "family resource survey", "annual population survey", "health survey for england",
+    "english longitudinal study of ageing", "families and children study", "qlfs", "uklfs", "apsp",
 )
-#: Three of the names are everyday words in a prompt, a transcript or a commit message: "was",
-#: "ons" (add-ons) and "lfs" (Git LFS). There, and only there, each must look like the survey:
-#: in capitals, or as part of a path or file name ("/was/", "was_2018", "ons.csv"), and LFS
-#: not as Git's. A path, file, ref or folder name still matches in any case.
-_PROSE = {
-    "was": r"(?-i:WAS)|(?<=[_/])was|was(?=[\d_/]|[-.]\d|\.[a-z])",
-    "ons": r"(?-i:ONS)|(?<=[_/])ons|ons(?=[\d_/]|[-.]\d|\.[a-z])",
-    "lfs": r"(?<!git)(?<!git[\W_])(?<!=)lfs",
-}
 _PARTS = re.compile(r"[^\W_]+")
-_RECORD = re.compile(r"(?:^|[^a-z0-9])(?:prompt|launch|command|cmd|argv|cwd|workdir|working.directory)s?(?![a-z0-9])", re.I)
+_SEPARATORS = re.compile(r"[\W_]+")
+_AMBIGUOUS = re.compile(r"(?<![^\W_])(?:was|ons|lfs)(?![^\W_])", re.I)
+_SURVEY = re.compile(r"(?:rounds?|waves?|microdata|weights?|surveys?|releases?|datasets?|(?:19|20)\d\d)\d*", re.I)
+_GIT = re.compile(r"(?:git(?:[ \t]+|-)|(?:filter|diff|merge)=)\Z", re.I | re.ASCII)
+_ENV = re.compile(r"_[a-zA-Z0-9_]+")
+_SUFFIX = r"(?:\d{1,8}(?:v\d{1,2}|q[1-4])?|\d{1,2}[a-z]|w\d{1,2}[a-z]?|v\d{1,2}|q[1-4])"
+_YEAR = r"(?:19|20)\d{2}(?:(?:19|20)?\d{2})?(?:v\d{1,2}|q[1-4])?"
+_CHUNK = 32 << 10
+_ASCII_SEPARATORS = string.punctuation + string.whitespace
+# A literal is at most 128 characters. Collapsing separator runs leaves room
+# for the longest suffix and both boundaries, even across many chunks.
+_OVERLAP = 160
+_FREE_TEXT = frozenset({"prompt", "message", "text", "note", "notes"})
+_PROMPT = re.compile(r"(?:^|[^a-z0-9])prompts?(?![a-z0-9])", re.I)
+_COMMAND = re.compile(r"(?:^|[^a-z0-9])(?:command|cmd|argv|cwd|workdir|worktree|working.?directory)s?(?![a-z0-9])", re.I)
+_OPERAND = re.compile(r"(?:^|[^a-z0-9])(?:arg|argument|ref|branch|path|file|folder)s?(?![a-z0-9])", re.I)
+_LAUNCH = re.compile(r"(?:^|[^a-z0-9])launch(?:es|s)?(?![a-z0-9])", re.I)
+_MESSAGES = frozenset({
+    "COMMIT_EDITMSG", "MERGE_MSG", "SQUASH_MSG", "TAG_EDITMSG", "EDIT_DESCRIPTION",
+    "rebase-merge/message", "rebase-apply/message",
+})
+_COMMIT = re.compile(
+    r"(?:(?:[0-9a-f]{40,64} ){2}[^<>\t\n]+ <[^<>\t\n]*> \d+ [+-]\d{4}\t)?"
+    r"commit(?: \((?:initial|amend|merge)\))?:[ \t]+"
+)
+_GENERATED = re.compile(
+    r"#|(?:modified|new file|renamed|deleted|copied|typechange|both modified|both added|both deleted):"
+    r"|Merge (?:branch|branches|remote-tracking branch|tag|pull request)\b", re.I,
+)
+
+
+def _isolated(text: str, start: int, end: int) -> bool:
+    """Only relax a complete prose token. Quotes, variables, links, path
+    separators, drive letters, extensions and filename affixes stay strict."""
+    return ((not start or text[start - 1].isspace()) and
+            (end == len(text) or text[end].isspace() or
+             text[end] in ".,!?;:" and (end + 1 == len(text) or text[end + 1].isspace())))
+
+
+def _ordinary(text: str, match: re.Match[str]) -> bool:
+    start, end = match.span()
+    token = match[0]
+    before = text[max(0, start - 256):start]
+    if token.lower() == "lfs":
+        if before[-4:].upper() == "GIT_":
+            env = _ENV.match(text, end, end + 256)
+            return bool(env and (_isolated(text, start - 4, env.end()) or
+                                 (start == 4 or text[start - 5].isspace()) and text.startswith("=", env.end())))
+        git = _GIT.search(before)
+        return bool(git and _isolated(text, start - len(git[0]), end))
+
+    if token == "ons" and before[-4:].lower() == "add-":
+        start -= 4
+        before = before[:-4]
+    elif token not in ("was", "Was"):
+        return False
+    if not _isolated(text, start, end):
+        return False
+    left = _PARTS.findall(before)[-4:]
+    right = _PARTS.findall(text[end:end + 256])[:4]
+    if (start > len(before) and len(left) < 4) or (end + 256 < len(text) and len(right) < 4):
+        return False  # We could not see enough context in the bounded window.
+    if left and left[-1].lower() == "cd":
+        return False
+    return not any(_SURVEY.fullmatch(word) for word in left + right)
+
+
+def _deadline(deadline: float | None) -> None:
+    if deadline is not None:
+        _require(time.monotonic() < deadline, "limit")
+
+
+@dataclass(frozen=True)
+class _Matcher:
+    pattern: re.Pattern[str] | None
+    prose: bool = False
+
+    def search(self, text: str, *, deadline: float | None = None, structured: bool = False) -> bool:
+        """Bound each regex call. Keep one separator between words even
+        across chunk edges, and inspect bare prose candidates in the original."""
+        if self.pattern is None:
+            return False
+        tail = ""
+        for start in range(0, len(text), _CHUNK):
+            _deadline(deadline)
+            end = min(start + _CHUNK, len(text))
+            block = text[start:end]
+            if not block.strip(_ASCII_SEPARATORS):
+                # One separator is sufficient, even across a long run of
+                # punctuation. Flush a deferred match at the preceding edge.
+                if not tail or tail.endswith(" "):
+                    continue
+                words = tail + " "
+            else:
+                words = _SEPARATORS.sub(" ", tail + block)
+            # A truncated first word cannot establish a left boundary. Defer
+            # a match at the right edge until its next character is known.
+            found = self.pattern.search(words, int(len(tail) == _OVERLAP))
+            if found and (found.end() < len(words) or end == len(text)):
+                return True
+            tail = words[-_OVERLAP:]
+            # Decoded fields decide the meaning of bare tokens in JSON. Still
+            # check the complete wire text for phrases and operator patterns.
+            if self.prose and not structured:
+                for candidate in _AMBIGUOUS.finditer(text, start, end + 3):
+                    if candidate.start() >= end:
+                        break
+                    _deadline(deadline)
+                    if not _ordinary(text, candidate):
+                        return True
+        _deadline(deadline)
+        return False
+
+
+def _matcher(extra: list[str], *, prose: bool = False, operators_only: bool = False) -> _Matcher:
+    expressions = []
+    for name in extra:
+        _require(isinstance(name, str) and 0 < len(name) <= 128)
+        parts = _PARTS.findall(name)
+        _require(parts)
+        expressions.append(" ?".join(map(re.escape, parts)) + _SUFFIX + "?")
+    if not operators_only:
+        for name in _NAMES:
+            # An ampersand is itself a separator, including without spaces.
+            spellings = (name, name.replace(" and ", " & ")) if " and " in name else (name,)
+            for spelling in spellings:
+                base = " ?".join(_PARTS.findall(spelling))
+                suffix = _YEAR if name == "spi" else _SUFFIX
+                bare = prose and name in ("was", "ons", "lfs")
+                expressions.append(base + (suffix if bare else f"(?:{suffix})?"))
+    pattern = re.compile(r"(?<!\S)(?:%s)(?!\S)" % "|".join(expressions), re.I) if expressions else None
+    return _Matcher(pattern, prose)
 
 
 class Hold(Exception):
@@ -129,8 +254,9 @@ class Policy:
     path: Path
     sha256: str
     repositories: frozenset[str]
-    names: re.Pattern[str]
-    prose: re.Pattern[str]
+    names: _Matcher
+    prose: _Matcher
+    operators: _Matcher
 
     def confirm(self) -> None:
         try:
@@ -140,8 +266,9 @@ class Policy:
             pass
         raise Hold("changed")
 
-    def check(self, text: str, rule: str, *, prose: bool = False) -> None:
-        if (self.prose if prose else self.names).search(text):
+    def check(self, text: str, rule: str, *, prose: bool = False,
+              deadline: float | None = None, structured: bool = False) -> None:
+        if (self.prose if prose or structured else self.names).search(text, deadline=deadline, structured=structured):
             raise Hold(rule)
 
 
@@ -154,21 +281,8 @@ def load(path: Path | None) -> Policy:
         repos, extra = obj["repositories"], obj.get("patterns", [])
         _require(isinstance(repos, list) and all(map(_absolute, repos)))
         _require(isinstance(extra, list) and len(extra) <= 128)
-        names, prose = [], []
-        for index, phrase in enumerate((*_NAMES, *extra)):
-            _require(isinstance(phrase, str) and 0 < len(phrase) <= 128)
-            parts = _PARTS.findall(phrase)
-            _require(parts)
-            names.append(r"[\W_]*".join(map(re.escape, parts)))
-            # The operator's own patterns match in any case everywhere.
-            prose.append(_PROSE.get(phrase, names[-1]) if index < len(_NAMES) else names[-1])
-
-        def whole(expressions: list[str]) -> re.Pattern[str]:
-            # Underscores, punctuation, slashes, case changes and a year on the end
-            # ("frs2019") must not defeat a whole-part match.
-            return re.compile(r"(?<![^\W_])(?:" + "|".join(expressions) + r")\d{0,8}(?![^\W_])", re.I)
-
-        return Policy(path, hashlib.sha256(raw).hexdigest(), frozenset(repos), whole(names), whole(prose))
+        return Policy(path, hashlib.sha256(raw).hexdigest(), frozenset(repos),
+                      _matcher(extra), _matcher(extra, prose=True), _matcher(extra, operators_only=True))
     except Exception:
         raise Hold("policy") from None
 
@@ -189,18 +303,48 @@ class _Scan:
         _require(0 <= size <= _FILE_LIMIT and self.remaining >= 0 and self.entries >= 0
                  and time.monotonic() < self.deadline, "limit")
 
-    def strings(self, obj: Any, rule: str) -> None:
-        prose = rule == "records"
+    def check(self, text: str, rule: str, *, prose: bool = False, structured: bool = False) -> None:
+        self.policy.check(text, rule, prose=prose, structured=structured, deadline=self.deadline)
+
+    def strings(self, obj: Any, rule: str, *, fields: bool = True) -> None:
         if isinstance(obj, str):
-            self.policy.check(obj, rule, prose=prose)
+            self.check(obj, rule)
         elif isinstance(obj, dict):
             self.tick()
             for key, value in obj.items():
-                self.policy.check(key, rule, prose=prose)
-                self.strings(value, rule)
+                self.check(key, rule)
+                if fields and rule == "records" and key in _FREE_TEXT and isinstance(value, str):
+                    self.check(value, rule, prose=True)
+                else:
+                    nested = fields and rule == "records" and not (_COMMAND.search(key) or _OPERAND.search(key))
+                    self.strings(value, rule, fields=nested)
         elif isinstance(obj, list):
             for value in obj:
-                self.strings(value, rule)
+                self.strings(value, rule, fields=fields)
+
+    def message(self, text: str, *, reflog: bool = False) -> None:
+        # Preserve phrases spanning lines. Re-check structural lines strictly,
+        # including the identity and action before a reflog commit subject.
+        self.check(text, "history", prose=True)
+        for line in io.StringIO(text):
+            self.tick()
+            if reflog:
+                commit = _COMMIT.match(line, 0, 4096)
+                if not commit:
+                    self.check(line, "history")
+                    continue
+                self.check(commit[0], "history")
+                line = line[commit.end():]
+            if line.startswith("\t") or _GENERATED.match(line.lstrip()):
+                self.check(line, "history")
+
+    def admin(self, path: str, text: str) -> None:
+        if path.startswith("logs/"):
+            self.message(text, reflog=True)
+        elif path in _MESSAGES:
+            self.message(text)
+        else:
+            self.check(text, "history")
 
     def manifest(self, plan: Plan) -> None:
         git = plan.manifest.get("git") or {}
@@ -208,7 +352,7 @@ class _Scan:
         _require(isinstance(common, str) and common in self.policy.repositories, "repository")
         _require(plan.manifest.get("schema") == rarch.SCHEMA and plan.manifest.get("job_id") == plan.job_id)
         _require(plan.summary.get("manifest_sha256") == plan.manifest_sha256)
-        self.policy.check(plan.name, "name")
+        self.check(plan.name, "name")
         self.strings(plan.summary, "name")
         self.strings(plan.manifest, "name")
         _require(not git.get("bundle_heads") or plan.bundle, "git")
@@ -238,7 +382,9 @@ class _Scan:
                 leaf = path.rsplit("/", 1)[-1].lower()
                 stream = label == "job" and (leaf in (STDOUT_NAME, RAW_STREAM_NAME)
                                              or fnmatchcase(leaf, FROZEN_STREAM_NAME.format("*")))
-                record = stream or label == "job" and _RECORD.search(leaf)
+                command = _COMMAND.search(leaf)
+                launch = _LAUNCH.search(leaf)
+                record = stream or label == "job" and (command or launch or _PROMPT.search(leaf))
                 if label == "job" and path == required:
                     _require(not resolved and store and kind in (None, "f"))
                     record = resolved = True
@@ -268,20 +414,21 @@ class _Scan:
                     if path == "index":
                         self.index(data, plan.manifest["git"].get("object_format") or "sha1")
                     else:
-                        # Reflogs and COMMIT_EDITMSG hold messages; the rest are refs and paths.
-                        message = path.split("/")[0] == "logs" or leaf.endswith(("_editmsg", "_msg"))
-                        self.policy.check(data.decode("utf-8", "surrogateescape"), "history", prose=message)
+                        self.admin(path, data.decode("utf-8", "surrogateescape"))
                 elif data.startswith(b"DIRC"):
                     raise Hold("git")
                 if record:
                     _require(size <= _RECORD_LIMIT, "limit")
-                    self.policy.check(data.decode(), "records", prose=True)
-                    if stream:
-                        for line in data.splitlines():
-                            self.tick()
-                            self.strings(decode(line), "records")
-                    elif leaf.endswith(".json"):
-                        self.strings(decode(data), "records")
+                    if stream or leaf.endswith((".json", ".jsonl")):
+                        self.check(data.decode(), "records", structured=not command)
+                        if stream or leaf.endswith(".jsonl"):
+                            for line in data.splitlines():
+                                self.tick()
+                                self.strings(decode(line), "records", fields=not command)
+                        else:
+                            self.strings(decode(data), "records", fields=not command)
+                    else:
+                        self.check(data.decode(), "records", prose=not (command or launch))
                 self.container(path, data)
         _require(required is None or resolved)
 
@@ -340,7 +487,7 @@ class _Scan:
             stop = data.index(b"\0", start, end)
             _require(stop > start and min(stop - start, 4095) == flags & 4095, "git")
             path = data[start:stop].decode("utf-8", "surrogateescape")
-            self.policy.check(path, "history")
+            self.check(path, "history")
             self.git_path(path)
             pos += ((stop - pos + 8) // 8) * 8
         while pos < end:
@@ -369,7 +516,7 @@ class _Scan:
         self.members -= 1
         _require(self.members >= 0 and len(name) <= 65536, "limit")
         self.tick(size)
-        self.policy.check(name, "container")
+        self.check(name, "container")
         self.git_path(name)
 
     def container(self, path: str, data: bytes, depth: int = 0) -> None:
@@ -429,7 +576,7 @@ class _Scan:
                 with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
                     for item in archive:
                         self.member(item.name, item.size)
-                        self.policy.check(item.linkname, "container")
+                        self.check(item.linkname, "container")
                         self.strings(item.pax_headers, "container")
                         _require(item.isdir() or item.isreg() and item.sparse is None, "opaque")
                         if item.isreg():
@@ -618,7 +765,7 @@ class _Bundle:
             pos = end + 1 + self.width
             _require(pos <= len(data) and name and b"/" not in name and len(name) <= 4096, "git")
             path = prefix + name.decode("utf-8", "surrogateescape")
-            self.scan.policy.check(path, "history")
+            self.scan.check(path, "history")
             self.scan.git_path(path)
             _require(mode != b"160000", "repository")  # gitlink without a proven repository
             kind, body = self.lookup(data[pos - self.width:pos])
@@ -628,7 +775,7 @@ class _Bundle:
             else:
                 _require(kind == b"blob" and mode in (b"100644", b"100755", b"120000"), "git")
                 if mode == b"120000":
-                    self.scan.policy.check(body.decode("utf-8", "surrogateescape"), "history")
+                    self.scan.check(body.decode("utf-8", "surrogateescape"), "history")
                 self.scan.container(path, body)
 
     def inspect(self, carried: set[bytes]) -> None:
@@ -642,9 +789,11 @@ class _Bundle:
             elif kind == b"blob":
                 self.scan.container("", data)
             else:
-                self.scan.policy.check(data.decode("utf-8"), "history", prose=True)
-                headers, sep, _ = data.partition(b"\n\n")
+                headers, sep, message = data.partition(b"\n\n")
                 _require(sep and len(headers) <= 1 << 20 and b"\0" not in data, "git")
+                self.scan.check(data.decode("utf-8"), "history", structured=True)
+                self.scan.check(headers.decode("utf-8"), "history")
+                self.scan.message(message.decode("utf-8"))
                 lines = headers.split(b"\n")
                 field, text = lines[0].split(b" ", 1)
                 target = self.oid(text)
@@ -665,9 +814,17 @@ class _Bundle:
     def check(self, data: bytes) -> None:
         header, sep, pack = data.partition(b"\n\n")
         _require(sep and len(header) <= 1 << 20, "git")
+        if self.scan.policy.operators.search(header.decode("utf-8", "surrogateescape"), deadline=self.scan.deadline):
+            raise Hold("history")
         signature, *lines = header.split(b"\n")
-        for line in lines:          # a prerequisite line ends with its commit's subject
-            self.scan.policy.check(line.decode("utf-8", "surrogateescape"), "history", prose=line.startswith(b"-"))
+        for line in lines:
+            text = line.decode("utf-8", "surrogateescape")
+            if text.startswith("-"):
+                oid, _, subject = text.partition(" ")
+                self.scan.check(oid, "history")
+                self.scan.message(subject)
+            else:
+                self.scan.check(text, "history")
         _require(signature in (b"# v2 git bundle", b"# v3 git bundle"), "git")
         heads = {}
         for line in lines:

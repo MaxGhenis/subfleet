@@ -1462,7 +1462,7 @@ def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: 
 
     def detail(exc: Exception) -> str:
         message = str(exc)
-        return screen.REASONS["unreadable"] if policy.prose.search(message) else message
+        return screen.REASONS["unreadable"] if policy.names.search(message) else message
 
     try:
         with ArchiveLock(root, name):
