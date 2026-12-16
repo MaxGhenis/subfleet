@@ -1389,6 +1389,8 @@ BATCH_KEYS: dict[str, tuple[str, str]] = {
 BATCH_CHOICES = {"task": TASK_CHOICES, "tier": TIER_CHOICES,
                  "sandbox": SANDBOX_CHOICES, "qos": protocol.PROVIDER_QOS_REQUESTS}
 BATCH_MAX = 256
+# Match Daemon.submit's waiting_session check for fresh dispatches (C-6.28).
+_BATCH_SESSION = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
 class BatchError(ValueError):
@@ -1464,6 +1466,34 @@ def load_batch(path: str | Path) -> tuple[str, dict[str, Any], list[dict[str, An
     return label, defaults, [_batch_values(f"jobs[{n}]", job, base) for n, job in enumerate(jobs, 1)]
 
 
+def _batch_options(args: argparse.Namespace) -> tuple[str, list[dict[str, Any]]]:
+    """Check the effective options for every job before staging any prompts."""
+    label, defaults, entries = load_batch(args.batch)
+    if defaults.get("p") and defaults.get("prompt"):
+        raise BatchError("defaults may name prompt or prompt_text, not both")
+    merged = []
+    for index, entry in enumerate(entries, 1):
+        # entry, then the manifest's defaults, then this command line's own flags
+        options = {**vars(args), **defaults, **entry}
+        job = f"jobs[{index}]"
+        if options.get("m") == "":
+            where = "defaults" if "m" in defaults and "m" not in entry else job
+            message, _ = refusals.render("unknown-pinned-model", {"pin": ""})
+            raise BatchError(f"{where}: {message}")
+        waiting = options.get("for_session")
+        if waiting is not None and not _BATCH_SESSION.fullmatch(waiting):
+            where = "defaults" if "for_session" in defaults and "for_session" not in entry else job
+            raise BatchError(f"{where}: for_session must be a canonical Claude Code session UUID")
+        if (entry.get("p") and entry.get("prompt")) or not (options.get("p") or options.get("prompt")):
+            raise BatchError(f"{job} needs exactly one of prompt or prompt_text")
+        if entry.get("prompt"):
+            options["p"] = None
+        elif entry.get("p"):
+            options["prompt"] = None
+        merged.append(options)
+    return label, merged
+
+
 def cmd_run_batch(args: argparse.Namespace) -> int:
     """C-17.7: several `run`s from one manifest, in one call, labelled as one batch.
 
@@ -1479,11 +1509,9 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
     if args.dry_run or args.why:
         return fail(Exit.INVALID_INPUT, "run --batch: --dry-run and --why explain one job; run them per entry")
     try:
-        label, defaults, entries = load_batch(args.batch)
+        label, entries = _batch_options(args)
     except BatchError as exc:
         return fail(Exit.INVALID_INPUT, f"run --batch: {exc}")
-    if defaults.get("p") and defaults.get("prompt"):
-        return fail(Exit.INVALID_INPUT, "run --batch: defaults may name prompt or prompt_text, not both")
     batch_id = args.request_id or str(uuid.uuid4())
     if len(f"{batch_id}-{len(entries)}") > REQUEST_ID_MAX:
         return fail(Exit.INVALID_INPUT,
@@ -1491,15 +1519,7 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
                     f"would exceed {REQUEST_ID_MAX} characters (C-1.5)",
                     "pass a shorter --request-id")
     prepared: list[tuple[str, protocol.SubmitArgs]] = []
-    for index, entry in enumerate(entries, 1):
-        # entry, then the manifest's defaults, then this command line's own flags
-        options = {**vars(args), **defaults, **entry}
-        if (entry.get("p") and entry.get("prompt")) or not (options.get("p") or options.get("prompt")):
-            return fail(Exit.INVALID_INPUT, f"run --batch: jobs[{index}] needs exactly one of prompt or prompt_text")
-        if entry.get("prompt"):
-            options["p"] = None
-        elif entry.get("p"):
-            options["prompt"] = None
+    for index, options in enumerate(entries, 1):
         options["name"] = options.get("name") or (
             Path(options["p"]).stem if options.get("p")
             else f"{re.sub(r'[^A-Za-z0-9._-]+', '-', label).strip('-') or 'batch'}-{index}")

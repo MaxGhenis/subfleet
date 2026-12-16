@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -146,6 +147,94 @@ def test_c17_7_an_invalid_manifest_submits_nothing(daemon, capsys, briefs, extra
     assert cli.main(["run", "--batch", str(path), "-d"]) == Exit.INVALID_INPUT
     assert expected in capsys.readouterr().err
     assert "submit" not in server.ops()
+
+
+WAITER = "abcdefab-0000-0000-0000-00000000cdef"
+
+
+@pytest.fixture
+def batch_client(monkeypatch, root):
+    client = Mock(spec=cli.Client)
+    client.call_settled.side_effect = [
+        {"job_id": f"nonexistent-job-{i}", "created": True, "state": "queued"} for i in range(1, 4)
+    ]
+    monkeypatch.setattr(cli, "_client", lambda args: client)
+    return client
+
+
+def three_jobs(tmp_path, defaults, jobs):
+    path = tmp_path / "batch.json"
+    path.write_text(json.dumps({
+        "defaults": {"workdir": str(tmp_path), "allow_tmp": True, "sandbox": "read-only",
+                     "prompt_text": "Synthetic brief", **defaults},
+        "jobs": jobs,
+    }))
+    return path
+
+
+@pytest.fixture(params=[
+    ({"model": "mock-model"}, [{}, {"model": ""}, {}], "jobs[2]: unknown pinned model ''"),
+    ({"model": ""}, [{"model": "override"}, {}, {}], "defaults: unknown pinned model ''"),
+    ({"model": "mock-model", "for_session": WAITER}, [{}, {}, {"for_session": WAITER.replace("-", "")}],
+     "jobs[3]: for_session must be a canonical Claude Code session UUID"),
+    ({"model": "mock-model", "for_session": "nonexistent"}, [{"for_session": WAITER}, {}, {}],
+     "defaults: for_session must be a canonical Claude Code session UUID"),
+], ids=["job-model", "default-model", "job-waiter", "default-waiter"])
+def invalid_batch(tmp_path, request):
+    defaults, jobs, expected = request.param
+    return three_jobs(tmp_path, defaults, jobs), expected
+
+
+def test_c17_7_batch_error_names_the_source_of_the_bad_option(invalid_batch):
+    path, expected = invalid_batch
+    args = cli.build_parser().parse_args(["run", "--batch", str(path)])
+    with pytest.raises(cli.BatchError) as error:
+        cli._batch_options(args)
+    assert str(error.value) == expected
+
+
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_c17_7_bad_pin_or_waiter_refuses_the_whole_batch(invalid_batch, batch_client, capsys, json_flag):
+    path, expected = invalid_batch
+    assert cli.main(["run", "--batch", str(path), "-d", *json_flag]) == Exit.INVALID_INPUT
+    assert batch_client.mock_calls == []
+    captured = capsys.readouterr()
+    message = f"run --batch: {expected}"
+    assert captured.err == f"subfleet: {message}\n"
+    if json_flag:
+        assert json.loads(captured.out) == {"ok": False, "code": 2, "message": message, "fix": None}
+    else:
+        assert captured.out == ""
+
+
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_c17_7_valid_waiters_reach_every_submit(tmp_path, batch_client, capsys, json_flag):
+    path = three_jobs(tmp_path, {"model": "mock-model", "for_session": WAITER}, [{}, {}, {"for_session": WAITER.upper()}])
+    assert cli.main(["run", "--batch", str(path), "-d", *json_flag]) == Exit.OK
+    assert [(call.args[0], call.args[1]["waiting_session"]) for call in batch_client.mock_calls] == [
+        ("submit", WAITER), ("submit", WAITER), ("submit", WAITER.upper())]
+    lines = capsys.readouterr().out.splitlines()
+    ids = [json.loads(line)["job_id"] for line in lines] if json_flag else lines
+    assert ids == [f"nonexistent-job-{i}" for i in range(1, 4)]
+
+
+@pytest.mark.parametrize("flag,value,expected", [
+    ("-m", "", "unknown pinned model ''"),
+    ("--for-session", "", "for_session"),
+    ("--for-session", WAITER + "\n", "for_session"),
+    ("--for-session", "g" + WAITER[1:], "for_session"),
+])
+def test_c17_7_checks_only_effective_batch_options(tmp_path, flag, value, expected):
+    override = {"model": "override", "for_session": WAITER.upper()}
+    path = three_jobs(tmp_path, {}, [override] * 3)
+    args = cli.build_parser().parse_args(["run", "--batch", str(path), flag, value])
+    _, options = cli._batch_options(args)
+    assert all(job["for_session"] == WAITER.upper() for job in options)
+    # Only the final entry inherits the invalid command-line default.
+    three_jobs(tmp_path, {}, [override, override, {}])
+    with pytest.raises(cli.BatchError) as error:
+        cli._batch_options(args)
+    assert str(error.value).startswith(f"jobs[3]: {expected}")
 
 
 @pytest.mark.parametrize("argv,expected", [
