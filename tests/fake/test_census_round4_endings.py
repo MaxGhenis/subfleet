@@ -181,7 +181,9 @@ def test_r4_an_unlaunched_attempt_without_a_census_scans_the_worktree(observed, 
     own key, as after start grace (C-5.9)."""
     daemon, harness, cwd = observed
     repository(daemon, harness)
-    job_id, attempt, _ = reserve(daemon, harness, sandbox="workspace-write", max_attempts=2 if left else 1)
+    job_id, attempt, adir = reserve(daemon, harness, sandbox="workspace-write", max_attempts=2 if left else 1)
+    if detail == "reserved-no-launch" and not left:
+        (adir / "launch.json").write_bytes(b"{")  # Uncertain launch still consumes its last attempt.
     worktree = daemon.store.get_job(job_id)["worktree"]
     daemon._unlaunched(daemon.store.get_attempt(attempt["attempt_id"]), detail)
     if left:
@@ -191,6 +193,23 @@ def test_r4_an_unlaunched_attempt_without_a_census_scans_the_worktree(observed, 
     assert daemon.store.get_job(job_id)["state"] == "failed"
     assert leases(daemon) == {kept_key(worktree, job_id): folders.cwd_holder(job_id)}
     assert RETAINED in notices(daemon, job_id)
+
+
+def test_unused_reservation_keeps_the_observer_evidence_and_writer_key(state_daemon, monkeypatch):
+    """C-4.5, C-5.9. An unused last reservation still has its retry and keeps the writer key."""
+    daemon, harness = state_daemon
+    job_id, attempt, _ = reserve(daemon, harness, max_attempts=1)
+    tree = str(harness.root / "worktrees" / job_id)
+    daemon.store.update_job(job_id, sandbox="workspace-write", worktree=tree)
+    key = folders.exclusive_key(tree)
+    assert daemon.store.acquire_lease(key, job_id)
+    monkeypatch.setattr(daemon, "_ending_observers", lambda *_: frozenset({987654321}))
+    daemon._unlaunched(attempt, "reserved-no-launch")
+    assert daemon.store.get_job(job_id)["state"] == "queued"
+    assert leases(daemon) == {key: job_id}
+    evidence = json.loads(daemon.store.get_attempt(attempt["attempt_id"])["evidence_json"])
+    assert evidence["cwd_holders"] == ["pid 987654321: cwd in worktree"]
+    assert evidence["not_counted"] == "reserved-no-launch"
 
 
 # --- P3-2: the observer is in the worktree, not the scratch -----------------------------------------
