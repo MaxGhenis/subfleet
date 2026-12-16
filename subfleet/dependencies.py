@@ -67,15 +67,16 @@ _TERMINAL = "('succeeded','failed','cancelled','lost')"
 _SUBMITTED = ("(SELECT e.data_json FROM events e WHERE e.job_id = {job} AND +e.kind = 'job.submitted' "
               "ORDER BY e.event_id LIMIT 1)")
 #: Jobs that have not ended, with what submit recorded beside each.
-_LIVE = ("SELECT job_id, workdir, worktree, review_root, out_path, "
-         + _SUBMITTED.format(job="jobs.job_id") + " AS submitted "
-         f"FROM jobs WHERE state NOT IN {_TERMINAL}")
+_JOBS = ("SELECT job_id, workdir, worktree, review_root, out_path, "
+         + _SUBMITTED.format(job="jobs.job_id") + " AS submitted FROM jobs WHERE ")
+_LIVE = _JOBS + f"state NOT IN {_TERMINAL}"
 #: Legacy discovery includes terminal jobs for as long as they hold an export.
 _DISCOVERING = (_LIVE + " OR job_id IN (SELECT holder FROM leases "
                 "WHERE lease_key >= 'out:' AND lease_key < 'out;')")
 #: Exports still to be written: a job holds `out:<path>` from its reservation
 #: until its export is written or it ends without one (`Daemon._export`).
 _EXPORTING = ("SELECT holder AS job_id, substr(lease_key, 5) AS out_path, jobs.out_path AS job_out_path, "
+              f"jobs.state IN {_TERMINAL} AS finished, "
               + _SUBMITTED.format(job="leases.holder") + " AS submitted "
               "FROM leases LEFT JOIN jobs ON jobs.job_id = leases.holder "
               "WHERE lease_key >= 'out:' AND lease_key < 'out;'")
@@ -530,10 +531,9 @@ class Places(dict):
     def __init__(self):
         super().__init__()
         self.incomplete: dict[str, list[dict[str, str]]] = {}
-        #: For the operator's delete alone (`GitReadGuard.legacy`): each place a
-        #: legacy job's pending export is written to, as recorded -> as resolved,
-        #: or None where only a read in an excluded place could settle it.
-        self.outputs: dict[str, str | None] = {}
+        # Operator delete only. Equal normalized names can have different walks.
+        self.outputs: list[tuple[str, str | None]] = []
+        self.required: set[str] = set()  # checkout paths still used after exit and links traversed by exports
 
 
 def legacy(read: Read) -> Places:

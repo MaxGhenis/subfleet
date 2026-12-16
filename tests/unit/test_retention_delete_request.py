@@ -130,7 +130,7 @@ class Touches:
     def __init__(self, monkeypatch):
         self.paths: list[str] = []
         self.active = True
-        real_stat, real_lstat = os.stat, os.lstat
+        real_stat, real_lstat, real_readlink = os.stat, os.lstat, os.readlink
 
         def spy_stat(path, *args, **kwargs):
             self._add(path, kwargs.get("dir_fd"))
@@ -140,8 +140,13 @@ class Touches:
             self._add(path, kwargs.get("dir_fd"))
             return real_lstat(path, *args, **kwargs)
 
+        def spy_readlink(path, *args, **kwargs):
+            self._add(path, kwargs.get("dir_fd"))
+            return real_readlink(path, *args, **kwargs)
+
         monkeypatch.setattr(os, "stat", spy_stat)
         monkeypatch.setattr(os, "lstat", spy_lstat)
+        monkeypatch.setattr(os, "readlink", spy_readlink)
 
     def _add(self, path, dir_fd=None) -> None:
         if self.active and isinstance(path, (str, bytes, os.PathLike)) and dir_fd is None:

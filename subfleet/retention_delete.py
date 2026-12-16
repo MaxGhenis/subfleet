@@ -273,48 +273,81 @@ class Excluder:
     `resolve` follows a path component by component and asks, before it
     stats each one, whether it is an excluded root or below one: nothing at or
     below an excluded root is read or statted (C-8.7, gates 5 and 6, and
-    invariant 7). Resolving a root's own spelling, once, reads its ancestors
+    invariant 7). Resolving a root's own spelling reads its ancestors
     and the root's own entry, never what is in it."""
 
     def __init__(self, roots: Iterable[str]):
-        #: Each spelling -> where it is, or None for a root whose links cannot be followed.
-        self.places: dict[str, str | None] = {}
-        for root in roots:
-            spelled = folders.fold(os.path.normpath(root))
-            self.places[spelled] = None
-            try:
-                real = folders.fold(os.path.realpath(root))
-                self.places.setdefault(real, None)
-                try:
-                    os.path.realpath(root, strict=True)     # raises for a loop, which the call above spells as given
-                except FileNotFoundError:
-                    pass                                    # nothing is there, so no link to follow
-            except (OSError, ValueError):
+        # Establish all spelled boundaries first. Never walk a second root
+        # through one of them, even via a link or in the opposite list order.
+        self._inputs = sorted(set(map(os.path.normpath, roots)), key=lambda p: (p.count("/"), p))
+        self._missing: set[str] = set()
+        self._links: set[str] = set()
+        pending = {}
+        for root in self._inputs:
+            key = _key(root)
+            if not any(folders.within(key, other) for other in pending):
+                pending[key] = root
+        self.places: dict[str, str | None] = dict.fromkeys(pending)
+        # A link may reveal an outer boundary. Reconsider the shallowest
+        # spelling after each hop, before descending into a deeper target.
+        hops = dict.fromkeys(pending, 0)
+        while pending:
+            spelled = min(pending, key=lambda k: pending[k].count("/"))
+            boundaries = self.places.keys() | set(map(_key, pending.values()))
+            path = pending.pop(spelled)
+            self.roots = tuple(boundaries - {_key(path)})
+            if not hops[spelled] and self.covers(spelled):
+                del self.places[spelled]
                 continue
-            self.places[spelled] = self.places[real] = real
+            # If neither branch can be checked from the common parent,
+            # a link in either might exclude the other's parent. Leave
+            # both uncertain instead of entering one to find out.
+            if any(not _inside(other, os.path.dirname(path)) for other in pending.values()):
+                break
+            where, why = self._resolve(path, "/", self._links, self._missing)
+            if where is None:
+                continue
+            if why == "link":
+                hops[spelled] += 1
+                if where != path and hops[spelled] <= LINK_LIMIT:
+                    pending[spelled] = where
+            else:
+                real = _key(where)
+                self.places[spelled] = self.places[real] = real
         self.roots = tuple(sorted(self.places))
+
+    def unchanged(self) -> bool:
+        now = Excluder(self._inputs)
+        return (None not in now.places.values() and now.places == self.places
+                and now._missing == self._missing and now._links == self._links)
 
     def covers(self, path: str) -> bool:
         folded = folders.fold(os.path.normpath(path))
         return any(folders.within(folded, root) for root in self.roots)
 
-    def place(self, path: str) -> str | None:
-        """Where `path` is, folded, or None where only a read in an excluded
-        place could settle it. In an excluded root that is where the root is and
-        the rest as spelled: nothing in there is read, so no link in there is seen."""
-        if not os.path.isabs(path) or ".." in path.split("/"):
+    def place(self, path: str, required: set[str] | None = None) -> str | None:
+        """Where publication replaces a name, retaining links used to get
+        there. Below an excluded root take the suffix as spelled, unread."""
+        if not os.path.isabs(path) or ".." in path.split("/") or "\0" in path:
             return None
-        folded = _key(path)
+        parent, name = os.path.split(os.path.normpath(path))
+        folded = _key(parent)
+        links = required if required is not None else set()
         for root, real in self.places.items():
             if folders.within(folded, root):
-                return None if real is None else real + folded[len(root):]
-        where, _ = self.resolve(path, "/")
-        return None if where is None else _key(where)
+                links.update(self._links)
+                return None if real is None else _key(os.path.join(real + folded[len(root):], name))
+        where, _ = self._resolve(parent, "/", links)
+        return None if where is None else _key(os.path.join(where, name))
 
     def resolve(self, text: str, base: str) -> tuple[str | None, str | None]:
         """(`text` resolved, None), or (None, why): `excluded`, or why it could
         not be resolved without reading an excluded place. `text` is absolute
         or relative to `base`; parts that do not exist are spelled as given."""
+        return self._resolve(text, base)
+
+    def _resolve(self, text: str, base: str, through: set[str] | None = None,
+                 missing: set[str] | None = None) -> tuple[str | None, str | None]:
         joined = text if os.path.isabs(text) else os.path.join(base, text)
         if "\0" in joined:
             return None, "unresolvable: a NUL in the path"
@@ -335,6 +368,8 @@ class Excluder:
             try:
                 st = os.lstat(candidate)
             except FileNotFoundError:
+                if missing is not None:
+                    missing.add(candidate)
                 # As `os.path.realpath` does: a missing part is no link, and
                 # what follows it is resolved part by part, so a `..` back out
                 # of it and on through a link is still checked before it is read.
@@ -350,6 +385,12 @@ class Excluder:
                     target = os.readlink(candidate)
                 except OSError as exc:
                     return None, f"unresolvable: {candidate}: {exc.strerror or exc}"
+                if through is not None:
+                    if ".." in target.split("/"):
+                        return None, "unresolvable: link target contains .."
+                    through.add(candidate)
+                    if missing is not None:  # establishing the exclusion boundaries
+                        return os.path.normpath(os.path.join(current, target, *reversed(pending))), "link"
                 pending.extend(reversed([p for p in target.split("/") if p not in ("", ".")]))
                 if os.path.isabs(target):
                     current = "/"
@@ -1362,6 +1403,8 @@ class DeletePath:
         holder = f"retention:{job_id}"
         journal: dict[str, Any] | None = None
         try:
+            if None in excluder.places.values():
+                raise _Gate("exclude-top", "an excluded repository could not be resolved")
             # Reused ownership/survey helpers resolve paths themselves. Prove
             # their input spellings before letting them perform those reads.
             row = self.store.get_job(job_id)
@@ -1576,6 +1619,8 @@ class DeletePath:
         result["bytes"] = {"logical_bytes": scan.logical, "allocated_bytes": scan.allocated, "entries": scan.entries}
         # 8. Pins, asked as the normal path asks them when it selects a job.
         self._check()
+        if not excluder.unchanged():
+            raise _Gate("pins", "an excluded repository changed before the registration check")
         hosted = self._hosted(job_id, tree, excluder)
         why = self._pinned(job_id, folder, hosted)
         if why is not None:
@@ -1754,11 +1799,13 @@ class DeletePath:
         guard = rgit.active_command_guard()
         try:
             legacy = guard.legacy(self.store.query) if guard is not None else dependencies.legacy(self.store.query)
-        except (rgit.GitError, OSError) as exc:
+        except (rgit.GitError, OSError, sqlite3.Error) as exc:
             return f"dependency-incomplete: {exc}"
-        for path, place in legacy.outputs.items():
+        for path, place in legacy.outputs:
             if place is None or _inside(place, folder):     # inside as spelled: `dependents` below
                 return f"pending-export: a finished job's answer goes to {path}, which is or may be in this tree"
+        if any(_inside(path, folder) for path in legacy.required):
+            return "worktree-in-use"
         reason = ret._pin_reasons(self.store, self.explicit, None, pins=self.pins, turn_keep_s=self.turn_keep_s,
                                   only=job_id, hosted=hosted, root=self.root, legacy=legacy).get(job_id)
         if reason is not None:
@@ -2476,6 +2523,8 @@ class DeletePath:
 
     @staticmethod
     def _checked_path(path: str | Path, excluder: Excluder) -> str:
+        if None in excluder.places.values():
+            raise OSError(errno.EACCES, "an excluded repository could not be resolved", os.fspath(path))
         where, why = excluder.resolve(os.fspath(path), "/")
         if where is None:
             raise OSError(errno.EACCES, f"excluded or unresolved path: {why}", os.fspath(path))

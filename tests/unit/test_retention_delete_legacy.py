@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import os
+import subprocess
+from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings, strategies as st
 
-from subfleet import dependencies, retention_delete as rd, retention_git as rgit
+from subfleet import dependencies, folders, retention_delete as rd, retention_git as rgit
+from subfleet.contracts import Credential, Lane, LaneOwner
 from subfleet.retention_delete_guard import GitReadGuard
 from tests.unit.retention_delete_world import delete_path, nested_job, request, results, run
 from tests.unit.retention_world import ListingWorld, World, git
@@ -14,6 +19,7 @@ from tests.unit.test_retention_delete_request import touches  # noqa: F401
 
 
 FIRST, OTHER, EXPORTER = "nonexistent-first", "nonexistent-other", "nonexistent-in-place"
+ATTEMPT = EXPORTER + "/a1"
 
 
 def two_candidates_and_an_exporter(w, base, case):
@@ -54,6 +60,11 @@ def two_candidates_and_an_exporter(w, base, case):
     w.job(EXPORTER, worktree=False)
     w.store.update_job(EXPORTER, sandbox="workspace-write", in_place=1, workdir=str(workdir),
                        state="running" if case == "live" else "cancelled", out_path=str(out))
+    w.store.put_lane(Lane("nonexistent-lane", "codex", "codex:nonexistent",
+                          Credential("codex", "/nonexistent-home", "home"), None, LaneOwner.V2, False))
+    if case not in ("no-attempt", "preparation", "refused"):
+        w.store.add_attempt(attempt_id=ATTEMPT, job_id=EXPORTER, seq=1, lane_id="nonexistent-lane",
+                            model_requested="nonexistent-model", state="running" if case == "live" else "cancelled")
     assert w.store.acquire_lease(f"out:{destination}", EXPORTER)
     return excluded, destination
 
@@ -66,7 +77,7 @@ def two_candidates_and_an_exporter(w, base, case):
     ("lease-links-to-tree", "pending-export", "would-delete"),
     # Nothing but an excluded read could say where these go, so every tree stays.
     ("lease-links-to-excluded", "pending-export", "pending-export"),
-    ("repository-loops", "pending-export", "pending-export"),
+    ("repository-loops", "exclude-top", "exclude-top"),   # uncertain root refuses even before the census
     # As before #394: an exclusion in the state root, and a job that has not ended.
     ("repository-in-tree", "exclude-top", "exclude-top"),
     ("repository-links-to-tree", "exclude-top", "exclude-top"),
@@ -125,12 +136,319 @@ def test_where_an_excluded_place_is(tmp_path, touches):
     excluder = rd.Excluder([str(base / name) for name in ("repo-link", "loop", "gone-link")])
     touches.paths.clear()
     for path, where in [("repo-link/sub/x", "repo/sub/x"), ("REPO/sub", "repo/sub"), ("gone-link/x", "gone/x"),
-                        ("gone/x", "gone/x"), ("loop", None), ("loop/x", None), ("free-link/x", "free/x"),
+                        ("gone/x", "gone/x"), ("loop", "loop"), ("loop/x", None), ("free-link/x", "free/x"),
                         ("free/none/x", "free/none/x"),
                         ("sub-link/../repo/x", None)]:      # spelled as in `repo`, but it is free/repo/x
         assert excluder.place(str(base / path)) == (where and dependencies.key(str(base / where))), path
     assert excluder.place("relative") is None
     assert touches.under(str(base / "repo")) == []
+
+
+def dry_run(w, excluded):
+    return results(run(delete_path(w), request(FIRST, exclude_repositories=[str(excluded)]), mode="dry-run"))[FIRST]
+
+
+def hold_checkout(w, folder):
+    assert w.store.acquire_lease(folders.exclusive_key(str(folder)), EXPORTER)
+    assert w.store.acquire_lease(folders.turn_key(str(folder), EXPORTER, writable=False), EXPORTER)
+
+
+def test_cancelled_in_place_export_below_exclusion(tmp_path, touches, monkeypatch):
+    with closing(ListingWorld(tmp_path)) as w:
+        excluded, _ = two_candidates_and_an_exporter(w, tmp_path, "outside")
+        answer = excluded / "reports" / "round" / "results" / "answer"
+        answer.parent.mkdir(parents=True)
+        w.store.release_leases(EXPORTER)
+        w.store.update_job(EXPORTER, out_path=str(answer))
+        assert w.store.acquire_lease(f"out:{answer}", EXPORTER)
+        hold_checkout(w, excluded)
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected subprocess"))
+        monkeypatch.setattr(rgit, "run", lambda *a, **kw: pytest.fail("unexpected Git call"))
+        touches.paths.clear()
+        line = dry_run(w, excluded)
+        assert [p for p in touches.under(str(excluded)) if p != str(excluded)] == []
+        assert line["disposition"] == "would-delete", line
+
+
+@pytest.mark.parametrize("case", ["quarantined", "earlier", "no-output", "running-attempt", "push", "push-pending",
+                                  "no-attempt", "missing-accepted", "unreadable", "preparation", "refused"])
+def test_finished_checkout_still_needed(tmp_path, touches, monkeypatch, case):
+    with closing(ListingWorld(tmp_path)) as w:
+        excluded, _ = two_candidates_and_an_exporter(w, tmp_path, case)
+        alternate = excluded / ".git" / "objects" / "info" / "alternates"
+        alternate.parent.mkdir(parents=True)
+        alternate.write_text(str(w.root / "worktrees" / FIRST / "objects") + "\n")
+        if case in ("no-output", "preparation", "refused"):
+            w.store.release_leases(EXPORTER)
+            w.store.update_job(EXPORTER, out_path=None)
+        if case not in ("preparation", "refused"):
+            hold_checkout(w, excluded)
+        if case in ("quarantined", "earlier", "no-output"):
+            w.store.update_job(EXPORTER, state="lost")
+            w.store.update_attempt(ATTEMPT, state="quarantined")
+            if case == "earlier":
+                w.store.add_attempt(attempt_id=EXPORTER + "/a2", job_id=EXPORTER, seq=2, lane_id="nonexistent-lane",
+                                    model_requested="nonexistent-model", state="lost")
+        if case == "running-attempt":
+            w.store.update_attempt(ATTEMPT, state="running")
+        if case.startswith("push"):
+            w.store.update_attempt(ATTEMPT, state="succeeded")
+            w.store.update_job(EXPORTER, state="succeeded", accepted_attempt_id=ATTEMPT, push_branch="nonexistent")
+            assert w.store.acquire_lease(f"push:{EXPORTER}", EXPORTER)
+            if case == "push-pending":
+                with w.store.transaction() as tx:
+                    tx.execute("INSERT INTO job_pushes(job_id,branch,remote,started_at,result) VALUES(?,?,?,?,?)",
+                               (EXPORTER, "nonexistent", "nonexistent", "2026-01-01", "pending"))
+        if case in ("preparation", "refused"):
+            w.store.update_job(EXPORTER, in_place=0, push_branch="nonexistent" if case == "preparation" else None)
+        if case == "missing-accepted":
+            w.store.update_job(EXPORTER, state="succeeded", accepted_attempt_id="nonexistent-missing")
+        if case == "unreadable":
+            query = w.store.query
+
+            def read(sql, params=()):
+                if "attempts" in sql and ("workdir" in sql or EXPORTER in params):
+                    raise OSError("unreadable attempts")
+                return query(sql, params)
+
+            monkeypatch.setattr(w.store, "query", read)
+        touches.paths.clear()
+        line = dry_run(w, excluded)
+        assert [p for p in touches.under(str(excluded)) if p != str(excluded)] == []
+        assert line["gate"] == "pins" and "dependency-incomplete" in line["reason"], line
+
+
+@pytest.fixture
+def exporter(tmp_path, monkeypatch):
+    # The fixture can itself be inside a Git checkout. Keep ancestry synthetic.
+    above = folders.above
+    monkeypatch.setattr(folders, "above", lambda path: [p for p in above(path) if Path(p).is_relative_to(tmp_path)])
+    with closing(ListingWorld(tmp_path)) as w:
+        excluded, _ = two_candidates_and_an_exporter(w, tmp_path, "outside")
+        yield w, excluded, w.root / "worktrees" / FIRST
+
+
+@pytest.mark.parametrize("allocated", [False, True])
+def test_quarantined_storage_is_counted_even_without_an_export(exporter, allocated):
+    w, checkout, tree = exporter
+    if allocated:
+        checkout = w.root / "worktrees" / EXPORTER
+        w.store.update_job(EXPORTER, in_place=0, worktree=str(checkout))
+    w.store.release_leases(EXPORTER)
+    hold_checkout(w, checkout)
+    w.store.update_job(EXPORTER, state="lost", out_path=None)
+    w.store.update_attempt(ATTEMPT, state="quarantined")
+    alternate = checkout / ".git" / "objects" / "info" / "alternates"
+    alternate.parent.mkdir(parents=True)
+    alternate.write_text(str(tree / "objects") + "\n")
+    with rgit.command_guard(GitReadGuard(rd.Excluder([]))):
+        assert delete_path(w)._pinned(FIRST, str(tree), {}) == "worktree-in-use"
+
+
+@pytest.mark.parametrize("escape", ["parent", "second-link"])
+def test_export_crosses_tree_on_the_way_out(exporter, tmp_path, escape):
+    w, excluded, tree = exporter
+    alias = tmp_path / "nonexistent-alias"
+    if escape == "parent":
+        alias.symlink_to(tree / ".." / ".." / "jobs")
+        excluder = rd.Excluder([])
+        assert excluder.resolve(str(alias), "/") == (str(w.root / "jobs"), None)
+        assert excluder.place(str(alias / "answer")) is None
+    else:
+        (tree / "exit").symlink_to(w.root / "jobs")
+        alias.symlink_to(tree / "exit")
+    w.store.update_job(EXPORTER, out_path=str(alias / "answer"))
+    assert dry_run(w, excluded)["gate"] == "pins"
+
+
+@pytest.mark.parametrize("change", ["redirect", "appear", "disappear", "uncertain"])
+@pytest.mark.parametrize("repeat", [0, 1, 2])
+def test_each_pin_census_rechecks_excluded_roots(exporter, tmp_path, touches, change, repeat):
+    w, excluded, tree = exporter
+    root = tmp_path / "nonexistent-root"
+    if change == "redirect":
+        root.symlink_to(excluded)
+    elif change != "appear":
+        root.mkdir()
+    path = delete_path(w)
+    with rgit.command_guard(GitReadGuard(rd.Excluder([str(root)]))):
+        for _ in range(repeat):
+            assert path._pinned(FIRST, str(tree), {}) is None
+        if change == "redirect":
+            root.unlink()
+            root.symlink_to(tree)
+        elif change == "appear":
+            root.mkdir()
+        else:
+            root.rmdir()
+            if change == "uncertain":
+                root.symlink_to(root)
+        touches.paths.clear()
+        assert path._pinned(FIRST, str(tree), {}) is not None
+        assert [p for p in touches.under(str(tree)) if p != str(tree)] == []
+
+
+def test_equal_keys_do_not_erase_an_unknown_output(exporter, tmp_path):
+    w, excluded, tree = exporter
+    (tree / "child").mkdir()
+    (tree / "output").mkdir()
+    (tmp_path / "hop").symlink_to(tree / "child")
+    name = tmp_path / "hop" / ".." / "output" / "answer"
+    assert name.parent.samefile(tree / "output")
+    w.store.update_job(EXPORTER, out_path=str(name))
+    assert w.store.acquire_lease(f"out:{tmp_path}/output/answer", EXPORTER)
+    assert dry_run(w, excluded)["gate"] == "pins"
+
+
+@pytest.mark.parametrize("inside", [True, False])
+def test_export_replaces_the_last_link(exporter, tmp_path, inside):
+    w, excluded, tree = exporter
+    parent, target = (tree, w.root / "jobs") if inside else (w.root / "jobs", tree)
+    alias = tmp_path / "nonexistent-parent"
+    alias.symlink_to(parent)
+    (parent / "answer").symlink_to(target / "answer")
+    assert rd.Excluder([]).place(str(alias / "answer")) == dependencies.key(str(parent / "answer"))
+    w.store.update_job(EXPORTER, out_path=str(alias / "answer"))
+    line = dry_run(w, excluded)
+    assert line["disposition"] == ("kept" if inside else "would-delete"), line
+
+
+def test_nested_and_overlapping_exclusions_never_read_descendants(tmp_path, touches):
+    excluded = tmp_path / "nonexistent-repo"
+    excluded.mkdir()
+    child = excluded / "sub"
+    child.symlink_to(tmp_path)
+    external = tmp_path / "alias"
+    external.symlink_to(child / "deep")
+    for roots in ([excluded, child], [excluded, child / "deep", external]):
+        for order in (roots, roots[::-1]):
+            touches.paths.clear()
+            excluder = rd.Excluder(map(str, order))
+            assert excluder.place(str(child / "answer")) == dependencies.key(str(child / "answer"))
+            if external in roots:
+                assert excluder.place(str(external / "answer")) is None
+            assert [p for p in touches.under(str(excluded)) if p != str(excluded)] == []
+
+
+@pytest.mark.parametrize("shape", ["siblings", "direct", "chain"])
+def test_two_exclusion_links_do_not_walk_the_others_target(tmp_path, touches, shape):
+    repository = tmp_path / "nonexistent-repo"
+    (repository / "sub").mkdir(parents=True)
+    outer, inner = tmp_path / "z", repository / "sub"
+    if shape == "chain":
+        (tmp_path / "hop").symlink_to(repository)
+        outer.symlink_to(tmp_path / "hop")
+    else:
+        outer.symlink_to(repository)
+    if shape != "direct":
+        inner = tmp_path / "a"
+        inner.symlink_to(repository / "sub")
+    for order in ((inner, outer), (outer, inner)):
+        touches.paths.clear()
+        excluder = rd.Excluder(map(str, order))
+        assert excluder.covers(str(repository))
+        assert [p for p in touches.under(str(repository)) if p != str(repository)] == []
+
+
+def test_exclusions_in_separate_branches_can_hide_an_outer_root(tmp_path, touches):
+    repository = tmp_path / "nonexistent-repo"
+    child = repository / "sub"
+    child.mkdir(parents=True)
+    alias = tmp_path / "other" / "deep" / "alias"
+    alias.parent.mkdir(parents=True)
+    alias.symlink_to(repository)
+    touches.paths.clear()
+    excluder = rd.Excluder([str(child), str(alias)])
+    assert [p for p in touches.under(str(repository)) if p != str(repository)] == []
+    assert not excluder.unchanged()
+
+
+def test_unresolved_exclusion_does_not_authorize_a_journal_read(tmp_path):
+    root = tmp_path / "nonexistent-loop"
+    root.symlink_to(root)
+    with pytest.raises(OSError, match="excluded"):
+        rd.DeletePath._checked_path(tmp_path / "nonexistent-journal", rd.Excluder([str(root)]))
+
+
+def test_exclusion_rechecked_before_hosted_registrations(exporter, tmp_path, monkeypatch, touches):
+    w, excluded, _ = exporter
+    root = tmp_path / "nonexistent-root"
+    root.symlink_to(tmp_path / "nonexistent-previous")
+    w.store.update_job(EXPORTER, workdir=str(excluded / "sub"))
+    survey = rd.rsurvey.job_info
+
+    def redirect(*args, **kwargs):
+        result = survey(*args, **kwargs)
+        root.unlink()
+        root.symlink_to(excluded)
+        touches.paths.clear()
+        return result
+
+    monkeypatch.setattr(rd.rsurvey, "job_info", redirect)
+    assert dry_run(w, root)["gate"] == "pins"
+    assert [p for p in touches.under(str(excluded)) if p != str(excluded)] == []
+
+
+def test_live_legacy_holder_does_not_resolve_an_old_output_lease(exporter, tmp_path):
+    w, excluded, _ = exporter
+    alias = tmp_path / "nonexistent-old-lease"
+    alias.symlink_to(excluded)
+    w.store.release_leases(EXPORTER)
+    w.store.update_job(EXPORTER, state="running", workdir=str(tmp_path), out_path=str(tmp_path / "answer"))
+    w.store.update_attempt(ATTEMPT, state="running")
+    assert w.store.acquire_lease(f"out:{alias}/answer", EXPORTER)
+    assert dry_run(w, excluded)["disposition"] == "would-delete"
+
+
+def test_lease_without_a_job_keeps_every_tree(exporter, tmp_path):
+    w, excluded, _ = exporter
+    assert w.store.acquire_lease(f"out:{tmp_path}/answer", "nonexistent-orphan")
+    assert dry_run(w, excluded)["gate"] == "pins"
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_accepted_export_uses_dependencies_when_recorded(exporter, tmp_path, recorded):
+    w, excluded, tree = exporter
+    alias = tmp_path / "nonexistent-output"
+    alias.symlink_to(tree)
+    w.store.update_attempt(ATTEMPT, state="succeeded")
+    w.store.update_job(EXPORTER, state="succeeded", accepted_attempt_id=ATTEMPT, out_path=str(alias / "answer"))
+    if recorded:
+        w.store.add_event("job.submitted", job_id=EXPORTER, data={"depends": {"out_path": str(tmp_path / "answer")}})
+    line = dry_run(w, excluded)
+    assert line["disposition"] == ("would-delete" if recorded else "kept"), line
+
+
+@settings(max_examples=80, deadline=None)
+@given(targets=st.lists(st.integers(0, 9), min_size=1, max_size=4), output=st.integers(0, 9),
+       exclusions=st.sets(st.integers(0, 9), max_size=3), final_link=st.booleans())
+def test_export_walk_keeps_every_tree_it_needs(targets, output, exclusions, final_link):
+    """The OS walks the parent twice. Moving the tree also detects traversal
+    dependencies when even the parent's real path ends up outside the tree."""
+    with TemporaryDirectory() as directory, closing(ListingWorld(Path(directory))) as w:
+        base = Path(directory).resolve()
+        excluded, _ = two_candidates_and_an_exporter(w, base, "outside")
+        tree = w.root / "worktrees" / FIRST
+        (tree / "exit").symlink_to(w.root / "jobs")
+        paths = [tree, tree / "nested", tree / "exit", tree / ".." / ".." / "jobs", w.root / "jobs", excluded]
+        for i, target in enumerate(targets):
+            link = base / f"nonexistent-link-{i}"
+            link.symlink_to(paths[target % len(paths)])
+            paths.append(link)
+        parent = paths[output % len(paths)]
+        answer = parent / "answer"
+        if final_link:
+            answer.symlink_to(base / "nonexistent-file")
+        w.store.update_job(EXPORTER, out_path=str(answer))
+        # Exclude directories outside the tree. No link below one leads into
+        # the tree (the documented blind spot). An exclusion itself can be a link.
+        roots = [str(paths[i]) for i in sorted(exclusions) if i < len(paths) and i >= 4]
+        with rgit.command_guard(GitReadGuard(rd.Excluder(roots))):
+            reason = delete_path(w)._pinned(FIRST, str(tree), {})
+        actual = parent.resolve(strict=True)
+        tree.rename(base / "moved")
+        if actual.is_relative_to(tree) or not parent.is_dir():
+            assert reason is not None, (parent, roots, actual)
 
 
 @pytest.fixture
@@ -179,15 +497,14 @@ def test_legacy_discovery_checks_an_ancestor_checkout_and_preserves_its_storage(
     assert line["gate"] == "pins" and tree.is_dir(), line
 
 
-def test_legacy_inferred_parent_objects_are_checked_before_discovery(world, monkeypatch):
-    w = world
-    excluded = w.base / "excluded-repository"
+def test_legacy_inferred_parent_objects_are_checked_before_discovery(tmp_path, monkeypatch):
+    excluded = tmp_path / "excluded-repository"
     excluded.mkdir()
-    common = w.base / "inferred"
+    common = tmp_path / "inferred"
     admin = common / "worktrees" / "nonexistent-old-registration"
     admin.mkdir(parents=True)
     (common / "objects").symlink_to(excluded, target_is_directory=True)
-    checkout = w.base / "legacy-checkout"
+    checkout = tmp_path / "legacy-checkout"
     checkout.mkdir()
     (checkout / ".git").write_text(f"gitdir: {admin}\n")
     row = {"job_id": "nonexistent-legacy-inferred", "submitted": "{}", "workdir": str(checkout),
@@ -199,13 +516,13 @@ def test_legacy_inferred_parent_objects_are_checked_before_discovery(world, monk
 
     monkeypatch.setattr(dependencies, "legacy", forbidden)
     with pytest.raises(rgit.GitError):
-        guard.legacy(lambda sql, params: [row])
+        guard.legacy(lambda sql, params: [row] if sql == dependencies._LIVE else [])
 
 
-def test_legacy_nonabsolute_paths_fail_closed_before_discovery(world, monkeypatch):
+def test_legacy_nonabsolute_paths_fail_closed_before_discovery(monkeypatch):
     row = {"job_id": "nonexistent-relative-legacy", "submitted": "{}", "workdir": "relative-checkout",
            "review_root": None, "out_path": None}
     guard = GitReadGuard(rd.Excluder([]))
     monkeypatch.setattr(dependencies, "legacy", lambda read: pytest.fail("unproved discovery ran"))
     with pytest.raises(rgit.GitError, match="nonabsolute"):
-        guard.legacy(lambda sql, params: [row])
+        guard.legacy(lambda sql, params: [row] if sql == dependencies._LIVE else [])
