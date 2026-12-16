@@ -67,6 +67,7 @@ class Timers:
         # C-18.1: a probe holder's newest record (the daemon's), for the state
         # status.json shows beside a lane that probe holds; None reads none.
         self.probe_record = None
+        self.read_gate = None
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.cancel = threading.Event()
         self._lock = threading.RLock()
@@ -406,6 +407,8 @@ class Timers:
         if 'claude_cards' not in snapshot:
             snapshot['claude_cards'] = self.cards_view()   # C-9.10: every publication
         snapshot['credit_expiry_status'] = self.actions.expiry_status()
+        if self.read_gate is not None:
+            snapshot['read_policy'] = self.read_gate.report
         return write_status(self.root, snapshot, now=self.now())
 
     def probe_rows(self):
@@ -534,7 +537,8 @@ class Timers:
         snapshot = claude_cards.refresh(
             self._card_sensor(),
             logins=claude_cards.discover_logins(claude_cards.logins_folder(self.root, self.policy)),
-            lanes=self._card_lanes, previous=previous, heal=bool(config['heal']),
+            lanes=self._card_lanes, previous=previous,
+            heal=bool(config['heal']) and 'read_policy' not in self.policy,
             heal_after_s=float(config['heal_interval_min']) * 60, pace=self._pace_usage,
             stop=self.cancel.is_set, checkpoint=lambda partial: claude_cards.write_snapshot(path, partial))
         claude_cards.write_snapshot(path, snapshot)

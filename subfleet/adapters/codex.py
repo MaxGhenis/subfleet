@@ -5,6 +5,7 @@ from ..contracts import launch_capability
 from ..review_publish import codex_environment_overrides, protect_launch, publishing_denied
 
 import base64
+import dataclasses
 import json
 import math
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ..read_policy import ReadPolicy
 from ..launch_env import build_environment, codex_shell_args, foreign_credentials
 from .base import Adapter, AdapterError, open_stream, stream_path
 from ..guardian import atomic_publish
@@ -327,6 +329,7 @@ def _reset(event: dict, text: str, now: datetime) -> str | None:
 
 class CodexAdapter(Adapter):
     provider = "codex"
+    read_policy: ReadPolicy | None = None
 
     def __init__(self, codex_bin: str = "codex", *, opener: Callable | None = None,
                  now: Callable[[], datetime] = _utcnow, timeout: float = 15.0):
@@ -630,10 +633,12 @@ class CodexAdapter(Adapter):
             argv += ["-m", model_id]
         if effort:
             argv += ["-c", f"model_reasoning_effort={effort}"]
-        # C-12.12, D-FULL-ACCESS1: no sandbox, so the shell writes anywhere this
-        # user can and reaches the network and every local socket; the never-rules
-        # guard (required above, as for any writer) is the one layer left.
-        argv += ["--sandbox", "danger-full-access" if full_access else sandbox.value]
+        network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review and not full_access
+        profile = self.read_policy
+        if profile is not None:
+            argv += profile.args(sandbox, full_access=full_access, network=network)
+        else:
+            argv += ["--sandbox", "danger-full-access" if full_access else sandbox.value]
         # D-CODEX-0177: codex-cli 0.174.0 (openai/codex #63515) stopped forcing
         # `approval_policy=never` on exec, and 0.175.0 (#65236) sends an eligible
         # OpenAI session's approval requests to the automatic reviewer, which can
@@ -641,8 +646,7 @@ class CodexAdapter(Adapter):
         # so a fresh launch and a resume both keep the `never` that every observed
         # 0.169.1 exec turn recorded.
         argv += ["-c", EXEC_APPROVAL_CONFIG]
-        network = job.network and sandbox == Sandbox.WORKSPACE_WRITE and not job.isolated_review and not full_access
-        if network:
+        if network and profile is None:
             # d260: gh, curl and git push reach the network, as in a writable
             # Claude job (verified live 2026-09-25: HTTP 200 with this key, "Could
             # not resolve host" without). The never-rules guard still judges
@@ -678,6 +682,7 @@ class CodexAdapter(Adapter):
         return protect_launch(job, Launch(tuple(argv), env, ("CODEX_API_KEY", "OPENAI_API_KEY"), job.workdir,
                       str(sent_path), str(attempt_dir / "stdout"), str(attempt_dir / "stderr"),
                       str(attempt_dir / "stream.jsonl"), session_id, lane.lane_id, notes={"capability": launch_capability("codex", sandbox).value, "sandbox": sandbox.value,
+                             **({"read_policy": profile.summary()} if profile is not None else {}),
                              **({"full_access": True} if full_access else {})}), attempt_dir)
 
     def build_launch(self, job: JobSpec, attempt_id: str, attempt_dir: Path, lane: Lane,
@@ -744,7 +749,16 @@ class CodexAdapter(Adapter):
         if exit_info.spawn_error:
             evidence["spawn_error"] = exit_info.spawn_error
         def result(cls: OutcomeClass, detail: str, closure: Closure | None = None) -> Outcome:
-            return Outcome(cls, detail, evidence=dict(evidence), closure=closure, native_session_id=session_id)
+            recorded = dict(evidence)
+            if "read_policy" in launch.notes and cls != OutcomeClass.OK:
+                # Config parser and tool errors can echo the entire deny table.
+                # Classify against the original, keep only the decision in events.
+                for key in ("authentication", "admission", "quota"):
+                    if recorded[key] is not None:
+                        recorded[key] = cls.value
+                if closure:
+                    closure = dataclasses.replace(closure, source_event=cls.value)
+            return Outcome(cls, detail, evidence=recorded, closure=closure, native_session_id=session_id)
         # A completed admission can recover a nonterminal stream error. A terminal
         # turn.failed always wins over a leftover last.md or earlier assistant text.
         terminal = any(event.get("type") == "turn.failed" for event in failures)

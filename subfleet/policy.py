@@ -1030,6 +1030,14 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         fail("providers.codex.ca_bundle", "must be an absolute PEM bundle path or null")
     value["providers"] = {**providers, "codex": {**codex, "ca_bundle": bundle}}
 
+    if "read_policy" in value:
+        from . import read_policy
+        try:
+            # Never put the parsed paths into the routing policy or a manifest.
+            read_policy.load(value["read_policy"], path.parent)
+        except read_policy.Invalid as exc:
+            raise PolicyError("policy", "read_policy", str(exc)) from None
+
     # `full_access` (C-12.12): task eligibility to request danger-full-access.
     # Omitted or empty means no eligible tasks.
     full_access = value.get("full_access", {})

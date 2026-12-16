@@ -2251,6 +2251,12 @@ class ConversationService:
 
     def _check_codex_policy(self, provider: str, settings: dict) -> None:
         """C-26.11, IR-32: writable Codex turns wait for the live never-rules test."""
+        if "read_policy" in self.daemon.policy:
+            from ..read_policy import check_provider
+            try:
+                check_provider(provider, "turn")
+            except AdapterError as exc:
+                raise ConversationError(exc.reason, str(exc), code=exc.code) from None
         if provider == "codex" and settings["permission"] != "read-only" and not self._codex_writable():
             raise ConversationError("codex-read-only", "Codex conversations are read-only until the never-rules "
                                     "hook is shown firing in a live app-server turn", code=7)

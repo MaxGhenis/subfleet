@@ -46,6 +46,7 @@ dev = [
 testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
+    "real_codex_sandbox: opt-in synthetic Codex Seatbelt check on macOS",
     "real_lsof: runs the real process listing retention uses (slow under load)",
     "real_cwd: reads cwd in process, with the kernel pid list restricted to test-owned processes",
     "real_kern_proc: reads Darwin's kernel process listing to check the parent of a test-owned child",

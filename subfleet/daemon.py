@@ -49,7 +49,7 @@ from . import __version__
 from . import capacity, dependencies, descriptors, disk, folders, host_push, ids, lanes_transfer, machine, procs, protocol, ramp, render, route_check, scheduler
 from . import bumps, daemon_log, refusals, resource_leases, review_subject, task_holds
 from .actions import demand_verdict
-from . import activity, attempt_tmp, worktree_add
+from . import activity, attempt_tmp, read_policy, worktree_add
 from .attempt_tmp import AttemptTemp, env_value, probe_tmpdir_rows
 from .conversations.store import ConversationError, canonical_native, native_any_case
 from .conversations.peers import peer_token
@@ -999,6 +999,7 @@ class Daemon:
     #: D-ENV2 (review r1 of #248, P3-1): the harness hooks of the lanes.json rows
     #: startup ignored, withheld from every launch (`_open_lanes`); none before it.
     _ignored_hooks: frozenset[str] = frozenset()
+    _read_gate: read_policy.Gate | None = None
     #: C-8.7 (d3085): the last retention pass left retention due, so the
     #: operator's delete path is owed one step before the next pass.
     _retention_delete_owed = False
@@ -1249,6 +1250,13 @@ class Daemon:
         # D-ENV1: policy validation that needs the lanes, run before lanes.json
         # is seeded (review r4, P2-1). `_released_on_failure` gives back the rest.
         self._open_lanes(policy_path)
+        self._read_gate = None
+        if "read_policy" in self.policy:
+            try:
+                rules = read_policy.load(self.policy["read_policy"], self.root, self._read_policy_roots())
+            except read_policy.Invalid as exc:
+                raise PolicyError("policy", "read_policy", str(exc)) from None
+            self._read_gate = read_policy.Gate(self.root, rules, self.store.add_event)
         # 13: retention's pass (d635) can hold one worker for minutes; the other
         # twelve are what attempts, admission and exports had before.
         self.workers = ThreadPoolExecutor(max_workers=13, thread_name_prefix="subfleet-io")
@@ -1295,6 +1303,7 @@ class Daemon:
                       resets["inhibited_by"] or "absent")
         self.timers.desktop_in_use = self._desktop_in_use        # C-10.3: status.json as admission sees it
         self.timers.probe_record = self._probe_record            # C-18.1: the probe holding a lane, by name
+        self.timers.read_gate = self._read_gate
         self._recovery_complete = threading.Event()
         # C-10.3: the desktop profile answer, at most one per reading window.
         self._desktop_cache: tuple[float, Any] = (0.0, _UNSET)
@@ -1584,6 +1593,9 @@ class Daemon:
                 raise
         try:
             try:
+                if "read_policy" in self.policy:
+                    # Claude enrollment itself starts a model turn.
+                    read_policy.check_provider(credential.provider, "enroll")
                 adapter = self._adapter(credential.provider)
                 if enrollment_holder:
                     from .adapters.claude import ClaudeAdapter
@@ -3725,6 +3737,8 @@ class Daemon:
                             else lane.provider if lane else None)
                 if lane and lane.provider != provider:
                     raise ValueError("pinned lane and model providers disagree")
+                if "read_policy" in self.policy and provider and (model or lane or turn):
+                    read_policy.check_provider(provider, args.kind)
                 if needs_shell and provider and (model or lane) and not launch_has_shell(provider, sandbox):
                     raise AdapterError(f"needs a shell: {task_model} runs {sandbox.value} jobs without one",
                                        code=7, fix="pass -s workspace-write, or pin a Codex model",
@@ -4642,6 +4656,21 @@ class Daemon:
         if auth.get("OPENAI_API_KEY") or auth.get("auth_mode") in ("api_key", "apikey"):
             raise AdapterError("API-key home refused", fix="log this lane into a subscription account", reason="api-key-home")
 
+    def _read_policy_roots(self) -> list[Path]:
+        return [Path(lane.home or lane.credential.ref).expanduser()
+                for lane in self.store.list_lanes() if lane.provider == "codex"]
+
+    def _prepare_read_policy(self, adapter, lane: Lane, kind: str, workdir: str) -> None:
+        """Apply to every attempt, including probes, retries and recovered reservations."""
+        if "read_policy" not in self.policy:
+            return
+        read_policy.check_provider(lane.provider, kind)
+        from .adapters.codex import CodexAdapter
+        if not isinstance(adapter, CodexAdapter) or self._read_gate is None:
+            raise read_policy.unavailable()
+        roots = [*self._read_policy_roots(), Path(workdir), Path(lane.home or lane.credential.ref).expanduser()]
+        adapter.read_policy = self._read_gate.prepare(self.policy["read_policy"], adapter.codex_bin, roots)
+
     def _adapter(self, provider: str):
         adapter = get_adapter(provider)
         environment = getattr(self, "_provider_environment", None)
@@ -5068,6 +5097,8 @@ class Daemon:
                 activity.annotate_jobs(self.root, view["jobs"], live,
                                        admission_settings(self.policy)["stall_notice_s"])
             view["disk"] = self._disk_status()
+            if self._read_gate is not None:
+                view["read_policy"] = self._read_gate.report
             view["bumps"] = bumps.listing(self.store.query, utcnow())
             from .store import RESTRICTED_RUNS_SQL, restricted_window
             view["restricted_runs_24h"] = [row["job_id"] for row in self.store.query(
@@ -8035,10 +8066,15 @@ class Daemon:
         """
         record = self._probe_record(holder)
         directory = Path(record["directory"])
+        adapter = self._adapter(lane.provider)
+        try:
+            self._prepare_read_policy(adapter, lane, "probe", str(directory))
+        except AdapterError as exc:
+            return Outcome(OutcomeClass.UNKNOWN, self._refused_job(job["job_id"], exc),
+                           evidence={"reason": exc.reason})
         if not self._reusable_tmpdir(record.get("tmpdir")):
             record["tmpdir"] = self._attempt_temp.create(holder)
             self._save_probe(record)
-        adapter = self._adapter(lane.provider)
         self._validate_home(lane)
         credential_env = {**self._credential_environment(lane), "TMPDIR": env_value(record["tmpdir"]["path"])}
         prompt = directory / "prompt.md"
@@ -8051,8 +8087,7 @@ class Daemon:
                                                            self._guard_recorder(lane, str(directory), directory),
                                                            self.root,
                                                            env=self._provider_environment.assemble(credential_env, provider=lane.provider), env_pass=credential_env))
-        safe_launch = dataclasses.asdict(launch)
-        safe_launch.pop("env_add")
+        safe_launch = read_policy.launch_record(launch)
         self._publish("probe-launch", directory / "launch.json", json_bytes(safe_launch))
         env = self._launch_environment(lane, launch)
         env["TMPDIR"] = env_value(record["tmpdir"]["path"])
@@ -11472,6 +11507,7 @@ class Daemon:
         turn_block = ((self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json") or {}).get("turn")
                       if job["kind"] == "turn" else None)
         try:
+            self._prepare_read_policy(adapter, lane, job["kind"], job.get("worktree") or job["workdir"])
             if job["sandbox"] == "workspace-write" and not (turn_block and turn_block.get("allow_main")):
                 # Close the reservation-to-launch window as well: the caller
                 # can switch an in-place checkout after its attempt is reserved.
@@ -11568,8 +11604,7 @@ class Daemon:
             return
         self._record_launch(a["attempt_id"], lane.provider, spec.sandbox, bool(launch.notes.get("publish_denied")))
         self._launches[a["attempt_id"]] = launch
-        safe_launch = dataclasses.asdict(launch)
-        safe_launch.pop("env_add")
+        safe_launch = read_policy.launch_record(launch)
         self._publish("launch", adir / "launch.json", json_bytes(safe_launch))
         self._publish("lane-log", adir / "lane.log", b"")
         env = self._launch_environment(lane, launch)
@@ -11621,14 +11656,17 @@ class Daemon:
                     raise procs.InspectionError("cancelled during launch")
                 tx.execute("UPDATE attempts SET state='starting',guardian_pid=?,pgid=?,boot_id=?,proc_start=?,native_session_id=?,started_at=? WHERE attempt_id=? AND state='reserved'",
                            (child.pid, child.pid, boot, started, launch.native_session_id, utcnow_ms(), a["attempt_id"]))
-                if root:
+                if root or "read_policy" in launch.notes:
                     # D-CEN1: committed with the identity, before the gate opens, so
                     # every census of this attempt, after a restart too, has its root.
                     row = tx.execute("SELECT evidence_json FROM attempts WHERE attempt_id=? AND state='starting'",
                                      (a["attempt_id"],)).fetchone()
                     if row is not None:
                         evidence = json.loads(row[0] or "{}")
-                        evidence["responsible_root"] = root
+                        if root:
+                            evidence["responsible_root"] = root
+                        if "read_policy" in launch.notes:
+                            evidence["read_policy"] = launch.notes["read_policy"]
                         tx.execute("UPDATE attempts SET evidence_json=? WHERE attempt_id=?",
                                    (json.dumps(evidence), a["attempt_id"]))
             os.write(write_fd, b"1")
