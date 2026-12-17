@@ -66,6 +66,7 @@ from . import __version__
 from . import retention_archive as rarch
 from . import retention_fs as rfs
 from . import retention_git as rgit
+from . import retention_keeps as keeps
 from . import retention_volume as rvol
 
 FORMAT = 1
@@ -119,6 +120,11 @@ def job_of(name: str) -> str:
     """The job an archive belongs to: its name minus any ``.N`` suffix (`_archive_name`)."""
     match = _SUFFIX.match(name)
     return match.group(1) if match else name
+
+
+def archive_keep(active: dict[str, dict], name: str, job_id: str | None = None) -> dict | None:
+    """Conservatively cover both interpretations of .N and the recorded job id."""
+    return active.get(job_id) or active.get(name) or active.get(job_of(name))
 
 
 def retention_folder(root: Path, name: str) -> Path | None:
@@ -901,8 +907,11 @@ def target(root: Path, to: Path, *, allow_unencrypted: bool) -> tuple[Target | N
 
 # --- offload ----------------------------------------------------------------------------------
 
-def _offload_skip(root: Path, name: str, where: Target | None, keep_internal: bool) -> tuple[str | None, dict | None]:
+def _offload_skip(root: Path, name: str, where: Target | None, keep_internal: bool, *,
+                  active: dict[str, dict], job_id: str | None = None) -> tuple[str | None, dict | None]:
     """Why offload leaves this archive alone now (None: it goes), and its stub."""
+    if archive_keep(active, name, job_id):
+        return keeps.PIN, None
     folder = retention_folder(root, name)
     if folder is not None:
         return f"its job has a retention folder ({folder}): not settled", None
@@ -963,10 +972,11 @@ def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 
     except FileNotFoundError:
         names = []
     sized: list[tuple[int, str, dict | None]] = []
+    active = keeps.archive_keeps(root)
     for name in names:
         if not valid_name(name) or not os.path.isdir(base / name) or os.path.islink(base / name):
             continue
-        reason, stub = _offload_skip(root, name, where, keep_internal)
+        reason, stub = _offload_skip(root, name, where, keep_internal, active=active)
         if reason is None:
             try:
                 summary = read_summary(root, name)
@@ -990,6 +1000,9 @@ def offload(root: Path, to: Path, *, limit: int | None = None, min_bytes: int = 
             found = plan(root, name)
         except (OSError, ValueError) as exc:
             report["skipped"].append({"archive": name, "reason": f"manifest.json unreadable: {exc}"})
+            continue
+        if found.job_id in active:
+            report["skipped"].append({"archive": name, "reason": keeps.PIN})
             continue
         if not found.stores and not found.bundle:
             report["skipped"].append({"archive": name, "reason": "no stored files and no bundle: nothing to move"})
@@ -1022,7 +1035,8 @@ def _offload_locked(root: Path, found: Plan, where: Target, keep_internal: bool)
                 if fresh.manifest_sha256 != found.manifest_sha256:
                     raise Failed("manifest.json changed after planning")
                 found = fresh
-                reason, stub = _offload_skip(root, name, where, keep_internal)
+                reason, stub = _offload_skip(root, name, where, keep_internal,
+                                             active=keeps.archive_keeps(root), job_id=found.job_id)
                 if reason is not None:
                     return {**result, "outcome": "skipped", "reason": reason}
                 result["outcome"], result["left_internal"] = _offload_one(root, found, where, keep_internal, stub)
@@ -1109,6 +1123,10 @@ def _offload_one(root: Path, found: Plan, where: Target, keep_internal: bool,
             os.close(folder_fd)
     if keep_internal:
         return "verified", []
+    # Verification can take minutes. Leave a resumable verified copy if a
+    # keep arrived during copying, without starting internal removal.
+    if archive_keep(keeps.archive_keeps(root), name, found.job_id):
+        raise Busy(keeps.PIN)
     if not stub.get("removing"):
         _save(root, name, stub, removing=True, keep_internal=False)
         _step("removing")

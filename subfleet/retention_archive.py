@@ -48,6 +48,7 @@ from typing import Any
 from . import dependencies, folders
 from . import retention_fs as rfs
 from . import retention_git as rgit
+from . import retention_keeps as keeps
 from . import retention_notices as rnotices
 from . import retention_qos as rqos
 from .retention_holders import Watch
@@ -2328,12 +2329,15 @@ def _open_parent(root: int, rel: str) -> tuple[int, str]:
 # --- listing and restoring archives ----------------------------------------------------------
 
 def list_archives(root: Path) -> list[dict[str, Any]]:
+    from . import retention_offload as rof
+
     base = root / "archive"
     out: list[dict[str, Any]] = []
     try:
         names = sorted(os.listdir(base))
     except FileNotFoundError:
         return out
+    active = keeps.archive_keeps(root)
     for name in names:
         if name.startswith("."):
             continue
@@ -2343,8 +2347,10 @@ def list_archives(root: Path) -> list[dict[str, Any]]:
             out.append({"archive": name, "error": "summary unreadable"})
             continue
         listed = {"archive": name, **summary, "added_bytes": added_bytes(base / name, summary)}
+        keep = rof.archive_keep(active, name, summary.get("job_id"))
+        if keep:
+            listed["retention_keep"] = keep
         # C-8.8: an offloaded archive's files are on another volume; say which.
-        from . import retention_offload as rof
         try:
             stub = rof.read_stub(root, name)
         except (OSError, ValueError):

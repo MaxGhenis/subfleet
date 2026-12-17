@@ -73,6 +73,7 @@ OPS = (
     "notice.pending", "notice.ack", "notice.mark", "notice.list", "notice.withdraw", "ping", "daemon.status",
     "gate.start", "gate.poll", "gate.continue",
     "sessions", "pick", "operations", "tasks", "retention.delete",
+    "retention.keep", "retention.release", "retention.keeps",
     *CONVERSATION_OPS,
 )
 
@@ -91,6 +92,7 @@ REFUSAL_MESSAGES = {
     "refused-args": "args: request was refused",
     "bad-id": "id: must be a safe token of at most 128 ASCII letters, digits, '-' or '_'",
     "bad-notice-id": "notice_id: must be an integer",
+    "invalid-keep-reason": "retention requires a nonblank reason of at most 500 printable characters",
     "malformed-response": "malformed response: expected a JSON object with valid fields",
 }
 CORRELATION_ID_MAX = 128
@@ -443,6 +445,29 @@ class TasksArgs:
     note: str | None = None
     if_note_prefix: str | None = None
     sandbox: str | None = None
+
+
+@dataclass
+class RetentionKeepArgs:
+    """C-8.9: validated by both the CLI and the daemon."""
+    job_id: str
+    reason: str
+    caller_session: str | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.job_id, str) or not self.job_id.strip() or not self.job_id.isprintable():
+            raise request_error("invalid-args")
+        if not isinstance(self.reason, str) or not self.reason.strip() or len(self.reason) > 500 \
+                or not self.reason.isprintable():
+            raise request_error("invalid-keep-reason")
+        if self.caller_session is not None and (
+                not isinstance(self.caller_session, str) or not self.caller_session.isprintable()):
+            raise request_error("invalid-args")
+
+
+@dataclass
+class RetentionKeepsArgs:
+    all: bool = False
 
 
 @dataclass

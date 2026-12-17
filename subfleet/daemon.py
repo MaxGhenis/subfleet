@@ -82,7 +82,7 @@ from .policy import (RETENTION_DEFAULTS, PolicyError, admission_settings, cap as
                      model_by_id, policy_hash, ramp_settings, resolve_model, startup_notes, turn_cap)
 from .retention import RetentionState, maintenance
 from .retention_notices import expire_outcomes
-from . import retention_delete
+from . import retention_delete, retention_keeps
 from .retention_git import discard_registration, gitfile_admin, registration_of
 from .salvage import (
     SalvageError, _failure, _git_env, _transient_git, git_common_dir, git_head, git_toplevel, git_tree, os_error_text, path_text, pin_baseline,
@@ -4804,6 +4804,12 @@ class Daemon:
         if op == "operations":
             from . import operations
             return operations.dispatch(self, protocol.coerce_args(protocol.OperationsArgs, args))
+        if op in ("retention.keep", "retention.release"):
+            a = protocol.coerce_args(protocol.RetentionKeepArgs, args)
+            return retention_keeps.change(self.store, a, release=op == "retention.release")
+        if op == "retention.keeps":
+            a = protocol.coerce_args(protocol.RetentionKeepsArgs, args)
+            return {"keeps": retention_keeps.listing(self.store, all_keeps=a.all)}
         if op == "retention.delete":
             return retention_delete.handle(self._retention_delete,
                                            protocol.coerce_args(protocol.RetentionDeleteArgs, args),
@@ -4878,7 +4884,9 @@ class Daemon:
                 activity.annotate_show(self.root, attempts, admission_settings(self.policy)["stall_notice_s"])
             accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
             job["review"] = stored_review_result(job, accepted["evidence_json"] if accepted else None)
+            keep = self.store.one(retention_keeps.SHOW, (a.job_id,))
             return {"job": public_job(job), "review": job["review"], "batch": submitted.get("batch"), "mcp": mcp,
+                    **({"retention_keep": keep} if keep else {}),
                     "decision": shown_decision(recorded),
                     **{key: submitted[key] for key in protocol.CALLER_ATTRIBUTION_KEYS if key in submitted},
                     "uncommitted": submitted.get("uncommitted"),
@@ -5068,6 +5076,7 @@ class Daemon:
                 activity.annotate_jobs(self.root, view["jobs"], live,
                                        admission_settings(self.policy)["stall_notice_s"])
             view["disk"] = self._disk_status()
+            view["retention_keeps"] = self.store.one(retention_keeps.COUNT)["n"]
             view["bumps"] = bumps.listing(self.store.query, utcnow())
             from .store import RESTRICTED_RUNS_SQL, restricted_window
             view["restricted_runs_24h"] = [row["job_id"] for row in self.store.query(
@@ -10950,6 +10959,7 @@ class Daemon:
         path = self.root / "worktrees" / job_id
         if (not job or job["kind"] == "turn" or job["sandbox"] != "workspace-write" or job["in_place"]
                 or job["worktree"] or job.get("push_branch") is not None
+                or self.store.one(retention_keeps.SHOW, (job_id,))
                 or not os.path.lexists(path) or os.path.islink(path) or self.store.list_attempts(job_id)):
             return False
         if job["state"] in TERMINAL:
@@ -10983,6 +10993,8 @@ class Daemon:
         cap = self.policy["caps"]["workspace_git_timeout_s"]
         try:
             common, admin = self._worktree_proof(job, tree, cap, self._recorded_common(job))
+            if self.store.one(retention_keeps.SHOW, (job_id,)):
+                return False
             # C-6.20: registration first, with index and lock checked again there.
             _, refused = worktree_add.drop_registration(common, tree, job["workdir_head"], timeout_s=cap)
             if refused is not None:

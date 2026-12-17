@@ -52,6 +52,7 @@ from typing import Any
 
 from . import retention_archive as rarch
 from . import retention_git as rgit
+from . import retention_keeps as keeps
 from . import retention_notices as rnotices
 from . import retention_marks as marks
 from . import retention_qos as rqos
@@ -205,6 +206,7 @@ def nested_hosts(jobs: Iterable[dict[str, Any]], state_root: Path) -> dict[str, 
 # --- pins -------------------------------------------------------------------------
 
 _PIN_QUERIES = (
+    (keeps.PIN, f"SELECT job_id FROM retention_keeps JOIN jobs USING(job_id) WHERE {keeps.ACTIVE}"),
     ("live-attempt", "SELECT DISTINCT job_id FROM attempts WHERE state IN ('reserved','starting','running','finalizing')"),
     ("quarantined", "SELECT DISTINCT job_id FROM attempts WHERE state='quarantined'"),
     # C-8.4, IR-17: an unread notice pins its job only when some session can
@@ -284,7 +286,15 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
     for row in probe_tmpdir_rows(store, job_id=only, pinning=True):
         add(row["job_id"], "probe-tmpdir")
     for reason, sql in _PIN_QUERIES:
-        for row in store.query(sql):
+        args = ()
+        if reason == keeps.PIN:
+            # A read-only survey may open a store that predates operator keeps.
+            if store.read_only and not store.one("SELECT 1 FROM sqlite_master WHERE name='retention_keeps'"):
+                continue
+            if only:
+                sql += " AND job_id=?"
+                args = params
+        for row in store.query(sql, args):
             if reason == "unread-notice" and not rnotices.fresh(row["created_at"], notices_from):
                 continue        # C-8.4: unread for `notice_keep_s`, it keeps its job no longer
             add(row["job_id"], reason)
@@ -840,6 +850,11 @@ class _Pass:
                 if f"retire:{job_id}" not in leases or self.store.get_job(job_id) is None:
                     self._rollback(retirement, "recovered without its leases", rarch.DEFER_CHANGED_S, "")
                     continue
+                # A keep may have arrived between slices, or during downtime.
+                # Return the original trees without waiting for another listing.
+                if self.store.one(keeps.SHOW, (job_id,)):
+                    self._rollback(retirement, "pinned: " + keeps.PIN, 0, "")
+                    continue
                 if state == "quarantining":
                     retirement._reconcile_moves()
                     retirement.quarantine()          # moves whatever the crash left unmoved
@@ -1187,7 +1202,8 @@ class _Pass:
             return
         if why is not None:
             protected.add(job_id)
-            self._rollback(retirement, why, rarch.DEFER_PINNED_S, "")
+            # The keep itself blocks retries. Release should take effect next pass.
+            self._rollback(retirement, why, 0 if why == "pinned: " + keeps.PIN else rarch.DEFER_PINNED_S, "")
             return
         self.acted += 1
         self.progress["pruned"].append(job_id)

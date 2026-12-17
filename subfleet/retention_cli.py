@@ -1,6 +1,6 @@
-"""`subfleet retention archives | restore | survey | outcomes | delete | offload | recall` (C-17.1, C-8.7, C-8.8, design d635).
+"""Retention commands (C-17.1, C-8.7, C-8.8, C-8.9, design d635).
 
-All but `delete` run offline, without the daemon: `archives` lists what
+`keep`, `release`, `keeps` and `delete` use the daemon. Offline, `archives` lists what
 retention has archived, `restore` puts an archive back (it touches only its
 destinations and the archive's lock file), `survey` is a read-only dry run of
 retention over the state root, `outcomes` reads a session's retired unread job
@@ -27,9 +27,18 @@ DELETE_POLL_S = 2.0
 
 
 def add_verbs(sub) -> None:
-    parser = sub.add_parser("retention", help="archives of retired jobs: list, restore, survey, outcomes, delete, offload, recall")
+    parser = sub.add_parser("retention", help="manage operator keeps and archives of retired jobs")
     verbs = parser.add_subparsers(dest="retention_command")
     parser.set_defaults(handler=cmd_retention, retention_command=None)
+    for verb, help_text in (("keep", "protect a job or archive from retention"),
+                            ("release", "release a job's operator keep")):
+        change = verbs.add_parser(verb, help=help_text)
+        change.add_argument("job_id", metavar="JOB")
+        change.add_argument("--reason", required=True, metavar="TEXT")
+        change.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    keeps = verbs.add_parser("keeps", help="list active operator keeps")
+    keeps.add_argument("--all", action="store_true", help="include released keeps")
+    keeps.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     listing = verbs.add_parser("archives", help="every archive retention has written")
     listing.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     restore = verbs.add_parser("restore", help="put a retired job's trees back")
@@ -86,6 +95,8 @@ def cmd_retention(args: argparse.Namespace) -> int:
     from .cli import emit, fail, out
     command = args.retention_command
     as_json = getattr(args, "json", False)
+    if command in ("keep", "release", "keeps"):
+        return _keeps(args, as_json)
     if command == "delete":
         return _delete(args, as_json)
     root = state_root()
@@ -106,7 +117,10 @@ def cmd_retention(args: argparse.Namespace) -> int:
                 out(f"{error['job_id']}: outcome unavailable: {error['error']}")
         return int(Exit.OPERATIONAL if result["errors"] else Exit.OK)
     if command in (None, "archives"):
-        archives = rarch.list_archives(root)
+        try:
+            archives = rarch.list_archives(root)
+        except OSError as exc:
+            return fail(Exit.OPERATIONAL, f"retention archives: {exc}")
         if as_json:
             emit({"archives": archives})
             return int(Exit.OK)
@@ -119,6 +133,8 @@ def cmd_retention(args: argparse.Namespace) -> int:
                 continue
             offload = a.get("offload")
             where = f"  {offload.get('describe') or offload.get('error')}" if offload else ""
+            if a.get("retention_keep"):
+                where += "  operator-keep"
             out(f"{a['archive']}  {a.get('created_at', '?')}  archived {a.get('archived_bytes', 0):,} B  "
                 f"omitted {a.get('omitted_bytes', 0):,} B  regenerable {a.get('regenerable_bytes', 0):,} B  "
                 f"added {a.get('added_bytes', 0):,} B  {a.get('worktree') or a.get('job_dir') or ''}{where}")
@@ -228,6 +244,45 @@ def _recall(root: Path, args: argparse.Namespace, as_json: bool) -> int:
             detail = r.get("error") or r.get("reason") or r.get("external") or ""
             out(f"{r['archive']}: {r['outcome']}{': ' + detail if detail else ''}")
     return int(Exit.OPERATIONAL if failed else Exit.OK)
+
+
+def _keep_payload(args: argparse.Namespace, caller: str | None) -> dict:
+    from dataclasses import asdict
+    from . import protocol
+    if args.retention_command == "keeps":
+        return asdict(protocol.RetentionKeepsArgs(args.all))
+    return asdict(protocol.RetentionKeepArgs(args.job_id, args.reason, caller))
+
+
+def _keeps(args: argparse.Namespace, as_json: bool) -> int:
+    from . import protocol
+    from .cli import RESTART_DAEMON, _client, _daemon_down, _daemon_error, _protocol_failure, emit, fail, out, session_id
+    from .client import DaemonError, DaemonUnavailable
+
+    command = args.retention_command
+    try:
+        payload = _keep_payload(args, session_id() if command != "keeps" else None)
+        result = _client(args).call(f"retention.{command}", payload)
+    except DaemonUnavailable as exc:
+        return _daemon_down(exc)
+    except DaemonError as exc:
+        if protocol.UNKNOWN_OP in str(exc):
+            return fail(Exit.DAEMON_UNAVAILABLE, "the daemon does not support retention keeps", RESTART_DAEMON)
+        return _daemon_error(exc)
+    except protocol.ProtocolError as exc:
+        return _protocol_failure(exc)
+    if as_json:
+        emit(result)
+    else:
+        rows = result["keeps"] if command == "keeps" else [result]
+        if not rows:
+            out("No retention keeps.")
+        for row in rows:
+            line = f"{row['job_id']}  kept {row['created_at']} by {row['kept_by']}  {row['reason']}"
+            if row["released_at"]:
+                line += f"  released {row['released_at']} by {row['released_by']}  {row['release_reason']}"
+            out(line)
+    return int(Exit.OK)
 
 
 def _delete(args: argparse.Namespace, as_json: bool) -> int:

@@ -437,6 +437,11 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
                                  "which names the field"),
     "retention-delete-busy": ("retention delete: a request is already running",
                               "wait for it, or stop it with subfleet retention delete --stop"),
+    # Operator keeps (C-8.9).
+    "retention-not-kept": ("retention release: the job has no active keep",
+                           "check active keeps with subfleet retention keeps"),
+    "retention-already-kept": ("retention keep: the job is already kept",
+                               "check the existing keep with subfleet retention keeps"),
     # Notices, pings and sessions (C-15.8, C-23.39).
     "notice-ack-fingerprints": ("notice.ack: give one fingerprint per id, or none", None),
     "notice-ack-fingerprint-type": ("notice.ack: every fingerprint is a string, as the listing gives it", None),

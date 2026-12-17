@@ -49,7 +49,8 @@ REVIEW_FAMILY_MIGRATION = 13
 # C-12.12, D-FULL-ACCESS1: after #330 took slot 13 (merged first).
 FULL_ACCESS_MIGRATION = 14
 WAITING_SESSION_MIGRATION = 15
-SCHEMA_VERSION = WAITING_SESSION_MIGRATION
+RETENTION_KEEP_MIGRATION = 16
+SCHEMA_VERSION = RETENTION_KEEP_MIGRATION
 #: C-15.9: `wake_reason` of a notice already unread when the store migrated.
 NOTICE_WAKE_PREDATES = "before-migration"
 #: C-12.4: jobs whose attempts in the last 24 h had no shell or no writes. A
@@ -187,6 +188,16 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     ),
     WAITING_SESSION_MIGRATION: (
         "ALTER TABLE jobs ADD COLUMN waiting_session TEXT",
+    ),
+    # C-8.9: a keep survives retirement. Re-keeping a job moves its previous
+    # released row into history in the same transaction as the new keep.
+    RETENTION_KEEP_MIGRATION: (
+        "CREATE TABLE IF NOT EXISTS retention_keeps ("
+        "job_id TEXT PRIMARY KEY, reason TEXT NOT NULL, kept_by TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "released_at TEXT, released_by TEXT, release_reason TEXT)",
+        "CREATE TABLE IF NOT EXISTS retention_keep_history ("
+        "job_id TEXT NOT NULL, reason TEXT NOT NULL, kept_by TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "released_at TEXT NOT NULL, released_by TEXT NOT NULL, release_reason TEXT NOT NULL)",
     ),
 }
 

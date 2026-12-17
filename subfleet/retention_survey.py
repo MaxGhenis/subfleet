@@ -28,6 +28,7 @@ from . import retention as ret
 from . import retention_archive as rarch
 from . import retention_fs as rfs
 from . import retention_git as rgit
+from . import retention_keeps as keeps
 from . import retention_marks as marks
 from .policy import RETENTION_DEFAULTS
 from .retention_holders import ScanFailed, Watch, lsof_holders
@@ -206,7 +207,7 @@ def survey(root: Path, *, sizes: bool = True, holders: bool = True, sample_throu
             # deleted (or being deleted) even in a pool within its budget.
             r["kept"] = kept[job["job_id"]]
             continue
-        if not over:
+        if not over and r.get("pin") != keeps.PIN:
             r["kept"] = "within budget"
             continue
         if r.get("pin"):

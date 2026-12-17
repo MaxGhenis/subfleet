@@ -105,6 +105,7 @@ from . import retention as ret
 from . import retention_archive as rarch
 from . import retention_fs as rfs
 from . import retention_git as rgit
+from . import retention_keeps as keeps
 from . import retention_marks as marks
 from . import retention_survey as rsurvey
 from .retention_delete_guard import GitReadGuard, ISOLATED_CONFIG
@@ -1354,6 +1355,10 @@ class DeletePath:
             if any(_inside(root, str(self.root)) or _inside(str(self.root), root) for root in excluder.roots):
                 raise _Gate("exclude-top", "an excluded repository intersects the state root")
             job, tree, folder = self._first_gates(request, job_id)
+            # Refuse an existing operator keep before creating any apply journal.
+            # Gate 8 and both later pin checks also see keeps made during apply.
+            if self.store.one(keeps.SHOW, (job_id,)):
+                raise _Gate("pins", keeps.PIN)
             keys = [f"retire:{job_id}", folders.exclusive_key(folder)]
             if dry:
                 self._leases_free(keys, holder)
@@ -2209,6 +2214,8 @@ class DeletePath:
         tombstone = Path(journal["tombstone"])
         if state == DESTRUCTIVE:
             try:
+                if self.store.one(keeps.SHOW, (job_id,)):
+                    raise _Gate("pins", keeps.PIN)
                 if os.path.lexists(tombstone):
                     self._check_remaining_tree(journal, tombstone, partial=not fresh)
             except (_Gate, OSError, rfs.TreeError, rgit.GitError):
@@ -2231,6 +2238,8 @@ class DeletePath:
                     # into the private tombstone remain the documented race
                     # accepted by d635; the leases prevent daemon admission.
                     self._check_remaining_tree(journal, tombstone, partial=not fresh)
+                    if self.store.one(keeps.SHOW, (job_id,)):
+                        raise _Gate("pins", keeps.PIN)
                     started = True
 
             try:

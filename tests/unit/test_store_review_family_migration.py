@@ -73,7 +73,8 @@ def test_i6_schema_10_and_actual_pr307_11_reach_identical_schema_and_keep_existi
                 assert {field: job[field] for field in FIELDS} == dict.fromkeys(FIELDS)
                 assert job["allow_same_family"] is False
         after = rows(path)
-        assert after.keys() == before.keys() | {"caller_wake_sessions"}
+        assert after.keys() == before.keys() | {"caller_wake_sessions", "retention_keeps", "retention_keep_history"}
+        assert after["retention_keeps"] == after["retention_keep_history"] == []
         assert after["caller_wake_sessions"] == []
         assert after["jobs"] == [{**job, **dict.fromkeys(FIELDS), "allow_same_family": 0, "full_access": 0,
                                   "waiting_session": None}
