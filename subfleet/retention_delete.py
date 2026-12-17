@@ -84,6 +84,7 @@ memory only.
 """
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import json
@@ -91,6 +92,7 @@ import math
 import os
 import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -266,6 +268,59 @@ def read_request(path: Path) -> Request:
 
 # --- excluded repositories ------------------------------------------------------------
 
+# Darwin's faccessat(2), <sys/fcntl.h>. Python's os.access cannot
+# request AT_SYMLINK_NOFOLLOW_ANY.
+_AT_FDCWD = -2
+_AT_SYMLINK_NOFOLLOW_ANY = 0x0800
+if sys.platform == "darwin":
+    _faccessat = ctypes.CDLL(None, use_errno=True).faccessat
+    _faccessat.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int)
+    _faccessat.restype = ctypes.c_int
+
+
+def _first_root_link(path: str, missing: set[str]) -> str | None:
+    """Find the first link using only name lookups. A later link in
+    another root may yet reveal an outer exclusion around this spelling."""
+    if "\0" in path:
+        raise OSError(errno.EINVAL, "invalid exclusion path")
+    # The kernel can check all components of an existing directory at
+    # once. Only locate a particular link or missing name on failure.
+    if sys.platform == "darwin" and not _faccessat(
+            _AT_FDCWD, os.fsencode(path) + b"/.", os.F_OK, _AT_SYMLINK_NOFOLLOW_ANY):
+        return None
+    current = "/"
+    for part in path.split("/"):
+        if not part:
+            continue
+        current = os.path.join(current, part)
+        if sys.platform == "darwin":
+            # A final symlink would itself pass F_OK. Make it intermediate
+            # so that the kernel stops at it without following it.
+            if not _faccessat(_AT_FDCWD, os.fsencode(current) + b"/.", os.F_OK, _AT_SYMLINK_NOFOLLOW_ANY):
+                continue
+            error = ctypes.get_errno()
+        elif hasattr(os, "O_PATH"):
+            # Linux path-only descriptors do not open the file for reading.
+            try:
+                fd = os.open(current, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY)
+            except OSError as exc:
+                error = exc.errno
+                if error == errno.ENOTDIR:
+                    return current
+            else:
+                os.close(fd)
+                continue
+        else:
+            raise OSError(errno.ENOTSUP, "no safe exclusion lookup")
+        if error == errno.ELOOP:
+            return current
+        if error == errno.ENOENT:
+            missing.add(current)
+            return None
+        raise OSError(error, os.strerror(error), current)
+    return None
+
+
 class Excluder:
     """The request's `exclude_repositories`, compared as the volume compares
     names (`folders.fold`), each in its own spelling and resolved.
@@ -277,44 +332,75 @@ class Excluder:
     and the root's own entry, never what is in it."""
 
     def __init__(self, roots: Iterable[str]):
-        # Establish all spelled boundaries first. Never walk a second root
-        # through one of them, even via a link or in the opposite list order.
         self._inputs = sorted(set(map(os.path.normpath, roots)), key=lambda p: (p.count("/"), p))
         self._missing: set[str] = set()
         self._links: set[str] = set()
-        pending = {}
+        spellings = {}
         for root in self._inputs:
             key = _key(root)
-            if not any(folders.within(key, other) for other in pending):
-                pending[key] = root
-        self.places: dict[str, str | None] = dict.fromkeys(pending)
-        # A link may reveal an outer boundary. Reconsider the shallowest
-        # spelling after each hop, before descending into a deeper target.
+            if not any(folders.within(key, other) for other in spellings):
+                spellings[key] = root
+
+        # A link in a different branch might name the parent of this root.
+        # Find links without statting even a plain root's own entry.
+        self._locations: dict[str, str | None] = dict.fromkeys(spellings)
+        owners = {key: key for key in spellings}
+        uncertain: set[str] = set()
+        pending: dict[str, tuple[str, str]] = {}
+
+        def inspect(spelled: str, path: str) -> None:
+            try:
+                link = _first_root_link(path, self._missing)
+            except OSError:
+                return  # leave this root uncertain
+            if link is None:
+                real = _key(path)
+                self._locations[spelled] = self._locations[real] = real
+            else:
+                pending[spelled] = link, path[len(link):]
+
+        for spelled, path in spellings.items():
+            inspect(spelled, path)
         hops = dict.fromkeys(pending, 0)
         while pending:
-            spelled = min(pending, key=lambda k: pending[k].count("/"))
-            boundaries = self.places.keys() | set(map(_key, pending.values()))
-            path = pending.pop(spelled)
-            self.roots = tuple(boundaries - {_key(path)})
-            if not hops[spelled] and self.covers(spelled):
-                del self.places[spelled]
-                continue
-            # If neither branch can be checked from the common parent,
-            # a link in either might exclude the other's parent. Leave
-            # both uncertain instead of entering one to find out.
-            if any(not _inside(other, os.path.dirname(path)) for other in pending.values()):
+            # If two unread links in disjoint folders could each exclude
+            # the other's parent, neither entry is safe to read first.
+            spelled = min(pending, key=lambda k: pending[k][0].count("/"))
+            link, suffix = pending.pop(spelled)
+            parent = os.path.dirname(link)
+            if any(not _inside(other, parent) for other, _ in pending.values()):
                 break
-            where, why = self._resolve(path, "/", self._links, self._missing)
-            if where is None:
+            hops[spelled] += 1
+            if hops[spelled] > LINK_LIMIT:
                 continue
-            if why == "link":
-                hops[spelled] += 1
-                if where != path and hops[spelled] <= LINK_LIMIT:
-                    pending[spelled] = where
+            try:
+                target = os.readlink(link)
+            except OSError:
+                continue
+            if ".." in target.split("/"):
+                continue
+            self._links.add(link)
+            path = os.path.normpath(os.path.join(parent, target) + suffix)
+            key = _key(path)
+            # Check the whole substituted spelling before the next lookup.
+            # Remember the owner of each spelling, including intermediate
+            # targets, so an overlap invalidates both roots in either order.
+            conflicts = {owner for boundary, owner in owners.items()
+                         if folders.within(key, boundary) or (owner != spelled and folders.within(boundary, key))}
+            owners.setdefault(key, spelled)
+            if conflicts:
+                uncertain.update(conflicts | {spelled})
+                for owner in conflicts:
+                    pending.pop(owner, None)
             else:
-                real = _key(where)
-                self.places[spelled] = self.places[real] = real
-        self.roots = tuple(sorted(self.places))
+                inspect(spelled, path)
+
+        # A known location still spells an unread publication suffix, even
+        # when another root collides with it and the request must refuse.
+        self.places = self._locations.copy()
+        for spelled in uncertain:
+            self.places[spelled] = None
+        self.roots = tuple(sorted(owners))
 
     def unchanged(self) -> bool:
         now = Excluder(self._inputs)
@@ -333,7 +419,7 @@ class Excluder:
         parent, name = os.path.split(os.path.normpath(path))
         folded = _key(parent)
         links = required if required is not None else set()
-        for root, real in self.places.items():
+        for root, real in self._locations.items():
             if folders.within(folded, root):
                 links.update(self._links)
                 return None if real is None else _key(os.path.join(real + folded[len(root):], name))
@@ -346,8 +432,7 @@ class Excluder:
         or relative to `base`; parts that do not exist are spelled as given."""
         return self._resolve(text, base)
 
-    def _resolve(self, text: str, base: str, through: set[str] | None = None,
-                 missing: set[str] | None = None) -> tuple[str | None, str | None]:
+    def _resolve(self, text: str, base: str, through: set[str] | None = None) -> tuple[str | None, str | None]:
         joined = text if os.path.isabs(text) else os.path.join(base, text)
         if "\0" in joined:
             return None, "unresolvable: a NUL in the path"
@@ -368,8 +453,6 @@ class Excluder:
             try:
                 st = os.lstat(candidate)
             except FileNotFoundError:
-                if missing is not None:
-                    missing.add(candidate)
                 # As `os.path.realpath` does: a missing part is no link, and
                 # what follows it is resolved part by part, so a `..` back out
                 # of it and on through a link is still checked before it is read.
@@ -389,8 +472,6 @@ class Excluder:
                     if ".." in target.split("/"):
                         return None, "unresolvable: link target contains .."
                     through.add(candidate)
-                    if missing is not None:  # establishing the exclusion boundaries
-                        return os.path.normpath(os.path.join(current, target, *reversed(pending))), "link"
                 pending.extend(reversed([p for p in target.split("/") if p not in ("", ".")]))
                 if os.path.isabs(target):
                     current = "/"

@@ -22,9 +22,7 @@ FIRST, OTHER, EXPORTER = "nonexistent-first", "nonexistent-other", "nonexistent-
 ATTEMPT = EXPORTER + "/a1"
 
 
-def two_candidates_and_an_exporter(w, base, case):
-    """Two deletable trees and one in-place job whose `out:` lease is still held: (the
-    excluded repository, where the exporter's answer goes). No Git commands run."""
+def two_candidates(w, base):
     # A nested gitfile with a dropped registration gives the survey its
     # nested-linked-worktree class without requiring any commits.
     common = base / "nonexistent-common"
@@ -36,6 +34,12 @@ def two_candidates_and_an_exporter(w, base, case):
         nested = w.root / "worktrees" / candidate / "nested"
         nested.mkdir()
         (nested / ".git").write_text(f"gitdir: {common}/worktrees/{candidate}\n")
+
+
+def two_candidates_and_an_exporter(w, base, case):
+    """Two deletable trees and one in-place job whose `out:` lease is still held: (the
+    excluded repository, where the exporter's answer goes). No Git commands run."""
+    two_candidates(w, base)
     tree = w.root / "worktrees" / FIRST
     excluded = (tree if case == "repository-in-tree" else base) / "Excluded"
     if case == "repository-links-to-tree":
@@ -168,6 +172,170 @@ def test_cancelled_in_place_export_below_exclusion(tmp_path, touches, monkeypatc
         line = dry_run(w, excluded)
         assert [p for p in touches.under(str(excluded)) if p != str(excluded)] == []
         assert line["disposition"] == "would-delete", line
+
+
+def assert_no_descendant_reads(touches, roots):
+    boundaries = {dependencies.key(str(root)) for root in roots}
+    for path in set(touches.paths):
+        assert not boundaries.intersection(folders.above(dependencies.key(path))), path
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_exclusions_across_many_parents(tmp_path, touches, in_place):
+    """The #394 request shape, with and without a cancelled in-place exporter."""
+    with closing(ListingWorld(tmp_path)) as w:
+        parents = [tmp_path / f"nonexistent-parent-{i}" for i in range(25)]
+        if in_place:
+            first, _ = two_candidates_and_an_exporter(w, parents[0], "outside")
+            w.store.release_leases(EXPORTER)
+            hold_checkout(w, first)
+            answer = first / "reports" / "round" / "results" / "answer"
+            answer.parent.mkdir(parents=True)
+            w.store.update_job(EXPORTER, out_path=str(answer))
+            assert w.store.acquire_lease(f"out:{answer}", EXPORTER)
+        else:
+            two_candidates(w, tmp_path)
+            first = parents[0] / "nonexistent-first"
+            first.mkdir(parents=True)
+        roots = [first, *(parents[i % 25] / f"nonexistent-repo-{i}" for i in range(1, 120))]
+        for root in roots[1:]:
+            root.mkdir(parents=True)
+        expected = {dependencies.key(str(root)) for root in roots}
+        req = request(FIRST, exclude_repositories=list(map(str, roots)))
+        touches.paths.clear()
+        excluder = rd.Excluder(req.exclude_repositories)
+        assert excluder.places == {key: key for key in expected}
+        assert excluder.unchanged()
+        line = results(run(delete_path(w), req, mode="dry-run"))[FIRST]
+        assert line["disposition"] == "would-delete", line
+        assert_no_descendant_reads(touches, roots)
+
+
+@pytest.mark.parametrize("target", ["plain", "missing", "relative", "parent", "loop", "too-many"])
+def test_exclusion_link_in_another_folder(tmp_path, touches, target):
+    unrelated = tmp_path / "nonexistent-other" / "repo"
+    unrelated.mkdir(parents=True)
+    alias = tmp_path / "nonexistent-links" / "alias"
+    alias.parent.mkdir()
+    real = alias.parent / "nonexistent-target"
+    root = alias
+    if target != "missing":
+        real.mkdir()
+    if target == "relative":
+        alias.symlink_to(real.name)
+        root, real = alias / "repo", real / "repo"
+        real.mkdir()
+    elif target == "parent":
+        alias.symlink_to("nonexistent-target/../nonexistent-target")
+    elif target == "loop":
+        alias.symlink_to(alias)
+    elif target == "too-many":
+        previous = real
+        for i in range(rd.LINK_LIMIT):
+            link = tmp_path / f"nonexistent-hop-{i}"
+            link.symlink_to(previous)
+            previous = link
+        alias.symlink_to(previous)
+    else:
+        alias.symlink_to(real)
+    known = target in ("plain", "missing", "relative")
+    other_key, root_key, real_key = (dependencies.key(str(p)) for p in (unrelated, root, real))
+    for order in ((root, unrelated), (unrelated, root)):
+        touches.paths.clear()
+        excluder = rd.Excluder(map(str, order))
+        assert excluder.places[other_key] == other_key
+        assert excluder.places[root_key] == (real_key if known else None)
+        assert excluder.unchanged() is known
+        for boundary in (root, unrelated, real) if known else (root, unrelated):
+            assert excluder.resolve(str(boundary / "private"), "/") == (None, "excluded")
+        assert_no_descendant_reads(touches, (root, unrelated, real))
+    if target == "missing":
+        real.mkdir()
+        assert not excluder.unchanged()
+
+
+def test_unread_links_can_hide_each_others_parents(tmp_path, touches):
+    left, right = tmp_path / "nonexistent-left", tmp_path / "nonexistent-right"
+    left.mkdir()
+    right.mkdir()
+    a, b = left / "alias", right / "alias"
+    a.symlink_to(right)
+    b.symlink_to(left)
+    other = tmp_path / "nonexistent-other" / "repo"
+    other.mkdir(parents=True)
+    key = dependencies.key(str(other))
+    for order in ([a, b, other], [other, b, a]):
+        touches.paths.clear()
+        excluder = rd.Excluder(map(str, order))
+        assert excluder.places == {dependencies.key(str(a)): None, dependencies.key(str(b)): None, key: key}
+        assert not excluder.unchanged()
+        assert_no_descendant_reads(touches, [left, right, other])
+
+
+@pytest.mark.parametrize("fault", ["lookup", "readlink", "nul"])
+def test_failed_exclusion_lookup_is_local(tmp_path, monkeypatch, fault):
+    other = tmp_path / "nonexistent-other" / "repo"
+    other.mkdir(parents=True)
+    root = str(tmp_path / "nonexistent-alias")
+    os.symlink("nonexistent-missing", root)
+    if fault == "nul":
+        root += "\0tail"
+    else:
+        def unreadable(*args):
+            raise PermissionError
+
+        if fault == "readlink":
+            monkeypatch.setattr(os, "readlink", unreadable)
+        else:
+            lookup = rd._first_root_link
+            monkeypatch.setattr(rd, "_first_root_link", lambda p, m: unreadable() if p == root else lookup(p, m))
+    excluder = rd.Excluder([root, str(other)])
+    key = dependencies.key(str(other))
+    assert excluder.places == {dependencies.key(root): None, key: key}
+    assert not excluder.unchanged()
+
+
+@pytest.mark.parametrize("shape", ["inside", "ancestor", "chain", "through-parent", "two-links"])
+def test_exclusion_link_overlaps_only_the_other_boundary(tmp_path, touches, shape):
+    with closing(ListingWorld(tmp_path)) as w:
+        two_candidates(w, tmp_path)
+        unrelated = tmp_path / "nonexistent-other" / "repo"
+        unrelated.mkdir(parents=True)
+        repo = tmp_path / "nonexistent-a" / "repo"
+        (repo / "private" / "deep").mkdir(parents=True)
+        alias = tmp_path / "nonexistent-z" / "deep" / "alias"
+        alias.parent.mkdir(parents=True)
+        inner = repo / "private" / "deep"
+        first, second = repo, alias
+        if shape == "ancestor":
+            first = inner
+            alias.symlink_to(repo)
+        elif shape == "chain":
+            hop = tmp_path / "nonexistent-hop"
+            hop.symlink_to(inner)
+            alias.symlink_to(hop)
+        elif shape == "through-parent":
+            alias.symlink_to(repo.parent)
+            second = alias / "repo" / "private"
+        else:
+            if shape == "two-links":
+                first = alias.parent / "outer"
+                first.symlink_to(repo)
+            alias.symlink_to(inner)
+        roots = [str(first), str(second), str(unrelated)]
+        a, b, other = map(dependencies.key, roots)
+        for order in (roots, roots[::-1]):
+            touches.paths.clear()
+            excluder = rd.Excluder(order)
+            assert {k for k, v in excluder.places.items() if v is None} == {a, b}
+            assert excluder.places[other] == other
+            assert excluder.covers(str(repo))
+            assert not excluder.unchanged()
+            with pytest.raises(OSError, match="excluded"):
+                rd.DeletePath._checked_path(tmp_path / "nonexistent-journal", excluder)
+            line = results(run(delete_path(w), request(FIRST, exclude_repositories=order), mode="dry-run"))[FIRST]
+            assert line["disposition"] == "kept" and line["gate"] == "exclude-top", line
+            assert_no_descendant_reads(touches, [*order, repo, inner])
 
 
 @pytest.mark.parametrize("case", ["quarantined", "earlier", "no-output", "running-attempt", "push", "push-pending",
