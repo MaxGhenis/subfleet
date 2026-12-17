@@ -23,7 +23,7 @@ from .alerts import LATCH_QUERY, active_alerts, load_latches
 from .client import same_process
 from .contracts import READING_TTL_S, Exit, JobState
 from . import activity as job_activity
-from . import bumps, task_holds
+from . import bumps, render, task_holds
 from .policy import PolicyError, admission_settings, load_policy
 from .protocol import CALLER_ATTRIBUTION_KEYS
 from .quota_projection import weekly_projections
@@ -290,6 +290,7 @@ class Offline:
             job["cancel"] = cancel_info(cancel["ts"], cancel["data_json"]) if cancel and job["cancel_requested_at"] else None
             query = job_activity.SHOW if activity else "SELECT * FROM attempts WHERE job_id=? ORDER BY seq"
             job["attempts"] = [shell_flags(item) for item in conn.execute(query, (job_id,))]
+            job["attempt_accounting"] = render.attempt_accounting(job["attempts"])
             ids = [attempt["attempt_id"] for attempt in job["attempts"]]
             job["artifacts"] = []
             if ids:
