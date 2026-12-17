@@ -32,6 +32,10 @@ def release217():
 @st.composite
 def legacy_cases(draw):
     policy = draw(policies())
+    # Release/217 had no resume-only models. Give both schedulers the same
+    # fresh candidates while still exercising every model name and priority.
+    for model in policy["models"].values():
+        model.pop("resume_only", None)
     policy["tiers"] = list(draw(st.permutations(policy["tiers"])))
     if draw(st.booleans()):
         for model in policy["models"].values():
