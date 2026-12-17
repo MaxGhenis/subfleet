@@ -462,13 +462,14 @@ def _stderr_tail(stream) -> str:
         return ""
 
 
-def _version(executable: str, *, env: dict[str, str], timeout_s: float, pass_names=()) -> tuple[int | None, str, str]:
+def _version(executable: str, *, env: dict[str, str], timeout_s: float, pass_names=(),
+             metadata_args=None) -> tuple[int | None, str, str]:
     """``codex --version`` in its own session, TERM then KILL at the deadline.
 
     Returns (exit status, stdout, stderr tail); a None status means the deadline
     passed and the launcher and its native child were reaped.
     """
-    process = subprocess.Popen([executable, "--version"], stdin=subprocess.DEVNULL,
+    process = subprocess.Popen([executable, *(metadata_args() if metadata_args else ()), "--version"], stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=build_environment(environ=env, pass_names=pass_names),
                                start_new_session=True)
     try:
@@ -485,7 +486,8 @@ def _version(executable: str, *, env: dict[str, str], timeout_s: float, pass_nam
 
 
 def _hooks_list(codex_bin: str, *, home: Path, workdir: Path,
-                override: str, env: dict[str, str], timeout_s: float, pass_names=()) -> tuple[dict[str, Any], dict[str, Any]]:
+                override: str, env: dict[str, str], timeout_s: float, pass_names=(),
+                metadata_args=None) -> tuple[dict[str, Any], dict[str, Any]]:
     """Ask app-server for hooks/list; return (response, diagnostics).
 
     Diagnostics: the probe pid, elapsed seconds, the request lines sent and the
@@ -510,7 +512,8 @@ def _hooks_list(codex_bin: str, *, home: Path, workdir: Path,
     # This is a metadata-only app-server probe. No exec request is ever sent.
     with tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen(
-            [codex_bin, "app-server", "-c", "features.plugins=false", "-c", override],
+            [codex_bin, "app-server", "-c", "features.plugins=false", "-c", override,
+             *(metadata_args() if metadata_args else ())],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
             cwd=workdir, env=probe_env, start_new_session=True,
         )
@@ -580,7 +583,7 @@ def preflight(codex_bin: str | Path, *, home: str | Path | None = None,
               use_cache: bool = True, cache_directory: str | Path | None = None,
               state_root: str | Path | None = None,
               env: Mapping[str, str] | None = None, env_pass=(),
-              publish_command: str | None = None) -> PreflightResult:
+              publish_command: str | None = None, metadata_args=None) -> PreflightResult:
     """Fail closed on file, version, override, or runtime hooks trust drift.
 
     Callers should pass the lane home and job workdir. Omitting ``home`` uses
@@ -636,7 +639,8 @@ def preflight(codex_bin: str | Path, *, home: str | Path | None = None,
             source_env = environment.build("codex")
             env_pass = environment.pass_names
         env = build_environment(removals=_SECRET_ENV, environ=source_env, pass_names=env_pass)
-        status, stdout, stderr_text = _version(executable, env=env, timeout_s=deadline, pass_names=env_pass)
+        status, stdout, stderr_text = _version(executable, env=env, timeout_s=deadline, pass_names=env_pass,
+                                              metadata_args=metadata_args)
         if status is None:
             said = f"; stderr: {_clip(stderr_text.strip(), 400)}" if stderr_text.strip() else ""
             raise _Refusal(TIMEOUT, f"Codex --version did not answer before the {deadline:g}s deadline "
@@ -695,7 +699,8 @@ def preflight(codex_bin: str | Path, *, home: str | Path | None = None,
                 (scratch_home / name).chmod(0o600)
             try:
                 response, diagnostics = _hooks_list(executable, home=scratch_home, workdir=cwd,
-                                                    override=override, env=env, timeout_s=deadline, pass_names=env_pass)
+                                                    override=override, env=env, timeout_s=deadline, pass_names=env_pass,
+                                                    metadata_args=metadata_args)
             except _ProbeError as exc:
                 diagnostics = exc.diagnostics
                 if exc.timed_out:

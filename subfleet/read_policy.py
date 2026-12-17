@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from datetime import datetime, timedelta, timezone
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
@@ -25,21 +27,24 @@ PROFILE = "subfleet-read"
 FILESYSTEM = f"permissions.{PROFILE}.filesystem="
 LABEL = re.compile(r"K[0-9]+")
 DEFAULT_DEPTH = 8
+UNAVAILABLE = "read-policy-unavailable"
+RECOVERED = "reserved-no-launch: read-policy recheck"
 
 
 class Invalid(ValueError):
     """Safe for display. Never include text from a path or an OS error."""
 
 
-def check_provider(provider: str, kind: str) -> None:
+def check_provider(provider: str | None, kind: str) -> None:
     if provider != "codex":
-        raise AdapterError("Claude lanes cannot apply the read policy", reason="read-policy-unsupported-provider")
+        raise AdapterError("Claude lanes cannot apply the read policy", fix="use a Codex job",
+                           reason="read-policy-unsupported-provider")
     if kind == "turn":
         raise AdapterError("Codex conversation turns cannot apply the read policy", reason="read-policy-unsupported-turn")
 
 
 def unavailable() -> AdapterError:
-    return AdapterError("read-policy-unavailable", reason="read-policy-unavailable")
+    return AdapterError(UNAVAILABLE, reason=UNAVAILABLE)
 
 
 def _magic(part: str) -> bool:
@@ -109,20 +114,30 @@ class ReadPolicy:
     def summary(self) -> dict:
         return {"count": len(self.labels), "labels": list(self.labels)}
 
+    def filesystem(self, full_access: bool = False) -> str:
+        # A literal covers its whole tree. A glob matches individual paths,
+        # including the directory whose listing would otherwise stay visible.
+        paths = {}
+        for path in self.paths:
+            while path.endswith("/**/**"):
+                path = path.removesuffix("/**")
+            paths[path] = None
+            if _magic(path):
+                paths[path.removesuffix("/**") if path.endswith("/**") else path + "/**"] = None
+        entries = ['":root"="write"'] if full_access else []
+        if self.patterns:
+            entries.append(f"glob_scan_max_depth={self.depth}")
+        entries.extend(f'{json.dumps(p, ensure_ascii=False)}="none"' for p in paths)
+        return FILESYSTEM + "{" + ",".join(entries) + "}"
+
     def args(self, sandbox: Sandbox, *, full_access: bool = False,
              network: bool = False, probe: bool = False) -> list[str]:
         prefix = f"permissions.{PROFILE}"
         args = []
-        entries = []
-        if full_access:
-            entries.append('":root"="write"')
-        else:
+        if not full_access:
             parent = ":read-only" if sandbox == Sandbox.READ_ONLY else ":workspace"
             args += ["-c", f'{prefix}.extends="{parent}"']
-        if self.patterns:
-            entries.append(f"glob_scan_max_depth={self.depth}")
-        entries.extend(f'{json.dumps(p, ensure_ascii=False)}="none"' for p in self.paths)
-        args += ["-c", FILESYSTEM + "{" + ",".join(entries) + "}"]
+        args += ["-c", self.filesystem(full_access)]
         if full_access or network:
             args += ["-c", f"{prefix}.network={{enabled=true}}"]
         args += ["-P", PROFILE] if probe else ["-c", f'default_permissions="{PROFILE}"']
@@ -179,6 +194,12 @@ def load(config: dict, root: Path, extra: Iterable[Path] = ()) -> ReadPolicy:
                 raise Invalid(f"{where} invalid pattern")
             path = _canonical(Path(text))
             _check(path, root, protected, where)
+            if path.name == "**":
+                # The companion directory must pass the same root checks.
+                folder = path.parent
+                while folder.name == "**":
+                    folder = folder.parent
+                _check(folder, root, protected, where)
             if str(path) in paths:
                 raise Invalid(f"{where} duplicate entry")
             labels.append(label)
@@ -202,6 +223,8 @@ def launch_record(launch: Launch) -> dict:
 def describe(report: dict) -> str:
     labels = report["labels"]
     text = f"read_policy: {len(labels)} trees ({','.join(labels)}), probe {report['probe']}"
+    if report.get("next_try_at"):
+        text += f", next try {report['next_try_at']}"
     return text + (f" ({report['detail']})" if report.get("detail") else "")
 
 
@@ -224,26 +247,27 @@ def canary(binary: str, root: Path, policy: ReadPolicy) -> bool:
             denied.append(tree / suffix / "marker")
         synthetic = ReadPolicy(tuple(paths), (), policy.depth)
         command = [binary, "sandbox", *synthetic.args(Sandbox.READ_ONLY, probe=True),
-                   "-C", str(scratch), "--", "/bin/cat"]
+                   "-C", str(scratch), "--"]
         control = scratch / "control"
         control.write_bytes(b"control\n")
         for marker in denied:
             marker.parent.mkdir(parents=True)
             marker.write_bytes(b"sealed\n")
 
-        def read(path: Path):
-            return subprocess.run([*command, str(path)], env=env, cwd=scratch, timeout=15,
+        def read(program: str, path: Path):
+            return subprocess.run([*command, program, str(path)], env=env, cwd=scratch, timeout=15,
                                   stdin=subprocess.DEVNULL, capture_output=True)
 
-        allowed = read(control)
+        allowed = read("/bin/cat", control)
         if allowed.returncode != 0 or allowed.stdout != b"control\n":
             return False
         for marker in denied:
-            blocked = read(marker)
-            if (blocked.returncode <= 0 or blocked.stdout
-                    or b"Operation not permitted" not in blocked.stderr
-                    or os.fsencode(marker) not in blocked.stderr):
-                return False
+            for program, target in (("/bin/cat", marker), ("/bin/ls", marker.parent)):
+                blocked = read(program, target)
+                if (blocked.returncode <= 0 or blocked.stdout
+                        or b"Operation not permitted" not in blocked.stderr
+                        or os.fsencode(target) not in blocked.stderr):
+                    return False
         return True
 
 
@@ -256,6 +280,13 @@ def _identity(binary: str) -> tuple:
     return str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _binary_key(binary: str) -> tuple | None:
+    try:
+        return _identity(binary)
+    except (OSError, RuntimeError):
+        return None
+
+
 class Gate:
     """One successful canary per executable and policy, shared by jobs and timers."""
 
@@ -264,32 +295,103 @@ class Gate:
         self.event = event
         self._lock = threading.Lock()
         self._passed = None
+        self._failed = None
+        self._delay = 0
+        self._until = 0.0
         self.report = {**policy.summary(), "probe": "pending"}
+
+    @property
+    def busy(self) -> bool:
+        return self._lock.locked()
+
+    @property
+    def blocked(self) -> bool:
+        return self.busy or self._failed is not None or self.report["probe"] == "error"
+
+    def _invalid(self, exc: Invalid) -> None:
+        self._passed = self._failed = None
+        self._until = self._delay = 0
+        report = {"labels": [], "count": 0, "probe": "error", "detail": str(exc)}
+        if report != self.report:
+            self.report = report
+            self.event("read_policy.probe", data=report)
+
+    def ready(self, config: dict, binary: str, extra: Iterable[Path]) -> bool:
+        """Admission hint only. Never wait for a running canary or start one here."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._failed is None and self.report["probe"] != "error":
+                return True
+            policy = load(config, self.root, extra)
+            return time.monotonic() >= self._until or self._failed != (_binary_key(binary), policy)
+        except Invalid as exc:
+            self._invalid(exc)
+            return False
+        finally:
+            self._lock.release()
 
     def prepare(self, config: dict, binary: str, extra: Iterable[Path]) -> ReadPolicy:
         with self._lock:
-            summary = {"labels": [], "count": 0}
-            result = "error"
+            extra = tuple(extra)
             try:
                 policy = load(config, self.root, extra)
-                summary = policy.summary()
-                identity = _identity(binary)
-                if self._passed == (identity, policy):
-                    return policy
-                self._passed = None
-                if canary(identity[0], self.root, policy) and _identity(binary) == identity:
-                    self._passed = (identity, policy)
-                    result = "passed"
-                else:
-                    result = "failed"
             except Invalid as exc:
-                summary["detail"] = str(exc)
+                self._invalid(exc)
+                raise unavailable() from None
+
+            identity = _binary_key(binary)
+            key = (identity, policy)
+            if self._passed == key:
+                return policy
+            if self._failed == key and time.monotonic() < self._until:
+                raise unavailable()
+            self._passed = None
+            try:
+                passed = (identity is not None and canary(identity[0], self.root, policy)
+                          and _identity(binary) == identity and load(config, self.root, extra) == policy)
+            except Invalid as exc:
+                self._invalid(exc)
+                raise unavailable() from None
             except Exception:
                 # Even a timeout exception may contain the entire command.
-                pass
-            self.report = {**summary, "probe": result}
+                passed = False
+            if passed:
+                self._passed = key
+                self._failed = None
+                self._delay = self._until = 0
+                self.report = {**policy.summary(), "probe": "passed"}
+            else:
+                self._delay = min(900, self._delay * 2) if self._failed == key else 60
+                self._failed = key
+                self._until = time.monotonic() + self._delay
+                retry = datetime.now(timezone.utc) + timedelta(seconds=self._delay)
+                self.report = {**policy.summary(), "probe": "failed",
+                               "next_try_at": retry.isoformat(timespec="seconds").replace("+00:00", "Z")}
             self.event("read_policy.probe", data=self.report)
-            if result != "passed":
-                self._passed = None
+            if not passed:
                 raise unavailable()
             return policy
+
+    def current(self, config: dict, binary: str, extra: Iterable[Path]) -> tuple[str, ReadPolicy]:
+        """Bind each process to the executable used by the successful canary."""
+        try:
+            policy = load(config, self.root, extra)
+        except Invalid:
+            raise unavailable() from None
+        identity = _binary_key(binary)
+        if identity is None or self._passed != (identity, policy):
+            raise unavailable()
+        return identity[0], policy
+
+    def verify(self, config: dict, extra: Iterable[Path], launch: Launch) -> None:
+        """Recheck the actual argv after potentially slow launch preparation."""
+        argv = launch.argv
+        _, policy = self.current(config, argv[0], extra)
+        table = policy.filesystem(bool(launch.notes.get("full_access")))
+        overrides = [value for flag, value in zip(argv, argv[1:]) if flag == "-c"]
+        if (launch.notes.get("read_policy") != policy.summary()
+                or [arg for arg in overrides if arg.startswith(FILESYSTEM)] != [table]
+                or [arg for arg in overrides if arg.startswith("default_permissions=")]
+                != [f'default_permissions="{PROFILE}"']):
+            raise unavailable()

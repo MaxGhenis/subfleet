@@ -115,7 +115,7 @@ def test_bad_source(state, kind):
     "K2\t{home}/hidden-alias", "K2\t{home}/hidden-index", "K2\t{home}/hidden-**x",
     "hidden-path\t{home}/hidden-other", "K2\t{home}/hidden-[",
     "K2\t{home}/subfleet-v2-lanes/lane-venv-*", "K2\t{home}/subfleet-v2-lanes/lane-venv-217/.venv",
-    "K2\t{root}/worktrees/[xyz]",
+    "K2\t{root}/worktrees/[xyz]", "K2\t{root}/worktrees/nonexistent-job/**",
 ])
 def test_bad_entry(state, entry):
     s = state
@@ -219,10 +219,19 @@ def test_argv(state, opts):
     assert profile.get("extends") == (None if full else ":workspace" if writable else ":read-only")
     assert profile.get("network") == ({"enabled": True} if full or network else None)
     assert profile["filesystem"] == {**dict.fromkeys(policy.paths, "none"), "glob_scan_max_depth": 6,
+                                      str(s.pattern / "**"): "none",
                                       **({":root": "write"} if full else {})}
     assert protected.notes["read_policy"] == {"labels": ["K1", "K9"], "count": 2}
     assert "hidden-" not in json.dumps(rp.launch_record(protected))
     assert "env_add" not in rp.launch_record(protected)
+
+
+@pytest.mark.parametrize("suffixes", [("",), ("/**",), ("", "/**"), ("/**/**",)])
+def test_globs_deny_directory_and_descendants_once(state, suffixes):
+    plain, glob = str(state.denied), str(state.pattern)
+    rules = rp.ReadPolicy((plain, *(glob + suffix for suffix in suffixes)), ())
+    fs = config_of(rules.args(Sandbox.READ_ONLY))["permissions"][rp.PROFILE]["filesystem"]
+    assert fs == {"glob_scan_max_depth": 8, plain: "none", glob: "none", glob + "/**": "none"}
 
 
 class FakeSandbox:
@@ -235,7 +244,7 @@ class FakeSandbox:
     def run(self, argv, *, env, cwd, timeout, stdin, capture_output):
         assert Path(env["CODEX_HOME"]).parent == cwd and cwd.parent == self.state.root
         assert set(env) == {"PATH", "HOME", "CODEX_HOME", "TMPDIR", "LC_ALL"}
-        assert argv[1] == "sandbox" and argv[-3:-1] == ["--", "/bin/cat"]
+        assert argv[1] == "sandbox" and argv[-3] == "--" and argv[-2] in ("/bin/cat", "/bin/ls")
         assert argv[argv.index("-C")+1] == str(cwd)
         assert argv[argv.index("-P")+1] == "subfleet-read"
         assert "hidden-" not in repr(argv)
@@ -246,13 +255,17 @@ class FakeSandbox:
         assert profile["extends"] == ":read-only"
         target = Path(argv[-1])
         for path, access in profile["filesystem"].items():
-            if access == "none" and fnmatch.fnmatchcase(str(target.parent), path):
+            if access == "none" and (fnmatch.fnmatchcase(str(target), path)
+                                     or ("**" not in path and str(target.parent) == path)):
                 if self.fault == "leak" or ("**" in path and self.fault == "glob"):
+                    break
+                if argv[-2] == "/bin/ls" and self.fault == ("glob-list" if "**" in path else "plain-list"):
                     break
                 error = "Permission denied" if self.fault == "wrong-error" else "Operation not permitted"
                 return subprocess.CompletedProcess(argv, 1, b"leak" if self.fault == "stdout" else b"",
                                                    f"cat: {target}: {error}".encode())
-        return subprocess.CompletedProcess(argv, 0, b"" if self.fault == "control" else target.read_bytes(), b"")
+        output = b"marker\n" if target.is_dir() else target.read_bytes()
+        return subprocess.CompletedProcess(argv, 0, b"" if self.fault == "control" else output, b"")
 
 
 @pytest.fixture
@@ -271,7 +284,10 @@ def daemon(state, monkeypatch):
     binary = s.root / "nonexistent-codex"
     binary.write_bytes(b"fixture only")
     binary.chmod(0o700)
-    return SimpleNamespace(d=d, events=events, fake=fake, binary=binary, adapter=CodexAdapter(str(binary)))
+    clock = SimpleNamespace(now=1000)
+    monkeypatch.setattr(rp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    return SimpleNamespace(d=d, events=events, fake=fake, binary=binary, adapter=CodexAdapter(str(binary)),
+                           clock=clock)
 
 
 def prepare(daemon, state):
@@ -287,17 +303,20 @@ def test_probe_cache_and_edits(daemon, state):
     prepare(g, s)
     assert g.d._read_gate.report["probe"] == "passed"
     assert g.d._read_gate.report.keys() == {"probe", "count", "labels"}
-    assert len(g.fake.calls) == 3 and len(g.events) == 1
+    assert len(g.fake.calls) == 5 and len(g.events) == 1
+    assert [call[-2] for call in g.fake.calls] == ["/bin/cat", "/bin/cat", "/bin/ls", "/bin/cat", "/bin/ls"]
+    for index in (1, 3):
+        assert Path(g.fake.calls[index][-1]).parent == Path(g.fake.calls[index + 1][-1])
     assert any(fnmatch.fnmatchcase(str(late), path) for path in g.adapter.read_policy.paths)
     assert not list(s.root.glob("read-canary-*"))
     prepare(g, s)
-    assert len(g.fake.calls) == 3
+    assert len(g.fake.calls) == 5
     g.binary.write_bytes(b"updated fixture")
     prepare(g, s)
-    assert len(g.fake.calls) == 6
+    assert len(g.fake.calls) == 10
     s.source.write_text(f"K3\t{s.denied}\n")
     prepare(g, s)
-    assert len(g.fake.calls) == 8 and g.adapter.read_policy.labels == ("K3",)
+    assert len(g.fake.calls) == 13 and g.adapter.read_policy.labels == ("K3",)
     assert "glob_scan_max_depth" not in repr(g.fake.calls[-1])
     s.source.write_text("K4\thidden-relative")
     with pytest.raises(AdapterError, match="read-policy-unavailable"):
@@ -306,10 +325,11 @@ def test_probe_cache_and_edits(daemon, state):
     assert "K4 line 1" in rp.describe(g.d._read_gate.report)
     s.source.write_text(f"K3\t{s.denied}\n")
     prepare(g, s)
-    assert len(g.fake.calls) == 10
+    assert len(g.fake.calls) == 16
 
 
-@pytest.mark.parametrize("fault", ["leak", "glob", "control", "wrong-error", "error", "stdout", "missing"])
+@pytest.mark.parametrize("fault", ["leak", "glob", "plain-list", "glob-list", "control",
+                                    "wrong-error", "error", "stdout", "missing"])
 def test_fail_closed(daemon, state, fault):
     g = daemon
     g.fake.fault = fault
@@ -320,8 +340,11 @@ def test_fail_closed(daemon, state, fault):
             prepare(g, state)
         assert caught.value.reason == "read-policy-unavailable"
         assert "read-policy-unavailable" in refusals.refusal_detail(caught.value)
-        assert g.d._read_gate.report["probe"] == ("error" if fault in {"error", "missing"} else "failed")
+        assert g.d._read_gate.report["probe"] == "failed"
+        assert g.d._read_gate.report["next_try_at"].endswith("Z")
         assert g.adapter.read_policy is None
+    assert len(g.events) == 1
+    g.clock.now += 60
     g.adapter.codex_bin = str(g.binary)
     g.fake.fault = None
     prepare(g, state)
@@ -354,7 +377,7 @@ def test_refused_before_launch(daemon, state, provider, kind, reason):
     g.d._prepare_read_policy(g.adapter, lane, kind, str(state.root))
 
 
-def test_probe_and_job_refusal_reach_records(daemon, state):
+def test_probe_and_job_defer_without_refusal(daemon, state):
     g, d, s = daemon, daemon.d, state
     g.fake.fault = "leak"
     d._adapter = lambda *_: g.adapter
@@ -369,11 +392,13 @@ def test_probe_and_job_refusal_reach_records(daemon, state):
     d.store.get_lane = lambda *_: s.lane
     failures = []
     d._launch_failure = lambda _, detail, rc: failures.append((detail, rc))
+    deferrals = []
+    d._unlaunched = lambda a, detail, *, deferred: deferrals.append((detail, deferred.reason))
     (s.root / "jobs" / "nonexistent").mkdir(parents=True)
     d._launch({"job_id": "nonexistent", "attempt_id": "nonexistent/a1", "lane_id": "nonexistent",
                "seq": 1, "evidence_json": '{"model_short":"fake"}'})
-    assert len(failures) == 1 and failures[0][1] == 7
-    assert "read-policy-unavailable" in failures[0][0]
+    assert not failures
+    assert deferrals == [("read-policy-unavailable", "read-policy-unavailable")]
 
 
 def test_no_paths_in_reports_and_events(daemon, state, monkeypatch):
@@ -387,9 +412,13 @@ def test_no_paths_in_reports_and_events(daemon, state, monkeypatch):
         else:
             prepare(g, s)
         status = {"read_policy": g.d._read_gate.report}
+        g.clock.now += 900
         monkeypatch.setattr(doctor, "Client", lambda *a, **k: SimpleNamespace(call=lambda *_: status))
         rows = doctor.check_read_policy(s.root)
         assert rows[0]["status"] == verdict
+        if fault:
+            retry = status["read_policy"]["next_try_at"]
+            assert retry in doctor.render(rows) and retry in cli.format_status(status)
         assert status["read_policy"]["probe"] in doctor.render(rows)
         assert "K1,K9" in doctor.render(rows) and "K1,K9" in cli.format_status(status)
         menu = status_json.write_status(s.root, status)
@@ -492,3 +521,382 @@ def test_daemon_status(daemon, state, monkeypatch):
     d._read_gate = None
     d.policy = {}
     assert "read_policy" not in d.dispatch("daemon.status", {})
+
+
+def test_backoff_caps_and_resets(daemon, state):
+    g = daemon
+    gate = g.d._read_gate
+    g.fake.fault = "error"
+    for count, delay in enumerate((60, 120, 240, 480, 900, 900), 1):
+        with pytest.raises(AdapterError):
+            prepare(g, state)
+        g.clock.now += delay - 1
+        assert not gate.ready(state.config, str(g.binary), [])
+        with pytest.raises(AdapterError):
+            prepare(g, state)
+        assert len(g.fake.calls) == len(g.events) == count
+        g.clock.now += 1
+        assert gate.ready(state.config, str(g.binary), [])
+    g.fake.fault = None
+    prepare(g, state)
+    assert not gate.blocked and "next_try_at" not in gate.report
+    g.binary.write_bytes(b"nonexistent replacement")
+    g.fake.fault = "error"
+    with pytest.raises(AdapterError):
+        prepare(g, state)
+    g.clock.now += 60
+    assert gate.ready(state.config, str(g.binary), [])
+
+
+@pytest.mark.parametrize("change", ["binary", "file"])
+def test_change_ends_backoff(daemon, state, change):
+    g = daemon
+    g.fake.fault = "error"
+    with pytest.raises(AdapterError):
+        prepare(g, state)
+    if change == "binary":
+        g.binary.write_bytes(b"replacement")
+    else:
+        state.source.write_text(state.source.read_text() + "# changed\n")
+    assert g.d._read_gate.ready(state.config, str(g.binary), [])
+    g.fake.fault = None
+    prepare(g, state)
+    assert len(g.fake.calls) == 6
+
+
+@pytest.fixture
+def fleet(state, daemon, monkeypatch):
+    """Restartable in-process daemon, synthetic store, no provider or process inspection."""
+    from subfleet import daemon as module
+    from tests.fake.conftest import Harness
+
+    harness = Harness(state.root)
+    calls = []
+    instances = []
+    data = routing(state, state.config)
+    data["reserve"]["models"] = []
+    data["admission"]["prove_idle_s"] = None
+    data.pop("requires", None)
+    monkeypatch.setattr(module, "load_policy", lambda path: data)
+    monkeypatch.setattr(module, "git_head", lambda *a, **kw: None)
+    monkeypatch.setattr(module, "git_toplevel", lambda *a, **kw: None)
+    monkeypatch.setattr(module.procs, "boot_id", lambda: "nonexistent-boot")
+    monkeypatch.setattr(module.procs, "proc_start", lambda pid: "nonexistent-start")
+    monkeypatch.setattr(module.procs, "same_process", lambda *a, **kw: False)
+    monkeypatch.setattr(module.procs, "snapshot", lambda: module.procs.ProcessTable({}, "nonexistent-boot"))
+    monkeypatch.setattr(module.procs, "containment", lambda *a, **kw: module.procs.Containment())
+    monkeypatch.setattr(module.scheduler, "probe_required", lambda *_: False)
+    monkeypatch.setattr(module, "get_adapter", lambda provider: CodexAdapter(str(daemon.binary)))
+    monkeypatch.setattr(Daemon, "_validate_home", staticmethod(lambda lane: None))
+    monkeypatch.setattr(Daemon, "_guard_override", staticmethod(lambda *a, **kw: "hooks={}"))
+    monkeypatch.setattr(Daemon, "_machine_reading", lambda self: {})
+    monkeypatch.setattr(Daemon, "_start_machine_sampler", lambda self: None)
+    monkeypatch.setattr(Daemon, "_liveness", lambda *a: None)
+
+    def record(self, command, *_):
+        calls.append(command)
+        return SimpleNamespace(pid=987654321, poll=lambda: None), None
+
+    monkeypatch.setattr(Daemon, "_spawn_guardian", record)
+
+    def restart():
+        if instances:
+            instances[-1].close()
+        instances.append(Daemon(state.root))
+        return instances[-1]
+
+    try:
+        yield SimpleNamespace(d=restart(), restart=restart, harness=harness, calls=calls,
+                              clock=daemon.clock, fake=daemon.fake)
+    finally:
+        if instances:
+            instances[-1].close()
+
+
+def test_deferred_job_never_launches_without_the_deny_list(fleet, state):
+    d = fleet.d
+    job = d.dispatch("submit", fleet.harness.submit_args(max_attempts=1))["job_id"]
+    fleet.fake.fault = "error"
+    for seq, delay in ((1, 60), (2, 120)):
+        d._admit()
+        attempt = d.store.list_attempts(job)[-1]
+        assert attempt["seq"] == seq and attempt["state"] == "reserved"
+        d._process_attempt(attempt["attempt_id"])
+        assert fleet.calls == []
+        assert d.store.get_job(job)["state"] == "queued"
+        assert d.store.get_attempt(attempt["attempt_id"])["started_at"] is None
+        assert d.store.query("SELECT * FROM leases") == []
+        fleet.clock.now += delay - 1
+        d._admit()
+        assert len(d.store.list_attempts(job)) == len(fleet.fake.calls) == seq
+        fleet.clock.now += 1
+
+    d._admit()
+    reserved = d.store.list_attempts(job)[-1]
+    assert reserved["seq"] == 3 and reserved["state"] == "reserved"
+    d = fleet.restart()
+    d._process_attempt(reserved["attempt_id"])
+    assert fleet.calls == []
+    assert d.store.get_job(job)["state"] == "queued"
+    d._admit()
+    d._process_attempt(d.store.list_attempts(job)[-1]["attempt_id"])
+    assert fleet.calls == [] and len(fleet.fake.calls) == 3
+    assert d.store.get_job(job)["state"] == "queued"
+    fleet.clock.now += 60
+    fleet.fake.fault = None
+    d._admit()
+    d._process_attempt(d.store.list_attempts(job)[-1]["attempt_id"])
+    assert len(fleet.calls) == 1
+    argv = fleet.calls[0]
+    assert argv.count('default_permissions="subfleet-read"') == 1
+    assert rp.load(state.config, state.root).filesystem() in argv
+    assert "--sandbox" not in argv
+    assert d._read_gate.report["probe"] == "passed"
+
+
+def test_invalid_edit_waits_until_corrected(fleet, state):
+    d = fleet.d
+    job = d.dispatch("submit", fleet.harness.submit_args(max_attempts=1))["job_id"]
+    d._admit()
+    original = state.source.read_bytes()
+    state.source.write_text("K4\thidden-relative")
+    d._process_attempt(d.store.list_attempts(job)[0]["attempt_id"])
+    assert "K4 line 1" in rp.describe(d._read_gate.report)
+    d._admit()
+    assert not fleet.calls and not fleet.fake.calls
+    assert d.store.get_job(job)["state"] == "queued" and len(d.store.list_attempts(job)) == 1
+    state.source.write_bytes(original)
+    d._admit()
+    d._process_attempt(d.store.list_attempts(job)[-1]["attempt_id"])
+    assert len(fleet.calls) == 1
+
+
+def test_failed_policy_probe_releases_lane(fleet, monkeypatch):
+    from subfleet import scheduler
+    monkeypatch.setattr(scheduler, "probe_required", lambda decision, job: bool(decision.chosen_lane))
+    d = fleet.d
+    fleet.fake.fault = "glob-list"
+    job = d.dispatch("submit", fleet.harness.submit_args())["job_id"]
+    d._admit()
+    assert d._read_gate.report["probe"] == "failed"
+    assert d.store.get_job(job)["state"] == "queued"
+    assert not d.store.query("SELECT * FROM leases")
+    assert not d.store.query("SELECT * FROM closures")
+    assert d.store.get_lane("codex-1").enabled
+    assert not d._probe_misses and not d._probe_backoffs
+    assert not fleet.calls and not d.store.list_attempts(job)
+
+
+def test_submit_and_admission_filter_routes(fleet, state):
+    d = fleet.d
+    d.store.put_lane(dataclasses.replace(state.lane, lane_id="claude-nonexistent", provider="claude",
+                                          account_key="claude:nonexistent", home=None,
+                                          credential=Credential("claude", "nonexistent", "env")))
+    only = dict(pinned_model=None, task="authored-prose", tier="standard")
+    with pytest.raises(AdapterError) as caught:
+        d.dispatch("submit", fleet.harness.submit_args(**only))
+    assert caught.value.reason == "read-policy-unsupported-provider"
+    assert caught.value.fix == "use a Codex job"
+    assert d.store.list_jobs() == []
+    config = d.policy.pop("read_policy")
+    queued = d.dispatch("submit", fleet.harness.submit_args(**only))["job_id"]
+    d.policy["read_policy"] = config
+    mixed = d.dispatch("submit", fleet.harness.submit_args(pinned_model=None, task="research"))["job_id"]
+    d._admit()
+    assert not d.store.list_attempts(queued)
+    assert d.store.get_job(queued)["state"] == "failed"
+    assert "read-policy-unsupported-provider" in str(d.store.query(
+        "SELECT data_json FROM events WHERE job_id=? AND kind='job.route_refused'", (queued,)))
+    assert d.store.list_attempts(mixed)[0]["lane_id"] == "codex-1"
+
+
+@pytest.mark.parametrize("change", ["file", "binary", "table", "default", "notes"])
+def test_launch_rechecks_actual_argv(fleet, state, daemon, monkeypatch, change):
+    original = CodexAdapter.build_launch
+
+    def changed(*args, **kw):
+        launch = original(*args, **kw)
+        if change == "file":
+            state.source.write_text(state.source.read_text() + "# changed\n")
+        elif change == "binary":
+            daemon.binary.write_bytes(b"replaced")
+        elif change == "notes":
+            return dataclasses.replace(launch, notes={})
+        else:
+            key = rp.FILESYSTEM if change == "table" else "default_permissions="
+            return dataclasses.replace(launch, argv=tuple(a for a in launch.argv if not a.startswith(key)))
+        return launch
+
+    monkeypatch.setattr(CodexAdapter, "build_launch", changed)
+    d = fleet.d
+    job = d.dispatch("submit", fleet.harness.submit_args(max_attempts=1))["job_id"]
+    d._admit()
+    d._process_attempt(d.store.list_attempts(job)[0]["attempt_id"])
+    assert not fleet.calls
+    assert d.store.get_job(job)["state"] == "queued"
+
+
+def test_admission_does_not_wait_on_canary(fleet):
+    d = fleet.d
+    job = d.dispatch("submit", fleet.harness.submit_args())["job_id"]
+    with d._read_gate._lock:
+        d._admit()
+    assert not d.store.list_attempts(job)
+    assert not fleet.calls and not fleet.fake.calls
+
+
+def test_gate_failure_during_routing_prevents_reservation(fleet, monkeypatch):
+    d = fleet.d
+    job = d.dispatch("submit", fleet.harness.submit_args())["job_id"]
+    original = d._prepare_route
+
+    def route(*args):
+        result = original(*args)
+        fleet.fake.fault = "error"
+        with pytest.raises(AdapterError):
+            d._prepare_read_policy(d._adapter("codex"), d.store.get_lane("codex-1"),
+                                   "probe", str(fleet.harness.workdir))
+        return result
+
+    monkeypatch.setattr(d, "_prepare_route", route)
+    d._admit()
+    assert d.store.get_job(job)["state"] == "queued"
+    assert not d.store.list_attempts(job) and not d.store.query("SELECT * FROM leases")
+
+
+def test_probe_requires_profile_at_spawn(fleet, state, monkeypatch):
+    from subfleet import scheduler
+    from subfleet.contracts import Outcome, OutcomeClass
+
+    d = fleet.d
+    monkeypatch.setattr(scheduler, "probe_required", lambda decision, job: bool(decision.chosen_lane))
+    monkeypatch.setattr(d, "_await_probe", lambda *a: (True, Outcome(OutcomeClass.OK, "synthetic")))
+    job = d.dispatch("submit", fleet.harness.submit_args())["job_id"]
+    d._admit()
+    assert len(fleet.calls) == 1 and d.store.list_attempts(job)
+    assert rp.load(state.config, state.root).filesystem() in fleet.calls[0]
+    assert 'default_permissions="subfleet-read"' in fleet.calls[0]
+
+
+def test_metadata_checks_use_current_profile(daemon, state, monkeypatch):
+    from subfleet.guard import preflight
+
+    prepare(daemon, state)
+    adapter = daemon.adapter
+    argv = adapter.metadata_args()
+    assert 'default_permissions="subfleet-read"' in argv
+    assert adapter.read_policy.filesystem() in argv
+    seen = []
+
+    def check(binary, **options):
+        seen.append(options["metadata_args"]())
+        return preflight.PreflightResult(True, 0, "hidden-message", override="hooks={}",
+                                         stderr_tail="hidden-stderr", transcript=("hidden-line",))
+
+    monkeypatch.setattr(preflight, "preflight", check)
+    records = []
+    Daemon._guard_override(adapter, state.lane, str(state.root), records.append)
+    assert seen == [argv] and "hidden-" not in repr(records)
+    state.source.write_text("K7\t" + str(state.denied))
+    with pytest.raises(AdapterError, match="read-policy-unavailable"):
+        adapter.metadata_args()
+
+
+def test_metadata_process_argv(daemon, state, monkeypatch):
+    import io
+    from subfleet.guard import preflight
+
+    prepare(daemon, state)
+    calls = []
+    args = daemon.adapter.metadata_args
+    binary = str(daemon.binary)
+    options = dict(home=state.home, workdir=state.root, env={}, metadata_args=args)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as responses, os.fdopen(write_fd, "wb") as messages:
+        messages.write(b'{"id":2,"result":{"requirements":null}}\n'
+                       b'{"id":3,"result":{"layers":[{"name":{"type":"user"},"config":{}}]}}\n')
+        messages.flush()
+
+        def record(command, **kw):
+            calls.append(command)
+            return SimpleNamespace(stdin=io.BytesIO(), stdout=responses, returncode=0,
+                                   communicate=lambda **kw: (b"", b""), pid=987654321)
+
+        def inventory(command, **kw):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, "[]", "")
+
+        monkeypatch.setattr(preflight, "_stop_probe", lambda p: None)
+        monkeypatch.setattr(subprocess, "Popen", record)
+        monkeypatch.setattr(subprocess, "run", inventory)
+        preflight._version(binary, env={}, timeout_s=1, metadata_args=args)
+        preflight._hooks_list(binary, override="hooks={}", timeout_s=1, **options)
+        messages.write(b'{"id":2,"result":{"requirements":null}}\n'
+                       b'{"id":3,"result":{"layers":[{"name":{"type":"user"},"config":{}}]}}\n')
+        messages.flush()
+        isolation.codex_args(binary, **options)
+    assert len(calls) == 4
+    for command in calls:
+        assert daemon.adapter.read_policy.filesystem() in command
+        assert 'default_permissions="subfleet-read"' in command
+
+
+def test_gate_rejects_changes_during_canary(daemon, state, monkeypatch):
+    def change(*args):
+        state.source.write_text("K7\t" + str(state.denied))
+        return True
+
+    monkeypatch.setattr(rp, "canary", change)
+    with pytest.raises(AdapterError, match="read-policy-unavailable"):
+        prepare(daemon, state)
+    assert daemon.d._read_gate.report["probe"] == "failed"
+    assert daemon.adapter.read_policy is None
+
+
+def test_invalid_edit_during_backoff_reports_error(daemon, state, monkeypatch):
+    g = daemon
+    g.fake.fault = "error"
+    with pytest.raises(AdapterError):
+        prepare(g, state)
+    state.source.write_text("K7\thidden-relative")
+    gate = g.d._read_gate
+    assert not gate.ready(state.config, str(g.binary), [])
+    assert gate.report["probe"] == "error" and "next_try_at" not in gate.report
+    status = {"read_policy": gate.report}
+    monkeypatch.setattr(doctor, "Client", lambda *a, **k: SimpleNamespace(call=lambda *_: status))
+    for text in (cli.format_status(status), doctor.render(doctor.check_read_policy(state.root))):
+        assert "K7 line 1" in text and "hidden-" not in text
+    assert not gate.ready(state.config, str(g.binary), [])
+    assert len(g.events) == 2
+
+
+def test_prior_transient_retry_ignores_unlaunched_policy_attempt(fleet, monkeypatch):
+    d = fleet.d
+    job = {"job_id": "nonexistent", "kind": "dispatch"}
+    first = {"lane_id": "codex-1", "outcome_class": "transient", "outcome_detail": "",
+             "model_requested": "astra", "evidence_json": "{}"}
+    attempts = [first, dict(first, outcome_class="unknown", outcome_detail="read-policy-unavailable")]
+    monkeypatch.setattr(d.store, "list_attempts", lambda *_: attempts)
+    assert d._retry_pin(job)[2]["pinned_model"] == "astra"
+    monkeypatch.setattr(d, "_pin_roster", lambda: [
+        {"lane_id": "claude-nonexistent", "owner": "v2", "provider": "claude", "enabled": True}])
+    assert not d._retry_pair_routable({"lane_id": "claude-nonexistent"}, "opus")
+
+
+def test_broken_probe_argv_is_a_deferral(fleet, monkeypatch):
+    from subfleet import scheduler
+    monkeypatch.setattr(scheduler, "probe_required", lambda decision, job: bool(decision.chosen_lane))
+    original = CodexAdapter.build_launch
+
+    def broken(*args, **kw):
+        launch = original(*args, **kw)
+        return dataclasses.replace(launch, argv=tuple(a for a in launch.argv if not a.startswith(rp.FILESYSTEM)))
+
+    monkeypatch.setattr(CodexAdapter, "build_launch", broken)
+    d = fleet.d
+    monkeypatch.setattr(d, "_await_probe", lambda *a: (True, None))
+    job = d.dispatch("submit", fleet.harness.submit_args())["job_id"]
+    d._admit()
+    assert not fleet.calls and not d._probe_misses
+    assert d.store.get_job(job)["state"] == "queued"
+    assert not d.store.query("SELECT * FROM leases")

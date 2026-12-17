@@ -330,6 +330,7 @@ def _reset(event: dict, text: str, now: datetime) -> str | None:
 class CodexAdapter(Adapter):
     provider = "codex"
     read_policy: ReadPolicy | None = None
+    metadata_args: Callable[[], list[str]] | None = None
 
     def __init__(self, codex_bin: str = "codex", *, opener: Callable | None = None,
                  now: Callable[[], datetime] = _utcnow, timeout: float = 15.0):
@@ -621,7 +622,8 @@ class CodexAdapter(Adapter):
                                      workdir=job.workdir)
             argv += ["--skip-git-repo-check"]  # The gate's required neutral cwd is not a repository.
             argv += codex_args(self.codex_bin, home=home, workdir=job.workdir, env=env,
-                               inspector=getattr(self, "isolation_inspector", None), pass_names=tuple(credential_env))
+                               inspector=getattr(self, "isolation_inspector", None), pass_names=tuple(credential_env),
+                               metadata_args=self.metadata_args)
         elif sandbox == Sandbox.READ_ONLY:
             # A read-only job may read a directory that is not a repository (a
             # folder of repositories, a review folder). Without this, `codex exec`

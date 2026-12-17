@@ -182,12 +182,14 @@ def routing_chain(policy: Mapping[str, Any], task: str, tier_index: int = 0, *,
     appends today's chain after the independent choices.
     """
     chain = flatten_chain(policy["chains"][task], tier_index)
-    if task != "review" or caller_family not in REVIEW_FAMILY_DEFAULTS:
-        return chain
-    default = review_family_defaults(policy)[caller_family]
-    independent = [*([default] if default else ()),
-                   *(name for name in chain if policy["models"][name]["provider"] != caller_family)]
-    return list(dict.fromkeys([*independent, *(chain if allow_same_family else ())]))
+    if task == "review" and caller_family in REVIEW_FAMILY_DEFAULTS:
+        default = review_family_defaults(policy)[caller_family]
+        independent = [*([default] if default else ()),
+                       *(name for name in chain if policy["models"][name]["provider"] != caller_family)]
+        chain = list(dict.fromkeys([*independent, *(chain if allow_same_family else ())]))
+    if "read_policy" in policy:
+        chain = [name for name in chain if policy["models"][name]["provider"] == "codex"]
+    return chain
 
 
 #: `sessions.handoff_caps` (C-23.36): a character cap per brief section, carried

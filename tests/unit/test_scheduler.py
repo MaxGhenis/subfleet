@@ -698,3 +698,23 @@ def test_c11_7_new_usage_snapshot_can_remove_a_reserved_window(reserve_policy):
     assert result.chosen_lane == "claude-1"
     reserve = result.evaluations[0]["candidate_details"]["claude-1"]["reserve"]
     assert reserve["reserved_remaining"] is None
+
+
+def test_read_policy_filters_before_pinning_and_preserves_order(policy):
+    from subfleet import scheduler
+    policy["read_policy"] = {}
+    policy["chains"]["research"] = ["haiku", "opus", ["opus", "terra"], ["fable", "astra"]]
+    lanes = [lane("claude-nonexistent"), lane("codex-nonexistent")]
+    snapshot = view(lanes)
+    assert scheduler.prepare(policy, snapshot, job())["chain"] == ["terra", "astra"]
+    assert scheduler.demand_models(policy, job()) == {"terra", "astra"}
+    assert scheduler.pin_provider(policy, job()) == "codex"
+    assert evaluate(policy, snapshot, job()).chosen_lane == "codex-nonexistent"
+    assert evaluate(policy, snapshot, job(task=None)).chosen_lane == "codex-nonexistent"
+    assert evaluate(policy, view(lanes[:1]), job()).chosen_lane is None
+    for unsupported in (job(pinned_lane="claude-nonexistent"), job(pinned_model="opus"),
+                        job(task="review", caller_family="codex"), job(mcp_servers=["nonexistent"])):
+        with pytest.raises(scheduler.RouteError, match="read-policy-unsupported-provider"):
+            evaluate(policy, snapshot, unsupported)
+    assert scheduler.demand_models(policy, job(pinned_model="opus")) == frozenset()
+    assert scheduler.demand_models(policy, job(mcp_servers=["nonexistent"])) == frozenset()

@@ -544,6 +544,8 @@ def demand_models(policy: Mapping[str, Any], job: Any) -> frozenset[str] | None:
         if job.get("pinned_model"):
             name = resolve_model(policy, job["pinned_model"], note=False)
             required = required_review_family(job)
+            if "read_policy" in policy and policy["models"][name]["provider"] != "codex":
+                return frozenset()
             return (frozenset() if required and policy["models"][name]["provider"] != required
                     else frozenset({name}))
         task = job.get("task")
@@ -551,6 +553,8 @@ def demand_models(policy: Mapping[str, Any], job: Any) -> frozenset[str] | None:
             tiers = policy["tiers"]
             default = "standard" if "standard" in tiers else tiers[0]
             chain = _task_chain(policy, job, tiers.index(job.get("tier") or default))
+            if "read_policy" in policy and job_mcp_servers(job):
+                return frozenset()
             if job.get("pinned_lane"):
                 chain = mcp_chain(policy, chain, job)[:1]
             if job_needs_shell(policy, job):
@@ -823,6 +827,10 @@ def prepare(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any) -> dic
         chain = _task_chain(policy, job, policy["tiers"].index(tier or default))
     else:
         chain = []
+    if "read_policy" in policy and (
+            (task and not chain) or job_mcp_servers(job)
+            or any(policy["models"][name]["provider"] != "codex" for name in chain)):
+        raise RouteError("read-policy-unsupported-provider: use a Codex job")
     if chain and job_mcp_servers(job):
         # C-12.9: only a Claude launch starts the MCP servers the job named. A
         # policy edit since submit can leave none; that waits, as C-6.12 says.
@@ -834,6 +842,8 @@ def prepare(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any) -> dic
     # of any other provider could never take it (`pin_provider` says the same).
     selected = (resolve_lane(lanes, pin, policy["models"][chain[0]]["provider"] if chain else None,
                              follow=not authorization_reason) if pin else None)
+    if "read_policy" in policy and selected and selected["provider"] != "codex":
+        raise RouteError("read-policy-unsupported-provider: use a Codex job")
     if authorization_reason and selected and pin != selected["lane_id"]:
         raise RouteError("unmeasured_reserve_reason: pinned_lane must be the canonical lane id")
     family = job.get("caller_family")
@@ -860,7 +870,7 @@ def prepare(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any) -> dic
                               f"lane {pin!r} has provider {selected['provider']!r} with no models in policy")
         chain = [model_name]
     elif not chain:
-        available = fresh_models(policy)
+        available = fresh_models(policy, "codex" if "read_policy" in policy else None)
         chain = (mcp_chain(policy, available, job) or available)[:1]
     if pin:
         chain = chain[:1]
