@@ -37,14 +37,18 @@ class Invalid(ValueError):
 
 def check_provider(provider: str | None, kind: str) -> None:
     if provider != "codex":
-        raise AdapterError("Claude lanes cannot apply the read policy", fix="use a Codex job",
+        raise AdapterError("read-policy-unsupported-provider: Claude lanes cannot apply the read policy",
+                           fix="use a Codex job",
                            reason="read-policy-unsupported-provider")
     if kind == "turn":
-        raise AdapterError("Codex conversation turns cannot apply the read policy", reason="read-policy-unsupported-turn")
+        raise AdapterError("read-policy-unsupported-turn: Codex conversation turns cannot apply the read policy",
+                           fix="use a detached Codex job", reason="read-policy-unsupported-turn")
 
 
 def unavailable() -> AdapterError:
-    return AdapterError(UNAVAILABLE, reason=UNAVAILABLE)
+    # Constant text, as refusals renders it, so test_handler_refusals checks this raise site.
+    return AdapterError("read-policy-unavailable: the daemon could not verify the read policy",
+                        fix="check the read policy probe in subfleet doctor", reason="read-policy-unavailable")
 
 
 def _magic(part: str) -> bool:
