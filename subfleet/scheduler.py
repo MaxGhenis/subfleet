@@ -15,7 +15,8 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .capacity import credential_gone, desktop_excluded, fresh_provider, identity_blocked, pilot_block
+from .capacity import (credential_gone, desktop_excluded, fresh_provider, identity_blocked, pilot_block,
+                       probe_reading_until)
 from .launch_env import refused_reference
 from .protocol import PROVIDER_QOS_REQUESTS
 from .contracts import (CAPACITY_RECHECK_BASE_S, CAPACITY_RECHECK_CEILING_S, CAPACITY_RECHECK_EVENT_CEILING_S, DEFAULT_CAPS,
@@ -897,12 +898,20 @@ def prepare(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any) -> dic
     fleet_cap = turn_cap(conversation_caps, "max_active_turns") if is_turn else cap(caps, "max_active_attempts")
     if fleet_cap is not None and sum(in_flight.values()) + (0 if is_turn else view.get("reserved_probes", 0)) >= fleet_cap:
         capacity_blocks.append("fleet")
+    admission = admission_settings(policy)
+    # C-11.4 checks the other pool too. Without counts, any active row
+    # establishes that the lane is busy, regardless of the job's pool.
+    other_activity = view.get("in_flight_turns", {})
+    if admission["probe_reading_age_s"] is not None and "in_flight_turns" not in view:
+        other_activity = {row["lane_id"]: True for item in view.get("attempts", ())
+                          if (row := _row(item)).get("state") in ACTIVE_ATTEMPTS}
     return {"policy": policy, "job": job, "authorization_reason": authorization_reason, "now": now,
+            "probe_now": view.get("precise_now", now), "other_activity": other_activity,
             "lanes": lanes, "caps": caps, "floor": floor, "excluded": excluded, "pin": pin,
             "selected": selected, "chain": chain, "is_turn": is_turn, "conversation_caps": conversation_caps,
             "in_flight": in_flight, "capacity_blocks": capacity_blocks, "higher": {},
             "provider_live": provider_live(view) if provider_caps_on(policy) else {},
-            "lane_spread": admission_settings(policy)["lane_spread"], "steered": steered}
+            "lane_spread": admission["lane_spread"], "steered": steered}
 
 
 def uncontained_quarantine(attempt: Mapping[str, Any]) -> bool:
@@ -1063,8 +1072,8 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
     measured_readings = [row for row in lane_readings
                          if fresh_provider(row, now=now, reading_ttl_s=caps["reading_ttl_s"])]
     headroom = min((1 - row["utilization"] for row in measured_readings), default=None)
-    ranking = ranking_usage(lane_readings, now=now, reading_ttl_s=caps["reading_ttl_s"],
-                            admission=admission_settings(policy))
+    admission = admission_settings(policy)
+    ranking = ranking_usage(lane_readings, now=now, reading_ttl_s=caps["reading_ttl_s"], admission=admission)
     # C-11.3's uncertainty orders candidates only. C-11.4 probes and C-11.5
     # pick keep the admission freshness predicate they used before this rule.
     detail = {**ranking, "ranking_measured": ranking["measured"], "measured": bool(measured_readings),
@@ -1136,6 +1145,24 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
             # C-26.9: a turn never waits on a probe; a lane that needs one
             # is not a candidate for it.
             reasons.append(f"reserve:{reserved}:probe-required")
+    # C-11.4: record the exception in the judgement so a reservation can
+    # reconsider it on this lane's clock. Older evidence can neither qualify
+    # the lane for another slot nor reject it for being below the floor.
+    probe_age = admission["probe_reading_age_s"]
+    if (probe_age is not None and not reasons and not measured_readings and lane["provider"] == "codex"
+            and not in_flight and not setup["other_activity"].get(identity)
+            and not setup["pin"] and job.get("kind") not in ("revive", "turn")
+            and not setup["authorization_reason"] and not detail.get("reserve", {}).get("requires_probe")
+            and (job.get("sandbox") == "workspace-write" or job.get("tier") == "hard")):
+        # The latest row already displaced any earlier evidence for its window.
+        # A future row makes the entire exception unsafe until its observation.
+        probe_now = _time(setup["probe_now"])
+        if any(_time(row["observed_at"]) > probe_now for row in lane_readings):
+            return reasons, detail
+        worst = max((row["utilization"] for row in lane_readings
+                     if probe_reading_until(row, now=probe_now, probe_reading_age_s=probe_age) is not None), default=None)
+        if worst is not None and worst < 1 - setup["floor"]:
+            detail["probe_reading_age_s"] = probe_age
     return reasons, detail
 
 
@@ -1363,7 +1390,12 @@ def model_reason(setup: Mapping[str, Any], index: int, short: str, candidates: l
                  details: Mapping[str, Mapping[str, Any]]) -> str:
     """C-11.5: what one model of the chain came to, in words (`candidates` ranked)."""
     if candidates:
-        return f"{short}: chose {candidates[0]}; {details[candidates[0]]['status']}"
+        detail = details[candidates[0]]
+        reason = f"{short}: chose {candidates[0]}; {detail['status']}"
+        if "probe_reading_age_s" in detail:
+            reason += (f" (no usage probe needed, Codex provider reading within "
+                       f"{detail['probe_reading_age_s']}s and above the headroom floor)")
+        return reason
     suffix = "; promoted" if index + 1 < len(setup["chain"]) else ""
     job, policy = setup["job"], setup["policy"]
     sandbox = _job_sandbox(policy, job)
@@ -1557,11 +1589,12 @@ def probe_required(decision: Decision, job: Any) -> bool:
         # C-26.9: `evaluate` already refused every lane a turn would need a probe for.
         return False
     evaluation = next(row for row in decision.evaluations if row["model"] == decision.chosen_model)
-    if (evaluation["candidate_details"][decision.chosen_lane].get("reserve") or {}).get("requires_probe"):
+    detail = evaluation["candidate_details"][decision.chosen_lane]
+    if (detail.get("reserve") or {}).get("requires_probe"):
         return True
     if not (job.get("sandbox") == "workspace-write" or job.get("tier") == "hard"):
         return False
-    return not evaluation["candidate_details"][decision.chosen_lane]["measured"]
+    return not detail["measured"] and (bool(job.get("pinned_lane")) or "probe_reading_age_s" not in detail)
 
 
 def exit_code(decision: Decision) -> Exit:

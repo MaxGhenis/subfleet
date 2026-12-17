@@ -3066,7 +3066,8 @@ class Daemon:
         decision = scheduler.evaluate(policy, view, route_job)
         if basis is not None:
             # Off the lock, so the check inside it compares one clock per lane.
-            clocks = capacity.lane_horizons(view, reading_ttl_s=policy["caps"]["reading_ttl_s"])
+            clocks = capacity.lane_horizons(view, reading_ttl_s=policy["caps"]["reading_ttl_s"],
+                                            probe_reading_age_s=admission_settings(policy)["probe_reading_age_s"])
             basis.update(policy=policy, job=route_job, view=view, rows=rows, clocks=clocks, desktop=desktop,
                          desktop_in_use=view.get("desktop_in_use"), instant=instant, overrides={lane_id: (found["action_id"], found["weekly_reset_at"])
                                                      for lane_id, found in overrides.items()})
