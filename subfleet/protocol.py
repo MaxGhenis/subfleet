@@ -73,6 +73,7 @@ OPS = (
     "notice.pending", "notice.ack", "notice.mark", "notice.list", "notice.withdraw", "ping", "daemon.status",
     "gate.start", "gate.poll", "gate.continue",
     "sessions", "pick", "operations", "tasks", "retention.delete",
+    "retention.keep", "retention.release", "retention.keeps",
     *CONVERSATION_OPS,
 )
 
@@ -443,6 +444,30 @@ class TasksArgs:
     note: str | None = None
     if_note_prefix: str | None = None
     sandbox: str | None = None
+
+
+@dataclass
+class RetentionKeepArgs:
+    """C-8.9: validated by both the CLI and the daemon."""
+    job_id: str
+    reason: str
+    caller_session: str | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.job_id, str) or not self.job_id.strip() or not self.job_id.isprintable():
+            raise request_error("invalid-args")
+        if not isinstance(self.reason, str) or not self.reason.strip() or len(self.reason) > 500 \
+                or not self.reason.isprintable():
+            raise ProtocolError("retention requires a nonblank reason of at most 500 printable characters",
+                                reason="invalid-keep-reason")
+        if self.caller_session is not None and (
+                not isinstance(self.caller_session, str) or not self.caller_session.isprintable()):
+            raise request_error("invalid-args")
+
+
+@dataclass
+class RetentionKeepsArgs:
+    all: bool = False
 
 
 @dataclass

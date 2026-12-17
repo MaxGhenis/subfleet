@@ -23,7 +23,7 @@ from .alerts import LATCH_QUERY, active_alerts, load_latches
 from .client import same_process
 from .contracts import READING_TTL_S, Exit, JobState
 from . import activity as job_activity
-from . import bumps, task_holds
+from . import bumps, retention_keeps, task_holds
 from .policy import PolicyError, admission_settings, load_policy
 from .protocol import CALLER_ATTRIBUTION_KEYS
 from .quota_projection import weekly_projections
@@ -314,6 +314,10 @@ class Offline:
             if not isinstance(submission, dict):
                 submission = {}
             job["uncommitted"] = submission.get("uncommitted")
+            if "retention_keeps" in self._tables(conn):
+                keep = conn.execute(retention_keeps.SHOW, (job_id,)).fetchone()
+                if keep:
+                    job["retention_keep"] = dict(keep)
             job.update({key: submission[key] for key in CALLER_ATTRIBUTION_KEYS if key in submission})
             job["pushes"] = ([dict(item) for item in conn.execute(
                 "SELECT * FROM job_pushes WHERE job_id=?", (job_id,))]
@@ -407,6 +411,7 @@ class Offline:
                 from .store import RESTRICTED_RUNS_SQL, restricted_window
                 restricted = [row["job_id"] for row in conn.execute(RESTRICTED_RUNS_SQL, restricted_window(at))]
             version = self.schema_version(conn)
+            keeps = conn.execute(retention_keeps.COUNT).fetchone()["n"] if "retention_keeps" in tables else 0
             # C-18.4: the alerts in force, from their latches, in the words they
             # last fired with (no cycle runs without the daemon).
             latches = (load_latches(conn.execute(LATCH_QUERY).fetchall())
@@ -442,6 +447,7 @@ class Offline:
             "state_root": str(self.root),
             "schema_version": version,
             "restricted_runs_24h": restricted,
+            "retention_keeps": keeps,
             "lanes": lanes,
             "readings": readings,
             "weekly_samples": weekly_samples,

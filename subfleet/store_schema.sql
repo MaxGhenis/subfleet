@@ -1,4 +1,4 @@
--- subfleet v2 store schema, version 15 (waiting session, C-6.28).
+-- subfleet v2 store schema, version 16 (operator keeps, C-8.9).
 -- See docs/acceptance-contract.md section 3.
 -- Applied by subfleet/store.py with journal_mode=WAL, synchronous=FULL, foreign_keys=ON.
 -- Version 2 (C-3.1, additive and numbered) adds identity, label, and
@@ -136,6 +136,28 @@ CREATE INDEX IF NOT EXISTS jobs_parent ON jobs(parent_job_id);
 -- C-3.7: the capacity snapshot reads every job in this order; without an index
 -- SQLite sorts the table in a temp file (about 3 MB a snapshot on the live store).
 CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created_at);
+
+-- C-8.9: independent of jobs, as a keep can also cover a retired job's archive.
+CREATE TABLE IF NOT EXISTS retention_keeps (
+  job_id TEXT PRIMARY KEY,
+  reason TEXT NOT NULL,
+  kept_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  released_at TEXT,
+  released_by TEXT,
+  release_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS retention_keeps_active ON retention_keeps(job_id) WHERE released_at IS NULL;
+-- Earlier, completed keeps of jobs kept again.
+CREATE TABLE IF NOT EXISTS retention_keep_history (
+  job_id TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  kept_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  released_at TEXT NOT NULL,
+  released_by TEXT NOT NULL,
+  release_reason TEXT NOT NULL
+);
 
 -- C-8.5: these audit/ownership rows survive job retention. A claim is durable
 -- before network I/O; one job can attempt a push only once, including replay.

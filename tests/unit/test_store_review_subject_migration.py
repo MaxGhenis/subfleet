@@ -7,7 +7,7 @@ import sqlite3
 
 import pytest
 
-from subfleet.store import (FULL_ACCESS_MIGRATION, NOTICE_WAKE_MIGRATION, REVIEW_FAMILY_MIGRATION,
+from subfleet.store import (FULL_ACCESS_MIGRATION, NOTICE_WAKE_MIGRATION, RETENTION_KEEP_MIGRATION, REVIEW_FAMILY_MIGRATION,
                             REVIEW_SUBJECT_MIGRATION, SCHEMA_VERSION, WAITING_SESSION_MIGRATION, Store)
 
 from test_store_migration_2 import _migration_adding, _schema_before_migration
@@ -60,7 +60,8 @@ def test_i6_migration_preserves_every_existing_row_and_adds_only_null_job_fields
         indexed = store.query("PRAGMA index_info(jobs_review_subject)")
         assert [column["name"] for column in indexed] == ["review_subject"]
     after = rows(path)
-    assert after.keys() - before.keys() == {"caller_wake_sessions"}
+    assert after.keys() - before.keys() == {"caller_wake_sessions", "retention_keeps", "retention_keep_history"}
+    assert after["retention_keeps"] == after["retention_keep_history"] == []
     assert after["caller_wake_sessions"] == []
     assert after["jobs"] == [{**job, **dict.fromkeys(FIELDS), "allow_same_family": 0, "full_access": 0,
                               "waiting_session": None}
@@ -68,7 +69,7 @@ def test_i6_migration_preserves_every_existing_row_and_adds_only_null_job_fields
     for table in before.keys() - {"jobs", "schema_version", "events"}:
         assert after[table] == before[table], table
     steps = [NOTICE_WAKE_MIGRATION, REVIEW_SUBJECT_MIGRATION, REVIEW_FAMILY_MIGRATION,
-             FULL_ACCESS_MIGRATION, WAITING_SESSION_MIGRATION]
+             FULL_ACCESS_MIGRATION, WAITING_SESSION_MIGRATION, RETENTION_KEEP_MIGRATION]
     assert after["schema_version"][:-len(steps)] == before["schema_version"]
     assert [row["version"] for row in after["schema_version"][-len(steps):]] == steps
     assert after["schema_version"][-1]["version"] == SCHEMA_VERSION
