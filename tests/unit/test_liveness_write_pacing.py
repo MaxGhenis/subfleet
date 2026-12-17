@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
+import random
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -13,6 +15,7 @@ import pytest
 
 from subfleet import daemon as daemon_module, procs
 from subfleet.store import Store
+from tests.kill4_world import World, birth
 from tests.unit.test_daemon_settle import (  # noqa: F401
     ATTEMPT, EMPTY, JOB, STARTED, attempt, daemon, publish_receipt, with_launch,
 )
@@ -460,11 +463,345 @@ def test_ownership_events_match_the_original_flow_and_coalesce_fresh_observation
             "attempt.processes_recorded", "attempt.counted_recorded",
             "attempt.counted_recorded", "attempt.counted_recorded",
         ]
-        assert owned_events(daemon) == expected
+        assert owned_events(daemon) == expected[:3]
+        daemon._flush_counted(ATTEMPT)
+        assert counted_rows(daemon) == [{"pids": [4400]}, {"pids": [4401], "expired_pids": [4400]}]
         # No standalone observation is needed while ownership transactions carry it.
         assert not liveness_events(daemon)
     finally:
         reference_store.close()
+
+
+COUNTED = "attempt.counted_recorded"
+
+
+def counted_rows(core, aid=ATTEMPT):
+    return [json.loads(row["data_json"]) for row in core.store.query(
+        "SELECT data_json FROM events WHERE attempt_id=? AND kind=? ORDER BY event_id", (aid, COUNTED))]
+
+
+def pending_changes(core, clock):
+    core._record_owned(attempt(core), table())
+    clock.set(1)
+    core._record_owned(attempt(core), table(escaped=(4401,)))
+    clock.set(2)
+    core._record_owned(attempt(core), table(escaped=(4401, 4402)))
+
+
+def test_counted_pace_uses_monotonic_minutes_per_attempt(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    other = JOB + "/a2"
+    row = {k: v for k, v in attempt(daemon).items() if k in daemon.store._columns["attempts"]}
+    daemon.store.add_attempt({**row, "attempt_id": other, "seq": 2})
+
+    def inspect(aid, pid):
+        daemon._record_owned(dict(daemon.store.get_attempt(aid)), table(escaped=(pid,)))
+
+    inspect(ATTEMPT, 4400)
+    clock.set(30, wall=3600)
+    inspect(other, 4500)
+    clock.set(59.999, wall=7200)
+    inspect(ATTEMPT, 4401)
+    assert counted_rows(daemon) == [{"pids": [4400]}]
+    assert counted_rows(daemon, other) == [{"pids": [4500]}]
+    clock.set(60, wall=0)
+    inspect(ATTEMPT, 4402)
+    inspect(other, 4501)
+    assert counted_rows(daemon)[1:] == [{"pids": [4401, 4402], "expired_pids": [4400]}]
+    assert len(counted_rows(daemon, other)) == 1
+    clock.set(90, wall=1)
+    inspect(other, 4502)
+    assert counted_rows(daemon, other)[1:] == [{"pids": [4501, 4502], "expired_pids": [4500]}]
+
+
+def test_quiet_inspection_drains_a_burst_at_the_boundary(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    for t in (59, 60, 61):
+        clock.set(t)
+        daemon._record_owned(attempt(daemon), table(escaped=(4401, 4402)))
+        assert len(counted_rows(daemon)) == (1 if t < 60 else 2)
+    assert counted_rows(daemon)[1] == {"pids": [4401, 4402], "expired_pids": [4400]}
+    assert not liveness_events(daemon)
+
+
+def test_counted_caps_apply_to_first_paced_and_flushed_rows(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    for t, start in [(0, 10000), (1, 11000), (2, 12000), (60, 13000), (61, 14000)]:
+        clock.set(t)
+        daemon._record_owned(attempt(daemon), table(escaped=range(start, start + 503)))
+        assert len(daemon._counted_audits[ATTEMPT].pids) <= 500
+        assert len(daemon._counted_audits[ATTEMPT].expired) <= 500
+    daemon._flush_counted(ATTEMPT)
+    assert counted_rows(daemon) == [
+        {"pids": list(range(10000, 10500)), "pids_more": 3},
+        {"pids": list(range(11000, 11500)), "pids_more": 1009,
+         "expired_pids": list(range(10000, 10500)), "expired_more": 506},
+        {"pids": list(range(14000, 14500)), "pids_more": 3,
+         "expired_pids": list(range(12000, 12500)), "expired_more": 3},
+    ]
+    assert len(evidence(daemon)["counted_identities"]) == 1006
+
+
+@pytest.mark.parametrize("when", [3, 60], ids=["suppressed", "due"])
+def test_counted_rollback_keeps_pending_ids_and_clock(daemon, monkeypatch, when):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    saved = attempt(daemon)
+    original = daemon._counted_audits[ATTEMPT]
+    clock.set(when)
+    snapshot = table(escaped=(4401, 4402, 4403))
+    transaction = daemon.store.transaction
+
+    @contextmanager
+    def refuse(kind, **kwargs):
+        with transaction(kind, **kwargs) as tx:
+            yield tx
+            if kind == COUNTED:
+                assert daemon._counted_audits[ATTEMPT] == original
+                raise sqlite3.OperationalError("counted commit failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(daemon.store, "transaction", refuse)
+        with pytest.raises(sqlite3.OperationalError, match="counted commit failed"):
+            daemon._record_owned(saved, snapshot)
+    assert daemon._counted_audits[ATTEMPT] == original
+    assert attempt(daemon) == saved
+    assert counted_rows(daemon) == [{"pids": [4400]}]
+    daemon._record_owned(saved, snapshot)
+    if when < 60:
+        assert len(counted_rows(daemon)) == 1
+        daemon._flush_counted(ATTEMPT)
+    assert counted_rows(daemon)[1:] == [{"pids": [4401, 4402, 4403], "expired_pids": [4400]}]
+
+
+def test_flush_before_census_and_immediate_census_rows(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    world = World(ATTEMPT, str(daemon.root)).install(monkeypatch)
+    flushed = {"pids": [4401, 4402], "expired_pids": [4400]}
+    real = procs.containment
+
+    def census(*args, **kwargs):
+        assert counted_rows(daemon)[1] == flushed
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(procs, "containment", census)
+    for pid in (4403, 4404):
+        world.add(pid, 1, marked=True)
+        daemon._contain(attempt(daemon))
+    assert counted_rows(daemon) == [{"pids": [4400]}, flushed, {"pids": [4403]}, {"pids": [4404]}]
+
+
+def test_failed_flush_keeps_history_and_kill_proceeds(daemon, monkeypatch, caplog):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    world = World(ATTEMPT, str(daemon.root)).install(monkeypatch)
+    world.add(4402, 1, hidden=True, start=STARTED)
+    original = daemon._counted_audits[ATTEMPT]
+    real = daemon.store.add_event
+    calls = []
+
+    def fail(kind, **kwargs):
+        if kind == COUNTED:
+            calls.append("flush")
+            assert daemon._counted_audits[ATTEMPT] == original
+            raise sqlite3.OperationalError("flush refused")
+        return real(kind, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(daemon.store, "add_event", fail)
+        daemon._kill_attempt(attempt(daemon))
+    assert calls and "flush refused" in caplog.text
+    assert world.tables and world.signalled() == {4402}
+    assert daemon._counted_audits[ATTEMPT] == original
+    daemon._contain(attempt(daemon))
+    assert counted_rows(daemon)[1:] == [{"pids": [4401, 4402], "expired_pids": [4400]}]
+
+
+def test_flush_does_not_wait_for_a_busy_database(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    original = daemon._counted_audits[ATTEMPT]
+    db = daemon.store.connection
+    statements = []
+    other = sqlite3.connect(daemon.store.path)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        db.set_trace_callback(statements.append)
+        daemon._flush_counted(ATTEMPT)
+        assert daemon._counted_audits[ATTEMPT] == original
+        assert "PRAGMA busy_timeout=0" in statements
+        assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    finally:
+        db.set_trace_callback(None)
+        other.close()
+    daemon._flush_counted(ATTEMPT)
+    assert counted_rows(daemon)[1:] == [{"pids": [4401, 4402], "expired_pids": [4400]}]
+
+
+@pytest.mark.parametrize("ending", ["success", "kill", "wall", "quarantine", "loss", "unlaunched",
+                                    "terminal-worker", "prune"])
+def test_counted_history_at_attempt_end(daemon, monkeypatch, ending):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    with_launch(daemon, monkeypatch)
+    world = World(ATTEMPT, str(daemon.root)).install(monkeypatch)
+    if ending == "prune":
+        daemon._forget_paced(set())
+    elif ending == "terminal-worker":
+        daemon.store.update_attempt(ATTEMPT, state="succeeded")
+        daemon._process_attempt(ATTEMPT)
+    elif ending == "loss":
+        daemon._lost(attempt(daemon), census=EMPTY)
+        assert attempt(daemon)["state"] == "lost"
+    elif ending == "quarantine":
+        daemon._quarantine(attempt(daemon), EMPTY, "test ending")
+        assert attempt(daemon)["state"] == "quarantined"
+    elif ending == "unlaunched":
+        daemon.store.update_attempt(ATTEMPT, state="starting")
+        daemon._unlaunched(attempt(daemon), "starting-no-receipt", census=EMPTY)
+        assert attempt(daemon)["state"] == "failed"
+    elif ending == "success":
+        publish_receipt(daemon)
+        daemon._process_attempt(ATTEMPT)
+        assert len(counted_rows(daemon)) == 2
+        daemon._finalize(attempt(daemon))
+        assert attempt(daemon)["state"] == "succeeded"
+    else:
+        world.add(4242, 1, start=STARTED)
+        world.add(4402, 1, hidden=True, start=STARTED)
+        if ending == "wall":
+            with monkeypatch.context() as patch:
+                patch.setattr(daemon, "_running_s", lambda job_id: 100)
+                assert daemon._enforce_wall(attempt(daemon), {**daemon._job(JOB), "max_wall_s": 99})
+        else:
+            assert daemon._request_cancel(JOB, {"by": "client", "reason": "test"})
+        daemon._kill_attempt(attempt(daemon))
+        assert world.signalled() == {4242, 4402}
+        daemon._finalize(attempt(daemon))
+        assert attempt(daemon)["state"] == "interrupted"
+        assert attempt(daemon)["killed_by"] == ("max_wall_s" if ending == "wall" else "operator")
+    assert ATTEMPT not in daemon._counted_audits
+    assert counted_rows(daemon) == [{"pids": [4400]}, {"pids": [4401, 4402], "expired_pids": [4400]}]
+
+
+def restarted(core, store):
+    fresh = object.__new__(daemon_module.Daemon)
+    fresh.store, fresh.root, fresh.log = store, core.root, core.log
+    fresh._boundary, fresh._notify, fresh._publish = core._boundary, core._notify, core._publish
+    fresh.term_grace_s = fresh.kill_settle_s = 0
+    fresh.stopping = SimpleNamespace(wait=lambda timeout: False)
+    return fresh
+
+
+def test_counted_restart_writes_first_change_immediately(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    fresh = restarted(daemon, daemon.store)
+    clock.set(3)
+    fresh._record_owned(attempt(fresh), table(escaped=(4401, 4402, 4403)))
+    assert counted_rows(fresh) == [{"pids": [4400]}, {"pids": [4403]}]
+
+
+@contextmanager
+def frozen_store(daemon, tmp_path):
+    store = Store(tmp_path / "frozen.sqlite3")
+    try:
+        daemon.store.connection.backup(store.connection)
+        yield SimpleNamespace(store=store)
+    finally:
+        store.close()
+
+
+def test_restart_kill_finds_every_hidden_orphan(daemon, monkeypatch, tmp_path):
+    """Only persisted inspection seeds can find these processes after restart."""
+    rng = random.Random(217)
+    clock = Clock(monkeypatch)
+    pids = rng.sample(range(100000, 200000), 15)
+    world = World(ATTEMPT, str(daemon.root))
+    world.add(4242, 1, start=STARTED)
+    world.add(4243, 4242, 4242, start=STARTED)
+    with frozen_store(daemon, tmp_path) as reference:
+        for step, pid in enumerate(pids):
+            clock.set(step * 3)
+            child = world.add(pid, rng.choice([4243, *pids[:step]]), hidden=True)
+            snapshot = world.snapshot()
+            _record_owned_before_pacing(reference, attempt(reference), snapshot)
+            daemon._record_owned(attempt(daemon), snapshot)
+            child.ppid = 1
+        assert counted_rows(daemon) == [{"pids": [pids[0]]}]
+        world.procs[4242].alive = world.procs[4243].alive = False
+        world.add(200001, 1, hidden=True)  # unrelated and must survive
+
+        def kill_after_restart(store):
+            core = restarted(daemon, store)
+            core.root = store.path.parent
+            daemon_module.attempt_dir(core.root, JOB, 1).mkdir(parents=True, exist_ok=True)
+            host = copy.deepcopy(world).install(monkeypatch)
+            core._kill_attempt(attempt(core))
+            record = store.one("SELECT data_json FROM events WHERE kind='attempt.containment'")
+            return set(json.loads(record["data_json"])["census"]["live_pids"]), host.signalled()
+
+        expected = kill_after_restart(reference.store)
+        assert expected == (set(pids), set(pids))
+        assert kill_after_restart(daemon.store) == expected
+
+
+def inspection_sequence(rng):
+    """Churn on fresh tables, sometimes replaying the very same table.
+
+    The frozen writer predates liveness pacing. Give each fresh table a
+    new escape so both writers must store the same liveness observation.
+    """
+    now = 0
+    previous = None
+    for step in range(rng.randint(8, 14)):
+        now += rng.choice([0.25, 1, 20, 59, 60, 61, 130])
+        if previous is not None and rng.random() < .25:
+            yield now, previous
+            continue
+        snapshot = table(extra_owned=rng.choice([True, False]), escaped=(5000 + step,))
+        for pid in range(4500, 4506):
+            if rng.random() < .6:
+                snapshot.rows[pid] = (rng.choice([1, 4243]), pid, rng.choice(["S", "S", "Z"]),
+                                      rng.choice([STARTED, birth(1), ""]))
+        yield now, snapshot
+        previous = snapshot
+
+
+def test_random_inspection_history_matches_frozen_writer(daemon, monkeypatch, tmp_path):
+    rng = random.Random(20261217)
+    clock = Clock(monkeypatch)
+    with frozen_store(daemon, tmp_path) as reference:
+        for core in (daemon, reference):
+            core.store.connection.execute("PRAGMA synchronous=OFF")
+        for sequence in range(500):
+            # Keep the databases small and start both writers from the same attempt.
+            for core in (daemon, reference):
+                core.store.connection.execute("DELETE FROM events")
+                core.store.update_attempt(ATTEMPT, evidence_json="{}")
+            paced = restarted(daemon, daemon.store)
+            last = None
+            count = 0
+            for now, snapshot in inspection_sequence(rng):
+                clock.set(now)
+                generation = paced.store.generation
+                before = reference.store.generation
+                _record_owned_before_pacing(reference, attempt(reference), snapshot)
+                paced._record_owned(attempt(paced), snapshot)
+                assert attempt(paced)["evidence_json"] == attempt(reference)["evidence_json"], sequence
+                assert paced.store.generation - generation == reference.store.generation - before
+                rows = counted_rows(paced)
+                if len(rows) != count:
+                    assert len(rows) == count + 1
+                    assert last is None or now - last >= 60
+                    count, last = len(rows), now
+            paced._flush_counted(ATTEMPT)
+            for key in ("pids", "expired_pids"):
+                def ids(core):
+                    return sorted(pid for row in counted_rows(core) for pid in row.get(key, []))
+                assert ids(paced) == ids(reference), (sequence, key)
 
 
 # Frozen pre-change implementation: the differential fixture checks event count,

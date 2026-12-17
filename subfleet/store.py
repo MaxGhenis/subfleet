@@ -1368,6 +1368,25 @@ class Store:
 
     def add_event(self, kind: str, *, job_id: str | None = None, attempt_id: str | None = None,
                   lane_id: str | None = None, data: Mapping[str, Any] | None = None) -> int:
+        if kind == "attempt.counted_recorded":
+            # C-5.12: the flush precedes a deciding census. Never queue it
+            # behind another writer or wait out SQLite's busy timeout.
+            if not self._lock.acquire(False):
+                raise sqlite3.OperationalError("store writer busy")
+            try:
+                timeout = self.connection.execute("PRAGMA busy_timeout").fetchone()[0]
+                self.connection.execute("PRAGMA busy_timeout=0")
+                try:
+                    with self.transaction(kind, job_id=job_id, attempt_id=attempt_id) as tx:
+                        # This insert is itself the audit. No second empty row.
+                        self.audit_as(None)
+                        return int(tx.execute(
+                            "INSERT INTO events(ts,kind,job_id,attempt_id,lane_id,data_json) VALUES (?,?,?,?,?,?)",
+                            (utc_now(), kind, job_id, attempt_id, lane_id, _json(data or {}))).lastrowid)
+                finally:
+                    self.connection.execute(f"PRAGMA busy_timeout={timeout}")
+            finally:
+                self._lock.release()
         return self._insert("events", {"ts": utc_now(), "kind": kind, "job_id": job_id, "attempt_id": attempt_id,
                                        "lane_id": lane_id, "data_json": _json(data or {})}, kind=kind)
 

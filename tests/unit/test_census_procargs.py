@@ -390,6 +390,10 @@ class Store:
         self.events.append((kind, kwargs.get("data")))
         yield self
 
+    def audit_as(self, kind):
+        if kind is None:
+            self.events.pop()
+
     def execute(self, sql, args):
         assert sql.startswith("UPDATE attempts SET evidence_json=?")
         self.row["evidence_json"] = args[0]
