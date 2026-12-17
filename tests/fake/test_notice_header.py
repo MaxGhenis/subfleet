@@ -164,9 +164,11 @@ def test_c15_1_c23_55_a_skipped_revive_is_announced_failed_with_rc_7(state_daemo
 
 @pytest.mark.parametrize("cancel", [False, True])
 def test_c15_1_c4_2_an_attempt_that_never_launched(state_daemon, cancel):
-    """C-4.2 reserved, C-15.1 the last attempt ends without launching: the job's state and rc."""
+    """C-4.2, C-15.1. Cancellation or inconclusive start evidence ends the job."""
     daemon, harness = state_daemon
-    job_id, attempt, _ = reserve(daemon, harness, max_attempts=1)
+    job_id, attempt, adir = reserve(daemon, harness, max_attempts=1)
+    if not cancel:
+        (adir / "start.json").write_bytes(b"{")
     if cancel:
         daemon.store.update_job(job_id, cancel_requested_at=daemon_module.utcnow())
     daemon._process_attempt(attempt["attempt_id"])

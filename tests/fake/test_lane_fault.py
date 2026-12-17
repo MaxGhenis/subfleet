@@ -319,9 +319,8 @@ def test_c4_5_a_finalization_replayed_after_a_lane_fault_changes_nothing(state_d
 
 
 @pytest.mark.parametrize("max_attempts,state", [(1, "failed"), (2, "queued")])
-def test_c4_5_an_attempt_that_never_launched_after_a_lane_fault_is_counted_as_ever(state_daemon, max_attempts, state):
-    """`_unlaunched` asks `_attempts_left` too: the lane fault is not counted, the
-    attempt after it that never launched is."""
+def test_c4_5_a_doubtful_launch_after_a_lane_fault_is_counted(state_daemon, max_attempts, state):
+    """Charge a reservation with launch evidence while still discounting the lane fault."""
     daemon, harness = state_daemon
     add_lane(daemon, harness, "codex-2")
     job_id, first, _ = reserve(daemon, harness, max_attempts=max_attempts)
@@ -329,6 +328,7 @@ def test_c4_5_an_attempt_that_never_launched_after_a_lane_fault_is_counted_as_ev
     daemon._admit()
     second = attempts(daemon, job_id)[-1]
     daemon._pending_launches.discard(second["attempt_id"])
+    daemon.store.update_attempt(second["attempt_id"], capability="commands")
     daemon._unlaunched(second, "reserved-no-launch")
     assert daemon.store.get_job(job_id)["state"] == state
 
@@ -564,7 +564,7 @@ def test_c4_5_the_property_fails_when_a_moved_on_job_may_pilot_an_unproven_lane(
 def test_c4_5_the_property_fails_when_a_job_may_move_on_without_end(tmp_path_factory, monkeypatch):
     """Mutation: with nothing counting a job's lane faults, one job disables lane after
     lane, which the property's "no job disables more than one lane" catches."""
-    monkeypatch.setattr(Daemon, "_uncharged", staticmethod(lambda conn, job_id, *, before: 0))
+    monkeypatch.setattr(Daemon, "_uncharged", staticmethod(lambda conn, job_id, *, before, reason=None: 0))
     with pytest.raises((AssertionError, BaseExceptionGroup)) as caught:
         test_c4_5_no_unchanged_unpinned_job_is_failed_by_the_one_dead_lane_it_meets(tmp_path_factory=tmp_path_factory)
     assertions_only(caught)
