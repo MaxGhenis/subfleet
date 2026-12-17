@@ -180,7 +180,7 @@ def _flags():
     return [arg for config in CODEX_CONFIG for arg in ("-c", config)]
 
 
-def inspect_codex(codex_bin, *, home, workdir, env, timeout_s=20, pass_names=()):
+def inspect_codex(codex_bin, *, home, workdir, env, timeout_s=20, pass_names=(), metadata_args=None):
     """Read metadata only: no thread, turn, MCP server or provider request starts."""
     from ..guard.preflight import _stop_probe
 
@@ -199,7 +199,7 @@ def inspect_codex(codex_bin, *, home, workdir, env, timeout_s=20, pass_names=())
         {"id": 3, "method": "config/read", "params": {"includeLayers": True}},
     ]
     process = subprocess.Popen(
-        [codex_bin, "app-server", *_flags()], cwd=workdir, env=clean_env,
+        [codex_bin, "app-server", *_flags(), *(metadata_args() if metadata_args else ())], cwd=workdir, env=clean_env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
@@ -230,7 +230,8 @@ def inspect_codex(codex_bin, *, home, workdir, env, timeout_s=20, pass_names=())
         _stop_probe(process)
     # Validate configuration before the separate inventory command runs.
     validate_codex_metadata(responses[2], responses[3], [])
-    result = subprocess.run([codex_bin, "mcp", "list", "--json", *_flags()],
+    result = subprocess.run([codex_bin, "mcp", "list", "--json", *_flags(),
+                             *(metadata_args() if metadata_args else ())],
                             cwd=workdir, env=clean_env, capture_output=True,
                             text=True, timeout=timeout_s, check=False)
     if result.returncode:
@@ -276,11 +277,12 @@ def validate_codex_metadata(requirements, configuration, servers):
     return configs
 
 
-def codex_args(codex_bin, *, home, workdir, env, inspector=None, pass_names=()):
+def codex_args(codex_bin, *, home, workdir, env, inspector=None, pass_names=(), metadata_args=None):
     """C-23.2, C-23.4: inspect this attempt's lane and disable every named server."""
     try:
         metadata = (inspector(codex_bin, home=home, workdir=workdir, env=env) if inspector else
-                    inspect_codex(codex_bin, home=home, workdir=workdir, env=env, pass_names=pass_names))
+                    inspect_codex(codex_bin, home=home, workdir=workdir, env=env, pass_names=pass_names,
+                                  metadata_args=metadata_args))
         configs = validate_codex_metadata(*metadata)
     except AdapterError:
         raise

@@ -529,6 +529,7 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
     credits = (sum(credit_counts) if credit_counts and all(isinstance(count, int) and not isinstance(count, bool) and count >= 0
                                        for count in credit_counts) else None)
     return {"generated_at": timestamp(at), "offline": bool(snapshot.get("offline", False)),
+            **({"read_policy": snapshot["read_policy"]} if "read_policy" in snapshot else {}),
             "jobs": _jobs(snapshot), "conversations": _conversations(snapshot), "alerts": _alerts(snapshot),
             "codex": {"homes": codex, "fleet": {"total_homes": len(codex), "dispatchable_now": len(available),
                        "best_home": available[0]["home"] if available else None,

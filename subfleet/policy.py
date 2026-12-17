@@ -182,12 +182,14 @@ def routing_chain(policy: Mapping[str, Any], task: str, tier_index: int = 0, *,
     appends today's chain after the independent choices.
     """
     chain = flatten_chain(policy["chains"][task], tier_index)
-    if task != "review" or caller_family not in REVIEW_FAMILY_DEFAULTS:
-        return chain
-    default = review_family_defaults(policy)[caller_family]
-    independent = [*([default] if default else ()),
-                   *(name for name in chain if policy["models"][name]["provider"] != caller_family)]
-    return list(dict.fromkeys([*independent, *(chain if allow_same_family else ())]))
+    if task == "review" and caller_family in REVIEW_FAMILY_DEFAULTS:
+        default = review_family_defaults(policy)[caller_family]
+        independent = [*([default] if default else ()),
+                       *(name for name in chain if policy["models"][name]["provider"] != caller_family)]
+        chain = list(dict.fromkeys([*independent, *(chain if allow_same_family else ())]))
+    if "read_policy" in policy:
+        chain = [name for name in chain if policy["models"][name]["provider"] == "codex"]
+    return chain
 
 
 #: `sessions.handoff_caps` (C-23.36): a character cap per brief section, carried
@@ -1029,6 +1031,14 @@ def load_policy(path: str | Path) -> dict[str, Any]:
                                or "\0" in bundle or not Path(bundle).is_absolute()):
         fail("providers.codex.ca_bundle", "must be an absolute PEM bundle path or null")
     value["providers"] = {**providers, "codex": {**codex, "ca_bundle": bundle}}
+
+    if "read_policy" in value:
+        from . import read_policy
+        try:
+            # Never put the parsed paths into the routing policy or a manifest.
+            read_policy.load(value["read_policy"], path.parent)
+        except read_policy.Invalid as exc:
+            raise PolicyError("policy", "read_policy", str(exc)) from None
 
     # `full_access` (C-12.12): task eligibility to request danger-full-access.
     # Omitted or empty means no eligible tasks.

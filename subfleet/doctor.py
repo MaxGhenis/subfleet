@@ -571,6 +571,33 @@ def check_module(name: str) -> dict[str, Any]:
                "nothing to do while this passes")
 
 
+def check_read_policy(root: Path) -> list[dict[str, Any]]:
+    """Report the daemon's actual canary, never run one in the client."""
+    from .read_policy import describe
+    check = "read policy"
+    try:
+        status = Client(root, timeout=5).call("daemon.status")
+    except (DaemonUnavailable, DaemonError, ProtocolError, OSError):
+        status = None
+    report = status.get("read_policy") if isinstance(status, dict) else None
+    if not report:
+        path = root / "policy.json"
+        try:
+            if not path.exists() or "read_policy" not in load_policy(path):
+                return []
+        except PolicyError as exc:
+            if exc.key != "read_policy":
+                return []
+            return [row(check, FAIL, str(exc), "correct the read policy and restart the daemon")]
+        return [row(check, UNKNOWN if status is None else FAIL, "read policy probe unavailable",
+                    "restart the daemon on a version that supports the read policy")]
+    verdict = {"passed": PASS, "pending": UNKNOWN}.get(report["probe"], FAIL)
+    return [row(check, verdict, describe(report),
+                "the first Codex launch runs the probe" if verdict == UNKNOWN else
+                "check the Codex installation and deny list, then retry" if verdict == FAIL else
+                "nothing to do while this passes")]
+
+
 def check_daemon_environment(root: Path) -> dict[str, Any]:
     """C-17.8: ask the daemon for extra names, never inspect process values."""
     check = "daemon environment allowlist"
@@ -839,6 +866,7 @@ def checks(root: Path, *, live: bool = False,
         check_socket_path(root),
         check_daemon_lock(root),
         check_daemon_environment(root),
+        *check_read_policy(root),
         check_daemon_lane_credentials(root),
         check_launchd_limit(),
         check_queued_pins(root),

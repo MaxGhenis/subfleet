@@ -49,7 +49,7 @@ from . import __version__
 from . import capacity, dependencies, descriptors, disk, folders, host_push, ids, lanes_transfer, machine, procs, protocol, ramp, render, route_check, scheduler
 from . import bumps, daemon_log, refusals, resource_leases, review_subject, task_holds
 from .actions import demand_verdict
-from . import activity, attempt_tmp, worktree_add
+from . import activity, attempt_tmp, read_policy, worktree_add
 from .attempt_tmp import AttemptTemp, env_value, probe_tmpdir_rows
 from .conversations.store import ConversationError, canonical_native, native_any_case
 from .conversations.peers import peer_token
@@ -999,6 +999,7 @@ class Daemon:
     #: D-ENV2 (review r1 of #248, P3-1): the harness hooks of the lanes.json rows
     #: startup ignored, withheld from every launch (`_open_lanes`); none before it.
     _ignored_hooks: frozenset[str] = frozenset()
+    _read_gate: read_policy.Gate | None = None
     #: C-8.7 (d3085): the last retention pass left retention due, so the
     #: operator's delete path is owed one step before the next pass.
     _retention_delete_owed = False
@@ -1249,6 +1250,13 @@ class Daemon:
         # D-ENV1: policy validation that needs the lanes, run before lanes.json
         # is seeded (review r4, P2-1). `_released_on_failure` gives back the rest.
         self._open_lanes(policy_path)
+        self._read_gate = None
+        if "read_policy" in self.policy:
+            try:
+                rules = read_policy.load(self.policy["read_policy"], self.root, self._read_policy_roots())
+            except read_policy.Invalid as exc:
+                raise PolicyError("policy", "read_policy", str(exc)) from None
+            self._read_gate = read_policy.Gate(self.root, rules, self.store.add_event)
         # 13: retention's pass (d635) can hold one worker for minutes; the other
         # twelve are what attempts, admission and exports had before.
         self.workers = ThreadPoolExecutor(max_workers=13, thread_name_prefix="subfleet-io")
@@ -1295,6 +1303,7 @@ class Daemon:
                       resets["inhibited_by"] or "absent")
         self.timers.desktop_in_use = self._desktop_in_use        # C-10.3: status.json as admission sees it
         self.timers.probe_record = self._probe_record            # C-18.1: the probe holding a lane, by name
+        self.timers.read_gate = self._read_gate
         self._recovery_complete = threading.Event()
         # C-10.3: the desktop profile answer, at most one per reading window.
         self._desktop_cache: tuple[float, Any] = (0.0, _UNSET)
@@ -1584,6 +1593,9 @@ class Daemon:
                 raise
         try:
             try:
+                if "read_policy" in self.policy:
+                    # Claude enrollment itself starts a model turn.
+                    read_policy.check_provider(credential.provider, "enroll")
                 adapter = self._adapter(credential.provider)
                 if enrollment_holder:
                     from .adapters.claude import ClaudeAdapter
@@ -3213,7 +3225,8 @@ class Daemon:
                 transient[lane_of[a["lane_id"]]] = transient.get(lane_of[a["lane_id"]], 0) + 1
         exclusions += tuple(dict.fromkeys(lane for a in previous if transient.get(lane_of[a["lane_id"]], 0) >= 2
                                           for lane in (a["lane_id"], lane_of[a["lane_id"]])))
-        last = previous[-1] if previous else None
+        last = next((a for a in reversed(previous) if a.get("outcome_detail") not in
+                     (read_policy.UNAVAILABLE, read_policy.RECOVERED)), None)
         pin = None
         if (last and last["outcome_class"] == "transient" and transient[lane_of[last["lane_id"]]] == 1
                 and not _capacity_steer_of(last["evidence_json"])):
@@ -3298,6 +3311,8 @@ class Daemon:
         """
         try:
             short = resolve_model(self.policy, model, note=False)
+            if "read_policy" in self.policy and self.policy["models"][short]["provider"] != "codex":
+                return False
             if not continuation and self.policy["models"][short].get("resume_only"):
                 return False
             lane = scheduler.resolve_lane(self._pin_roster(), attempt["lane_id"])
@@ -3712,6 +3727,11 @@ class Daemon:
                     task_model = chain[0] if chain else None
                 else:
                     task_model = next(iter(fresh_models(self.policy, lane.provider)), None)
+                if "read_policy" in self.policy:
+                    if lane:
+                        read_policy.check_provider(lane.provider, args.kind)
+                    provider = self.policy["models"][task_model]["provider"] if task_model else None
+                    read_policy.check_provider(provider, args.kind)
                 if mcp_servers:
                     self._refuse_mcp(mcp_servers, sandbox, task_model, lane, turn)
                 # C-6.23: a review whose policy names no other-family reviewer
@@ -4642,6 +4662,51 @@ class Daemon:
         if auth.get("OPENAI_API_KEY") or auth.get("auth_mode") in ("api_key", "apikey"):
             raise AdapterError("API-key home refused", fix="log this lane into a subscription account", reason="api-key-home")
 
+    def _read_policy_roots(self) -> list[Path]:
+        return [Path(lane.home or lane.credential.ref).expanduser()
+                for lane in self.store.list_lanes() if lane.provider == "codex"]
+
+    def _read_policy_ready(self, job: dict) -> bool:
+        if "read_policy" not in self.policy:
+            return True
+        if self._read_gate is None:
+            return False
+        if not self._read_gate.blocked:
+            return True
+        adapter = self._adapter("codex")
+        return self._read_gate.ready(self.policy["read_policy"], getattr(adapter, "codex_bin", ""),
+                                     [*self._read_policy_roots(), Path(job.get("worktree") or job["workdir"])])
+
+    def _prepare_read_policy(self, adapter, lane: Lane, kind: str, workdir: str) -> None:
+        """Apply to every attempt, including probes, retries and recovered reservations."""
+        if "read_policy" not in self.policy:
+            return
+        read_policy.check_provider(lane.provider, kind)
+        from .adapters.codex import CodexAdapter
+        if not isinstance(adapter, CodexAdapter) or self._read_gate is None:
+            raise read_policy.unavailable()
+        roots = [*self._read_policy_roots(), Path(workdir), Path(lane.home or lane.credential.ref).expanduser()]
+        gate, config, binary = self._read_gate, self.policy["read_policy"], adapter.codex_bin
+        adapter.read_policy = None
+        policy = gate.prepare(config, binary, roots)
+        executable, adapter.read_policy = gate.current(config, binary, roots)
+        adapter.codex_bin = executable
+
+        def metadata_args():
+            # Guard trust and isolated review inspection also start Codex processes.
+            if gate.current(config, binary, roots) != (executable, policy):
+                raise read_policy.unavailable()
+            return policy.args(Sandbox.READ_ONLY)
+
+        adapter.metadata_args = metadata_args
+
+    def _verify_read_launch(self, launch: Launch) -> None:
+        if "read_policy" in self.policy:
+            if self._read_gate is None:
+                raise read_policy.unavailable()
+            roots = [*self._read_policy_roots(), Path(launch.cwd)]
+            self._read_gate.verify(self.policy["read_policy"], roots, launch)
+
     def _adapter(self, provider: str):
         adapter = get_adapter(provider)
         environment = getattr(self, "_provider_environment", None)
@@ -4711,7 +4776,14 @@ class Daemon:
             options["env_pass"] = tuple(env_pass)
         if publish_command is not None:
             options["publish_command"] = publish_command
+        if getattr(adapter, "read_policy", None) is not None:
+            options["metadata_args"] = adapter.metadata_args
         result = preflight(binary, home=lane.home or lane.credential.ref, workdir=workdir, **options)
+        if "metadata_args" in options:
+            # Codex configuration errors may echo permission overrides.
+            result = dataclasses.replace(result, transcript=(), stderr_tail="", warnings=(),
+                                         message="guard verified" if result.ok else "guard preflight refused",
+                                         version=result.version if result.ok else None)
         if recorder is not None:
             recorder(result)
         if not result.ok or not result.override:
@@ -5068,6 +5140,8 @@ class Daemon:
                 activity.annotate_jobs(self.root, view["jobs"], live,
                                        admission_settings(self.policy)["stall_notice_s"])
             view["disk"] = self._disk_status()
+            if self._read_gate is not None:
+                view["read_policy"] = self._read_gate.report
             view["bumps"] = bumps.listing(self.store.query, utcnow())
             from .store import RESTRICTED_RUNS_SQL, restricted_window
             view["restricted_runs_24h"] = [row["job_id"] for row in self.store.query(
@@ -8035,24 +8109,30 @@ class Daemon:
         """
         record = self._probe_record(holder)
         directory = Path(record["directory"])
-        if not self._reusable_tmpdir(record.get("tmpdir")):
-            record["tmpdir"] = self._attempt_temp.create(holder)
-            self._save_probe(record)
         adapter = self._adapter(lane.provider)
-        self._validate_home(lane)
-        credential_env = {**self._credential_environment(lane), "TMPDIR": env_value(record["tmpdir"]["path"])}
-        prompt = directory / "prompt.md"
-        self._publish("probe-prompt", prompt, b"Reply with exactly OK. Do not use tools.\n")
-        spec = self._spec(job, kind="probe", workdir=str(directory), prompt_path=str(prompt),
-                          sandbox=Sandbox.READ_ONLY, full_access=False, out_path=None, mcp_servers=(), mcp_config=None)
-        launch = adapter.build_launch(spec, holder, directory, lane, credential_env,
-                                      model["id"], model.get("effort"), prompt,
-                                      self._guard_override(adapter, lane, str(directory),
-                                                           self._guard_recorder(lane, str(directory), directory),
-                                                           self.root,
-                                                           env=self._provider_environment.assemble(credential_env, provider=lane.provider), env_pass=credential_env))
-        safe_launch = dataclasses.asdict(launch)
-        safe_launch.pop("env_add")
+        try:
+            self._prepare_read_policy(adapter, lane, "probe", str(directory))
+            if not self._reusable_tmpdir(record.get("tmpdir")):
+                record["tmpdir"] = self._attempt_temp.create(holder)
+                self._save_probe(record)
+            self._validate_home(lane)
+            credential_env = {**self._credential_environment(lane), "TMPDIR": env_value(record["tmpdir"]["path"])}
+            prompt = directory / "prompt.md"
+            self._publish("probe-prompt", prompt, b"Reply with exactly OK. Do not use tools.\n")
+            spec = self._spec(job, kind="probe", workdir=str(directory), prompt_path=str(prompt),
+                              sandbox=Sandbox.READ_ONLY, full_access=False, out_path=None, mcp_servers=(), mcp_config=None)
+            launch = adapter.build_launch(spec, holder, directory, lane, credential_env,
+                                          model["id"], model.get("effort"), prompt,
+                                          self._guard_override(adapter, lane, str(directory),
+                                                               self._guard_recorder(lane, str(directory), directory),
+                                                               self.root,
+                                                               env=self._provider_environment.assemble(credential_env, provider=lane.provider), env_pass=credential_env))
+            self._verify_read_launch(launch)
+        except AdapterError as exc:
+            if not (exc.reason or "").startswith("read-policy-"):
+                raise
+            return Outcome(OutcomeClass.UNKNOWN, exc.reason, evidence={"reason": exc.reason})
+        safe_launch = read_policy.launch_record(launch)
         self._publish("probe-launch", directory / "launch.json", json_bytes(safe_launch))
         env = self._launch_environment(lane, launch)
         env["TMPDIR"] = env_value(record["tmpdir"]["path"])
@@ -8437,6 +8517,11 @@ class Daemon:
                     except OSError:
                         pass
             outcome = self._probe_candidate(job, decision, holder)
+            if outcome.evidence.get("reason") == read_policy.UNAVAILABLE:
+                # No provider was contacted. The gate owns the retry, not the
+                # lane's probe clock, rotation, or the FIFO probe queue.
+                note["reason"] = read_policy.UNAVAILABLE
+                return None, desktop
             if outcome.cls == OutcomeClass.OK and self._identity_binds(outcome):
                 approved.add(pair)
             elif outcome.cls not in (OutcomeClass.LIMITED, OutcomeClass.AUTH_DEAD):
@@ -9229,6 +9314,7 @@ class Daemon:
                        if not row["next_check_at"] or row["next_check_at"] <= now
                        or self._capacity_waits.get(row["job_id"], {}).get("hold", {}).get("start_lane")}
         last_due = max(due_by_tier.values(), default=-1)
+        read_blocked = False
         for index, job in enumerate(ordered):
             # Save news before any temporary guard can skip this waiter. Repeated
             # news coalesces; only ordinary expedited capacity waits retain it.
@@ -9332,6 +9418,13 @@ class Daemon:
             except AdapterError as exc:
                 self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
                 continue
+            if read_blocked or not self._read_policy_ready(job):
+                # Check a shared backoff once per pass, even with a long queue.
+                # A root conflict can be specific to one job.
+                read_blocked = self._read_gate is None or self._read_gate.report["probe"] != "error"
+                holds[job["job_id"]] = {"reason": read_policy.UNAVAILABLE}
+                continue
+            read_report = self._read_gate.report if self._read_gate is not None else None
             if job["pinned_lane"]:
                 # C-11.8: a job pinned to a lane that can never admit it is held here,
                 # every pass, before it could wait behind or ahead of anyone (C-6.9):
@@ -9873,6 +9966,9 @@ class Daemon:
             # C-6.12: this pass could evaluate the route, so the next failure starts the count again.
             self._route_deferrals.pop(job["job_id"], None)
             if approved is None:
+                if (probe_note or {}).get("reason") == read_policy.UNAVAILABLE:
+                    holds[job["job_id"]] = {"reason": read_policy.UNAVAILABLE}
+                    continue
                 current = self._job(job["job_id"])
                 if current["state"] in TERMINAL or current["cancel_requested_at"]:
                     continue
@@ -10457,6 +10553,14 @@ class Daemon:
                                     self._capacity_news[job["job_id"]] = True
                                 status = "held"
                                 break
+                        # A probe or another launch may have started a canary
+                        # or failed since the door check. No I/O under the writer.
+                        gate = self._read_gate
+                        if gate is not None and (gate.busy or gate.report is not read_report and gate.blocked):
+                            hold = holds[job["job_id"]] = {"reason": read_policy.UNAVAILABLE}
+                            self._audit_wait(opened, job, None, hold, None, state=opened[0], wait_reason=opened[1])
+                            status = "held"
+                            break
                         if deferred_workspace:
                             # All placement checks passed, including FIFO, leases,
                             # retention and the ramp. Nothing is taken or recorded
@@ -11472,6 +11576,7 @@ class Daemon:
         turn_block = ((self._read_json(self.root / "jobs" / job["job_id"] / "manifest.json") or {}).get("turn")
                       if job["kind"] == "turn" else None)
         try:
+            self._prepare_read_policy(adapter, lane, job["kind"], job.get("worktree") or job["workdir"])
             if job["sandbox"] == "workspace-write" and not (turn_block and turn_block.get("allow_main")):
                 # Close the reservation-to-launch window as well: the caller
                 # can switch an in-place checkout after its attempt is reserved.
@@ -11536,7 +11641,10 @@ class Daemon:
                 launch = adapter.build_launch(spec, a["attempt_id"], adir, lane, credential_env,
                                               model["id"], model.get("effort"), prompt_path, guard_override)
         except AdapterError as exc:
-            self._launch_failure(a, self._refused_job(a["job_id"], exc), rc=exc.code)
+            if exc.reason == read_policy.UNAVAILABLE:
+                self._unlaunched(a, read_policy.UNAVAILABLE, deferred=exc)
+            else:
+                self._launch_failure(a, self._refused_job(a["job_id"], exc), rc=exc.code)
             return
         except SalvageError as exc:
             # C-6.8: the main/master re-check did not finish. Launching anyway
@@ -11566,10 +11674,14 @@ class Daemon:
         if refused is not None:
             self._launch_failure(a, self._refused_job(a["job_id"], refused), rc=refused.code)
             return
+        try:
+            self._verify_read_launch(launch)
+        except AdapterError as exc:
+            self._unlaunched(a, read_policy.UNAVAILABLE, deferred=exc)
+            return
         self._record_launch(a["attempt_id"], lane.provider, spec.sandbox, bool(launch.notes.get("publish_denied")))
         self._launches[a["attempt_id"]] = launch
-        safe_launch = dataclasses.asdict(launch)
-        safe_launch.pop("env_add")
+        safe_launch = read_policy.launch_record(launch)
         self._publish("launch", adir / "launch.json", json_bytes(safe_launch))
         self._publish("lane-log", adir / "lane.log", b"")
         env = self._launch_environment(lane, launch)
@@ -11621,14 +11733,17 @@ class Daemon:
                     raise procs.InspectionError("cancelled during launch")
                 tx.execute("UPDATE attempts SET state='starting',guardian_pid=?,pgid=?,boot_id=?,proc_start=?,native_session_id=?,started_at=? WHERE attempt_id=? AND state='reserved'",
                            (child.pid, child.pid, boot, started, launch.native_session_id, utcnow_ms(), a["attempt_id"]))
-                if root:
+                if root or "read_policy" in launch.notes:
                     # D-CEN1: committed with the identity, before the gate opens, so
                     # every census of this attempt, after a restart too, has its root.
                     row = tx.execute("SELECT evidence_json FROM attempts WHERE attempt_id=? AND state='starting'",
                                      (a["attempt_id"],)).fetchone()
                     if row is not None:
                         evidence = json.loads(row[0] or "{}")
-                        evidence["responsible_root"] = root
+                        if root:
+                            evidence["responsible_root"] = root
+                        if "read_policy" in launch.notes:
+                            evidence["read_policy"] = launch.notes["read_policy"]
                         tx.execute("UPDATE attempts SET evidence_json=? WHERE attempt_id=?",
                                    (json.dumps(evidence), a["attempt_id"]))
             os.write(write_fd, b"1")
@@ -11711,6 +11826,10 @@ class Daemon:
         if a["state"] == "reserved":
             if aid in self._pending_launches:
                 self._launch(a)
+            elif "read_policy" in self.policy:
+                # Never replay a stale reservation or its redacted argv. The
+                # next admission must prepare a fresh, verified profile.
+                self._unlaunched(a, read_policy.RECOVERED, deferred=read_policy.unavailable())
             else:
                 self._unlaunched(a, "reserved-no-launch")
             return
@@ -12545,13 +12664,15 @@ class Daemon:
         # a table whose first-miss state never reached the store.
         history[a['attempt_id']] = table
 
-    def _unlaunched(self, a: dict, detail: str, *, deferred: SalvageError | None = None,
+    def _unlaunched(self, a: dict, detail: str, *, deferred: SalvageError | AdapterError | None = None,
                     census: procs.Containment | None = None) -> None:
         """An attempt that ended before its provider could run: `failed`, or
         `interrupted` when the job was cancelled, its leases released, and the job
         queued again while it has attempts left.
 
-        `deferred` is the transient failure of the launch-time main/master re-check
+        Read-policy deferrals leave the job queued under the gate's backoff
+        without spending an attempt. Other deferrals are transient failures
+        of the launch-time main/master re-check
         (C-6.8). A job queued again after one waits under C-6.8's backoff before its
         next admission asks git again, 5 s doubling per consecutive attempt that
         ended so to the 300 s ceiling, and the wait is a `job.workspace_deferred`
@@ -12602,11 +12723,15 @@ class Daemon:
         self._cleanup_attempt_tmpdir(a, census)
         self._notify()
 
-    def _defer_after_launch(self, tx, job: dict, exc: SalvageError) -> None:
+    def _defer_after_launch(self, tx, job: dict, exc: SalvageError | AdapterError) -> None:
         """C-6.8: `_unlaunched`'s wait after a launch-time main/master re-check that git
         gave no answer to. The count is of the job's latest attempts that ended so, in a
         row, read from the store, so the admission pass that succeeds between two of them
         (and resets admission's own count) does not reset it."""
+        if isinstance(exc, AdapterError) and exc.reason == read_policy.UNAVAILABLE:
+            # The gate, shared by all jobs, can reopen early on a policy edit.
+            self.store.add_event("job.read_policy_deferred", job_id=job["job_id"])
+            return
         count = 0
         for (detail,) in tx.execute("SELECT outcome_detail FROM attempts WHERE job_id=? ORDER BY seq DESC",
                                     (job["job_id"],)).fetchall():
@@ -13871,10 +13996,14 @@ class Daemon:
             (job_id, before)) if _lane_fault_of(data))
 
     def _attempts_left(self, conn, job: dict, a: dict) -> bool:
-        """C-4.5: may the job have an attempt after `a`, which is no lane fault?
-        `max_attempts` counts every attempt but the one lane fault a job may have
-        had before it: that attempt ran nothing (a writable job's), or only read."""
-        return a["seq"] - self._uncharged(conn, job["job_id"], before=a["seq"]) < job["max_attempts"]
+        """C-4.5: count attempts except policy deferrals and the one lane fault."""
+        # Count read-policy deferrals through the current row separately from
+        # the one lane fault, whose count also controls auth-dead handling.
+        deferred = conn.execute(
+            "SELECT count(*) FROM attempts WHERE job_id=? AND seq<=? AND started_at IS NULL "
+            "AND outcome_class='unknown' AND outcome_detail IN (?,?)",
+            (job["job_id"], a["seq"], read_policy.UNAVAILABLE, read_policy.RECOVERED)).fetchone()[0]
+        return a["seq"] - deferred - self._uncharged(conn, job["job_id"], before=a["seq"]) < job["max_attempts"]
 
     @staticmethod
     def _moved_on(conn, job_id: str) -> str:

@@ -634,6 +634,9 @@ def format_alerts(alerts: Any) -> list[str]:
 def format_status(data: dict[str, Any]) -> str:
     """Alerts in force, lanes with their newest readings, live closures, and running jobs."""
     lines: list[str] = format_alerts(data.get("alerts"))
+    if "read_policy" in data:
+        from .read_policy import describe
+        lines.append(describe(data["read_policy"]))
     if "restricted_runs_24h" in data:
         lines.append(render.restricted_runs_text(data["restricted_runs_24h"]))
     lines.extend(render.provider_cap_text(row) for row in rows_of(data.get("provider_caps")))
