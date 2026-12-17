@@ -1882,22 +1882,34 @@ class DeletePath:
             legacy = guard.legacy(self.store.query) if guard is not None else dependencies.legacy(self.store.query)
         except (rgit.GitError, OSError, sqlite3.Error) as exc:
             return f"dependency-incomplete: {exc}"
+        # The census rechecked the exclusions. An export or lease can name
+        # the real tree even when the fence's spelling goes through a link.
+        excluder = guard.excluder if guard is not None else Excluder(())
+        resolved, why = excluder.resolve(folder, "/")
+        if resolved is None:
+            return f"dependency-incomplete: cannot resolve worktree ({why})"
+        trees = (folder,) if resolved == folder else (folder, resolved)
         for path, place in legacy.outputs:
-            if place is None or _inside(place, folder):     # inside as spelled: `dependents` below
+            if place is None or any(_inside(place, tree) for tree in trees):
                 return f"pending-export: a finished job's answer goes to {path}, which is or may be in this tree"
-        if any(_inside(path, folder) for path in legacy.required):
+        if any(_inside(path, tree) for path in legacy.required for tree in trees):
             return "worktree-in-use"
         reason = ret._pin_reasons(self.store, self.explicit, None, pins=self.pins, turn_keep_s=self.turn_keep_s,
                                   only=job_id, hosted=hosted, root=self.root, legacy=legacy).get(job_id)
         if reason is not None:
             return reason
         read = self.store.query
-        if folders.turn_holds(read, folder, inside=True):
+        if any(folders.turn_holds(read, tree, inside=True) for tree in trees):
             return "turn-folder"
-        if dependencies.dependents(read, folder, exclude=job_id, legacy_places=legacy):
+        if any(dependencies.dependents(read, tree, exclude=job_id, legacy_places=legacy) for tree in trees):
             return "worktree-in-use"
         holder = f"retention:{job_id}"
-        if any(other != holder for _, other in folders.exclusive_inside(read, folder)):
+        # The lease gate checked the exact fence key. exclusive_inside
+        # omits the tree itself, so check its other key too, if it has one.
+        if resolved != folder and read("SELECT 1 FROM leases WHERE lease_key=? AND holder!=?",
+                                       (folders.exclusive_key(resolved), holder)):
+            return "worktree-lease"
+        if any(other != holder for tree in trees for _, other in folders.exclusive_inside(read, tree)):
             return "worktree-lease"
         return None
 

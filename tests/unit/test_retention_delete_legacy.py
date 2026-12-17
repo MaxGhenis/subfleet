@@ -180,9 +180,15 @@ def assert_no_descendant_reads(touches, roots):
         assert not boundaries.intersection(folders.above(dependencies.key(path))), path
 
 
-@pytest.mark.parametrize("in_place", [False, True])
-def test_exclusions_across_many_parents(tmp_path, touches, in_place):
+@pytest.mark.parametrize("in_place,linked,uncertain", [
+    pytest.param(False, (), False, id="False"),
+    pytest.param(True, (), False, id="True"),
+    pytest.param(False, (0, 1, 2), True, id="disjoint-links"),
+    pytest.param(False, (0, 25, 50), False, id="sibling-links"),
+])
+def test_exclusions_across_many_parents(tmp_path, touches, monkeypatch, in_place, linked, uncertain):
     """The #394 request shape, with and without a cancelled in-place exporter."""
+    tmp_path = tmp_path.resolve()
     with closing(ListingWorld(tmp_path)) as w:
         parents = [tmp_path / f"nonexistent-parent-{i}" for i in range(25)]
         if in_place:
@@ -200,15 +206,41 @@ def test_exclusions_across_many_parents(tmp_path, touches, in_place):
         roots = [first, *(parents[i % 25] / f"nonexistent-repo-{i}" for i in range(1, 120))]
         for root in roots[1:]:
             root.mkdir(parents=True)
-        expected = {dependencies.key(str(root)) for root in roots}
+        real = roots.copy()
+        expected = {}
+        for i, target in enumerate(real):
+            key = dependencies.key(str(target))
+            if i in linked:
+                roots[i] = target.with_name(f"nonexistent-alias-{i}")
+                roots[i].symlink_to(target.name, target_is_directory=True)
+                expected[dependencies.key(str(roots[i]))] = None if uncertain else key
+            if i not in linked or not uncertain:
+                expected[key] = key
         req = request(FIRST, exclude_repositories=list(map(str, roots)))
+        # The Python audit hook sees Linux O_PATH but not Darwin's libc lookups.
+        lookups = []
+        if hasattr(rd, "_faccessat"):
+            faccessat = rd._faccessat
+
+            def lookup(fd, path, mode, flags):
+                assert flags == rd._AT_SYMLINK_NOFOLLOW_ANY
+                lookups.append(os.fsdecode(path))
+                return faccessat(fd, path, mode, flags)
+
+            monkeypatch.setattr(rd, "_faccessat", lookup)
         touches.paths.clear()
         excluder = rd.Excluder(req.exclude_repositories)
-        assert excluder.places == {key: key for key in expected}
-        assert excluder.unchanged()
+        if hasattr(rd, "_faccessat") and not linked:
+            assert len(lookups) == len(roots)
+        assert excluder.places == expected
+        assert excluder.unchanged() is (not uncertain)
         line = results(run(delete_path(w), req, mode="dry-run"))[FIRST]
-        assert line["disposition"] == "would-delete", line
-        assert_no_descendant_reads(touches, roots)
+        if uncertain:
+            assert line["disposition"] == "kept" and line["gate"] == "exclude-top", line
+        else:
+            assert line["disposition"] == "would-delete", line
+        touches.paths.extend(lookups)
+        assert_no_descendant_reads(touches, [*roots, *real])
 
 
 @pytest.mark.parametrize("target", ["plain", "missing", "relative", "parent", "loop", "too-many"])
@@ -272,7 +304,7 @@ def test_unread_links_can_hide_each_others_parents(tmp_path, touches):
         assert_no_descendant_reads(touches, [left, right, other])
 
 
-@pytest.mark.parametrize("fault", ["lookup", "readlink", "nul"])
+@pytest.mark.parametrize("fault", ["lookup", "readlink", "nul", "too-long"])
 def test_failed_exclusion_lookup_is_local(tmp_path, monkeypatch, fault):
     other = tmp_path / "nonexistent-other" / "repo"
     other.mkdir(parents=True)
@@ -280,6 +312,10 @@ def test_failed_exclusion_lookup_is_local(tmp_path, monkeypatch, fault):
     os.symlink("nonexistent-missing", root)
     if fault == "nul":
         root += "\0tail"
+    elif fault == "too-long":
+        # Exercise ENAMETOOLONG in the component lookup itself. Only ENOENT
+        # permits the missing suffix to be used as spelled.
+        root += "x" * 4096
     else:
         def unreadable(*args):
             raise PermissionError
@@ -585,6 +621,59 @@ def test_accepted_export_uses_dependencies_when_recorded(exporter, tmp_path, rec
         w.store.add_event("job.submitted", job_id=EXPORTER, data={"depends": {"out_path": str(tmp_path / "answer")}})
     line = dry_run(w, excluded)
     assert line["disposition"] == ("would-delete" if recorded else "kept"), line
+
+
+@pytest.mark.parametrize("use,expected", [
+    ("answer", "pending-export"),
+    ("exit-link", "worktree-in-use"),
+    ("dependent", "worktree-in-use"),
+    ("turn", "turn-folder"),
+    ("lease", "worktree-lease"),
+    ("root-lease", "worktree-lease"),
+    ("own-fence", None),
+])
+def test_pins_through_a_symlinked_state_parent(tmp_path, use, expected):
+    base = tmp_path.resolve()
+    alias = base / "nonexistent-state-parent"
+    alias.symlink_to(base, target_is_directory=True)
+    with closing(ListingWorld(alias)) as w:
+        excluded, _ = two_candidates_and_an_exporter(w, base, "outside")
+        tree = w.root / "worktrees" / FIRST
+        nested = tree.resolve() / "nested"
+        if use in ("answer", "exit-link"):
+            # The output spelling is outside the tree. Its parent either
+            # lands in the tree or needs a link in it on the way out.
+            (tree / "exit").symlink_to(w.root / "jobs")
+            outside = base / "nonexistent-output"
+            outside.symlink_to(tree if use == "answer" else tree / "exit")
+            w.store.update_job(EXPORTER, out_path=str(outside / "answer"))
+        elif use == "dependent":
+            w.store.update_job(OTHER, state="running")
+            w.store.add_event("job.submitted", job_id=OTHER, data={"depends": {"git": [str(nested)]}})
+        elif use == "turn":
+            assert w.store.acquire_lease(folders.turn_key(str(nested), EXPORTER, writable=False), EXPORTER)
+        elif use == "lease":
+            assert w.store.acquire_lease(folders.exclusive_key(str(nested)), EXPORTER)
+        else:
+            holder = EXPORTER if use == "root-lease" else f"retention:{FIRST}"
+            assert w.store.acquire_lease(folders.exclusive_key(str(tree.resolve())), holder)
+        with rgit.command_guard(GitReadGuard(rd.Excluder([str(excluded)]))):
+            reason = delete_path(w)._pinned(FIRST, str(tree), {})
+        assert (reason and reason.split(":")[0]) == expected
+
+
+def test_pin_check_cannot_follow_the_tree_into_an_exclusion(tmp_path, touches):
+    with closing(ListingWorld(tmp_path)) as w:
+        two_candidates(w, tmp_path)
+        tree = w.root / "worktrees" / FIRST
+        alias = tmp_path / "nonexistent-alias"
+        alias.symlink_to(tree)
+        path = delete_path(w)
+        with rgit.command_guard(GitReadGuard(rd.Excluder([str(tree)]))):
+            touches.paths.clear()
+            reason = path._pinned(FIRST, str(alias / "nested"), {})
+            assert touches.under(str(tree)) == []
+            assert reason and "excluded" in reason
 
 
 @settings(max_examples=80, deadline=None)

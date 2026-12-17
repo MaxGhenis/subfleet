@@ -70,6 +70,24 @@ def git_says(path: Path) -> list[str]:
 
 # --- D1: git storage --------------------------------------------------------------------
 
+@pytest.fixture
+def checkout_ancestry(tmp_path, monkeypatch):
+    """A test that expects an exact census may itself run inside a Git worktree."""
+    above = folders.above
+    root = tmp_path.resolve()
+    monkeypatch.setattr(folders, "above", lambda path: [p for p in above(path) if Path(p).is_relative_to(root)])
+
+
+@pytest.mark.usefixtures("checkout_ancestry")
+def test_d1_storage_includes_the_repository_at_the_fixture_root(tmp_path):
+    outer = repo(tmp_path)
+    inner = repo(outer / "nonexistent-inner")
+    found = dependencies.git_storage(str(inner))
+    assert found == [folders.canonical(path / ".git" / suffix)
+                     for path in (inner, outer) for suffix in ("", "objects")]
+
+
+@pytest.mark.usefixtures("checkout_ancestry")
 def test_d1_a_linked_checkout_outside_names_the_repository_it_lives_in(tmp_path):
     """The review's P1 layout: a checkout made outside a tree from a repository in it.
     Its folder, and a folder inside it, name the repository's admin directory and
@@ -153,6 +171,7 @@ def test_d1_alternates_are_followed(tmp_path):
     assert folders.canonical(source / ".git" / "objects") in found          # followed again
 
 
+@pytest.mark.usefixtures("checkout_ancestry")
 def test_d1_a_fifo_where_a_gitfile_is_neither_blocks_nor_counts(tmp_path):
     """A `.git` that is a FIFO is not read (it would block in open()), nor counted."""
     folder = tmp_path / "f"
@@ -477,6 +496,7 @@ def test_d6_the_pin_reads_use_the_job_index_and_a_lease_range(tmp_path):
 
 # --- record ------------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("checkout_ancestry")
 def test_record_spells_each_place_once(tmp_path):
     """Submit's record: the review root and `-o` path in the one spelling the volume
     stores (`folders.canonical`), whatever case they were given in, and the git
