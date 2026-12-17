@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from subfleet import daemon, offline, protocol, retention, retention_cli, retention_delete
+from subfleet import cli, daemon, offline, protocol, retention, retention_cli, retention_delete
 from subfleet import retention_archive as archive
 from subfleet import retention_keeps as keeps
 from subfleet import retention_offload as offload
@@ -87,6 +87,20 @@ def test_keep_survives_pass_and_release_allows_retirement(store, monkeypatch):
     assert archive.check_archive(root, JOB)["ok"]
 
 
+def test_survey_reports_keep_and_sampler_excludes_it_until_release(store, monkeypatch):
+    root = store.path.parent
+    monkeypatch.setattr(survey, "_budget", lambda _: survey.RETENTION_DEFAULTS)
+    job(store)
+    change(store)
+    report = survey.survey(root, holders=False, budgets={"detached": (0, 0)})
+    assert [(row["job_id"], row["kept"]) for row in report["kept_detail"]] == [(JOB, "operator-keep")]
+    sampled = survey.sample(root, n=1)
+    assert sampled["candidates_with_worktree"] == sampled["sampled"] == 0
+    assert sampled["jobs"] == []
+    change(store, release=True)
+    assert [row["job_id"] for row in survey.sample(root, n=1)["jobs"]] == [JOB]
+
+
 def test_select_transaction_rereads_keep(store, monkeypatch):
     tree = job(store)
 
@@ -131,14 +145,16 @@ def test_keep_before_finish_and_history_after_retirement(store):
     assert run_pass(store)["pin_reasons"][JOB] == "active"
     store.update_job(JOB, state="succeeded")
     assert run_pass(store)["pin_reasons"][JOB] == "operator-keep"
-    with pytest.raises(protocol.ProtocolError, match="already kept"):
+    with pytest.raises(protocol.ProtocolError, match="already kept") as duplicate:
         change(store)
+    assert "already kept" in protocol.refusal_text(duplicate.value)[0]
     released = change(store, release=True, reason="Review complete", caller=None)
     assert released == {**kept, "release_reason": "Review complete", "released_by": "operator",
                         "released_at": released["released_at"]}
     assert released["released_at"]
-    with pytest.raises(protocol.ProtocolError, match="no active keep"):
+    with pytest.raises(protocol.ProtocolError, match="no active keep") as inactive:
         change(store, release=True)
+    assert "no active keep" in protocol.refusal_text(inactive.value)[0]
     events = [(e["kind"], json.loads(e["data_json"])) for e in store.list_events(JOB)
               if e["kind"] in ("retention.kept", "retention.released")]
     assert events == [
@@ -168,12 +184,52 @@ def test_delete_refuses_before_taking_leases(store, dry):
     assert path._pinned(JOB, str(tree), {}) == "operator-keep"
 
 
-def test_unused_tree_is_protected_even_without_recorded_worktree(store):
+@pytest.mark.parametrize("at_entry", [False, True], ids=["resume", "before-first-unlink"])
+def test_delete_rechecks_keep_before_removing_entries(store, monkeypatch, at_entry):
+    tree = job(store)
+    stat = tree.stat()
+    state = dict(job_id=JOB, state=retention_delete.DESTRUCTIVE, tombstone=str(tree),
+                 identity=[stat.st_dev, stat.st_ino])
+
+    def on_step(job_id, point):
+        assert at_entry and (job_id, point) == (JOB, "removing-entry")
+        change(store)
+
+    def before_unlink(path, check, *, identity):
+        assert at_entry and path == tree
+        check()
+        pytest.fail("allowed the first unlink after a keep")
+
+    path = retention_delete.DeletePath(store, store.path.parent, on_step=on_step)
+    monkeypatch.setattr(path, "_check_remaining_tree", lambda *args, **kw: None)
+    monkeypatch.setattr(retention_delete, "remove_tree", before_unlink)
+    if not at_entry:
+        change(store)
+    with pytest.raises(retention_delete._Gate, match="pins: operator-keep"):
+        path._finish_deletion(state)
+    assert store.one(keeps.SHOW, (JOB,))
+    assert (tree / "notes").read_bytes() == b"untracked"
+
+
+@pytest.mark.parametrize("during_proof", [False, True], ids=["before-sweep", "during-proof"])
+def test_unused_tree_is_protected_even_without_recorded_worktree(store, monkeypatch, during_proof):
     tree = job(store, recorded=False)
-    change(store)
     service = daemon.Daemon.__new__(daemon.Daemon)
     service.store, service.root = store, store.path.parent
+    service.policy = {"caps": {"workspace_git_timeout_s": 1}}
+
+    def proof(*args):
+        assert during_proof
+        change(store)
+        return tree, None
+
+    service._worktree_proof = proof
+    monkeypatch.setattr(daemon.worktree_add, "drop_registration",
+                        lambda *a, **kw: pytest.fail("attempted to discard a kept tree"))
+    if not during_proof:
+        change(store)
     assert not service._give_back_unrun(JOB)
+    assert store.one(keeps.SHOW, (JOB,))
     assert (tree / "notes").read_bytes() == b"untracked"
 
 
@@ -182,12 +238,12 @@ def target(store, monkeypatch):
     folder = store.path.parent / "nonexistent-volume"
     folder.mkdir()
     volume = offload.rvol.Volume("nonexistent-uuid", "test", folder, "apfs", True, True, False, 10**9, True)
-    destination = offload.Target(folder, volume, "", "nonexistent-source")
+    destination = offload.Target(folder, volume, "", hashlib.sha256(b"nonexistent-source").hexdigest())
     monkeypatch.setattr(offload, "target", lambda *a, **kw: (destination, []))
     return destination
 
 
-def test_archived_keep_skips_offload_and_allows_restore(store, target):
+def test_archived_keep_skips_offload_and_allows_restore(store, target, monkeypatch):
     root = store.path.parent
     job(store)
     retire(store)
@@ -197,16 +253,33 @@ def test_archived_keep_skips_offload_and_allows_restore(store, target):
     assert [row["archive"] for row in before["batch"]] == [name]
     row = change(store)
     assert archive.list_archives(root)[0]["retention_keep"]["created_at"] == row["created_at"]
-    for dry in (True, False):
-        report = offload.offload(root, target.directory, dry_run=dry)
-        assert report["skipped"] == [{"archive": name, "reason": "operator-keep"}]
-        assert not report["batch"] and not report["results"]
+    with monkeypatch.context() as patch:
+        patch.setattr(offload, "plan", lambda *_: pytest.fail("planned a kept archive"))
+        for dry in (True, False):
+            report = offload.offload(root, target.directory, dry_run=dry)
+            assert report["skipped"] == [{"archive": name, "reason": "operator-keep"}]
+            assert not report["batch"] and not report["results"]
     assert not list(target.directory.iterdir())
     assert not (root / "archive" / name / offload.STUB).exists()
     archive.restore(root, name, to=root / "restored")
     assert (root / "restored" / "worktree" / "notes").read_bytes() == b"untracked"
     change(store, release=True)
     assert offload.offload(root, target.directory, dry_run=True)["batch"] == before["batch"]
+    moved = offload.offload(root, target.directory)
+    assert [(r["archive"], r["outcome"]) for r in moved["results"]] == [(name, "offloaded")]
+    assert offload.read_stub(root, name)["state"] == "offloaded"
+
+
+def test_offload_checks_manifest_when_archive_name_does_not_identify_job(store, target):
+    root = store.path.parent
+    job(store)
+    retire(store)
+    name = "nonexistent-renamed-archive"
+    (root / "archive" / JOB).rename(root / "archive" / name)
+    change(store)
+    report = offload.offload(root, target.directory, dry_run=True)
+    assert report["skipped"] == [{"archive": name, "reason": "operator-keep"}]
+    assert not report["batch"]
 
 
 def test_offload_rereads_keep_under_lock(store, target):
@@ -267,8 +340,14 @@ def test_migration_from_schema_15_and_legacy_readers(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("release", [False, True])
 def test_refuse_unknown_job_without_event(store, release):
+    parser = argparse.ArgumentParser()
+    retention_cli.add_verbs(parser.add_subparsers())
+    verb = "release" if release else "keep"
+    parsed = parser.parse_args(["retention", verb, JOB, "--reason", REASON])
+    service = daemon.Daemon.__new__(daemon.Daemon)
+    service.store = store
     with pytest.raises(protocol.ProtocolError, match="unknown job"):
-        change(store, release)
+        service.dispatch("retention." + verb, retention_cli._keep_payload(parsed, CALLER))
     assert store.list_events(JOB) == [] and not keeps.listing(store, all_keeps=True)
 
 
@@ -285,8 +364,9 @@ def test_cli_and_wire_refuse_bad_reasons(verb):
         parsed = parser.parse_args([*base, "--reason", reason])
         with pytest.raises(protocol.ProtocolError, match="reason"):
             retention_cli._keep_payload(parsed, CALLER)
-        with pytest.raises(protocol.ProtocolError, match="reason"):
+        with pytest.raises(protocol.ProtocolError, match="reason") as refused:
             protocol.coerce_args(protocol.RetentionKeepArgs, {"job_id": JOB, "reason": reason})
+        assert "500 printable characters" in protocol.refusal_text(refused.value)[0]
     parsed = parser.parse_args([*base, "--reason", REASON])
     assert parsed.json and retention_cli._keep_payload(parsed, CALLER) == dict(
         job_id=JOB, reason=REASON, caller_session=CALLER)
@@ -294,14 +374,15 @@ def test_cli_and_wire_refuse_bad_reasons(verb):
     assert listed.json and retention_cli._keep_payload(listed, None) == {"all": True}
 
 
-def test_show_status_and_listing_online_and_offline(store, monkeypatch):
+def test_show_status_and_listing_online_and_offline(store, monkeypatch, capsys):
     job(store)
     service = daemon.Daemon.__new__(daemon.Daemon)
     service.store, service.root, service.policy = store, store.path.parent, {}
-    service._capacity_view = lambda _: dict(jobs=[], attempts=[], lanes=[], closures=[])
+    service._capacity_view = lambda _: dict(jobs=[], attempts=[], lanes=[], closures=[], readings=[])
     service._desktop_identity = lambda: None
     service._task_holds_now = lambda: {}
-    service._disk_status = service._descriptor_status = service._priority_callers_status = lambda: {}
+    service._disk_status = lambda: dict(enabled=False, floor_gb=0, reserved_gb=0)
+    service._descriptor_status = service._priority_callers_status = lambda: {}
     service._admission_status = lambda _: {}
     service._lane_credential_references = lambda: ()
     service._machine_sampler = None
@@ -311,6 +392,13 @@ def test_show_status_and_listing_online_and_offline(store, monkeypatch):
     monkeypatch.setattr(daemon, "ramp_settings", lambda _: {"enabled": False})
     monkeypatch.setattr(offline.Offline, "_cards_view", lambda self: {})
     reader = offline.Offline(service.root)
+    monkeypatch.setattr(cli, "_offline", lambda _: reader)
+    monkeypatch.setattr(cli, "session_id", lambda: None)
+    args = argparse.Namespace(json=True, id=JOB, out=False, err=False)
+
+    def unavailable(_):
+        raise cli.DaemonUnavailable("nonexistent daemon")
+
     row = change(store)
     for active in (True, False):
         if not active:
@@ -322,3 +410,9 @@ def test_show_status_and_listing_online_and_offline(store, monkeypatch):
         assert reader.status()["retention_keeps"] == int(active)
         assert service.dispatch("retention.keeps", {})["keeps"] == ([row] if active else [])
         assert service.dispatch("retention.keeps", {"all": True})["keeps"] == [row]
+        for client in (lambda _: SimpleNamespace(call=service.dispatch), unavailable):
+            monkeypatch.setattr(cli, "_client", client)
+            assert cli.cmd_runs_show(args) == 0
+            assert json.loads(capsys.readouterr().out).get("retention_keep") == expected
+            assert cli.cmd_status(args) == 0
+            assert json.loads(capsys.readouterr().out)["retention_keeps"] == int(active)

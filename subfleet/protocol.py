@@ -92,6 +92,7 @@ REFUSAL_MESSAGES = {
     "refused-args": "args: request was refused",
     "bad-id": "id: must be a safe token of at most 128 ASCII letters, digits, '-' or '_'",
     "bad-notice-id": "notice_id: must be an integer",
+    "invalid-keep-reason": "retention requires a nonblank reason of at most 500 printable characters",
     "malformed-response": "malformed response: expected a JSON object with valid fields",
 }
 CORRELATION_ID_MAX = 128
@@ -458,8 +459,7 @@ class RetentionKeepArgs:
             raise request_error("invalid-args")
         if not isinstance(self.reason, str) or not self.reason.strip() or len(self.reason) > 500 \
                 or not self.reason.isprintable():
-            raise ProtocolError("retention requires a nonblank reason of at most 500 printable characters",
-                                reason="invalid-keep-reason")
+            raise request_error("invalid-keep-reason")
         if self.caller_session is not None and (
                 not isinstance(self.caller_session, str) or not self.caller_session.isprintable()):
             raise request_error("invalid-args")
