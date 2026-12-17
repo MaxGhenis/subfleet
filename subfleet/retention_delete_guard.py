@@ -27,6 +27,23 @@ _SECTION = re.compile(r'\[([A-Za-z0-9-]+)( "[^"\\\x00-\x1f]*")?\]')
 _VALUE = re.compile(r'([A-Za-z][A-Za-z0-9-]*)[ \t]*=[ \t]*([^#;"\\\x00-\x08\x0b-\x1f]*|"[^"\\\x00-\x1f]*")')
 
 
+# Quarantine can still take a turn snapshot or salvage. Push intake can
+# start before its first job_pushes row. A detached writer with no attempt
+# can still be preparing a push workspace or discarding a refused checkout.
+# A holder without a complete attempt history gets no exemption.
+_AFTER_EXIT = dependencies._JOBS + f"""state IN {dependencies._TERMINAL} AND (
+    job_id IN (SELECT job_id FROM attempts WHERE state IN ('reserved','starting','running','finalizing')
+               UNION ALL SELECT job_id FROM attempts WHERE state='quarantined')
+    OR (push_branch IS NOT NULL AND accepted_attempt_id IS NOT NULL AND NOT EXISTS
+        (SELECT 1 FROM job_pushes WHERE job_id=jobs.job_id AND result!='pending'))
+    OR (sandbox='workspace-write' AND NOT in_place AND worktree IS NULL AND NOT EXISTS
+        (SELECT 1 FROM attempts WHERE job_id=jobs.job_id))
+    OR (job_id IN (SELECT holder FROM leases)
+        AND (SELECT count(*) != coalesce(max(seq), -1) FROM attempts WHERE job_id=jobs.job_id))
+    OR (accepted_attempt_id IS NOT NULL AND NOT EXISTS
+        (SELECT 1 FROM attempts WHERE job_id=jobs.job_id AND attempt_id=jobs.accepted_attempt_id)))"""
+
+
 def _stamp(st: os.stat_result) -> tuple[int, ...]:
     return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
@@ -203,8 +220,23 @@ class GitReadGuard:
         Validate those paths as well as ordinary Git storage before it runs.
         An excluded or unprovable pointer refuses this candidate; it never
         silently removes a live job from the dependency census.
+
+        For a finished job, discover only checkouts the daemon may still
+        need. Publication itself uses the output's parent and final name.
         """
-        rows = list(read(dependencies._DISCOVERING, ()))
+        if not self.excluder.unchanged():
+            self.refuse("an excluded repository changed or could not be resolved")
+        rows = list(read(dependencies._LIVE, ()))
+        after = set()
+        for row in read(_AFTER_EXIT, ()):
+            if dependencies.needed(dependencies._loads(row["submitted"])) is not None:
+                continue
+            if not row["workdir"]:
+                self.refuse("missing legacy checkout")
+            after.add(row["job_id"])
+            # record() discovers two checkouts. The second for salvage is the
+            # allocated worktree. Reviews have ended, and outputs are read below.
+            rows.append(dict(row, review_root=row["worktree"], out_path=None))
         for row in rows:
             if dependencies.needed(dependencies._loads(row["submitted"])) is not None or not row["workdir"]:
                 continue
@@ -243,7 +275,23 @@ class GitReadGuard:
         def prepared(sql: str, params: tuple):
             return rows if sql == dependencies._DISCOVERING else read(sql, params)
 
-        return dependencies.legacy(prepared)
+        found = dependencies.legacy(prepared)
+        # dependencies.live normally drops checkout storage at job end.
+        for job_id in after:
+            if job_id in found.incomplete:
+                self.refuse(f"incomplete checkout discovery for {job_id}")
+            found.required.update(found[job_id])
+        for row in read(dependencies._EXPORTING, ()):
+            if row["finished"] is None:
+                self.refuse(f"missing job for output lease: {row['job_id']}")
+            if not row["finished"]:
+                continue
+            if dependencies.needed(dependencies._loads(row["submitted"])) is not None:
+                continue                    # submit recorded where it goes, as resolved then
+            for path in (row["job_out_path"], row["out_path"]):     # the job's row and its lease can differ
+                if path:
+                    found.outputs.append((dependencies.key(path), self.excluder.place(path, found.required)))
+        return found
 
     def discover(self, cwd: Path) -> Path | None:
         current = self.resolve(cwd)

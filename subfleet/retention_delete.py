@@ -84,6 +84,7 @@ memory only.
 """
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import json
@@ -91,6 +92,7 @@ import math
 import os
 import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -266,6 +268,59 @@ def read_request(path: Path) -> Request:
 
 # --- excluded repositories ------------------------------------------------------------
 
+# Darwin's faccessat(2), <sys/fcntl.h>. Python's os.access cannot
+# request AT_SYMLINK_NOFOLLOW_ANY.
+_AT_FDCWD = -2
+_AT_SYMLINK_NOFOLLOW_ANY = 0x0800
+if sys.platform == "darwin":
+    _faccessat = ctypes.CDLL(None, use_errno=True).faccessat
+    _faccessat.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int)
+    _faccessat.restype = ctypes.c_int
+
+
+def _first_root_link(path: str, missing: set[str]) -> str | None:
+    """Find the first link using only name lookups. A later link in
+    another root may yet reveal an outer exclusion around this spelling."""
+    if "\0" in path:
+        raise OSError(errno.EINVAL, "invalid exclusion path")
+    # The kernel can check all components of an existing directory at
+    # once. Only locate a particular link or missing name on failure.
+    if sys.platform == "darwin" and not _faccessat(
+            _AT_FDCWD, os.fsencode(path) + b"/.", os.F_OK, _AT_SYMLINK_NOFOLLOW_ANY):
+        return None
+    current = "/"
+    for part in path.split("/"):
+        if not part:
+            continue
+        current = os.path.join(current, part)
+        if sys.platform == "darwin":
+            # A final symlink would itself pass F_OK. Make it intermediate
+            # so that the kernel stops at it without following it.
+            if not _faccessat(_AT_FDCWD, os.fsencode(current) + b"/.", os.F_OK, _AT_SYMLINK_NOFOLLOW_ANY):
+                continue
+            error = ctypes.get_errno()
+        elif hasattr(os, "O_PATH"):
+            # Linux path-only descriptors do not open the file for reading.
+            try:
+                fd = os.open(current, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY)
+            except OSError as exc:
+                error = exc.errno
+                if error == errno.ENOTDIR:
+                    return current
+            else:
+                os.close(fd)
+                continue
+        else:
+            raise OSError(errno.ENOTSUP, "no safe exclusion lookup")
+        if error == errno.ELOOP:
+            return current
+        if error == errno.ENOENT:
+            missing.add(current)
+            return None
+        raise OSError(error, os.strerror(error), current)
+    return None
+
+
 class Excluder:
     """The request's `exclude_repositories`, compared as the volume compares
     names (`folders.fold`), each in its own spelling and resolved.
@@ -273,27 +328,111 @@ class Excluder:
     `resolve` follows a path component by component and asks, before it
     stats each one, whether it is an excluded root or below one: nothing at or
     below an excluded root is read or statted (C-8.7, gates 5 and 6, and
-    invariant 7). Resolving a root's own spelling, once, reads its ancestors
+    invariant 7). Resolving a root's own spelling reads its ancestors
     and the root's own entry, never what is in it."""
 
     def __init__(self, roots: Iterable[str]):
-        spellings: set[str] = set()
-        for root in roots:
-            spellings.add(folders.fold(os.path.normpath(root)))
+        self._inputs = sorted(set(map(os.path.normpath, roots)), key=lambda p: (p.count("/"), p))
+        self._missing: set[str] = set()
+        self._links: set[str] = set()
+        spellings = {}
+        for root in self._inputs:
+            key = _key(root)
+            if not any(folders.within(key, other) for other in spellings):
+                spellings[key] = root
+
+        # A link in a different branch might name the parent of this root.
+        # Find links without statting even a plain root's own entry.
+        self._locations: dict[str, str | None] = dict.fromkeys(spellings)
+        owners = {key: key for key in spellings}
+        uncertain: set[str] = set()
+        pending: dict[str, tuple[str, str]] = {}
+
+        def inspect(spelled: str, path: str) -> None:
             try:
-                spellings.add(folders.fold(os.path.realpath(root)))
-            except (OSError, ValueError):
-                pass
-        self.roots = tuple(sorted(spellings))
+                link = _first_root_link(path, self._missing)
+            except OSError:
+                return  # leave this root uncertain
+            if link is None:
+                real = _key(path)
+                self._locations[spelled] = self._locations[real] = real
+            else:
+                pending[spelled] = link, path[len(link):]
+
+        for spelled, path in spellings.items():
+            inspect(spelled, path)
+        hops = dict.fromkeys(pending, 0)
+        while pending:
+            # If two unread links in disjoint folders could each exclude
+            # the other's parent, neither entry is safe to read first.
+            spelled = min(pending, key=lambda k: pending[k][0].count("/"))
+            link, suffix = pending.pop(spelled)
+            parent = os.path.dirname(link)
+            if any(not _inside(other, parent) for other, _ in pending.values()):
+                break
+            hops[spelled] += 1
+            if hops[spelled] > LINK_LIMIT:
+                continue
+            try:
+                target = os.readlink(link)
+            except OSError:
+                continue
+            if ".." in target.split("/"):
+                continue
+            self._links.add(link)
+            path = os.path.normpath(os.path.join(parent, target) + suffix)
+            key = _key(path)
+            # Check the whole substituted spelling before the next lookup.
+            # Remember the owner of each spelling, including intermediate
+            # targets, so an overlap invalidates both roots in either order.
+            conflicts = {owner for boundary, owner in owners.items()
+                         if folders.within(key, boundary) or (owner != spelled and folders.within(boundary, key))}
+            owners.setdefault(key, spelled)
+            if conflicts:
+                uncertain.update(conflicts | {spelled})
+                for owner in conflicts:
+                    pending.pop(owner, None)
+            else:
+                inspect(spelled, path)
+
+        # A known location still spells an unread publication suffix, even
+        # when another root collides with it and the request must refuse.
+        self.places = self._locations.copy()
+        for spelled in uncertain:
+            self.places[spelled] = None
+        self.roots = tuple(sorted(owners))
+
+    def unchanged(self) -> bool:
+        now = Excluder(self._inputs)
+        return (None not in now.places.values() and now.places == self.places
+                and now._missing == self._missing and now._links == self._links)
 
     def covers(self, path: str) -> bool:
         folded = folders.fold(os.path.normpath(path))
         return any(folders.within(folded, root) for root in self.roots)
 
+    def place(self, path: str, required: set[str] | None = None) -> str | None:
+        """Where publication replaces a name, retaining links used to get
+        there. Below an excluded root take the suffix as spelled, unread."""
+        if not os.path.isabs(path) or ".." in path.split("/") or "\0" in path:
+            return None
+        parent, name = os.path.split(os.path.normpath(path))
+        folded = _key(parent)
+        links = required if required is not None else set()
+        for root, real in self._locations.items():
+            if folders.within(folded, root):
+                links.update(self._links)
+                return None if real is None else _key(os.path.join(real + folded[len(root):], name))
+        where, _ = self._resolve(parent, "/", links)
+        return None if where is None else _key(os.path.join(where, name))
+
     def resolve(self, text: str, base: str) -> tuple[str | None, str | None]:
         """(`text` resolved, None), or (None, why): `excluded`, or why it could
         not be resolved without reading an excluded place. `text` is absolute
         or relative to `base`; parts that do not exist are spelled as given."""
+        return self._resolve(text, base)
+
+    def _resolve(self, text: str, base: str, through: set[str] | None = None) -> tuple[str | None, str | None]:
         joined = text if os.path.isabs(text) else os.path.join(base, text)
         if "\0" in joined:
             return None, "unresolvable: a NUL in the path"
@@ -329,6 +468,10 @@ class Excluder:
                     target = os.readlink(candidate)
                 except OSError as exc:
                     return None, f"unresolvable: {candidate}: {exc.strerror or exc}"
+                if through is not None:
+                    if ".." in target.split("/"):
+                        return None, "unresolvable: link target contains .."
+                    through.add(candidate)
                 pending.extend(reversed([p for p in target.split("/") if p not in ("", ".")]))
                 if os.path.isabs(target):
                     current = "/"
@@ -1341,6 +1484,8 @@ class DeletePath:
         holder = f"retention:{job_id}"
         journal: dict[str, Any] | None = None
         try:
+            if None in excluder.places.values():
+                raise _Gate("exclude-top", "an excluded repository could not be resolved")
             # Reused ownership/survey helpers resolve paths themselves. Prove
             # their input spellings before letting them perform those reads.
             row = self.store.get_job(job_id)
@@ -1555,6 +1700,8 @@ class DeletePath:
         result["bytes"] = {"logical_bytes": scan.logical, "allocated_bytes": scan.allocated, "entries": scan.entries}
         # 8. Pins, asked as the normal path asks them when it selects a job.
         self._check()
+        if not excluder.unchanged():
+            raise _Gate("pins", "an excluded repository changed before the registration check")
         hosted = self._hosted(job_id, tree, excluder)
         why = self._pinned(job_id, folder, hosted)
         if why is not None:
@@ -1733,19 +1880,36 @@ class DeletePath:
         guard = rgit.active_command_guard()
         try:
             legacy = guard.legacy(self.store.query) if guard is not None else dependencies.legacy(self.store.query)
-        except (rgit.GitError, OSError) as exc:
+        except (rgit.GitError, OSError, sqlite3.Error) as exc:
             return f"dependency-incomplete: {exc}"
+        # The census rechecked the exclusions. An export or lease can name
+        # the real tree even when the fence's spelling goes through a link.
+        excluder = guard.excluder if guard is not None else Excluder(())
+        resolved, why = excluder.resolve(folder, "/")
+        if resolved is None:
+            return f"dependency-incomplete: cannot resolve worktree ({why})"
+        trees = (folder,) if resolved == folder else (folder, resolved)
+        for path, place in legacy.outputs:
+            if place is None or any(_inside(place, tree) for tree in trees):
+                return f"pending-export: a finished job's answer goes to {path}, which is or may be in this tree"
+        if any(_inside(path, tree) for path in legacy.required for tree in trees):
+            return "worktree-in-use"
         reason = ret._pin_reasons(self.store, self.explicit, None, pins=self.pins, turn_keep_s=self.turn_keep_s,
                                   only=job_id, hosted=hosted, root=self.root, legacy=legacy).get(job_id)
         if reason is not None:
             return reason
         read = self.store.query
-        if folders.turn_holds(read, folder, inside=True):
+        if any(folders.turn_holds(read, tree, inside=True) for tree in trees):
             return "turn-folder"
-        if dependencies.dependents(read, folder, exclude=job_id, legacy_places=legacy):
+        if any(dependencies.dependents(read, tree, exclude=job_id, legacy_places=legacy) for tree in trees):
             return "worktree-in-use"
         holder = f"retention:{job_id}"
-        if any(other != holder for _, other in folders.exclusive_inside(read, folder)):
+        # The lease gate checked the exact fence key. exclusive_inside
+        # omits the tree itself, so check its other key too, if it has one.
+        if resolved != folder and read("SELECT 1 FROM leases WHERE lease_key=? AND holder!=?",
+                                       (folders.exclusive_key(resolved), holder)):
+            return "worktree-lease"
+        if any(other != holder for tree in trees for _, other in folders.exclusive_inside(read, tree)):
             return "worktree-lease"
         return None
 
@@ -2452,6 +2616,8 @@ class DeletePath:
 
     @staticmethod
     def _checked_path(path: str | Path, excluder: Excluder) -> str:
+        if None in excluder.places.values():
+            raise OSError(errno.EACCES, "an excluded repository could not be resolved", os.fspath(path))
         where, why = excluder.resolve(os.fspath(path), "/")
         if where is None:
             raise OSError(errno.EACCES, f"excluded or unresolved path: {why}", os.fspath(path))
