@@ -28,7 +28,7 @@ from .policy import PolicyError, admission_settings, load_policy
 from .protocol import CALLER_ATTRIBUTION_KEYS
 from .quota_projection import weekly_projections
 from .review_record import stored_review_result
-from .scheduler import show_attempt_qos, started_qos
+from .scheduler import show_attempt_qos, show_qos_requested, started_qos
 from .status_json import closure_row, shown_decision
 from .store import SCHEMA_VERSION as KNOWN_SCHEMA_VERSION
 from .store import WEEKLY_HISTORY_SQL, cancel_info, job_flags, notice_rows, public_job, shell_flags, weekly_history_params
@@ -290,7 +290,7 @@ class Offline:
                                   "ORDER BY event_id DESC LIMIT 1", (job_id, job_id)).fetchone()
             job["cancel"] = cancel_info(cancel["ts"], cancel["data_json"]) if cancel and job["cancel_requested_at"] else None
             query = job_activity.SHOW if activity else "SELECT * FROM attempts WHERE job_id=? ORDER BY seq"
-            job["attempts"] = [show_attempt_qos(shell_flags(item)) for item in conn.execute(query, (job_id,))]
+            job["attempts"] = [shell_flags(item) for item in conn.execute(query, (job_id,))]
             ids = [attempt["attempt_id"] for attempt in job["attempts"]]
             job["artifacts"] = []
             if ids:
@@ -326,8 +326,8 @@ class Offline:
         job["decision"] = shown_decision(decisions)
         for attempt in job["attempts"]:
             attempt["receipts"] = self.receipts(job_id, attempt.get("seq"))
-            if "qos" in attempt:
-                attempt["qos"]["started"] = started_qos(attempt["seq"], attempt["receipts"].get("start"))
+            if show_qos_requested(job, attempt):
+                show_attempt_qos(attempt, started_qos(attempt["seq"], attempt["receipts"].get("start")))
             if attempt["attempt_id"] == job["attempt_id"]:
                 job["receipts"] = attempt["receipts"]
         if activity:

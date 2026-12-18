@@ -79,3 +79,29 @@ def test_d_qos_booked1_why_says_nothing_new_for_a_utility_job():
                                   "started": {"seq": 1, "provider_qos": "utility"}}}
     assert render.why_queue(standing) == render.why_queue(QUEUED)
     assert not [line for line in render.why_queue(standing) if "qos" in line]
+
+
+def test_runs_show_separates_qos_prose_from_metadata(monkeypatch, capsys):
+    import json
+    from types import SimpleNamespace
+
+    name = "nonexistent-qos-show"
+    reason = "qos default requested; daemon declined inherit"
+    attempt = {"seq": 1, "state": "running", "qos": {
+        "reason": reason, "provider_qos": "utility", "started": {"seq": 1, "provider_qos": "inherit"}}}
+    shown = {"job_id": name, "state": "running", "attempts": [attempt], "review": None}
+
+    def show(op, args):
+        assert op == "show" and args == {"job_id": name, "activity": True}
+        return shown
+
+    monkeypatch.setattr(cli, "_client", lambda args: SimpleNamespace(call=show))
+    monkeypatch.setattr(cli, "session_id", lambda: None)
+    assert run_cli(["runs", "show", name]) == 0
+    bare = capsys.readouterr()
+    metadata, result = bare.out.split("\n--- out.md ---\n")
+    assert json.loads(metadata) == shown and not result
+    assert reason in bare.err and "a1 provider QoS inherit (start.json)" in bare.err, "bare show omitted QoS notes"
+    assert run_cli(["runs", "show", name, "--json"]) == 0
+    structured = capsys.readouterr()
+    assert json.loads(structured.out) == shown and not structured.err

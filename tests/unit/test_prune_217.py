@@ -86,7 +86,7 @@ def _service(store, root):
     service = object.__new__(Daemon)
     service.store, service.root, service.policy = store, root, {}
     service._holds, service._capacity_waits = {}, {}
-    service._liveness = lambda jobs: None
+    service._liveness = lambda jobs, *, bump_times: None
     service._priority_jobs = lambda jobs: {}
     service._desktop_identity = lambda: None
     service.log = logging.getLogger('synthetic-prune-reader')

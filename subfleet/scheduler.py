@@ -391,12 +391,21 @@ def started_qos(seq: int, start: Any) -> dict[str, Any] | None:
     return None
 
 
-def show_attempt_qos(attempt: dict[str, Any]) -> dict[str, Any]:
-    """Expose the recorded decision in online and offline `runs show` metadata."""
+def show_qos_requested(job: dict, attempt: dict) -> bool:
+    """Keep historical decisions, and look for receipt-only default launches."""
+    return ((requested_qos(job) == "default" and attempt["state"] != "reserved")
+            or recorded_launch_qos(attempt.get("evidence_json")) is not None)
+
+
+def show_attempt_qos(attempt: dict[str, Any], started: dict | None = None) -> dict[str, Any]:
+    """Report the guardian's selection even when the daemon recorded no decision."""
     decision = recorded_launch_qos(attempt.get("evidence_json"))
     if decision:
         _, reason = explain_launch_qos(decision)
-        attempt["qos"] = {**decision, "reason": reason}
+        attempt["qos"] = {**decision, "reason": reason, "started": started}
+    elif started:
+        attempt["qos"] = {"provider_qos": None, "reason": "qos default requested; daemon recorded no decision",
+                          "started": started}
     return attempt
 
 
