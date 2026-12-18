@@ -88,7 +88,13 @@ def pack_count(path):
         return struct.unpack(">I", stream.read(4))[0]
 
 
-def test_repack_oversized(case, monkeypatch):
+@pytest.fixture
+def keep_copies(monkeypatch):
+    """For tests that read the copies after a run; the real run removes them (test_copies_go_when_a_check_fails)."""
+    monkeypatch.setattr(rb, "remove_copies", lambda out, result: None)
+
+
+def test_repack_oversized(case, monkeypatch, keep_copies):
     folder, info, _ = case
     repo = Path(info["common"])
     info["held"] = ["--glob=refs/remotes/nonexistent/*"]
@@ -134,7 +140,7 @@ def test_already_small(prerequisite_repo):
     assert result["checks"]["restore"] == "pass"
 
 
-def test_merge_tag_two_prerequisites_and_empty_commit(prerequisite_repo):
+def test_merge_tag_two_prerequisites_and_empty_commit(prerequisite_repo, keep_copies):
     folder, info, _ = archive(prerequisite_repo, extra=True)
     result = examine(folder)
     assert result["verdict"] == "pass", result
@@ -419,7 +425,8 @@ def test_canary_counts_and_cleanup(prerequisite_repo, count, verdict, monkeypatc
     assert result["passed"] == count
     assert snapshot(root) == before
     for job in names:
-        assert {p.name for p in (out / job).iterdir()} == {"old.bundle", "new.bundle", "result.json"}
+        # The copies go as each job ends; only the result stays.
+        assert {p.name for p in (out / job).iterdir()} == {"result.json"}
         assert json.loads((out / job / "result.json").read_bytes())["verdict"] == "pass"
     with pytest.raises(rb.Refusal, match="output-exists"):
         rb.canary(root, jobs, out)
@@ -609,3 +616,87 @@ def test_restored_heads_must_match_the_old_heads(case, monkeypatch):
     assert lied, "the restore's ref listing never ran"
     assert result["checks"]["restore"] == "restore-heads", result
     assert result["verdict"] == "keep-old", result
+
+
+def test_dry_run_reports_every_job(prerequisite_repo):
+    good, _, _ = archive(prerequisite_repo, job=f"{JOB}-a")
+    bad, info, _ = archive(prerequisite_repo, job=f"{JOB}-b")
+    write_manifest(bad, {**info, "common": str(prerequisite_repo.parent / "gone" / ".git")})
+    root, jobs, out = inputs(good, [f"{JOB}-a", f"{JOB}-b"])
+    result = rb.canary(root, jobs, out, dry=True)
+    rows = {row["job_id"]: row for row in result["jobs"]}
+    assert rows[f"{JOB}-a"]["verdict"] == "dry" and rows[f"{JOB}-a"]["peak_bytes"] == result["peak_bytes"] > 0
+    assert rows[f"{JOB}-b"] == {"job_id": f"{JOB}-b", "verdict": "keep-old", "reason": "missing-source",
+                                "peak_bytes": None}
+    assert result["processed"] == 2 and not out.exists()
+
+
+def test_heads_gone_from_the_source_refuse_before_any_copy(case):
+    folder, info, _ = case
+    common = Path(info["common"])
+    anchor, ref = info["anchor"], info["anchor_ref"]
+    rg.run(["update-ref", "-d", ref], git_dir=common)
+    git(common.parent, "reflog", "expire", "--expire=now", "--all")
+    git(common.parent, "gc", "--prune=now", "--quiet")
+    with pytest.raises(Exception):
+        rg.run(["cat-file", "-e", anchor], git_dir=common)
+    out = folder.parents[2] / "copies"
+    out.mkdir()
+    dry = rb.examine(folder, out, dry=True)
+    assert dry["reason"] == "heads-not-in-source" and dry["heads_missing"] == 1 and dry["peak_bytes"] > 0
+    result = rb.examine(folder, out)
+    assert result["verdict"] == "keep-old" and result["reason"] == "heads-not-in-source"
+    assert result["checks"] == {} and list(out.iterdir()) == []
+
+
+def test_copies_go_when_a_check_fails(case, monkeypatch):
+    def refuse(*args):
+        raise rb.Refusal("unexplained-drop")
+    monkeypatch.setattr(rb, "check_drops", refuse)
+    folder = case[0]
+    out = folder.parents[2] / "copies"
+    out.mkdir()
+    result = rb.examine(folder, out)
+    assert result["verdict"] == "keep-old" and result["checks"]["drops"] == "unexplained-drop"
+    assert result["checks"]["untouched"] == "pass" and list(out.iterdir()) == []
+    assert "copies_left" not in result
+
+
+@pytest.mark.parametrize("command", [
+    ("config", "rebundle.test", "written"),
+    ("update-ref", "refs/heads/rebundle-guard-test", "HEAD"),
+    ("gc", "--auto"),
+    ("repack", "-d"),
+])
+def test_guard_allows_only_config_reads_on_the_source(case, monkeypatch, command):
+    folder, info, _ = case
+    common = Path(info["common"])
+    real = rb.git.partial_clone
+
+    def writes(repo, *args, **kwargs):
+        rb.run(repo, *command)
+        return real(repo, *args, **kwargs)
+
+    monkeypatch.setattr(rb.git, "partial_clone", writes)
+    result = examine(folder)
+    assert result["verdict"] == "keep-old" and result["reason"] == "unsafe-source-command"
+    if command[0] == "config":
+        with pytest.raises(Exception):
+            rg.run(["config", "--get", "rebundle.test"], git_dir=common)
+    if command[0] == "update-ref":
+        with pytest.raises(Exception):
+            rg.run(["rev-parse", "--verify", "--quiet", "refs/heads/rebundle-guard-test"], git_dir=common)
+
+
+def test_a_copy_that_differs_from_the_bundle_is_refused(case, monkeypatch):
+    folder, _, _ = case
+    real = rb.shutil.copyfileobj
+
+    def altered(src, dest, *args, **kwargs):
+        real(src, dest, *args, **kwargs)
+        dest.write(b"x")
+
+    monkeypatch.setattr(rb.shutil, "copyfileobj", altered)
+    result = examine(folder)
+    assert result["verdict"] == "keep-old" and result["reason"] == "copy-mismatch"
+    assert result["checks"]["untouched"] == "pass"

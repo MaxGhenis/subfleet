@@ -38,6 +38,8 @@ BUNDLE = "commits.bundle"
 # retention_git.run also disables hooks, fsmonitor, prompts, lazy fetches,
 # optional locks, replace refs, gc and maintenance, and clears Git locations.
 OFFLINE = {**ISOLATED_CONFIG, "GIT_ALLOW_PROTOCOL": "file"}
+# The only config forms the guard lets reach a source repository: reads.
+READ_CONFIG = {"--get", "--get-all", "--get-regexp", "--list", "-l"}
 
 
 class Refusal(Exception):
@@ -184,6 +186,26 @@ def header(path, fmt):
 
 def lines(items):
     return b"".join(os.fsencode(item) + b"\n" for item in items)
+
+
+def remove_copies(out, result):
+    """The copies are only for the checks; give the space back as each job ends."""
+    for name in ("old.bundle", "new.bundle"):
+        try:
+            (out / name).unlink(missing_ok=True)
+        except OSError:
+            result["copies_left"] = True
+
+
+def heads_missing(repo, heads):
+    """Count heads the source no longer has. Every walk of the heads runs in the source."""
+    missing = 0
+    for oid in heads:
+        try:
+            run(repo, "rev-parse", "--verify", "--quiet", f"{oid}^{{object}}")
+        except git.GitError:
+            missing += 1
+    return missing
 
 
 def closure_size(repo, prerequisites):
@@ -345,6 +367,8 @@ def inspect(folder, out, result, restore_limit, dry):
     size = closure_size(repo, old.prerequisites)
     result["closure_bytes"] = size
     result["peak_bytes"] = 3 * before.size + (size if size <= restore_limit else 0)
+    result["heads_missing"] = heads_missing(repo, old.heads.values())
+    require(not result["heads_missing"], "heads-not-in-source")
     if dry:
         return
     require(free_bytes(out) >= FLOOR + result["peak_bytes"], "low-space")
@@ -360,6 +384,7 @@ def inspect(folder, out, result, restore_limit, dry):
         audit(out, repo, fmt, old, original, new, result, restore_limit)
     finally:
         check(result, "untouched", check_unchanged, folder, before)
+        remove_copies(out, result)
 
 
 REQUIRED = {"heads", "prerequisites", "complete", "drops", "verify", "restore", "smaller",
@@ -377,7 +402,8 @@ def examine(folder, out, *, restore_limit=RESTORE_LIMIT, dry=False):
         elif git_dir is None:
             require(args[:2] == ("bundle", "list-heads") and cwd == out, "unsafe-git")
         elif git_dir.parent != out:
-            require(args[0] in {"rev-parse", "config", "rev-list", "ls-tree"}
+            require(args[0] in {"rev-parse", "rev-list", "ls-tree"}
+                    or (args[0] == "config" and READ_CONFIG & set(args[1:]))
                     or args[:2] == ("bundle", "verify"), "unsafe-source-command")
 
     try:
@@ -468,6 +494,7 @@ def canary(root, jobs, out, *, restore_limit=RESTORE_LIMIT, dry=False, exclude=f
         require(not any(present(out / job) for job in selected), "output-exists")
     peak = restored = processed = passed = 0
     stopped = False
+    rows = []
     for job in selected:
         if free_bytes(out) < FLOOR:
             stopped = True
@@ -477,6 +504,9 @@ def canary(root, jobs, out, *, restore_limit=RESTORE_LIMIT, dry=False, exclude=f
             target.mkdir(mode=0o700, parents=True)
         result = examine(root / "archive" / job, target, restore_limit=restore_limit, dry=dry)
         peak = max(peak, result.get("peak_bytes", 0))
+        # One row per job, dry runs included, so a refusal can't drop out of the estimate unseen.
+        rows.append({"job_id": job, "verdict": result["verdict"], "reason": result.get("reason"),
+                     "peak_bytes": result.get("peak_bytes")})
         if not dry:
             write_json(target / "result.json", result)
         processed += 1
@@ -486,7 +516,7 @@ def canary(root, jobs, out, *, restore_limit=RESTORE_LIMIT, dry=False, exclude=f
             stopped = True
             break
     return {"processed": processed, "restored": restored, "passed": passed, "peak_bytes": peak,
-            "stopped": stopped,
+            "stopped": stopped, "jobs": rows,
             "verdict": "dry" if dry else "inconclusive" if restored < 3 or stopped else "complete"}
 
 
