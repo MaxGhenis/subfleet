@@ -690,7 +690,7 @@ def test_canary_refuses_excluded_and_held_jobs(case, monkeypatch, listed, held):
 
 
 def test_floor_default_and_option(case, monkeypatch, capsys):
-    assert rb.FLOOR == 58_500_000_000
+    assert rb.FLOOR == 57_000_000_000
     monkeypatch.setattr(rb, "FLOOR", rb.FLOOR)   # main() sets the global; restore it after this test
     root, jobs, out = inputs(case[0])
     monkeypatch.setattr(rb, "free_bytes", lambda _: 60_000_000_000)
@@ -701,10 +701,15 @@ def test_floor_default_and_option(case, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == {"error": "invalid-floor"}
     assert rb.main([*args, "--floor-gb", "53"]) == 0       # the lowest floor allowed: Fleet ops' line for this test
     capsys.readouterr()
-    rb.FLOOR = 58_500_000_000
+    rb.FLOOR = 57_000_000_000
+    monkeypatch.setattr(rb, "free_bytes", lambda _: 56_900_000_000)
+    assert rb.main(args) == 1                               # the default floor, 57.0, refuses 56.9 free
+    assert json.loads(capsys.readouterr().out) == {"error": "low-space"}
+    rb.FLOOR = 57_000_000_000
+    monkeypatch.setattr(rb, "free_bytes", lambda _: 60_000_000_000)
     assert rb.main(args) == 0
     capsys.readouterr()
-    assert rb.FLOOR == 58_500_000_000
+    assert rb.FLOOR == 57_000_000_000
 
 
 # Written out, not read from rb.REQUIRED: a shrunken set must not shrink this test with it.

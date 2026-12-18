@@ -7,8 +7,8 @@ for a space estimate. Each non-dry job gets its own new output directory.
 plan needs --exclude: job ids it must not read (a JSON array or one per line;
 the file may be empty). canary refuses any job on an --exclude list. Both
 always exclude a job id containing "d4315" (an evidence hold). The disk floor
-is --floor-gb decimal GB (default 58.5; at least 53.0, Fleet ops' line for this
-test) plus each job's projected peak.
+is --floor-gb decimal GB (default 57.0; at least 53.0, which the canary run passes,
+Fleet ops' line for this test) plus each job's projected peak.
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from subfleet import retention_fs as rfs
 from subfleet import retention_git as git
 from subfleet.retention_delete_guard import ISOLATED_CONFIG
 
-FLOOR = 58_500_000_000
+FLOOR = 57_000_000_000
 MIN_FLOOR = 53_000_000_000
 HELD = ("d4315",)
 RESTORE_LIMIT = 200_000_000
@@ -585,7 +585,7 @@ def main(argv=None):
     trial.add_argument("--exclude", type=Path, help="job ids to refuse")
     for command in (listing, trial):
         command.add_argument("--floor-gb", type=float, default=FLOOR / 1e9,
-                             help="decimal GB that must stay free (default 58.5; at least 53)")
+                             help="decimal GB that must stay free (default 57; at least 53)")
     trial.add_argument("--jobs", type=Path, required=True)
     trial.add_argument("--dry", action="store_true")
     trial.add_argument("--restore-limit-mb", type=int, default=200, help="decimal MB (default 200)")
