@@ -20,7 +20,7 @@ than its folder:
 Submit records them, spelled once (`record`, in `job.submitted` as `depends`).
 Admission reads retention's fence on each (`fenced`), before it prepares the
 workspace and again in the reserving transaction. Retention keeps a tree while a
-live or quarantined job needs a place in it, and while an export to a path in it
+job that has not ended needs a place in it, and while an export to a path in it
 is pending (`live`, `dependents`, `users`): database reads and string operations
 alone, so the selecting and committing transactions read them too. Paths are
 compared `folders.fold`ed, so a spelling in another case or Unicode form than
@@ -41,7 +41,6 @@ import os
 import stat
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
-from pathlib import Path
 from typing import Any
 
 from . import folders
@@ -62,16 +61,15 @@ _ALTERNATE_LINE_LIMIT = 1024 * 1024
 #: How deep alternates are followed; git follows them five levels deep.
 _ALTERNATES_DEPTH = 5
 
+_TERMINAL = "('succeeded','failed','cancelled','lost')"
 #: The first `job.submitted` of a job, by its events in order (`events_job`;
 #: `+kind` keeps SQLite off `events_kind`, which walks every submit ever made).
 _SUBMITTED = ("(SELECT e.data_json FROM events e WHERE e.job_id = {job} AND +e.kind = 'job.submitted' "
               "ORDER BY e.event_id LIMIT 1)")
-#: Quarantine can outlive the job (lost). The partial attempts index finds
-#: these few jobs without looking through the history of ended attempts.
+#: Jobs that have not ended, with what submit recorded beside each.
 _LIVE = ("SELECT job_id, workdir, worktree, review_root, out_path, "
          + _SUBMITTED.format(job="jobs.job_id") + " AS submitted "
-         "FROM jobs WHERE state IN ('queued','running','waiting') "
-         "OR job_id IN (SELECT job_id FROM attempts WHERE state='quarantined')")
+         f"FROM jobs WHERE state NOT IN {_TERMINAL}")
 #: Legacy discovery includes terminal jobs for as long as they hold an export.
 _DISCOVERING = (_LIVE + " OR job_id IN (SELECT holder FROM leases "
                 "WHERE lease_key >= 'out:' AND lease_key < 'out;')")
@@ -526,7 +524,7 @@ class Places(dict):
     """A path census with incomplete discoveries kept beside, never among, paths.
 
     `legacy` fills this outside transactions; `live` carries forward failures
-    while the relevant job is live, quarantined or exporting, using database reads alone.
+    only while the relevant job is live or exporting, using database reads alone.
     """
 
     def __init__(self):
@@ -534,39 +532,8 @@ class Places(dict):
         self.incomplete: dict[str, list[dict[str, str]]] = {}
 
 
-# Read the first submission by job, even for a turn whose rows have retired.
-# json_each binds one list without depending on SQLite's variable limit.
-_GIT_SUBMISSIONS = ("SELECT ids.value AS job_id, " + _SUBMITTED.format(job="ids.value")
-                    + " AS submitted FROM json_each(?) ids")
-
-
-def recorded_git(read: Read, job_ids: Iterable[str], root: str) -> dict[str, set[str]]:
-    """Recorded Git paths inside the state root, keyed by borrower. No I/O
-    beyond the database. A job borrows only what its submission recorded."""
-    ids = list(job_ids)
-    found: dict[str, set[str]] = {}
-    top = key(root)
-    if ids:
-        for row in read(_GIT_SUBMISSIONS, (json.dumps(ids),)):
-            for role, path in needed(_loads(row["submitted"])) or ():
-                if role == GIT and folders.within(place := key(path), top):
-                    found.setdefault(row["job_id"], set()).add(place)
-    return found
-
-
-def git_borrowers(job: Mapping[str, Any], root: Path, users: dict[str, set[str]]) -> set[str]:
-    """Which other checkouts depend on storage in either directory we move."""
-    job_id = job["job_id"]
-    found = set(users.get(key(str(root / "jobs" / job_id)), ()))
-    if not job["in_place"] and job["sandbox"] == "workspace-write":
-        tree = job["worktree"] or root / "worktrees" / job_id
-        found.update(users.get(key(str(tree)), ()))
-    found.discard(job_id)
-    return found
-
-
 def legacy(read: Read) -> Places:
-    """job id -> the places a live, quarantined or exporting job, queued before submit
+    """job id -> the places a live or exporting job, queued before submit
     recorded `depends`, needs (`record`, read now). Filesystem work: retention
     calls it once a pass, outside any transaction, spelling the legacy workdir
     too: release no longer caches job.folder_spelled between admission looks.
@@ -585,7 +552,7 @@ def legacy(read: Read) -> Places:
 
 
 def live(read: Read, legacy_places: Mapping[str, Iterable[str]] | None = None) -> Places:
-    """job id -> the places (`key`ed) of each unfinished or quarantined job: its
+    """job id -> the places (`key`ed) of each job that has not ended: its
     workdir, worktree, review root and `-o` path as its row holds them, its
     folder as submit recorded it (or admission spelled it, for an older job), and
     `depends`; and of each job whose export is pending, its `-o` path. Database

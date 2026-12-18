@@ -161,11 +161,7 @@ def survey(root: Path, *, sizes: bool = True, holders: bool = True, sample_throu
     try:
         jobs = list(reversed(store.list_jobs()))
         reasons = ret._pin_reasons(store, set(), None, pins=None, turn_keep_s=turn_keep_s,
-                                   notice_keep_s=notice_keep_s, hosted=ret.nested_hosts(jobs, root), root=root,
-                                   borrowed=ret.GitBorrowers(store, jobs, root, 0))
-        cycles = {job: reason for job, reason in reasons.items() if reason.startswith("git-borrow-cycle:")}
-        if cycles:
-            report["git_borrow_cycles"] = cycles
+                                   notice_keep_s=notice_keep_s, hosted=ret.nested_hosts(jobs, root), root=root)
         journals = rarch.journals(root)
         live_trees = [job.get("worktree") for job in jobs] + [
             j.get("worktree") for j in journals.values() if isinstance(j, dict)]
@@ -644,8 +640,7 @@ def sample(root: Path, n: int = 20, *, hash_budget: int = 512 << 20,
         # would keep every such job for ever, the rule before D-NOTICE-KEEP1.
         reasons = ret._pin_reasons(store, set(), None, pins=None, turn_keep_s=0,
                                    notice_keep_s=float(budget["notice_keep_days"]) * 86400,
-                                   hosted=ret.nested_hosts(jobs, root), root=root,
-                                   borrowed=ret.GitBorrowers(store, jobs, root, 0))
+                                   hosted=ret.nested_hosts(jobs, root), root=root)
         salvage: dict[str, dict[str, str]] = defaultdict(dict)
         for row in store.query("SELECT r.path,r.sha256,a.job_id FROM artifacts r JOIN attempts a USING(attempt_id) "
                                "WHERE r.role='salvage' ORDER BY r.artifact_id"):
