@@ -430,6 +430,8 @@ HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "operations-command": ("unknown operator command", None),
     # Retention's delete path (C-8.7, d2660).
     "retention-delete-action": ("retention delete: action must be dry-run, apply, status or stop", None),
+    "retention-delete-off": ("retention delete: --apply is turned off in this release",
+                             "use subfleet retention delete --request FILE --dry-run"),
     "retention-delete-dormant": ("retention delete: retention is dormant (SUBFLEET_RETENTION_DORMANT=1)", None),
     "retention-delete-limit": ("retention delete: --limit must be a positive integer", None),
     "retention-delete-request": ("retention delete: the request is invalid",

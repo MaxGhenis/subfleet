@@ -1,5 +1,9 @@
 """Retention's delete path: remove the kept trees of an operator-approved list of finished jobs (C-8.7, d2660).
 
+This release disables apply in the daemon. The apply and destructive recovery
+logic described below runs only in tests. On restart the daemon stops old
+requests, rolls back whole trees and leaves destructive journals pinned.
+
 Retention's normal path archives a finished job before it deletes anything
 (`retention_archive`), and keeps a job it cannot archive whole: one whose tree
 holds a nested linked worktree (`nested-linked-worktree`), or whose bundle
@@ -137,6 +141,7 @@ GITFILE_LIMIT = 65536
 INDEPENDENT_CHUNK = 200
 #: A journal that could not be finished or rolled back is tried again after this long.
 RETRY_S = 3600.0
+APPLY_OFF = "--apply is turned off in this release"
 GATES = ("listed", "finished", "age", "owned-path", "exclude-top", "exclude-nested", "class", "pins",
          "holders", "locks", "outside", "free-space")
 #: Where else a job can stop: a lease another holder has, or a git root whose
@@ -924,10 +929,12 @@ class DeletePath:
     raise a `BaseException` that is not an `Exception` to stand for the daemon
     being killed there."""
 
-    def __init__(self, store: Any, root: Path, *, holders: Holders | None = None, cwd_pids: CwdPids | None = None,
+    def __init__(self, store: Any, root: Path, *, deletes: bool = False,
+                 holders: Holders | None = None, cwd_pids: CwdPids | None = None,
                  now: Callable[[], datetime] | None = None, clock: Callable[[], float] | None = None,
                  on_step: Callable[[str, str], None] | None = None, log: Any = None):
         self.store = store
+        self.deletes = deletes
         self.root = Path(root).resolve()
         self.base = self.root / marks.DELETE_DIR
         self.holders = holders or lsof_holders
@@ -964,7 +971,10 @@ class DeletePath:
             return None
         if not isinstance(data, dict) or data.get("schema") != SCHEMA or data.get("status") not in STATUSES:
             return None
-        self._reconcile_record(data)
+        # Only a run that can continue needs its canary count reconciled.
+        # Even a legacy run without a baseline must reach the stop in step().
+        if self.deletes:
+            self._reconcile_record(data)
         return data
 
     @staticmethod
@@ -1122,10 +1132,17 @@ class DeletePath:
                     return record
             return None
 
+    def check_mode(self, mode: str) -> None:
+        if mode == "apply" and not self.deletes:
+            raise ProtocolError(f"retention delete: {APPLY_OFF}", Exit.REFUSED,
+                                "use subfleet retention delete --request FILE --dry-run",
+                                reason="retention-delete-off")
+
     def start(self, request: Request, *, mode: str, limit: int | None = None) -> dict[str, Any]:
         """Begin a dry run or an apply (C-8.7). Another one while either runs is
         refused (`Busy`). An apply of the request the last apply ran continues
         it: deleted jobs stay deleted, the others are gated again."""
+        self.check_mode(mode)
         if mode not in ("dry-run", "apply"):
             raise ValueError(mode)
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
@@ -1184,7 +1201,8 @@ class DeletePath:
 
     def status(self) -> dict[str, Any]:
         with self.lock:
-            return {"apply": self._view(self.apply) if self.apply is not None else None,
+            return {"deletes": self.deletes,
+                    "apply": self._view(self.apply) if self.apply is not None else None,
                     "dry_run": self._view(self.dry) if self.dry is not None else None,
                     "journals": sorted(self.journals)}
 
@@ -1237,6 +1255,12 @@ class DeletePath:
         """Resume what a killed daemon left, then do one job of the running request."""
         self.pins, self.explicit, self.turn_keep_s = pins, set(explicit), turn_keep_s
         self.remote_less, self.cancel = remote_less_history_bytes, cancel
+        # Stop before recovery, which can otherwise save an interrupted job
+        # into a still-running record. Journals have their own lifetime.
+        with self.lock:
+            if not self.deletes and self.apply and self.apply["status"] in ("running", "stopping"):
+                self.apply["error"] = APPLY_OFF
+                self._finish(self.apply, "stopped")
         report: dict[str, Any] = {"resumed": []}
         now = self.clock()
         for job_id in sorted(self.journals):
@@ -2460,7 +2484,7 @@ class DeletePath:
     def _resume(self, job_id: str) -> dict[str, Any]:
         """What a killed daemon left of one job: before `removing`, the tree goes
         back whole and the job is recorded `interrupted`; from `removing` on,
-        the deletion is finished."""
+        the deletion is finished only when deletes are enabled."""
         path = self._journal_dir(job_id) / marks.JOURNAL
         try:
             journal = json.loads(rfs.read_regular(path, limit=JOURNAL_LIMIT))
@@ -2480,6 +2504,11 @@ class DeletePath:
             return self._resume_guarded(job_id, journal)
 
     def _resume_guarded(self, job_id: str, journal: dict[str, Any]) -> dict[str, Any]:
+        if not self.deletes and not _before_destructive(journal):
+            self.retry_at[job_id] = self.clock() + RETRY_S
+            if self.log is not None:
+                self.log.warning("retention delete: %s left at %s: %s", job_id, journal["state"], APPLY_OFF)
+            return {"state": journal["state"], "deletes": False}
         excluder = self._journal_excluder(journal)
         try:
             for field in ("worktree", "tombstone"):
@@ -2551,6 +2580,7 @@ def handle(path: DeletePath, args: Any, *, dormant: bool) -> dict[str, Any]:
         return path.status()
     if action == "stop":
         return path.stop()
+    path.check_mode(action)
     if dormant:
         raise ProtocolError("retention delete: retention is dormant (SUBFLEET_RETENTION_DORMANT=1)", Exit.REFUSED,
                             reason="retention-delete-dormant")

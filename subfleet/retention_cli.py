@@ -63,14 +63,18 @@ def add_verbs(sub) -> None:
     outcomes = verbs.add_parser("outcomes", help="retired unread job outcomes, even after their notices expired")
     outcomes.add_argument("--session", required=True, help="the session whose archived outcomes to read")
     outcomes.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    delete = verbs.add_parser("delete", help="delete the kept trees of an approved list of finished jobs (C-8.7)")
+    delete = verbs.add_parser(
+        "delete", help="preview deletion of kept trees (--apply is off in this release)",
+        description="Use --dry-run to preview. The daemon stops unfinished apply lists and rolls back "
+                    "journals before removing. From removing onward it keeps the journal, tombstone and pin. "
+                    "Normal archive and clean-up continue unchanged.")
     delete.add_argument("--request", type=Path, metavar="FILE",
                         help="the request: ruling, jobs, age_exempt, min_age_days, exclude_repositories, min_free_gb")
     action = delete.add_mutually_exclusive_group(required=True)
     action.add_argument("--dry-run", dest="delete_action", action="store_const", const="dry-run",
                         help="gate every job and say what would be deleted and kept; writes nothing")
     action.add_argument("--apply", dest="delete_action", action="store_const", const="apply",
-                        help="delete, one job at a time; the daemon keeps going after a restart")
+                        help="turned off in this release, use --dry-run")
     action.add_argument("--status", dest="delete_action", action="store_const", const="status",
                         help="the request, what each job came to so far, and totals")
     action.add_argument("--stop", dest="delete_action", action="store_const", const="stop",

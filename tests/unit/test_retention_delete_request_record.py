@@ -31,7 +31,7 @@ def data_path(tmp_path):
     root = tmp_path / "state"
     root.mkdir()
     store = CapturedStore()
-    return rd.DeletePath(store, root), store
+    return rd.DeletePath(store, root, deletes=True), store
 
 
 def record_file(path):
@@ -75,7 +75,7 @@ def test_accumulated_results_are_compacted_on_disk_and_keep_totals(data_path):
     assert line["disposition"] == "deleted" and line["run"] == 1 and line["started_at"] == "start"
     assert line["marker"] == str(marks.marker_path(path.root, jobs[0])) and line["details_compacted"]
     assert "keep" not in line and "roots" not in line
-    again = rd.DeletePath(store, path.root)
+    again = rd.DeletePath(store, path.root, deletes=True)
     assert again.status()["apply"]["totals"] == before
     assert again.apply["deleted_this_run"] == 100
 
@@ -145,12 +145,12 @@ def test_new_matching_marker_event_is_counted_once_before_limit_selection(data_p
     req = request("nonexistent-first", "nonexistent-next")
     path.start(req, mode="apply", limit=1)
     marker(path, store, req, req.jobs[0])
-    again = rd.DeletePath(store, path.root)
+    again = rd.DeletePath(store, path.root, deletes=True)
     assert again.apply["deleted_this_run"] == 1 and again._limit_reached(again.apply)
     assert again.apply["results"][req.jobs[0]]["disposition"] == "deleted"
     assert again.status()["apply"]["totals"]["bundle_bytes"] == 23
     again._save()
-    third = rd.DeletePath(store, path.root)
+    third = rd.DeletePath(store, path.root, deletes=True)
     assert third.apply["deleted_this_run"] == 1
     third._resumed(req.jobs[0], {"disposition": "deleted"}, digest=req.digest)
     assert third.apply["deleted_this_run"] == 1
@@ -165,11 +165,11 @@ def test_preexisting_markers_and_old_matching_journals_do_not_count_in_a_new_run
     journal.write_text("{}")
     path.start(req, mode="apply", limit=1)
     assert set(path.apply["deletions_before_run"]) == set(req.jobs[:2])
-    again = rd.DeletePath(store, path.root)
+    again = rd.DeletePath(store, path.root, deletes=True)
     assert again.apply["deleted_this_run"] == 0 and not again._limit_reached(again.apply)
     again._resumed(req.jobs[1], {"job_id": req.jobs[1], "run": 1, "disposition": "deleted"}, digest=req.digest)
     assert again.apply["deleted_this_run"] == 0
-    assert rd.DeletePath(store, path.root).apply["deleted_this_run"] == 0
+    assert rd.DeletePath(store, path.root, deletes=True).apply["deleted_this_run"] == 0
 
 
 def test_other_request_evidence_never_counts_or_overwrites_current_results(data_path):
@@ -178,7 +178,7 @@ def test_other_request_evidence_never_counts_or_overwrites_current_results(data_
     path.start(req, mode="apply", limit=1)
     other = request(*req.jobs, ruling="different fixture ruling")
     marker(path, store, other, req.jobs[0])
-    again = rd.DeletePath(store, path.root)
+    again = rd.DeletePath(store, path.root, deletes=True)
     again._resumed(req.jobs[0], {"disposition": "deleted"}, digest=other.digest)
     assert again.apply["deleted_this_run"] == 0 and again.apply["results"][req.jobs[0]] is None
 
@@ -195,7 +195,7 @@ def test_unprovable_active_restart_fails_closed(data_path, legacy, alter_event):
         facts = marker(path, store, req, req.jobs[0], event=alter_event)
         if alter_event:
             store.events[req.jobs[0]] = json.dumps({**facts, "ended_at": "different"})
-    again = rd.DeletePath(store, path.root)
+    again = rd.DeletePath(store, path.root, deletes=True)
     assert again.apply["status"] == "failed" and "reconciliation refused" in again.apply["error"]
     assert again._active() is None
 

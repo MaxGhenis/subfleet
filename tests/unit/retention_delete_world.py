@@ -34,6 +34,7 @@ STEP = {"remote_less_history_bytes": 10 ** 12}
 
 
 def delete_path(w: World, **kwargs: Any) -> rd.DeletePath:
+    kwargs.setdefault("deletes", True)
     kwargs.setdefault("holders", lambda watches, cancel=None: {})
     kwargs.setdefault("cwd_pids", lambda path: frozenset())
     return rd.DeletePath(w.store, w.root, **kwargs)
