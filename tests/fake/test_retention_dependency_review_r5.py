@@ -7,6 +7,7 @@ import pytest
 
 from subfleet import dependencies, folders, retention_archive as rarch
 from tests.fake.test_retention_dependency_review_r2 import world, reader, maintain
+from tests.fake.test_retention_dependency_review_r4 import check_exporting_borrower
 from tests.unit.retention_world import git
 from tests.unit.test_retention_dependency_units import repo
 
@@ -92,7 +93,7 @@ def test_initial_objects_stable_through_each_entry(world, monkeypatch, layout, s
         assert "worktree-in-use" in result["pin_reasons"]["owner"]
         assert git(outside, "show", commit + ":owner-only.txt") == "R5 owner-only storage"
     else:
-        assert "owner" in result["pruned"] and not tree.exists(), result
+        check_exporting_borrower(world, tree, result, outside, commit + ":owner-only.txt", "R5 owner-only storage")
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
@@ -317,7 +318,7 @@ def test_pointer_path_whitespace_keeps_the_storage_git_reads(world, monkeypatch,
         assert folders.canonical(owner / ".git" / "objects") in recorded["git"]
         assert git(outside, "show", commit + ":owner-only.txt") == "R5 owner-only storage"
     else:
-        assert "owner" in result["pruned"] and not tree.exists(), result
+        check_exporting_borrower(world, tree, result, outside, commit + ":owner-only.txt", "R5 owner-only storage")
 
 
 # The fixture reserves only fake attempts; it launches no daemon process/provider.

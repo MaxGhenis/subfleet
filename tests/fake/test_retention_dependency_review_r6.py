@@ -3,6 +3,7 @@ import pytest
 
 from subfleet import dependencies, folders
 from tests.fake.test_retention_dependency_review_r2 import world, reader, maintain
+from tests.fake.test_retention_dependency_review_r4 import check_exporting_borrower
 from tests.fake.test_retention_dependency_review_r5 import source
 from tests.unit.retention_world import git
 from tests.unit.test_retention_dependency_units import repo
@@ -52,7 +53,7 @@ def test_empty_common_target_keeps_the_own_store_git_reads(world, named, state, 
         assert folders.canonical(owner / ".git" / "objects") in recorded["git"]
         assert git(outside, "show", commit + ":owner-only.txt") == "R5 owner-only storage"
     else:
-        assert "owner" in result["pruned"] and not tree.exists(), result
+        check_exporting_borrower(world, tree, result, outside, commit + ":owner-only.txt", "R5 owner-only storage")
 
 
 @pytest.mark.parametrize("layout", ["gitfile", "commondir"])

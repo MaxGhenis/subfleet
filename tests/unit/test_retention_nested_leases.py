@@ -3,8 +3,8 @@
 A detached in-place writer in `<wt>/vendor/lib`, a repository nested in job J's
 allocated worktree `<wt>`, holds `worktree:<wt>/vendor/lib` (C-6.5). When its
 attempt is quarantined its job is `lost` and keeps that lease (daemon
-`_quarantine`), so #76's `worktree-in-use` pin, which counts only jobs not yet
-ended, no longer keeps J. The `worktree-lease` pin matched the worktree itself
+`_quarantine`). Before D-GIT-BORROW1 the `worktree-in-use` pin no longer
+kept J in that case. The `worktree-lease` pin matched the worktree itself
 only, and the selecting transaction checked only `worktree:<wt>`, so retention
 archived J and deleted its tree under the writer's folder (review of 31048e67,
 F3, probe C; the same on 8a112986 and on ceb1f15f).
@@ -27,7 +27,7 @@ from subfleet import folders, retention
 from subfleet import retention_archive as rarch
 from subfleet.store import Store
 from tests.unit.retention_world import World, snapshot
-from tests.unit.test_retention_shared_folders import NAME, TREE, nested_repository, run
+from tests.unit.test_retention_shared_folders import NAME, TREE, blind_quarantine, nested_repository, run
 
 # One listing a pass (D-HOLDERS-LSOF1): a retirement finishes in the pass after its
 # archive, as the daemon's catch-up runs it; see `catch_up` in tests/conftest.py.
@@ -54,23 +54,28 @@ def writer(world, folder: str, *, state: str = "lost") -> None:
     assert world.store.acquire_lease(folders.exclusive_key(folder), "writer")
 
 
-@pytest.mark.parametrize("writer_state", ["running", "lost"])
-def test_a_writer_in_a_repository_nested_in_the_job_worktree_keeps_it(world, writer_state):
-    """Probe C of the review of 31048e67 (F3): while the writer runs, #76's
-    `worktree-in-use` pin keeps the host; once its attempt is quarantined only
-    its lease says the folder is in use. Failed on 8a112986 for `lost`: the host
-    had no pin reason and was pruned, its tree deleted after being archived."""
+@pytest.mark.parametrize("writer_state,expected", [
+    pytest.param("running", "worktree-in-use", id="running"),
+    pytest.param("lost", "worktree-lease", id="lost"),
+    pytest.param("lost", "worktree-in-use", id="quarantined"),
+])
+def test_a_writer_in_a_repository_nested_in_the_job_worktree_keeps_it(world, monkeypatch, writer_state, expected):
+    """Probe C of the review of 31048e67 (F3). The census keeps the host
+    during both running and quarantined attempts. Check the lease alone
+    too, the guard missing for a lost writer on 8a112986."""
+    if expected == "worktree-lease":
+        blind_quarantine(monkeypatch)
     wt = world.job("host")
     folder = nested_repository(wt)
     writer(world, folder, state=writer_state)
     before = snapshot(wt)
     reasons = retention._pin_reasons(world.store, set(), None)
-    assert reasons["host"] == ("worktree-in-use" if writer_state == "running" else "worktree-lease"), reasons
+    assert reasons["host"] == expected, reasons
     result = run(world)
     assert "host" not in result["pruned"] and "host" in result["protected"], result
     assert snapshot(wt) == before and world.store.get_job("host") and world.admin("host").is_dir()
-    if writer_state == "lost":
-        world.store.release_leases("writer")          # the quarantine is resolved: the lease goes
+    if expected == "worktree-lease":
+        world.store.release_leases("writer")
         result = run(world)
         assert result["pruned"] == ["host"], result   # the writer's quarantined attempt keeps it
         assert not wt.exists() and not world.admin("host").exists()
@@ -79,6 +84,7 @@ def test_a_writer_in_a_repository_nested_in_the_job_worktree_keeps_it(world, wri
 def test_the_census_sees_a_writer_in_a_folder_inside_the_worktree(world, monkeypatch):
     """The pins alone: the selecting and committing transactions' checks are
     blinded, so only `_pin_reasons` can keep the job."""
+    blind_quarantine(monkeypatch)
     wt = world.job("job")
     writer(world, nested_repository(wt))
     before = snapshot(wt)
@@ -116,13 +122,14 @@ def test_a_writer_between_selection_and_transaction_stops_retirement(world, monk
     assert {r["holder"] for r in world.store.list_leases()} == {"writer"}
 
 
-def test_a_recorded_alias_is_kept_by_the_selection_range(world):
+def test_a_recorded_alias_is_kept_by_the_selection_range(world, monkeypatch):
     """The selecting transaction reads the leases on the canonical spelling: with
     `jobs.worktree` recorded in another case, the census (recorded spellings)
     misses a writer's lease inside the tree, and the selecting transaction
-    alone refuses the job, before any of it is archived. Nothing is blinded
+    alone refuses the job, before any of it is archived. Blind only quarantine
     (review of c3cf6a55, F2: a selection on the recorded spelling let the
     retirement begin, and only the commit rolled it back)."""
+    blind_quarantine(monkeypatch)
     wt = world.job("Job")
     alias = wt.with_name(wt.name.swapcase())
     if not alias.exists() or not alias.samefile(wt):
@@ -148,6 +155,7 @@ def test_the_commit_recheck_sees_a_writer_inside_the_tree(world, monkeypatch, re
     `unrecorded`: `jobs.worktree` is spelt in another case, or was never
     recorded, so the pins miss it and only the canonical check on the journal's
     spelling stops the commit (as for turn rows, review of 31048e67, F1)."""
+    blind_quarantine(monkeypatch)
     wt = world.job("Job")
     folder = nested_repository(wt)
     real = folders.exclusive_inside

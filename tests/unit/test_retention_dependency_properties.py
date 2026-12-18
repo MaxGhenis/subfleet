@@ -9,12 +9,14 @@ from __future__ import annotations
 import os
 import tempfile
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 
 from hypothesis import HealthCheck, example, given, settings, strategies as st
 
 from subfleet import dependencies, folders, retention
 from subfleet.store import Store
+from tests.conftest import make_lane
 from tests.fake.test_retention_dependency_spelling import alias_waits
 from tests.unit.test_retention_folded_pin import ID, respelled
 import pytest
@@ -29,7 +31,7 @@ OWNERS = ("first-desk", "k", "free")
 ROLES = ("workdir", "worktree", "review_root", "out_path", "folder", "write_target", "git")
 PLACE = st.tuples(st.integers(0, 3), st.sampled_from(("", "/vendor/lib", "/absent/result.md")),
                   st.integers(0, 3))
-JOB = st.fixed_dictionaries({"state": st.sampled_from(STATES),
+JOB = st.fixed_dictionaries({"state": st.sampled_from(STATES), "present": st.booleans(),
                             **{role: st.none() | PLACE for role in ROLES}})
 OPTIONS = dict(deadline=None, suppress_health_check=[HealthCheck.too_slow])
 
@@ -41,7 +43,15 @@ def job_sets(draw):
     jobs[1]["state"] = draw(st.sampled_from(TERMINAL))
     for n, role in enumerate(ROLES):
         target, below, _ = draw(PLACE)
-        jobs[n % len(jobs)][role] = (target, below, n % 4)
+        job = jobs[-1] if role == "git" else jobs[n % len(jobs)]
+        job[role] = (target, below, n % 4)
+    # A read-only borrower's workdir is its external linked checkout. Keep
+    # a separate workdir dependency in every draw, even with many borrowers.
+    jobs[0]["git"] = None
+    for job in jobs:
+        if job["git"]:
+            job["workdir"] = None
+        job["quarantined"] = job["state"] == "lost" and draw(st.booleans())
     return jobs
 
 
@@ -72,25 +82,41 @@ def place(root, spec, *, git=False):
     return spell(str(base) + ("/vendor/lib/.git/worktrees/external" if git else below), how)
 
 
+@dataclass
+class Evidence:
+    state: str
+    quarantined: bool
+    places: set[str]
+    borrowed: str | None
+
+
 def add(store, root, job, job_id):
     paths = {role: place(root, job[role], git=role == "git") for role in ROLES}
+    checkout = root / "outside" / job_id
+    workdir = str(checkout) if paths["git"] else paths["workdir"] or str(root / "neutral")
     store.add_job(job_id=job_id, request_id=job_id, payload_digest="d", kind="dispatch", state=job["state"],
-                  prompt_path="/p", sandbox="read-only", workdir=paths["workdir"] or str(root / "neutral"),
+                  prompt_path="/p", sandbox="read-only", workdir=workdir,
                   **{role: paths[role] for role in ("worktree", "review_root", "out_path")})
+    if job.get("quarantined"):
+        store.add_attempt(attempt_id=f"{job_id}/a1", job_id=job_id, seq=1, lane_id="fake",
+                          model_requested="nonexistent", state="quarantined")
     data = {role: paths[role] for role in ("folder", "write_target") if paths[role]}
     depends = {role: paths[role] for role in ("review_root", "out_path") if paths[role]}
     if paths["git"]:
-        checkout = root / "outside" / job_id
         checkout.mkdir(parents=True)
         (checkout / ".git").write_text("gitdir: " + paths["git"] + "\n")
         depends["git"] = dependencies.git_storage(str(checkout))
         assert depends["git"], "linked-checkout storage must be recorded"
     data["depends"] = depends
     store.add_event("job.submitted", job_id=job_id, data=data)
-    return {path for path in paths.values() if path}
+    if paths["git"] and not job.get("present", True):
+        checkout.rename(checkout.with_suffix(".gone"))
+    return Evidence(job["state"], job.get("quarantined", False), {path for path in paths.values() if path},
+                    paths["git"] if job.get("present", True) else None)
 
 
 def build(store, root, jobs):
+    store.put_lane(make_lane("fake"))
     (root / "neutral").mkdir()
     for n, name in enumerate(OWNERS):
         tree = root / "worktrees" / name
@@ -102,12 +128,29 @@ def build(store, root, jobs):
         store.add_job(job_id=name, request_id=name, payload_digest="d", kind="dispatch", state="succeeded",
                       prompt_path="/p", sandbox="workspace-write", workdir=str(root / "neutral"),
                       worktree=str(tree) if n != 1 else None)
-    return {f"j{n}": (job["state"], add(store, root, job, f"j{n}")) for n, job in enumerate(jobs)}
+    return {f"j{n}": add(store, root, job, f"j{n}") for n, job in enumerate(jobs)}
 
 
 def reference(evidence, tree):
-    return {job_id for job_id, (state, places) in evidence.items()
-            if state not in TERMINAL and any(inside(path, tree) for path in places)}
+    """Only jobs with rows are in evidence. The transaction's live census
+    and the Git borrowers independently keep a tree, in that order."""
+    live = {job_id for job_id, job in evidence.items()
+            if (job.state not in TERMINAL or job.quarantined) and any(inside(p, tree) for p in job.places)}
+    borrowers = {job_id for job_id, job in evidence.items() if job.borrowed and inside(job.borrowed, tree)}
+    return live, borrowers
+
+
+def pins(store, root):
+    borrowed = retention.GitBorrowers(store, store.list_jobs(), root, 0)
+    return retention._pin_reasons(store, set(), None, root=root, borrowed=borrowed)
+
+
+def expected_pin(live, borrowers):
+    if live:
+        return "worktree-in-use"
+    if borrowers:
+        return "git-borrow: " + ", ".join(sorted(borrowers)[:3])
+    return None
 
 
 def fresh():
@@ -119,7 +162,14 @@ def retire(store, root, evidence):
                                  referenced_job_ids=evidence, holders=lambda *a, **k: {}, batch=100)
 
 
+# A present borrower and a missing checkout target different trees, with
+# no other dependency to mask either side of the rule.
+BORROWERS = [{**dict.fromkeys(ROLES), "state": "succeeded", "git": (n, "", 0), "present": n == 0}
+             for n in range(2)]
+
+
 @settings(max_examples=100, **OPTIONS)
+@example(BORROWERS)
 @given(SETS)
 def test_selection_never_retires_a_tree_any_live_job_needs(jobs):
     with fresh() as directory:
@@ -132,7 +182,8 @@ def test_selection_never_retires_a_tree_any_live_job_needs(jobs):
             assert "free" in selected, result  # Every drawn case exercises real retirement.
             for name in OWNERS:
                 tree = root / "worktrees" / name
-                if reference(evidence, str(tree)):
+                live, borrowers = reference(evidence, str(tree))
+                if live or borrowers:
                     assert name not in selected, result
                     assert (tree / "kept.txt").read_text() == "preserve"
                 else:
@@ -142,6 +193,7 @@ def test_selection_never_retires_a_tree_any_live_job_needs(jobs):
 
 
 @settings(max_examples=100, **OPTIONS)
+@example(BORROWERS)
 @given(SETS)
 def test_python_pins_and_transaction_agree_with_independent_reference(jobs):
     with fresh() as directory:
@@ -149,21 +201,22 @@ def test_python_pins_and_transaction_agree_with_independent_reference(jobs):
         store = Store(root / "subfleet.db")
         try:
             evidence = build(store, root, jobs)
-            pins = retention._pin_reasons(store, set(), None, root=root)
+            reasons = pins(store, root)
             for name in OWNERS:
                 tree = str(root / "worktrees" / name)
-                expected = reference(evidence, tree)
-                assert (pins.get(name) == "worktree-in-use") == bool(expected)
+                live, borrowers = reference(evidence, tree)
+                assert reasons.get(name) == expected_pin(live, borrowers)
                 with store.transaction() as tx:
                     actual = dependencies.dependents(lambda sql, params: tx.execute(sql, params).fetchall(),
                                                      spell(tree, 2), exclude=name)
-                assert set(actual) == expected
+                assert set(actual) == live
             assert "free" in retire(store, root, evidence)["pruned"]
         finally:
             store.close()
 
 
 @settings(max_examples=100, **OPTIONS)
+@example(BORROWERS, "git", 0, "succeeded")
 @given(SETS, st.sampled_from(ROLES), st.integers(0, 3), st.sampled_from(TERMINAL))
 def test_live_dependents_are_monotone_and_the_last_ending_allows_retirement(jobs, role, how, ended):
     with fresh() as directory:
@@ -171,23 +224,32 @@ def test_live_dependents_are_monotone_and_the_last_ending_allows_retirement(jobs
         store = Store(root / "subfleet.db")
         try:
             evidence = build(store, root, jobs)
-            before = retention._pin_reasons(store, set(), None, root=root)
+            before = pins(store, root)
             extra = {**dict.fromkeys(ROLES), "state": "queued", role: (0, "/vendor/lib", how)}
-            add(store, root, extra, "extra")
-            after = retention._pin_reasons(store, set(), None, root=root)
+            evidence["extra"] = add(store, root, extra, "extra")
+            after = pins(store, root)
+            assert set(before).intersection(OWNERS) <= set(after)
             assert {n for n in OWNERS if before.get(n) == "worktree-in-use"} <= {
                 n for n in OWNERS if after.get(n) == "worktree-in-use"}
             assert after["first-desk"] == "worktree-in-use"
             store.update_job("extra", state=ended)
-            final = retention._pin_reasons(store, set(), None, root=root)
-            assert (final.get("first-desk") == "worktree-in-use") == bool(
-                reference(evidence, str(root / "worktrees/first-desk")))
-            for job_id, (state, _) in evidence.items():
-                if state not in TERMINAL:
+            evidence["extra"].state = ended
+            assert pins(store, root).get("first-desk") == expected_pin(
+                *reference(evidence, str(root / "worktrees/first-desk")))
+            for job_id, job in evidence.items():
+                if job.state not in TERMINAL:
                     store.update_job(job_id, state=ended)
-            assert "first-desk" not in retention._pin_reasons(store, set(), None, root=root)
-            result = retire(store, root, [*evidence, "extra"])
-            assert set(OWNERS) <= set(result["pruned"]), result
+                    job.state = ended
+                if job.quarantined:
+                    store.update_attempt(f"{job_id}/a1", state="lost")
+                    job.quarantined = False
+            final = pins(store, root)
+            result = retire(store, root, evidence)
+            for name in OWNERS:
+                live, borrowers = reference(evidence, str(root / "worktrees" / name))
+                assert not live
+                assert final.get(name) == expected_pin(live, borrowers)
+                assert (name in result["pruned"]) == (not borrowers), result
         finally:
             store.close()
 
