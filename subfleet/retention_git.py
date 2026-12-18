@@ -53,7 +53,7 @@ _GIT_CONFIG_KEYS = frozenset(setting.partition("=")[0].lower() for setting in GI
 #: exact value). A guard's check never sees `config`, so only a setting that
 #: changes how Git walks objects for a pack, not what it reads or runs, is
 #: admitted; no key here is one GIT_CONFIG sets (C-8.4).
-_GUARDED_CONFIG = frozenset({("pack.usesparse", "false")})
+_GUARDED_CONFIG = frozenset({("pack.usesparse", "false"), ("pack.usebitmaps", "false")})
 ANCHOR_IDENTITY = {"GIT_AUTHOR_NAME": "subfleet retention", "GIT_AUTHOR_EMAIL": "retention@subfleet.invalid",
                    "GIT_COMMITTER_NAME": "subfleet retention", "GIT_COMMITTER_EMAIL": "retention@subfleet.invalid",
                    "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000"}
@@ -131,7 +131,8 @@ def run(args: Iterable[str], *, git_dir: Path | None = None, cwd: Path | None = 
     A wrapper or Git child can retain the output pipes after its parent dies.
     Kill the whole session's group and bound the final drain as well.
     Per-command config may add keys absent from GIT_CONFIG; under a guard,
-    only the pairs in _GUARDED_CONFIG (`pack.useSparse=false`).
+    only the pairs in _GUARDED_CONFIG (`pack.useSparse=false` and
+    `pack.useBitmaps=false`).
     """
     args = tuple(args)
     config = tuple(config)
