@@ -53,7 +53,7 @@ QUEUED = {"job_id": "j", "state": "queued", "kind": "dispatch"}
 
 
 def test_d_qos_booked1_why_says_an_unhonoured_request_and_why():
-    reason = "qos default requested; caller is not in admission.priority_callers; provider clamped to utility"
+    reason = "qos default requested; caller is not in admission.priority_callers; daemon would decline inherit"
     lines = render.why_queue({**QUEUED, "qos": {"requested": "default", "provider_qos": "utility",
                                                 "reason": reason}})
     # Beside the job's line; every line it said before is still there, in order.
@@ -64,18 +64,18 @@ def test_d_qos_booked1_why_says_an_unhonoured_request_and_why():
 def test_d_qos_booked1_why_names_what_the_last_attempt_was_given():
     lines = render.why_queue({**QUEUED, "state": "running", "class": "priority", "qos": {
         "requested": "default", "provider_qos": "inherit",
-        "reason": "qos default requested; class priority (admission.priority_callers); provider starts unclamped",
+        "reason": "qos default requested; class priority (admission.priority_callers); daemon granted inherit",
         "started": {"seq": 2, "provider_qos": "inherit"}}})
     assert lines == ["Job: j is running", "class priority (admission.priority_callers)",
                      "qos default requested; class priority (admission.priority_callers); "
-                     "provider starts unclamped",
-                     "a2's provider started at inherit (start.json)"]
+                     "daemon granted inherit",
+                     "a2 provider QoS inherit (start.json)"]
 
 
 def test_d_qos_booked1_why_says_nothing_new_for_a_utility_job():
     """The clamp is every job's (C-5.1); only a `default` request has anything to explain."""
     standing = {**QUEUED, "qos": {"requested": "utility", "provider_qos": "utility",
-                                  "reason": "qos utility requested; provider clamped to utility",
+                                  "reason": "qos utility requested; daemon would decline inherit",
                                   "started": {"seq": 1, "provider_qos": "utility"}}}
     assert render.why_queue(standing) == render.why_queue(QUEUED)
     assert not [line for line in render.why_queue(standing) if "qos" in line]

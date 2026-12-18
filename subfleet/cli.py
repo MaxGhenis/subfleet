@@ -2257,6 +2257,8 @@ def _format_job(job: dict[str, Any]) -> str:
                    if attempt.get("outcome_class") else "")
                 + (f" quarantine={attempt.get('quarantine_reason')}"
                    if attempt.get("quarantine_reason") else ""))
+            if qos := attempt.get("qos"):
+                lines.extend("    " + line for line in render.launch_qos_lines(qos))
             capability = render.attempt_shell_text({**job, "attempt": attempt})
             if capability:
                 lines.append("    " + capability)

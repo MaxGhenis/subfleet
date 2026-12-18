@@ -27,7 +27,9 @@ def synthetic(monkeypatch):
     monkeypatch.setattr(daemon.procs, "guardian_disclaim_allowed", lambda: False)
     monkeypatch.setattr(daemon.Daemon, "_registry_read", lambda self: (0, {"found": {"rows": []}, "in_use": False}))
     monkeypatch.setattr(daemon.Daemon, "_workspace", lambda self, job: (job["workdir"], None, None, []))
+    real_launch = daemon.Daemon._launch
     monkeypatch.setattr(daemon.Daemon, "_launch", lambda *args: pytest.fail("no guardian may start"))
+    return real_launch
 
 
 def job(service, name, *, caller=CHOSEN, requested="default", **fields):
@@ -79,7 +81,8 @@ def test_launch_paths(service, callers, caller, requested, kind, granted):
     if requested != "default":
         assert "qos" not in text            # it asked for nothing, so there is nothing to explain
     else:
-        assert ("admission.normal_qos granted" if granted else "provider clamped to utility") in text
+        assert ("daemon granted inherit" if granted else "daemon would decline inherit" if kind == "turn"
+                else "daemon declined inherit") in text
 
 
 def test_finished_ancestor_shares_the_cap_even_after_becoming_priority(service):
@@ -90,7 +93,7 @@ def test_finished_ancestor_shares_the_cap_even_after_becoming_priority(service):
     assert launch(service, child) == INHERIT
     why = service.dispatch("why", {"job_id": child})
     assert why["job"]["class"] == "background"
-    assert "admission.normal_qos granted" in why["text"]
+    assert "eligible under admission.normal_qos; daemon granted inherit" in why["text"]
     service.policy["admission"]["priority_callers"] = [CHOSEN]
     priority = job(service, "nonexistent-priority", caller=OTHER, parent_job_id=parent)
     service._admit()
@@ -155,7 +158,7 @@ def test_a_bumped_job_takes_the_shared_grant_as_priority(service, reverse):
     bumped = job(service, "nonexistent-later-bumped", caller="nonexistent-unlisted-caller")
     service.dispatch("bump", {"job_id": bumped, "caller_session": CHOSEN, "clear": False, "reason": None})
     preview = service.dispatch("why", {"job_id": bumped})["job"]["qos"]
-    assert "class priority (bumped); admission.normal_qos granted" in preview["reason"]
+    assert "class priority (bumped); eligible under admission.normal_qos; daemon would grant inherit" in preview["reason"]
     service._admit()
     assert [row["job_id"] for row in service.store.query("SELECT job_id FROM attempts ORDER BY rowid")] == [
         bumped, ordinary]
@@ -170,7 +173,7 @@ def test_a_bumped_job_takes_the_shared_grant_as_priority(service, reverse):
         assert launch(service, ordinary) == []
     service.dispatch("bump", {"job_id": bumped, "caller_session": CHOSEN, "clear": True, "reason": None})
     assert service._normal_qos_in_use() == 1            # the grant is the attempt's, not the bump's
-    assert "(bumped); admission.normal_qos granted" in service.dispatch("why", {"job_id": bumped})["text"]
+    assert "(bumped); eligible under admission.normal_qos; daemon granted inherit" in service.dispatch("why", {"job_id": bumped})["text"]
 
 
 def test_a_bump_cleared_before_the_launch_leaves_no_grant(service):
@@ -193,7 +196,7 @@ def test_queued_why_leaves_room_for_the_same_preparing_launch_as_the_worker(serv
     assert launch(service, second) == []
     actual = service.dispatch("why", {"job_id": second})["job"]["qos"]
     assert "0 of 1 in use, 1 ahead in admission order" in actual["reason"]
-    assert preview == actual
+    assert preview == {**actual, "reason": actual["reason"].replace("declined", "would decline")}
     assert launch(service, first) == INHERIT
 
 
@@ -226,8 +229,9 @@ def test_priority_cap_explained_in_why_and_show_even_after_release(service):
     assert launch(service, first) == INHERIT
     second = job(service, "nonexistent-clamped")
     reason = ("qos default requested; class priority; no normal-priority grant free (1 of 1 in use); "
-              "provider clamped to utility")
-    assert reason in service.dispatch("why", {"job_id": second})["text"].splitlines()
+              "daemon declined inherit")
+    preview = reason.replace("declined", "would decline")
+    assert preview in service.dispatch("why", {"job_id": second})["text"].splitlines()
     service._admit()
     assert launch(service, second) == []
     finish(service, service.store.list_attempts(first)[0], stamp(1))
@@ -313,14 +317,14 @@ def test_null_policy_leaves_priority_unclamped_without_a_grant(service):
     assert launch(service, name) == INHERIT
     assert service._normal_qos_in_use() == 0
     assert "launch_qos" not in json.loads(service.store.list_attempts(name)[0]["evidence_json"])
-    reason = "qos default requested; class priority (admission.priority_callers); provider starts unclamped"
+    reason = "qos default requested; class priority (admission.priority_callers); daemon would grant inherit"
     assert service.dispatch("why", {"job_id": name})["job"]["qos"]["reason"] == reason
 
 
 def test_three_grants_and_a_full_limit_do_not_delay_any_start(service):
     service.policy["admission"]["normal_qos"]["max_running"] = 3
     names = [job(service, f"nonexistent-batch-{n}") for n in range(4)]
-    assert "admission.normal_qos granted" in service.dispatch("why", {"job_id": names[0]})["text"]
+    assert "eligible under admission.normal_qos; daemon would grant inherit" in service.dispatch("why", {"job_id": names[0]})["text"]
     assert service._normal_qos_in_use() == 0
     service._admit()
     assert [launch(service, name) for name in names] == [INHERIT, INHERIT, INHERIT, []]
@@ -348,14 +352,14 @@ def test_workers_share_last_grant_and_why_keeps_the_actual_rule(service, monkeyp
         results = list(workers.map(race, names))
     assert results == [INHERIT, []]
     winner, other = names
-    assert "admission.normal_qos granted" in service.dispatch("why", {"job_id": winner})["text"]
+    assert "eligible under admission.normal_qos; daemon granted inherit" in service.dispatch("why", {"job_id": winner})["text"]
     full = "1 of 1 normal-priority starts are in use"
     status = service.dispatch("daemon.status", {})
     assert status["normal_qos"] == {"in_use": 1, "max_running": 1}
     assert full in status["status"] and full in cli.format_status(status)
     service.store.update_attempt(service.store.list_attempts(winner)[0]["attempt_id"], state="succeeded")
     why = service.dispatch("why", {"job_id": other})
-    assert "no normal-priority grant free" in why["text"] and "clamped to utility" in why["text"]
+    assert "no normal-priority grant free" in why["text"] and "daemon declined inherit" in why["text"]
     assert service._normal_qos_in_use() == 0
 
 
@@ -504,8 +508,8 @@ def test_why_claims_no_grant_for_a_launch_that_recorded_none(service):
     start.mkdir(parents=True, exist_ok=True)
     (start / "start.json").write_text(json.dumps({"provider_qos": "utility"}))
     why = service.dispatch("why", {"job_id": old})
-    assert why["job"]["qos"]["provider_qos"] == "utility"
-    assert "a1's provider started at utility (start.json)" in why["text"]
+    assert why["job"]["qos"]["provider_qos"] is None
+    assert "a1 provider QoS utility (start.json)" in why["text"]
 
 
 def test_a_claim_without_a_guardian_ends_at_a_restart(service):
@@ -534,7 +538,7 @@ def test_abandoned_start_frees_grant_and_retry_rechecks_callers(service):
     service._unlaunched(attempt, "starting-no-receipt", census=daemon.procs.Containment())
     assert service._normal_qos_in_use() == 0
     service.policy["admission"]["normal_qos"]["callers"] = [OTHER]
-    assert "clamped to utility" in service.dispatch("why", {"job_id": name})["text"]
+    assert "would decline inherit" in service.dispatch("why", {"job_id": name})["text"]
     service._admit()
     assert len(service.store.list_attempts(name)) == 2
     assert launch(service, name) == []
@@ -690,6 +694,8 @@ def test_a_launch_that_starts_no_guardian_gives_the_grant_back(launch_state, mon
     monkeypatch.setattr(daemon_, "_spawn_guardian", refuse)
     daemon_._launch(attempt)
     assert seen == [1] and daemon_._normal_qos_in_use() == 0
+    [shown] = daemon_.dispatch("show", {"job_id": job_id})["attempts"]
+    assert "daemon granted inherit" in shown["qos"]["reason"] and shown["qos"]["started"] is None
     assert AttemptState(daemon_.store.get_attempt(attempt["attempt_id"])["state"]).terminal
 
 
@@ -708,3 +714,225 @@ def test_an_attempt_that_ended_before_its_claim_starts_nothing(launch_state):  #
     assert not daemon_._pending_launches
     assert not [c for c, _ in calls if list(c)[1:3] == ["-m", "subfleet.guardian"]]
     assert daemon_._normal_qos_in_use() == 0
+
+
+def survivor(service, *, state="starting"):
+    """An uncapped launch whose gate opened before the new daemon took over."""
+    settings = service.policy["admission"]
+    settings.update(priority_callers=[CHOSEN], normal_qos=None)
+    old = job(service, "nonexistent-uncapped")
+    service._admit()
+    assert launch(service, old) == INHERIT
+    [attempt] = service.store.list_attempts(old)
+    service.store.update_attempt(attempt["attempt_id"], state=state)
+    service._pending_launches.clear()
+    settings.update(priority_callers=[], normal_qos={"callers": "*", "max_running": 1})
+    directory = daemon.attempt_dir(service.root, old, attempt["seq"])
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / "start.json"
+
+
+def test_restart_holds_undecided_start(service):
+    receipt = survivor(service)
+    save_policy(service)
+    service.close()
+    restarted = daemon.Daemon(service.root)
+    try:
+        other = job(restarted, "nonexistent-contender")
+        restarted._admit()
+        assert launch(restarted, other) == [], "undecided start lost its slot"
+        receipt.write_text('{"provider_qos":"inherit"}')
+        assert restarted._normal_qos_in_use() == 1
+        receipt.write_text('{"provider_qos":"utility"}')
+        assert restarted._normal_qos_in_use() == 0
+    finally:
+        restarted.close()
+
+
+def test_receipt_error_holds_grant(service, monkeypatch):
+    receipt = survivor(service, state="running")
+    receipt.write_text('{"provider_qos":"inherit"}')
+    other = job(service, "nonexistent-contender")
+    service._admit()
+    read = service._read_json
+
+    def unreadable(path):
+        if path == receipt:
+            raise OSError("synthetic read error")
+        return read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_read_json", unreadable)
+        assert launch(service, other) == [], "receipt error freed a grant"
+    assert service._normal_qos_in_use() == 1
+    receipt.write_text('{"provider_qos":"utility"}')
+    assert service._normal_qos_in_use() == 0
+
+
+def test_transient_lookup_preserves_reservation(service, synthetic, monkeypatch):
+    import sqlite3
+
+    name = job(service, "nonexistent-lookup", max_attempts=1)
+    service._admit()
+    [attempt] = service.store.list_attempts(name)
+    aid = attempt["attempt_id"]
+
+    def busy(job_id):
+        raise sqlite3.OperationalError("synthetic busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_launch", synthetic.__get__(service))
+        patch.setattr(service, "_job", busy)
+        with pytest.raises(sqlite3.OperationalError):
+            service._process_attempt(aid)
+        assert aid in service._pending_launches, "transient lookup dropped the reservation"
+    retried = []
+    monkeypatch.setattr(service, "_launch", lambda row: retried.append(row["attempt_id"]))
+    service._process_attempt(aid)
+    assert retried == [aid]
+
+
+def test_bump_cleared_during_receipt_scan(service, monkeypatch):
+    service.policy["admission"].update(bump_callers=[CHOSEN], normal_qos={"callers": [], "max_running": 1})
+    name = job(service, "nonexistent-cleared")
+    args = {"job_id": name, "caller_session": CHOSEN, "reason": None}
+    service.dispatch("bump", {**args, "clear": False})
+    service._admit()
+    scan = service._inherited_starts
+
+    def clear():
+        result = scan()
+        service.dispatch("bump", {**args, "clear": True})
+        return result
+
+    monkeypatch.setattr(service, "_inherited_starts", clear)
+    assert launch(service, name) == [], "claim used a cleared bump"
+    [attempt] = service.store.list_attempts(name)
+    assert "bumped" not in json.loads(attempt["evidence_json"])["launch_qos"]
+
+
+def test_loss_waiting_for_cwd_keeps_grant(service):
+    first = job(service, "nonexistent-holder")
+    second = job(service, "nonexistent-contender")
+    service._admit()
+    assert launch(service, first) == INHERIT
+    [attempt] = service.store.list_attempts(first)
+    aid = attempt["attempt_id"]
+    # _lost has dated the loss but a working-directory holder delays settlement.
+    service.store.update_attempt(aid, state="running", finished_at=stamp(2), killed_by="cancel")
+    assert launch(service, second) == [], "finished_at released an active grant"
+    for state, expected in (("finalizing", 1), ("quarantined", 1), ("lost", 0)):
+        service.store.update_attempt(aid, state=state)
+        assert service._normal_qos_in_use() == expected
+
+
+def test_why_during_own_claim(service, monkeypatch):
+    name = job(service, "nonexistent-changing")
+    lookup = service._job
+
+    def admit():
+        service._admit()
+        assert launch(service, name) == INHERIT
+        directory = daemon.attempt_dir(service.root, name, 1)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "start.json").write_text('{"provider_qos":"inherit"}')
+
+    def race(job_id):
+        row = lookup(job_id)
+        monkeypatch.setattr(service, "_job", lookup)
+        worker.submit(admit).result(timeout=30)
+        return row
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        monkeypatch.setattr(service, "_job", race)
+        why = service.dispatch("why", {"job_id": name})["job"]
+    assert why["qos"]["provider_qos"] == "inherit", "why counted its own grant"
+    assert bool(why["qos"]["started"]) == (why["state"] == "running")
+
+
+def test_disabled_policy_previews_current_rule(service):
+    name = job(service, "nonexistent-former-grant")
+    service._admit()
+    assert launch(service, name) == INHERIT
+    directory = daemon.attempt_dir(service.root, name, 1)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "start.json").write_text('{"provider_qos":"inherit"}')
+    service.policy["admission"]["normal_qos"] = None
+    qos = service.dispatch("why", {"job_id": name})["job"]["qos"]
+    assert qos["provider_qos"] == "utility", "why reused a disabled policy's grant"
+    assert qos["started"] == {"seq": 1, "provider_qos": "inherit"}
+
+
+def test_reports_distinguish_decision_from_receipt(service):
+    first = job(service, "nonexistent-winner")
+    service._admit()
+    assert launch(service, first) == INHERIT
+    other = job(service, "nonexistent-override")
+    preview = service.dispatch("why", {"job_id": other})["job"]["qos"]
+    assert "would decline inherit" in preview["reason"], "preview asserts a provider outcome"
+    service._admit()
+    assert launch(service, other) == []
+    directory = daemon.attempt_dir(service.root, other, 1)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "start.json").write_text('{"provider_qos":"inherit"}')
+    for activity in (False, True):
+        for shown in (service.dispatch("show", {"job_id": other, "activity": activity}),
+                      Offline(service.root).show_job(other, activity=activity)):
+            [attempt] = shown["attempts"]
+            assert "daemon declined inherit" in attempt["qos"]["reason"]
+            text = cli._format_job(shown)
+            assert "daemon declined inherit" in text and "provider QoS inherit (start.json)" in text
+            assert attempt["qos"]["provider_qos"] == "utility"
+            assert attempt["qos"]["started"] == {"seq": 1, "provider_qos": "inherit"}
+    why = service.dispatch("why", {"job_id": other})
+    assert "daemon declined inherit" in why["text"] and "provider QoS inherit (start.json)" in why["text"]
+
+
+def test_surviving_retry_receipts_count_each_attempt(service):
+    for state in ("running", "finalizing"):
+        name = job(service, "nonexistent-retry-" + state, state="running")
+        service.store.add_attempt(attempt_id=name + "/a2", job_id=name, seq=2, lane_id="codex-1",
+                                  model_requested="astra", state=state, evidence_json=None)
+        directory = daemon.attempt_dir(service.root, name, 2)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "start.json").write_text('{"provider_qos":"inherit"}')
+    assert service._normal_qos_in_use() == 2
+
+
+def test_pending_order_filters_and_counts_all_eligible_jobs(service):
+    parent = job(service, "nonexistent-ancestor", state="succeeded")
+    pending = set()
+    for kind in ("child", "peer", "plain", "cancelled", "abandoned"):
+        name = job(service, "nonexistent-" + kind, caller=OTHER, state="running",
+                   requested="utility" if kind == "plain" else "default",
+                   parent_job_id=parent if kind == "child" else None,
+                   cancel_requested_at=stamp(0) if kind == "cancelled" else None)
+        aid = service.store.add_attempt(attempt_id=name + "/a1", job_id=name, seq=1,
+                                        lane_id="codex-1", model_requested="astra")
+        if kind != "abandoned":
+            pending.add(aid)
+    assert service._normal_qos_ahead(None, pending) == 1  # only the child matches through its parent
+    service.policy["admission"]["normal_qos"]["callers"] = "*"
+    assert service._normal_qos_ahead(None, pending) == 2
+
+
+def test_bump_expires_at_its_deadline(service, monkeypatch):
+    service.policy["admission"]["bump_callers"] = [CHOSEN]
+    name = job(service, "nonexistent-deadline")
+    grant = service.dispatch("bump", {"job_id": name, "caller_session": CHOSEN, "clear": False, "reason": None})
+    assert service._bumped_now([name]) == {name}
+    monkeypatch.setattr(daemon, "utcnow", lambda: grant["expires_at"])
+    assert not service._bumped_now([name])
+
+
+def test_claim_refreshes_launch_evidence(service):
+    name = job(service, "nonexistent-evidence")
+    service._admit()
+    [attempt] = service.store.list_attempts(name)
+    service._launch_qos(service.store.get_job(name), attempt)
+    assert attempt["evidence_json"] == service.store.get_attempt(attempt["attempt_id"])["evidence_json"]
+
+
+def test_boolean_grant_limit_is_invalid_evidence():
+    raw = '{"launch_qos":{"rule":"admission.normal_qos","provider_qos":"utility","in_use":1,"max_running":true}}'
+    assert scheduler.recorded_launch_qos(raw) is None

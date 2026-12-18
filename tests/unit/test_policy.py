@@ -655,6 +655,7 @@ def test_normal_qos_callers(tmp_path, policy_data, callers, expected):
     *[(value, "") for value in (True, 1, "*", [])],
     ({}, ".callers"), ({"callers": "*"}, ".max_running"),
     ({"callers": "*", "max_running": 1, "extra": False}, ".extra"),
+    ({"callers": "*", "max_running": 1, " callers": []}, ". callers"),
     *[({"callers": value, "max_running": 2}, ".callers")
       for value in (None, "nonexistent", " * ", False, {}, [1], [None], [" "], ["ok", ""])],
     *[({"callers": "*", "max_running": value}, ".max_running")
