@@ -585,7 +585,7 @@ def main(argv=None):
     trial.add_argument("--exclude", type=Path, help="job ids to refuse")
     for command in (listing, trial):
         command.add_argument("--floor-gb", type=float, default=FLOOR / 1e9,
-                             help="decimal GB that must stay free (default 58.5; at least 57)")
+                             help="decimal GB that must stay free (default 58.5; at least 53)")
     trial.add_argument("--jobs", type=Path, required=True)
     trial.add_argument("--dry", action="store_true")
     trial.add_argument("--restore-limit-mb", type=int, default=200, help="decimal MB (default 200)")
