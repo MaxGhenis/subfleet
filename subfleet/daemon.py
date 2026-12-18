@@ -6662,12 +6662,21 @@ class Daemon:
                 "kept": [-notice_id for notice_id in wanted if notice_id not in withdrawn]}
 
     def _retention_pins(self):
-        """Keep the ledger until its starts leave C-6.18's restart window.
+        """Keep outstanding counted history and starts in C-6.18's restart window.
 
         Retention asks this again inside its deleting transaction, so neither
         a new start nor enabling the policy during an archive can erase it.
         """
         pins = self.conversations.retention_pins()
+        # Do not free a job id while an inspection or a terminal retry still
+        # owes history for it. An empty pacing clock alone needs no pin.
+        claims = _counted_claims(self)
+        with claims.changed:
+            audits = self.__dict__.get("_counted_audits", {})
+            counted = {batch.job_id for batch in audits.values() if batch.pids or batch.expired}
+            counted.update(aid.rsplit("/", 1)[0] for aid in claims.deadlines)
+        if counted:
+            pins = set(pins) | counted
         cfg = ramp_settings(self.policy)
         if not cfg["enabled"]:
             return pins
@@ -12571,6 +12580,18 @@ class Daemon:
         guardian = a["guardian_pid"]
         if not table.is_process(guardian, a["boot_id"], a["proc_start"], legacy=True):
             return
+        aid = a["attempt_id"]
+        audits = self.__dict__.setdefault("_counted_audits", {})
+        claims = _counted_claims(self)
+        # A live inspection after a terminal observation belongs to a reused
+        # id. Check once at entry: a deadline first set during this inspection
+        # (even during the ownership write) still belongs to this attempt.
+        with claims.changed:
+            if aid in claims.deadlines:
+                claims.changed.wait_for(lambda: aid not in claims.active)
+                if aid in claims.deadlines:
+                    del claims.deadlines[aid]
+                    audits.pop(aid, None)
         evidence = json.loads(a["evidence_json"] or "{}")
         members = ({pid: table.identity(pid) for pid in table.group(a["pgid"])}
                    if table.rows[guardian][1] == a["pgid"] else {})
@@ -12627,15 +12648,13 @@ class Daemon:
                         expired[pid_text] = known
             absent = {pid: value for pid, value in absent.items() if pid not in expired}
             aging = absent != previous
-        aid = a["attempt_id"]
-        audits = self.__dict__.setdefault("_counted_audits", {})
         for key, kind, found in (("owned_identities", "attempt.processes_recorded", fresh_owned),
                                   ("counted_identities", "attempt.counted_recorded", counted)):
             dropping = expired if key == 'counted_identities' else {}
             age_changed = key == 'counted_identities' and aging
             if not found and not dropping and not age_changed:
                 continue
-            claim = (_counted_claims(self).inspection(aid) if key == "counted_identities"
+            claim = (claims.inspection(aid) if key == "counted_identities"
                      else contextlib.nullcontext())
             with claim:
                 next_audit = None
@@ -12672,7 +12691,8 @@ class Daemon:
                     tx.execute("UPDATE attempts SET evidence_json=? WHERE attempt_id=?",
                                (encoded, a["attempt_id"]))
                 if next_audit is not None:
-                    audits[aid] = next_audit
+                    with claims.changed:
+                        audits[aid] = next_audit
             a["evidence_json"] = encoded
             if observed is not None:
                 writes[a['attempt_id']] = observed_at

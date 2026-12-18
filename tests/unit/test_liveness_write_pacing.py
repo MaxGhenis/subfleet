@@ -527,6 +527,59 @@ def test_quiet_inspection_drains_a_burst_at_the_boundary(daemon, monkeypatch):
     assert not liveness_events(daemon)
 
 
+def test_quiet_drain_uses_sample_before_slow_ownership_commit(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    transaction = daemon.store.transaction
+
+    @contextmanager
+    def slow_ownership(kind, **kwargs):
+        with transaction(kind, **kwargs) as tx:
+            yield tx
+            if kind == "attempt.processes_recorded":
+                clock.set(61)
+
+    monkeypatch.setattr(daemon.store, "transaction", slow_ownership)
+    clock.set(59)
+    daemon._record_owned(attempt(daemon), table(extra_owned=True, escaped=(4401, 4402)))
+    assert clock.seconds == 61
+    assert counted_rows(daemon) == [{"pids": [4400]}]
+    daemon._record_owned(attempt(daemon), table(extra_owned=True, escaped=(4401, 4402)))
+    assert counted_rows(daemon)[1:] == [{"pids": [4401, 4402], "expired_pids": [4400]}]
+
+
+def test_inspection_waits_only_for_its_own_claim(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    claims = daemon._counted_claims
+    other = "synthetic-other/a1"
+    claims.active.update((ATTEMPT, other))
+    waited = []
+
+    def finish_flush(timeout=None):
+        # Complete just this attempt's forced flush at the condition wait.
+        assert ATTEMPT in claims.active, "inspection waited for another attempt"
+        waited.append(ATTEMPT)
+        daemon._counted_audits[ATTEMPT] = daemon_module._CountedAudit(JOB, clock.seconds)
+        claims.release(ATTEMPT)
+
+    monkeypatch.setattr(claims.changed, "wait", finish_flush)
+    daemon._record_owned(attempt(daemon), table(escaped=(4401, 4402, 4403)))
+    assert waited == [ATTEMPT]
+    assert claims.active == {other}
+    assert daemon._counted_audits[ATTEMPT].pids == (4403,)
+
+
+def test_live_flush_skips_an_active_claim(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    claims = daemon._counted_claims
+    claims.active.add(ATTEMPT)
+    daemon._flush_counted(ATTEMPT)
+    assert counted_rows(daemon) == [{"pids": [4400]}]
+    assert ATTEMPT in claims.active
+
+
 def test_counted_caps_apply_to_first_paced_and_flushed_rows(daemon, monkeypatch):
     clock = Clock(monkeypatch)
     for t, start in [(0, 10000), (1, 11000), (2, 12000), (60, 13000), (61, 14000)]:
@@ -717,9 +770,97 @@ def terminal_with_busy_writer(daemon):
         writer.close()
 
 
+def test_terminal_history_pins_job_and_cannot_follow_reused_id(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    store = daemon.store
+    job = store.one("SELECT * FROM jobs WHERE job_id=?", (JOB,))
+    row = store.one("SELECT * FROM attempts WHERE attempt_id=?", (ATTEMPT,))
+    daemon.conversations = SimpleNamespace(retention_pins=lambda: {"other-job"})
+
+    def retire(pins):
+        if JOB in pins:
+            return False
+        with store.transaction("test.retired") as tx:
+            for name in ("events", "attempts", "jobs"):
+                tx.execute(f"DELETE FROM {name} WHERE job_id=?", (JOB,))
+        return True
+
+    daemon._record_owned(attempt(daemon), table(escaped=(110,)))
+    assert daemon._retention_pins() == {"other-job"}  # Just a pacing clock.
+    clock.set(1)
+    daemon._record_owned(attempt(daemon), table(escaped=(110, 111)))
+    live_pins = daemon._retention_pins()
+    store.update_job(JOB, state="succeeded")
+    clock.set(10)
+    with terminal_with_busy_writer(daemon):
+        daemon._forget_paced(set())
+    assert ATTEMPT in daemon._counted_claims.deadlines
+    pins = daemon._retention_pins()
+    assert JOB in pins
+    assert not retire(pins)
+    assert JOB in live_pins
+
+    # Bypass the pin to model reuse in the repeated local hour. The control
+    # loop sees a live attempt with the same id before its next retry.
+    assert retire(set())
+    store.add_job(job, request_id="synthetic-repeated-hour")
+    store.add_attempt(row)
+    daemon._forget_paced({ATTEMPT})
+    clock.set(605)
+    daemon._record_owned(attempt(daemon), table(escaped=(222,)))
+    assert counted_rows(daemon) == [{"pids": [222]}]
+    assert ATTEMPT not in daemon._counted_claims.deadlines
+    clock.set(606)
+    daemon._record_owned(attempt(daemon), table(escaped=(222, 223)))
+    clock.set(610)
+    daemon._flush_counted(ATTEMPT)
+    assert counted_rows(daemon) == [{"pids": [222]}, {"pids": [223]}]
+    assert JOB not in daemon._retention_pins()
+
+
+def test_quiet_first_inspection_cannot_flush_a_previous_attempt(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    daemon.conversations = SimpleNamespace(retention_pins=set)
+    claims = daemon_module._counted_claims(daemon)
+    claims.deadlines[ATTEMPT] = 600
+    # The deadline itself pins the job, even between publication and cleanup.
+    assert daemon._retention_pins() == {JOB}
+    daemon._counted_audits = {ATTEMPT: daemon_module._CountedAudit(JOB, last=0, pids=(111,))}
+    clock.set(61)
+    daemon._record_owned(attempt(daemon), table(escaped=()))
+    assert not counted_rows(daemon)
+    assert ATTEMPT not in claims.deadlines
+    assert ATTEMPT not in daemon._counted_audits
+    assert not daemon._retention_pins()
+
+
+@pytest.mark.parametrize("added", [(), (4403,)], ids=["quiet", "merge"])
+def test_terminal_observation_during_ownership_keeps_same_attempt_history(daemon, monkeypatch, added):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    transaction = daemon.store.transaction
+
+    @contextmanager
+    def end_after_ownership(kind, **kwargs):
+        with transaction(kind, **kwargs) as tx:
+            yield tx
+        if kind == "attempt.processes_recorded":
+            with terminal_with_busy_writer(daemon):
+                assert ATTEMPT in daemon._counted_claims.deadlines
+
+    monkeypatch.setattr(daemon.store, "transaction", end_after_ownership)
+    clock.set(59)
+    daemon._record_owned(attempt(daemon), table(extra_owned=True, escaped=(4401, 4402, *added)))
+    daemon._forget_paced(set())
+    assert counted_rows(daemon)[1:] == [{"pids": [4401, 4402, *added], "expired_pids": [4400]}]
+    assert ATTEMPT not in daemon._counted_claims.deadlines
+
+
 def test_terminal_tick_during_inspection_leaves_no_retry_after_commit(daemon, monkeypatch):
     clock = Clock(monkeypatch)
     pending_changes(daemon, clock)
+    other = "synthetic-other/a1"
+    daemon._counted_claims.deadlines[other] = 650
     transaction = daemon.store.transaction
 
     @contextmanager
@@ -736,27 +877,34 @@ def test_terminal_tick_during_inspection_leaves_no_retry_after_commit(daemon, mo
     daemon._forget_paced(set())
     assert ATTEMPT not in daemon._counted_audits
     assert ATTEMPT not in daemon._counted_claims.deadlines
+    assert daemon._counted_claims.deadlines == {other: 650}
     assert counted_rows(daemon)[1:] == [{"pids": [4401, 4402, 4403], "expired_pids": [4400]}]
 
 
 def test_counted_history_busy_past_deadline(daemon, monkeypatch, caplog):
     clock = Clock(monkeypatch)
-    pending_changes(daemon, clock)
+    daemon._record_owned(attempt(daemon), table(escaped=range(5000, 5505)))
+    for second in (1, 2):
+        clock.set(second)
+        daemon._record_owned(attempt(daemon), table(escaped=range(6000, 6503)))
     clock.set(100)
     with terminal_with_busy_writer(daemon):
+        assert sum("could not flush counted" in msg for msg in caplog.messages) == 1
         clock.set(699)
         daemon._forget_paced(set())
         assert ATTEMPT in daemon._counted_audits
+        assert ATTEMPT not in daemon._counted_claims.active
+        assert sum("could not flush counted" in msg for msg in caplog.messages) == 1
         assert "dropping counted process history" not in caplog.text
-        clock.set(701)
+        clock.set(700)
         daemon._forget_paced(set())
         assert ATTEMPT not in daemon._counted_audits
     clock.set(702)
     daemon._forget_paced(set())
     drops = [message for message in caplog.messages if "dropping counted process history" in message]
     assert len(drops) == 1
-    assert ATTEMPT in drops[0] and "pids=2" in drops[0] and "expired=1" in drops[0]
-    assert counted_rows(daemon) == [{"pids": [4400]}]
+    assert ATTEMPT in drops[0] and "pids=503 expired=505" in drops[0]
+    assert counted_rows(daemon) == [{"pids": list(range(5000, 5500)), "pids_more": 5}]
 
 
 @pytest.mark.parametrize("ending", ["success", "kill", "wall", "quarantine", "loss", "unlaunched",

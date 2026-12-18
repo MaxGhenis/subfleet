@@ -656,6 +656,18 @@ class Store:
                     f"CREATE TEMP TRIGGER IF NOT EXISTS admission_{name} AFTER {operation} ON main.{table} "
                     f"WHEN {condition} BEGIN SELECT subfleet_admission_changed('{category}'); END")
 
+    def _insert_audit_event(self, kind: str, job_id: str | None, attempt_id: str | None,
+                            lane_id: str | None, data: Mapping[str, Any] | None) -> int:
+        values = (utc_now(), kind, job_id, attempt_id, lane_id, _json(data or {}))
+        event_id = int(self.connection.execute(
+            "INSERT INTO events(ts,kind,job_id,attempt_id,lane_id,data_json) VALUES (?,?,?,?,?,?)",
+            values).lastrowid)
+        if kind == "attempt.counted_recorded":
+            # Both a paced inspection's audit and a forced flush need a
+            # receipt in case SQLite reports an error after committing.
+            self._audits[-1]["counted_event"] = (event_id, values)
+        return event_id
+
     @contextmanager
     def transaction(self, kind: str = "state.changed", *, job_id: str | None = None,
                     attempt_id: str | None = None, lane_id: str | None = None,
@@ -690,11 +702,23 @@ class Store:
                 kept = self.connection.total_changes - before != self._undone[-1]
                 if kept and audit["kind"] is not None:
                     # C-3.8: the ids too are the entry's, which `audit_as` may have set.
-                    self.connection.execute(
-                        "INSERT INTO events(ts,kind,job_id,attempt_id,lane_id,data_json) VALUES (?,?,?,?,?,?)",
-                        (utc_now(), audit["kind"], audit["job_id"], audit["attempt_id"], audit["lane_id"],
-                         _json(audit["data"] or {})))
-                self.connection.execute("COMMIT" if depth == 0 else f"RELEASE SAVEPOINT {savepoint}")
+                    self._insert_audit_event(audit["kind"], audit["job_id"], audit["attempt_id"],
+                                             audit["lane_id"], audit["data"])
+                try:
+                    self.connection.execute("COMMIT" if depth == 0 else f"RELEASE SAVEPOINT {savepoint}")
+                except sqlite3.Error:
+                    if depth or "counted_event" not in audit:
+                        raise
+                    # Roll back any open transaction before looking for the
+                    # exact row, still under the writer lock. Only a committed
+                    # match can take the normal generation/notification path.
+                    self.connection.rollback()
+                    event_id, values = audit["counted_event"]
+                    row = self.connection.execute(
+                        "SELECT ts,kind,job_id,attempt_id,lane_id,data_json FROM events WHERE event_id=?",
+                        (event_id,)).fetchone()
+                    if row is None or tuple(row) != values:
+                        raise
                 if depth:
                     # The parent's count includes all this one counted, so also what this
                     # one's children rolled back: hand that on, or a grandchild's undone
@@ -776,9 +800,10 @@ class Store:
             # process. Keep the usual automatic PASSIVE checkpoint policy:
             # without it a quiet store's vacuum-only WAL would never shrink
             # the main file. Readers may still postpone that checkpoint.
-            conn.execute("PRAGMA busy_timeout=0")
-            conn.set_progress_handler(interrupted, 64)
+            timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
             try:
+                self._set_nonblocking_timeout()
+                conn.set_progress_handler(interrupted, 64)
                 conn.execute("BEGIN IMMEDIATE")
                 # Drain the cursor: each SQLite step may return after moving
                 # one page, so execute() alone does not finish an N-page pass.
@@ -795,7 +820,7 @@ class Store:
                 conn.set_progress_handler(None, 0)
                 if conn.in_transaction:
                     conn.rollback()
-                conn.execute("PRAGMA busy_timeout=5000")
+                self._restore_busy_timeout(timeout)
             reclaimed = before - conn.execute("PRAGMA freelist_count").fetchone()[0]
         finally:
             self._lock.release()
@@ -1378,7 +1403,15 @@ class Store:
             values.append(active_at)
         return self.query("SELECT * FROM closures" + (" WHERE " + " AND ".join(clauses) if clauses else "") + " ORDER BY closure_id", values)
 
-    def _restore_counted_timeout(self, timeout: int) -> None:
+    def _set_nonblocking_timeout(self) -> None:
+        """Vacuum and counted history share the writer and its statement cache."""
+        for sql in _busy_timeout_sql(0):
+            self.connection.execute(sql)
+            if self.connection.execute("PRAGMA busy_timeout").fetchone()[0] == 0:
+                return
+        raise sqlite3.OperationalError("could not set nonblocking timeout")
+
+    def _restore_busy_timeout(self, timeout: int) -> None:
         """Repair the shared writer under its lock, independently of the commit.
 
         SQLite can apply a PRAGMA even if stepping it is interrupted. Neither
@@ -1394,7 +1427,7 @@ class Store:
         # No later transaction may borrow a writer with an unknown timeout.
         self.connection.close()
         logging.getLogger(__name__).critical(
-            "could not verify busy_timeout=%d after counted history flush, closed writer", timeout)
+            "could not verify busy_timeout=%d after nonblocking write, closed writer", timeout)
 
     def add_event(self, kind: str, *, job_id: str | None = None, attempt_id: str | None = None,
                   lane_id: str | None = None, data: Mapping[str, Any] | None = None) -> int:
@@ -1406,20 +1439,13 @@ class Store:
             try:
                 timeout = self.connection.execute("PRAGMA busy_timeout").fetchone()[0]
                 try:
-                    for sql in _busy_timeout_sql(0):
-                        self.connection.execute(sql)
-                        if self.connection.execute("PRAGMA busy_timeout").fetchone()[0] == 0:
-                            break
-                    else:
-                        raise sqlite3.OperationalError("could not set nonblocking timeout")
-                    with self.transaction(kind, job_id=job_id, attempt_id=attempt_id) as tx:
+                    self._set_nonblocking_timeout()
+                    with self.transaction(kind, job_id=job_id, attempt_id=attempt_id):
                         # This insert is itself the audit. No second empty row.
                         self.audit_as(None)
-                        event_id = int(tx.execute(
-                            "INSERT INTO events(ts,kind,job_id,attempt_id,lane_id,data_json) VALUES (?,?,?,?,?,?)",
-                            (utc_now(), kind, job_id, attempt_id, lane_id, _json(data or {}))).lastrowid)
+                        event_id = self._insert_audit_event(kind, job_id, attempt_id, lane_id, data)
                 finally:
-                    self._restore_counted_timeout(timeout)
+                    self._restore_busy_timeout(timeout)
                 return event_id
             finally:
                 self._lock.release()
