@@ -50,7 +50,7 @@ from . import diff as turn_diff
 from ..sessions import handoff as session_handoff
 from ..sessions import registry, transcripts
 from . import codex_brief, suggestions, waits
-from .. import folders, resource_leases
+from .. import dependencies, folders, resource_leases
 from .classify import TurnAdapter, read_turn
 from .launch import TURN_MANIFEST_KEY, claude_launch, codex_launch, lane_email, spec_from_manifest
 from .peers import APP_EXECUTABLES, AuditToken, allowed_executable_paths, judge
@@ -2627,6 +2627,22 @@ class ConversationService:
         for row in self.store.query("SELECT conversation_id FROM conversations WHERE blocked_by IS NOT NULL"):
             pinned.update(r["job_id"] for r in jobs.query("SELECT job_id FROM jobs WHERE kind='turn' AND name=?",
                                                           (f"turn-{row['conversation_id']}",)))
+        # An open conversation still uses its workspace between turns.
+        # messages retains its last bound job id and events retains that
+        # submission's Git paths even after the turn's own archive commits.
+        turns = self.store.query(
+            "SELECT (SELECT job_id FROM messages m WHERE m.conversation_id=c.conversation_id "
+            "AND m.job_id IS NOT NULL ORDER BY m.seq DESC LIMIT 1) AS job_id "
+            "FROM conversations c WHERE c.archived_at IS NULL")
+        paths = dependencies.recorded_git(jobs.query, (r["job_id"] for r in turns if r["job_id"]), str(self.root))
+        # Each daemon allocation has its job id as the first component
+        # below jobs/ or worktrees/ (C-1.1 ids are already folded). Reuse
+        # those names directly, without a scan of jobs inside the writer.
+        parents = {dependencies.key(str(self.root / name)) for name in ("jobs", "worktrees")}
+        for place in dependencies.users(paths):
+            parent, job_id = os.path.split(place)
+            if parent in parents:
+                pinned.add(job_id)
         return pinned
 
     # --- dispatch (design §4) ---------------------------------------------------
