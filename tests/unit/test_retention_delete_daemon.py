@@ -182,7 +182,7 @@ def real(tmp_path):
     root = tmp_path / "state"
     root.mkdir()
     store = Store(root / "state.sqlite3")
-    path = rd.DeletePath(store, root, holders=lambda watches, cancel=None: {}, cwd_pids=lambda p: frozenset())
+    path = rd.DeletePath(store, root, deletes=True, holders=lambda watches, cancel=None: {}, cwd_pids=lambda p: frozenset())
     yield path
     store.close()
 
@@ -190,7 +190,7 @@ def real(tmp_path):
 def test_the_op_reaches_the_path_and_the_worker_runs_a_dry_run_to_its_end(real, no_pass):
     assert "retention.delete" in protocol.OPS
     d = partial(real)
-    assert d.dispatch("retention.delete", {"action": "status"}) == {"apply": None, "dry_run": None, "journals": []}
+    assert d.dispatch("retention.delete", {"action": "status"}) == {"deletes": True, "apply": None, "dry_run": None, "journals": []}
     started = d.dispatch("retention.delete", {"action": "dry-run", "request": GOOD, "unknown": "ignored"})
     assert started["status"] == "running" and started["mode"] == "dry-run"
     clock = d._last_maintenance

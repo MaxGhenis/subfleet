@@ -269,7 +269,7 @@ def path(tmp_path):
     root = tmp_path / "state"
     root.mkdir()
     store = Store(root / "state.sqlite3")
-    yield rd.DeletePath(store, root, holders=lambda watches, cancel=None: {}, cwd_pids=lambda p: frozenset())
+    yield rd.DeletePath(store, root, deletes=True, holders=lambda watches, cancel=None: {}, cwd_pids=lambda p: frozenset())
     store.close()
 
 
@@ -303,7 +303,7 @@ def test_dormant_retention_refuses_a_run_but_answers_status_and_stop(path):
         with pytest.raises(protocol.ProtocolError) as caught:
             rd.handle(path, args(action, GOOD), dormant=True)
         assert caught.value.reason == "retention-delete-dormant" and caught.value.code == Exit.REFUSED
-    assert rd.handle(path, args("status"), dormant=True) == {"apply": None, "dry_run": None, "journals": []}
+    assert rd.handle(path, args("status"), dormant=True) == {"deletes": True, "apply": None, "dry_run": None, "journals": []}
     assert rd.handle(path, args("stop"), dormant=True)["stopped"] is False
 
 
@@ -325,7 +325,7 @@ def test_an_apply_record_persists_and_a_new_path_reads_it_back(path):
     rd.handle(path, args("apply", GOOD, 1), dormant=False)
     record = json.loads((path.root / "retention-delete" / rd.RECORD).read_text())
     assert record["status"] == "running" and record["limit"] == 1 and record["digest"] == rd.parse_request(GOOD).digest
-    again = rd.DeletePath(path.store, path.root)
+    again = rd.DeletePath(path.store, path.root, deletes=True)
     assert again.status()["apply"]["status"] == "running" and again.pending()
     mode = stat.S_IMODE(os.lstat(path.root / "retention-delete").st_mode)
     assert mode == 0o700

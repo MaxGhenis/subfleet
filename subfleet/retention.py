@@ -202,6 +202,68 @@ def nested_hosts(jobs: Iterable[dict[str, Any]], state_root: Path) -> dict[str, 
     return hosted
 
 
+# A job and its submission commit together. The event index covers arrivals
+# since the pass took its snapshot, including jobs that have already ended.
+_NEW_SUBMISSIONS = ("SELECT e.job_id FROM events e JOIN jobs j ON j.job_id=e.job_id "
+                    "WHERE e.kind='job.submitted' AND e.event_id>?")
+
+
+def _checkout_present(job: dict[str, Any], root: Path) -> bool:
+    """Look only before selection. A checkout moved by either retention path
+    still needs its objects, including while waiting for the second listing."""
+    job_id = job["job_id"]
+    if job["in_place"] or job["sandbox"] != "workspace-write":
+        paths = [job["workdir"]]
+    else:
+        paths = [job["worktree"] or root / "worktrees" / job_id,
+                 root / "retention" / job_id / "worktree", marks.journal_dir(root, job_id) / "tree"]
+    for path in paths:
+        try:
+            os.lstat(path)
+            return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True  # Absence was not proved.
+    return False
+
+
+class GitBorrowers:
+    """Lenders wait for borrowers, as nested hosts wait for registrations.
+
+    Snapshot checkout presence outside the writer. Inside it, recheck the
+    borrowers' rows and conservatively include new submissions until the next
+    pass can check their folders. Do not re-read all submissions per candidate.
+    """
+
+    def __init__(self, store: Store, jobs: list[dict], root: Path, since: int):
+        self.root = root
+        self.since = since
+        by_id = {job["job_id"]: job for job in jobs}
+        paths = dependencies.recorded_git(store.query, by_id, str(root))
+        present = {job_id: places for job_id, places in paths.items()
+                   if _checkout_present(by_id[job_id], root)}
+        users = dependencies.users(present)
+        self.hosts = {job["job_id"]: found for job in jobs
+                      if (found := dependencies.git_borrowers(job, root, users))} if users else {}
+        self.cycles = {}
+        for host, guests in self.hosts.items():
+            mutual = [guest for guest in guests if host in self.hosts.get(guest, ())]
+            if mutual:
+                self.cycles[host] = sorted(mutual)
+
+    def current(self, store: Store, job: dict) -> set[str]:
+        known = self.hosts.get(job["job_id"])
+        guests = {row["job_id"] for row in store.query(
+            "SELECT job_id FROM jobs WHERE job_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(known)),))} if known else set()
+        new = [row["job_id"] for row in store.query(_NEW_SUBMISSIONS, (self.since,))]
+        if new:
+            paths = dependencies.recorded_git(store.query, new, str(self.root))
+            guests.update(dependencies.git_borrowers(job, self.root, dependencies.users(paths)))
+        return guests
+
+
 # --- pins -------------------------------------------------------------------------
 
 _PIN_QUERIES = (
@@ -227,10 +289,10 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
                  pins: Callable[[], Iterable[str]] | None = None, turn_keep_s: float = 0,
                  notice_keep_s: float = 0, only: str | None = None, hosted: dict[str, set[str]] | None = None,
                  root: Path | None = None, legacy: dict[str, list[str]] | None = None,
-                 now: datetime | None = None) -> dict[str, str]:
+                 borrowed: GitBorrowers | None = None, now: datetime | None = None) -> dict[str, str]:
     """job id -> why retention must keep it. Reads only database evidence (and
     the conversation service's, and `hosted`, which `nested_hosts` read from the
-    trees before the pass, and `legacy`, which `dependencies.legacy` read then),
+    trees before the pass, `borrowed`, and `legacy`, read at the same point),
     so it is as safe inside the delete transaction. With the state `root`, a
     tree allocated before its row recorded it counts for `worktree-in-use` like
     a recorded one.
@@ -253,6 +315,9 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
         if job_id and (only is None or job_id == only):
             reasons.setdefault(job_id, reason)
 
+    if borrowed is not None and only is None:
+        for host, guests in borrowed.cycles.items():
+            add(host, "git-borrow-cycle: " + ", ".join(guests))
     for job_id in explicit:
         add(job_id, "explicit")
     if pins is not None:
@@ -288,7 +353,7 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
             if reason == "unread-notice" and not rnotices.fresh(row["created_at"], notices_from):
                 continue        # C-8.4: unread for `notice_keep_s`, it keeps its job no longer
             add(row["job_id"], reason)
-    # A job not yet ended that needs a place in this job's allocated tree: its
+    # An unfinished or quarantined job that needs a place in this job's allocated tree: its
     # folder or workdir is the tree or inside it (a job an agent submitted from
     # its worktree, still queued: design review, Opus 9), or its review root, its
     # `-o` path or the git storage its checkout uses is (C-8.4,
@@ -347,6 +412,11 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
                 add(row["job_id"], "turn-folder")
             if needs.get(dependencies.key(job_folder), set()) - {row["job_id"]}:
                 add(row["job_id"], "job-directory-in-use")
+    if borrowed is not None:
+        hosts = ({job["job_id"]: borrowed.current(store, job) for job in jobs} if only else borrowed.hosts)
+        for host, guests in hosts.items():
+            if guests:
+                add(host, "git-borrow: " + ", ".join(sorted(guests)[:3]))
     # A job registered in a repository inside another job's tree keeps that
     # tree while it has rows: it retires first, with its own anchor (N4).
     for host in ([only] if only else sorted(hosted or ())):
@@ -561,6 +631,7 @@ class _Pass:
         self.freed_by_pool: dict[str, dict[str, int]] = {}
         #: host job -> jobs registered in a repository inside its tree (`nested_hosts`, N4).
         self.hosted: dict[str, set[str]] = {}
+        self.borrowed: GitBorrowers | None = None
         #: job id -> the places a job queued before submit recorded them needs
         #: (`dependencies.legacy`), read once a pass, outside any transaction.
         self.legacy: dict[str, list[str]] = {}
@@ -579,12 +650,12 @@ class _Pass:
         vouched = self._vouched()
         reasons = _pin_reasons(self.store, self.explicit, None, pins=self.pins, turn_keep_s=self.turn_keep_s,
                                notice_keep_s=self.notice_keep_s, only=only, hosted=self.hosted, root=self.root,
-                               legacy=self.legacy)
+                               legacy=self.legacy, borrowed=self.borrowed)
         if vouched:
             # The caller vouches for these salvage artifacts; recompute those jobs.
             strict = _pin_reasons(self.store, self.explicit, vouched | self._owned_salvage(), pins=self.pins,
                                   turn_keep_s=self.turn_keep_s, notice_keep_s=self.notice_keep_s, only=only,
-                                  hosted=self.hosted, root=self.root, legacy=self.legacy)
+                                  hosted=self.hosted, root=self.root, legacy=self.legacy, borrowed=self.borrowed)
             reasons = {k: v for k, v in reasons.items() if k in strict}
         return reasons
 
@@ -596,7 +667,7 @@ class _Pass:
     def _pinned_at_commit(self, job_id: str, landed: set[int]) -> str | None:
         reasons = _pin_reasons(self.store, self.explicit, landed | self._vouched(), pins=self.pins,
                                turn_keep_s=self.turn_keep_s, notice_keep_s=self.notice_keep_s, only=job_id,
-                               hosted=self.hosted, root=self.root, legacy=self.legacy)
+                               hosted=self.hosted, root=self.root, legacy=self.legacy, borrowed=self.borrowed)
         return reasons.get(job_id)
 
     # the pass ----------------------------------------------------------------------
@@ -606,7 +677,13 @@ class _Pass:
         # If the census raises, this pass cannot enter recovery with empty evidence.
         self.legacy = self.ctx.legacy = dependencies.legacy(self.store.query)
         in_flight = self._recover()
+        since = self.store.one("SELECT coalesce(max(event_id), 0) AS n FROM events")["n"]
         jobs = list(reversed(self.store.list_jobs()))        # oldest first
+        self.borrowed = GitBorrowers(self.store, jobs, self.root, since)
+        for host, guests in self.borrowed.cycles.items():
+            for guest in guests:
+                if host < guest:
+                    self.log.warning("retention: git-borrow-cycle: keeping %s and %s", host, guest)
         by_id = {job["job_id"]: job for job in jobs}
         self.hosted = nested_hosts(jobs, self.root)
         reasons = self._reasons()
@@ -977,7 +1054,7 @@ class _Pass:
             self.ctx.check()
             reason = _pin_reasons(self.store, self.explicit, None, pins=self.pins, turn_keep_s=self.turn_keep_s,
                                   notice_keep_s=self.notice_keep_s, only=job_id, hosted=self.hosted, root=self.root,
-                                  legacy=self.legacy).get(job_id)
+                                  legacy=self.legacy, borrowed=self.borrowed).get(job_id)
             # A turn may register after selection. Read its rows, on the tree
             # and on any folder inside it (P3-1), and acquire the fence
             # atomically; daemon reservation checks this same fence before

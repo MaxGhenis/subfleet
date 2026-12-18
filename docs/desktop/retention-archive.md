@@ -1371,6 +1371,20 @@ removed.
 
 ## 18. The operator's delete path for kept trees (d2660, C-8.7)
 
+**This release (D-DELETE-OFF1).** The daemon refuses `--apply` with exit 7
+(`retention-delete-off`). Use `--dry-run` to preview a list. No setting enables
+deletion. On restart the first step stops an unfinished list and saves it
+once. Jobs it had yet to reach and completed records stay unchanged.
+Before `removing` the daemon rolls back a journal and restores the tree.
+From `removing` onward it leaves the journal, tombstone and job pin alone,
+logs once and waits at least an hour before looking again. `--status --json`
+lists the job IDs under `journals` and reports `"deletes": false`.
+`--stop` still works. Normal clean-up continues to archive finished jobs
+and remove their folders as before.
+
+The following describes the retained implementation. Only tests enable apply
+and destructive recovery.
+
 The pass keeps two kinds of finished tree for good, because it cannot archive
 them whole: a tree that holds a nested linked worktree of another repository
 (`nested-linked-worktree`, a lasting condition under section 4's rollback),
@@ -1397,8 +1411,8 @@ while it works. It walks trees by descriptor through `retention_fs`, never
 following a link. Its bundle verifier restores the complete history into an
 empty repository; the normal archive retains its existing verification path.
 
-**Where it runs.** The daemon's `retention.delete` op starts a dry run or an
-apply and answers `status` and `stop`. The retention worker steps it: one job
+**Where it runs.** The daemon's `retention.delete` op starts a dry run
+and answers `status` and `stop`. The retention worker steps it: one job
 a step, after any journal a restart left, under `_unrun_lock`, and only in a
 turn no hourly pass claims, so a step never overlaps a pass or the
 unused-tree sweep and never moves the pass's clock. A pass that left
@@ -1457,8 +1471,8 @@ commits match, and only then removes it. Removal opens the journal's expected
 device/inode through the tombstone parent's descriptor and rechecks that name
 throughout traversal, including on resume. A restart before `removing` renames
 the tree back, deletes the refs, bundles and ref folders that attempt made,
-releases the leases and records the job `interrupted`; from `removing` on, the
-restart finishes the deletion. The journal never lives under
+releases the leases and, with deletes enabled in tests, records the job
+`interrupted`. Only those tests finish a deletion from `removing` onward. The journal never lives under
 `<state>/retention/`, so `retention_archive.journals` never reads it as a
 retirement.
 
@@ -1509,12 +1523,7 @@ independent review remain separate gates before installation.
 
 ```bash
 subfleet retention delete --request request.json --dry-run
-subfleet retention delete --request request.json --apply --limit 1
-subfleet retention delete --request request.json --apply
 subfleet retention delete --status
 ```
 
-The dry run names each job's gate and what the apply would keep. The canary
-apply deletes one tree, whose marker, event and refs or bundles the operator
-reads before the full apply. Applying the same request again continues its
-record, and a deleted job stays deleted.
+The dry run names each job's gate and what an apply would keep.
