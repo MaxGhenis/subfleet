@@ -515,6 +515,10 @@ def test_dry_estimate_and_projected_floor(case, monkeypatch):
     expected = 3 * old + size
     assert rb.canary(root, jobs, out, dry=True)["peak_bytes"] == expected
     assert rb.canary(root, jobs, out, dry=True, restore_limit=size - 1)["peak_bytes"] == 3 * old
+    skipped = rb.canary(root, jobs, out, dry=True, restore_limit=size - 1)["jobs"][0]
+    assert skipped["restore_skipped"] is True and skipped["closure_bytes"] == size
+    kept = rb.canary(root, jobs, out, dry=True)["jobs"][0]
+    assert kept["restore_skipped"] is False and kept["closure_bytes"] == size
     assert not out.exists()
     monkeypatch.setattr(rb, "free_bytes", lambda _: rb.FLOOR + expected - 1)
     result = rb.canary(root, jobs, out)
@@ -760,7 +764,8 @@ def test_dry_run_reports_every_job(prerequisite_repo):
     rows = {row["job_id"]: row for row in result["jobs"]}
     assert rows[f"{JOB}-a"]["verdict"] == "dry" and rows[f"{JOB}-a"]["peak_bytes"] == result["peak_bytes"] > 0
     assert rows[f"{JOB}-b"] == {"job_id": f"{JOB}-b", "verdict": "keep-old", "reason": "missing-source",
-                                "peak_bytes": None}
+                                "peak_bytes": None, "closure_bytes": None, "restore_skipped": None}
+    assert rows[f"{JOB}-a"]["restore_skipped"] is False and rows[f"{JOB}-a"]["closure_bytes"] >= 0
     assert result["processed"] == 2 and not out.exists()
 
 

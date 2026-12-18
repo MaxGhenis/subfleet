@@ -524,9 +524,12 @@ def canary(root, jobs, out, *, restore_limit=RESTORE_LIMIT, dry=False, exclude=f
             target.mkdir(mode=0o700, parents=True)
         result = examine(root / "archive" / job, target, restore_limit=restore_limit, dry=dry)
         peak = max(peak, result.get("peak_bytes", 0))
-        # One row per job, dry runs included, so a refusal can't drop out of the estimate unseen.
+        # One row per job, dry runs included, so a refusal can't drop out of the estimate unseen,
+        # and a restore the history limit would skip shows before the run.
+        closure = result.get("closure_bytes")
         rows.append({"job_id": job, "verdict": result["verdict"], "reason": result.get("reason"),
-                     "peak_bytes": result.get("peak_bytes")})
+                     "peak_bytes": result.get("peak_bytes"), "closure_bytes": closure,
+                     "restore_skipped": None if closure is None else closure > restore_limit})
         if not dry:
             write_json(target / "result.json", result)
         processed += 1
