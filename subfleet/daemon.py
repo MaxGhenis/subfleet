@@ -348,6 +348,7 @@ TERMINAL_CONTAINMENT_KEPT = 4
 #: D-KILL4 fix 1: the signals one protocol run keeps in its evidence, each with its reason.
 TERMINAL_SIGNALS_KEPT = 256
 COUNTED_AUDIT_LIMIT = 500
+COUNTED_AUDIT_RETRY_S = 600
 #: D-KILL4: how long a guardian whose launch gate closed unopened may take to exit.
 GATED_REAP_S = 2.0
 #: C-6.8: how an attempt ends whose launch-time main/master re-check git gave no answer
@@ -1021,6 +1022,40 @@ class _CountedAudit:
                 **({"expired_more": self.expired_more} if self.expired_more else {})}
 
 
+class _CountedClaims:
+    """Serialize publishers for each attempt without holding a lock during SQL."""
+
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.active: set[str] = set()
+        self.deadlines: dict[str, float] = {}
+
+    @contextlib.contextmanager
+    def inspection(self, aid: str):
+        # Only an inspection needs to merge into an earlier batch. A census,
+        # kill or control tick always skips an outstanding claim instead.
+        with self.changed:
+            self.changed.wait_for(lambda: aid not in self.active)
+            self.active.add(aid)
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.release(aid)
+
+    def release(self, aid: str) -> None:
+        self.active.remove(aid)
+        self.changed.notify_all()
+
+
+def _counted_claims(core) -> _CountedClaims:
+    # Also used by daemon cores assembled without __init__.
+    claims = core.__dict__.get("_counted_claims")
+    if claims is None:
+        claims = core.__dict__.setdefault("_counted_claims", _CountedClaims())
+    return claims
+
+
 class Daemon:
     # Optional hooks also exist on test cores assembled without __init__.
     crash_hook: Callable[[str, str, str | None], None] | None = None
@@ -1093,6 +1128,7 @@ class Daemon:
         # A restart forgets this pace, so its first fresh observation writes.
         self._last_observed_alive_write: dict[str, float] = {}
         self._counted_audits: dict[str, _CountedAudit] = {}
+        self._counted_claims = _CountedClaims()
         # C-26.14: attempt id -> transient failures of its end snapshot so far.
         self._tree_failures: dict[str, int] = {}
         # C-13.1: attempt id -> transient failures of its salvage so far.
@@ -12113,25 +12149,61 @@ class Daemon:
                              child.pid, procs.disclaim_available())
         return child, root
 
-    def _flush_counted(self, aid: str) -> None:
-        """Best effort only. A busy writer or a failed commit must never hold up a census."""
+    def _flush_counted(self, aid: str, *, ending: bool = False, sampled_at: float | None = None) -> None:
+        """Claim one immutable batch. A busy writer must never hold up a census."""
         audits = self.__dict__.get("_counted_audits", {})
-        pending = audits.get(aid)
-        if pending is None or not (pending.pids or pending.expired):
+        claims = _counted_claims(self)
+        with claims.changed:
+            now = time.monotonic() if sampled_at is None else sampled_at
+            pending = audits.get(aid)
+            if pending is None or not (pending.pids or pending.expired):
+                if ending and aid not in claims.active:
+                    # An overlapping inspection may have committed the batch.
+                    audits.pop(aid, None)
+                    claims.deadlines.pop(aid, None)
+                return
+            retry = aid in claims.deadlines
+            if ending:
+                # First observation of the terminal commit, never the provider's
+                # finished_at (which can predate that commit by hours).
+                claims.deadlines.setdefault(aid, now + COUNTED_AUDIT_RETRY_S)
+            if aid in claims.active or (sampled_at is not None and not pending.due(now)):
+                return
+            if aid in claims.deadlines and now >= claims.deadlines[aid]:
+                del claims.deadlines[aid]
+                del audits[aid]
+                dropped = True
+            else:
+                claims.active.add(aid)
+                dropped = False
+
+        if dropped:
+            self.log.warning("dropping counted process history for %s after %ds (pids=%d expired=%d)",
+                             aid, COUNTED_AUDIT_RETRY_S, len(pending.pids) + pending.pids_more,
+                             len(pending.expired) + pending.expired_more)
             return
+
+        committed = False
         try:
-            now = time.monotonic()
             self.store.add_event("attempt.counted_recorded", job_id=pending.job_id,
                                  attempt_id=aid, data=pending.data())
+            committed = True
         except Exception:
-            self.log.exception("could not flush counted process history for %s", aid)
-            return
-        audits[aid] = _CountedAudit(pending.job_id, now)
+            if not retry:  # Do not repeat the same failure on every 50 ms tick.
+                self.log.exception("could not flush counted process history for %s", aid)
+        finally:
+            with claims.changed:
+                if committed and audits.get(aid) is pending:
+                    if aid in claims.deadlines:
+                        del audits[aid]
+                        del claims.deadlines[aid]
+                    else:
+                        audits[aid] = _CountedAudit(pending.job_id, now)
+                claims.release(aid)
 
     def _forget_observations(self, aid: str) -> None:
-        # Also covers terminal rows discovered by the worker or control loop.
-        Daemon._flush_counted(self, aid)
-        self.__dict__.get("_counted_audits", {}).pop(aid, None)
+        # A failed last flush stays visible to _forget_paced on subsequent ticks.
+        Daemon._flush_counted(self, aid, ending=True)
         self.__dict__.get("_last_observed_alive_write", {}).pop(aid, None)
 
     def _contain(self, a: dict):
@@ -12557,47 +12629,50 @@ class Daemon:
             aging = absent != previous
         aid = a["attempt_id"]
         audits = self.__dict__.setdefault("_counted_audits", {})
-        pending = audits.get(aid)
         for key, kind, found in (("owned_identities", "attempt.processes_recorded", fresh_owned),
                                   ("counted_identities", "attempt.counted_recorded", counted)):
             dropping = expired if key == 'counted_identities' else {}
             age_changed = key == 'counted_identities' and aging
             if not found and not dropping and not age_changed:
                 continue
-            next_audit = None
-            if key == "counted_identities":
-                merged = (pending or _CountedAudit(a["job_id"])).merge(found, dropping)
-                if merged.due(observed_at):
-                    data = merged.data()
-                    next_audit = _CountedAudit(a["job_id"], observed_at)
+            claim = (_counted_claims(self).inspection(aid) if key == "counted_identities"
+                     else contextlib.nullcontext())
+            with claim:
+                next_audit = None
+                if key == "counted_identities":
+                    pending = audits.get(aid)
+                    merged = (pending or _CountedAudit(a["job_id"])).merge(found, dropping)
+                    if merged.due(observed_at):
+                        data = merged.data()
+                        next_audit = _CountedAudit(a["job_id"], observed_at)
+                    else:
+                        data = None
+                        next_audit = merged
                 else:
-                    data = None
-                    next_audit = merged
-            else:
-                data = {"pids": sorted(map(int, found))}
-            with self.store.transaction(kind, job_id=a["job_id"], attempt_id=aid, data=data) as tx:
-                if data is None:
-                    self.store.audit_as(None)
-                actual = self.store.get_attempt(a["attempt_id"]) or a
-                current = json.loads(actual.get("evidence_json") or "{}")
-                # The deciding census already copied its seeds before asking
-                # the OS. Never mutate that snapshot, or drop a newer birth.
-                current[key] = {pid: value for pid, value in current.get(key, {}).items()
-                                if dropping.get(pid) != value}
-                current[key].update(found)
-                if observed is not None and (not current.get('last_observed_alive_at')
-                                            or _earlier(current['last_observed_alive_at'], observed)):
-                    current['last_observed_alive_at'] = observed
-                if key == 'counted_identities' and previous_table is not table:
-                    current['counted_absent'] = {pid: value for pid, value in absent.items()
-                                                if current[key].get(pid) == value and pid not in found}
-                    if not current['counted_absent']:
-                        current.pop('counted_absent')
-                encoded = json.dumps(current)
-                tx.execute("UPDATE attempts SET evidence_json=? WHERE attempt_id=?",
-                           (encoded, a["attempt_id"]))
-            if next_audit is not None:
-                audits[aid] = next_audit
+                    data = {"pids": sorted(map(int, found))}
+                with self.store.transaction(kind, job_id=a["job_id"], attempt_id=aid, data=data) as tx:
+                    if data is None:
+                        self.store.audit_as(None)
+                    actual = self.store.get_attempt(a["attempt_id"]) or a
+                    current = json.loads(actual.get("evidence_json") or "{}")
+                    # The deciding census already copied its seeds before asking
+                    # the OS. Never mutate that snapshot, or drop a newer birth.
+                    current[key] = {pid: value for pid, value in current.get(key, {}).items()
+                                    if dropping.get(pid) != value}
+                    current[key].update(found)
+                    if observed is not None and (not current.get('last_observed_alive_at')
+                                                or _earlier(current['last_observed_alive_at'], observed)):
+                        current['last_observed_alive_at'] = observed
+                    if key == 'counted_identities' and previous_table is not table:
+                        current['counted_absent'] = {pid: value for pid, value in absent.items()
+                                                    if current[key].get(pid) == value and pid not in found}
+                        if not current['counted_absent']:
+                            current.pop('counted_absent')
+                    encoded = json.dumps(current)
+                    tx.execute("UPDATE attempts SET evidence_json=? WHERE attempt_id=?",
+                               (encoded, a["attempt_id"]))
+                if next_audit is not None:
+                    audits[aid] = next_audit
             a["evidence_json"] = encoded
             if observed is not None:
                 writes[a['attempt_id']] = observed_at
@@ -12619,9 +12694,9 @@ class Daemon:
             writes[a['attempt_id']] = observed_at
         # A burst may end with no further counted changes. Drain it on the
         # next due fresh inspection even if only liveness needed refreshing.
-        if (pending and pending.due(observed_at) and previous_table is not table
+        if (aid in audits and previous_table is not table
                 and not (counted or expired or aging)):
-            Daemon._flush_counted(self, aid)
+            Daemon._flush_counted(self, aid, sampled_at=observed_at)
         # A failed write must repeat this observation, rather than publishing
         # a table whose first-miss state never reached the store.
         history[a['attempt_id']] = table

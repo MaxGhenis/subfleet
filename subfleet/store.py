@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import queue
 import sqlite3
@@ -1366,6 +1367,24 @@ class Store:
             values.append(active_at)
         return self.query("SELECT * FROM closures" + (" WHERE " + " AND ".join(clauses) if clauses else "") + " ORDER BY closure_id", values)
 
+    def _restore_counted_timeout(self, timeout: int) -> None:
+        """Repair the shared writer under its lock, independently of the commit.
+
+        SQLite can apply a PRAGMA even if stepping it is interrupted. Neither
+        a failed restore nor a failed readback should replay a committed event.
+        """
+        for _ in range(2):
+            try:
+                self.connection.execute(f"PRAGMA busy_timeout={timeout}")
+                if self.connection.execute("PRAGMA busy_timeout").fetchone()[0] == timeout:
+                    return
+            except Exception:
+                continue
+        # No later transaction may borrow a writer with an unknown timeout.
+        self.connection.close()
+        logging.getLogger(__name__).critical(
+            "could not verify busy_timeout=%d after counted history flush, closed writer", timeout)
+
     def add_event(self, kind: str, *, job_id: str | None = None, attempt_id: str | None = None,
                   lane_id: str | None = None, data: Mapping[str, Any] | None = None) -> int:
         if kind == "attempt.counted_recorded":
@@ -1375,16 +1394,19 @@ class Store:
                 raise sqlite3.OperationalError("store writer busy")
             try:
                 timeout = self.connection.execute("PRAGMA busy_timeout").fetchone()[0]
-                self.connection.execute("PRAGMA busy_timeout=0")
                 try:
+                    self.connection.execute("PRAGMA busy_timeout=0")
+                    if self.connection.execute("PRAGMA busy_timeout").fetchone()[0] != 0:
+                        raise sqlite3.OperationalError("could not set nonblocking timeout")
                     with self.transaction(kind, job_id=job_id, attempt_id=attempt_id) as tx:
                         # This insert is itself the audit. No second empty row.
                         self.audit_as(None)
-                        return int(tx.execute(
+                        event_id = int(tx.execute(
                             "INSERT INTO events(ts,kind,job_id,attempt_id,lane_id,data_json) VALUES (?,?,?,?,?,?)",
                             (utc_now(), kind, job_id, attempt_id, lane_id, _json(data or {}))).lastrowid)
                 finally:
-                    self.connection.execute(f"PRAGMA busy_timeout={timeout}")
+                    self._restore_counted_timeout(timeout)
+                return event_id
             finally:
                 self._lock.release()
         return self._insert("events", {"ts": utc_now(), "kind": kind, "job_id": job_id, "attempt_id": attempt_id,

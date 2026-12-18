@@ -7,6 +7,8 @@ import dataclasses
 import json
 import random
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -575,9 +577,29 @@ def test_counted_rollback_keeps_pending_ids_and_clock(daemon, monkeypatch, when)
     assert counted_rows(daemon)[1:] == [{"pids": [4401, 4402, 4403], "expired_pids": [4400]}]
 
 
-def test_flush_before_census_and_immediate_census_rows(daemon, monkeypatch):
+def test_expiry_only_flush_keeps_job_and_restarts_minute(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    daemon._record_owned(attempt(daemon), table())
+    for t in (1, 2):
+        clock.set(t)
+        daemon._record_owned(attempt(daemon), table(escaped=()))
+    daemon._flush_counted(ATTEMPT)
+    rows = [json.loads(row["data_json"]) for row in daemon.store.list_events(JOB) if row["kind"] == COUNTED]
+    assert rows == [{"pids": [4400]}, {"pids": [], "expired_pids": [4400]}]
+    # The old sample at zero must no longer make the next change due at 60.
+    clock.set(60)
+    daemon._record_owned(attempt(daemon), table(escaped=(4401,)))
+    assert counted_rows(daemon) == rows
+    clock.set(62)
+    daemon._record_owned(attempt(daemon), table(escaped=(4401,)))
+    assert counted_rows(daemon) == [*rows, {"pids": [4401]}]
+
+
+@pytest.mark.parametrize("state", ["running", "finalizing"])
+def test_flush_before_census_and_immediate_census_rows(daemon, monkeypatch, state):
     clock = Clock(monkeypatch)
     pending_changes(daemon, clock)
+    daemon.store.update_attempt(ATTEMPT, state=state)
     world = World(ATTEMPT, str(daemon.root)).install(monkeypatch)
     flushed = {"pids": [4401, 4402], "expired_pids": [4400]}
     real = procs.containment
@@ -593,7 +615,8 @@ def test_flush_before_census_and_immediate_census_rows(daemon, monkeypatch):
     assert counted_rows(daemon) == [{"pids": [4400]}, flushed, {"pids": [4403]}, {"pids": [4404]}]
 
 
-def test_failed_flush_keeps_history_and_kill_proceeds(daemon, monkeypatch, caplog):
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, ValueError])
+def test_failed_flush_keeps_history_and_kill_proceeds(daemon, monkeypatch, caplog, error):
     clock = Clock(monkeypatch)
     pending_changes(daemon, clock)
     world = World(ATTEMPT, str(daemon.root)).install(monkeypatch)
@@ -606,7 +629,7 @@ def test_failed_flush_keeps_history_and_kill_proceeds(daemon, monkeypatch, caplo
         if kind == COUNTED:
             calls.append("flush")
             assert daemon._counted_audits[ATTEMPT] == original
-            raise sqlite3.OperationalError("flush refused")
+            raise error("flush refused")
         return real(kind, **kwargs)
 
     with monkeypatch.context() as patch:
@@ -640,15 +663,119 @@ def test_flush_does_not_wait_for_a_busy_database(daemon, monkeypatch):
     assert counted_rows(daemon)[1:] == [{"pids": [4401, 4402], "expired_pids": [4400]}]
 
 
+def test_quarantine_worker_and_control_tick_flush_once(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    daemon._record_owned(attempt(daemon), table(escaped=(150,)))
+    clock.set(1)
+    daemon._record_owned(attempt(daemon), table(escaped=(150, 151)))
+    a = attempt(daemon)
+    control = threading.current_thread()
+    busy, before_insert, resume = threading.Event(), threading.Event(), threading.Event()
+    add_event = daemon.store.add_event
+
+    def pause_worker(kind, **kwargs):
+        if kind == COUNTED and threading.current_thread() is not control:
+            if not busy.is_set():
+                try:
+                    return add_event(kind, **kwargs)
+                except sqlite3.OperationalError:
+                    busy.set()
+                    raise
+            # The worker has committed quarantine and copied the pending IDs.
+            before_insert.set()
+            if not resume.wait(5):
+                pytest.fail("control tick blocked behind the worker's pending insert")
+        return add_event(kind, **kwargs)
+
+    monkeypatch.setattr(daemon.store, "add_event", pause_worker)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with daemon.store._lock:
+            worker = pool.submit(daemon._quarantine, a, EMPTY, "test ending")
+            assert busy.wait(5)
+        try:
+            assert before_insert.wait(5)
+            assert attempt(daemon)["state"] == "quarantined"
+            live = {row["attempt_id"] for row in daemon.store.query(daemon_module.LIVE_TICK)}
+            assert ATTEMPT not in live
+            daemon._forget_paced(live)
+        finally:
+            resume.set()
+        worker.result(timeout=5)
+    assert counted_rows(daemon).count({"pids": [151]}) == 1
+    assert ATTEMPT not in daemon._counted_audits
+
+
+@contextmanager
+def terminal_with_busy_writer(daemon):
+    daemon.store.update_attempt(ATTEMPT, state="succeeded")
+    writer = sqlite3.connect(daemon.store.path)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        daemon._process_attempt(ATTEMPT)
+        yield
+    finally:
+        writer.close()
+
+
+def test_terminal_tick_during_inspection_leaves_no_retry_after_commit(daemon, monkeypatch):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    transaction = daemon.store.transaction
+
+    @contextmanager
+    def terminal_before_publication(kind, **kwargs):
+        with transaction(kind, **kwargs) as tx:
+            yield tx
+        if kind == COUNTED:
+            daemon.store.update_attempt(ATTEMPT, state="succeeded")
+            daemon._forget_paced(set())
+
+    clock.set(60)
+    monkeypatch.setattr(daemon.store, "transaction", terminal_before_publication)
+    daemon._record_owned(attempt(daemon), table(escaped=(4401, 4402, 4403)))
+    daemon._forget_paced(set())
+    assert ATTEMPT not in daemon._counted_audits
+    assert ATTEMPT not in daemon._counted_claims.deadlines
+    assert counted_rows(daemon)[1:] == [{"pids": [4401, 4402, 4403], "expired_pids": [4400]}]
+
+
+def test_counted_history_busy_past_deadline(daemon, monkeypatch, caplog):
+    clock = Clock(monkeypatch)
+    pending_changes(daemon, clock)
+    clock.set(100)
+    with terminal_with_busy_writer(daemon):
+        clock.set(699)
+        daemon._forget_paced(set())
+        assert ATTEMPT in daemon._counted_audits
+        assert "dropping counted process history" not in caplog.text
+        clock.set(701)
+        daemon._forget_paced(set())
+        assert ATTEMPT not in daemon._counted_audits
+    clock.set(702)
+    daemon._forget_paced(set())
+    drops = [message for message in caplog.messages if "dropping counted process history" in message]
+    assert len(drops) == 1
+    assert ATTEMPT in drops[0] and "pids=2" in drops[0] and "expired=1" in drops[0]
+    assert counted_rows(daemon) == [{"pids": [4400]}]
+
+
 @pytest.mark.parametrize("ending", ["success", "kill", "wall", "quarantine", "loss", "unlaunched",
-                                    "terminal-worker", "prune"])
+                                    "terminal-worker", "prune", "busy-retry"])
 def test_counted_history_at_attempt_end(daemon, monkeypatch, ending):
     clock = Clock(monkeypatch)
     pending_changes(daemon, clock)
     with_launch(daemon, monkeypatch)
     world = World(ATTEMPT, str(daemon.root)).install(monkeypatch)
     if ending == "prune":
-        daemon._forget_paced(set())
+        daemon._forget_paced({"still-live/a1"})
+    elif ending == "busy-retry":
+        with terminal_with_busy_writer(daemon):
+            clock.set(3)
+            daemon._forget_paced(set())
+            assert counted_rows(daemon) == [{"pids": [4400]}]
+        for t in (4, 5):
+            clock.set(t)
+            daemon._forget_paced(set())
     elif ending == "terminal-worker":
         daemon.store.update_attempt(ATTEMPT, state="succeeded")
         daemon._process_attempt(ATTEMPT)
@@ -658,6 +785,9 @@ def test_counted_history_at_attempt_end(daemon, monkeypatch, ending):
     elif ending == "quarantine":
         daemon._quarantine(attempt(daemon), EMPTY, "test ending")
         assert attempt(daemon)["state"] == "quarantined"
+        kinds = [row["kind"] for row in daemon.store.list_events(JOB)
+                 if row["kind"] in (COUNTED, "attempt.quarantined")]
+        assert kinds == [COUNTED, COUNTED, "attempt.quarantined"]
     elif ending == "unlaunched":
         daemon.store.update_attempt(ATTEMPT, state="starting")
         daemon._unlaunched(attempt(daemon), "starting-no-receipt", census=EMPTY)
