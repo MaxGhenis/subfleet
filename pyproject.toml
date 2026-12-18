@@ -29,8 +29,8 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["subfleet"]
 
-# The repository remains private. Prepared distributions contain the portable
-# core only, never the operator's guard rules, provenance, or test fixtures.
+# Prepared distributions contain the portable core only, never the operator's
+# guard rules, provenance, or test fixtures.
 [tool.hatch.build.targets.sdist]
 include = ["/subfleet", "/README.md", "/pyproject.toml", "/uv.lock"]
 

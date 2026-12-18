@@ -1,5 +1,0 @@
-[
-  "tests/unit/test_retention_regenerable_properties.py::test_only_and_all_regenerable_output_is_dropped_and_the_rest_restored",
-  "tests/unit/test_retention_salvage_properties.py::test_retention_prunes_only_when_unbundled_unarchived_bytes_are_absent",
-  "tests/fake/test_admission_stateful.py::TestAdmissionPassProviderCaps::runTest"
-]

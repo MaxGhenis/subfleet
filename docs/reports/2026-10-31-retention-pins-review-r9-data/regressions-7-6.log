@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 08:36:31Z slot A load 
-............................                                             [100%]
-28 passed in 81.57s (0:01:21)
-{"name": "regressions-7-6", "start": "2026-10-31T08:36:36.931461+00:00", "load": [39.1357421875, 30.90576171875, 30.01416015625], "seconds": 87.58836999999767, "exit": 0}

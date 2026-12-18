@@ -6,7 +6,7 @@ Base: `7eec7fa802863c9adb2443853fb9e07eceed543b`, including the hub's unchanged 
 
 ## Decisions built
 
-1. **R5-F1:** apply review r5's `r5-trial.diff` exactly. `_gitfile` consumes the literal `gitdir: ` prefix and removes only trailing CR/LF; `_storage` removes only trailing CR/LF from `commondir`. Every other pathname byte is preserved. There is no departure from the trial or the hub's product decisions. The [source audit](2026-10-30-retention-pins-fix-r5-data/source-audit.json) verifies the exact trial result and the sole mark removal, which covers three parametrized cases.
+1. **R5-F1:** apply review r5's `r5-trial.diff` exactly. `_gitfile` consumes the literal `gitdir: ` prefix and removes only trailing CR/LF; `_storage` removes only trailing CR/LF from `commondir`. Every other pathname byte is preserved. There is no departure from the trial or the hub's product decisions. The [source audit](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r5-data/source-audit.json) verifies the exact trial result and the sole mark removal, which covers three parametrized cases.
 2. **Readers:** all dependency-discovery readers are in `dependencies.py`. Its raw readers and alternates parser already preserve pathname bytes. No additional reader repair is needed. Other readers serve archive registration/identity/verification, survey, host-push validation or Claude settings; each is audited below and left unchanged as requested.
 3. **Tests:** remove only the expected-failure mark covering the three R5-F1 cases, leaving every other byte of the review file unchanged. Add `tests/unit/test_retention_pointer_whitespace.py`: eight executed Git syntax/input cases and a property with **100 generated plus two explicit examples**, at normal settings. Kill the nine required earlier head-source mutants, the commondir-strip mutant against repaired head source, and two new gitfile mutants. All mutation is in memory, with original/mutated source hashes and setup/call/teardown outcomes preserved.
 4. **Text:** the desktop and main report describe the repaired head, preserving their swap-back, timestamp and later-dependency observation bounds. The new main-report section records review r5 and fix round r5. Review r5's `descriptive_qualifications` describe historical `c1dfadceb`, so they are not inserted as claims about this head. Earlier fix reports remain dated evidence. C-8.3 and C-8.4's normative clauses are byte-identical to base; only a change-log entry is added to the contract. No filesystem operation enters a transaction.
@@ -15,7 +15,7 @@ Base: `7eec7fa802863c9adb2443853fb9e07eceed543b`, including the hub's unchanged 
 
 ## Installed Git comparisons
 
-Installed version: **Git 2.55.0**. Each accepted case reads a blob present only in the target's object store, rather than merely checking that `rev-parse` produces a path. The checks run before and after repair; [before](2026-10-30-retention-pins-fix-r5-data/git-before.json), [after](2026-10-30-retention-pins-fix-r5-data/git-after.json) and [probe source](2026-10-30-retention-pins-fix-r5-data/git_probe.py.txt) preserve the inputs/results. The new test file repeats all eight cases.
+Installed version: **Git 2.55.0**. Each accepted case reads a blob present only in the target's object store, rather than merely checking that `rev-parse` produces a path. The checks run before and after repair; [before](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r5-data/git-before.json), [after](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r5-data/git-after.json) and [probe source](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r5-data/git_probe.py.txt) preserve the inputs/results. The new test file repeats all eight cases.
 
 | Input | Real Git | Repaired discovery |
 |---|---|---|
@@ -30,13 +30,13 @@ Installed version: **Git 2.55.0**. Each accepted case reads a blob present only 
 | LF-only or CRLF-only `commondir`, directory-`.git` admin with its own objects (r5 fixture) | Reads its own object store, exit 0 | Recorded gitdir and own objects in that fixture; named `worktrees/<id>` admins were missed until fix r6 |
 | `commondir` with CRLF ending and significant spaces | Reads target, exit 0 | Removes ending CR/LF only; records target and objects |
 
-For Git's rejected inputs, discovery need not invent incomplete evidence: Git has no usable storage dependency through that pointer. Rejecting invalid gitfiles cannot omit a target Git follows. The empty-common-target probe without local objects retains the inherited conservative admin/objects entries; none represents an omitted readable target. [Additional executed controls](2026-10-30-retention-pins-fix-r5-data/git-empty-common-valid-admin.json) distinguish a zero-byte common file from LF-only/CRLF-only content: the former is rejected even with a local object store, while the latter uses that store and r5 discovery recorded it for the tested directory `.git`. The broader named-admin result requires fix r6. Git also accepts trailing CR/LF padding above discovery's 64 KiB bound: r5 silently swallowed those read errors; current discovery reports incomplete (R6-F2). The test comment is qualified to its actual fixture; assertions/settings are unchanged.
+For Git's rejected inputs, discovery need not invent incomplete evidence: Git has no usable storage dependency through that pointer. Rejecting invalid gitfiles cannot omit a target Git follows. The empty-common-target probe without local objects retains the inherited conservative admin/objects entries; none represents an omitted readable target. [Additional executed controls](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r5-data/git-empty-common-valid-admin.json) distinguish a zero-byte common file from LF-only/CRLF-only content: the former is rejected even with a local object store, while the latter uses that store and r5 discovery recorded it for the tested directory `.git`. The broader named-admin result requires fix r6. Git also accepts trailing CR/LF padding above discovery's 64 KiB bound: r5 silently swallowed those read errors; current discovery reports incomplete (R6-F2). The test comment is qualified to its actual fixture; assertions/settings are unchanged.
 
 The property generates ASCII and Unicode whitespace (including tabs, vertical/form feeds and embedded CR/LF), both pointer types, relative/absolute paths and LF/CRLF endings. A final significant space keeps embedded CR/LF inside the pathname; the independently written record ending is the only suffix Git removes. Git object access is the oracle, followed by a canonical-target-or-incomplete assertion. It starts no provider and runs Git children serially, with a 30-second bound per child.
 
 ## Reader audit
 
-The complete machine-readable audit is [reader-audit.json](2026-10-30-retention-pins-fix-r5-data/reader-audit.json). Static call inspection confirms that `record` uses only `git_storage`, `_gitfile`, `_storage` and `_alternates` for pointer discovery; the archive helpers are not called from that path.
+The complete machine-readable audit is [reader-audit.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r5-data/reader-audit.json). Static call inspection confirms that `record` uses only `git_storage`, `_gitfile`, `_storage` and `_alternates` for pointer discovery; the archive helpers are not called from that path.
 
 | File / reader | Trims pathname bytes? | Scope / action |
 |---|---|---|
@@ -77,7 +77,7 @@ Final ordinary accounting: **917 distinct passes** (915 repository nodes and 2 s
 
 ## Per-file results
 
-Starts are UTC on October 30 after lock admission. Loads are 1/5/15-minute averages. Counts are distinct passing nodes with passing setup/call/teardown, excluding red and mutant runs. `F` is `tests/fake/`; `U` is `tests/unit/`. All split starts and results are in the [complete ledger](2026-10-30-retention-pins-fix-r5-data/ledger.json).
+Starts are UTC on October 30 after lock admission. Loads are 1/5/15-minute averages. Counts are distinct passing nodes with passing setup/call/teardown, excluding red and mutant runs. `F` is `tests/fake/`; `U` is `tests/unit/`. All split starts and results are in the [complete ledger](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r5-data/ledger.json).
 
 | File | Passed | First start UTC | Load 1/5/15 |
 |---|---:|---|---|
@@ -150,7 +150,7 @@ Fix round r5 closes R5-F1 by preserving Git pointer pathname whitespace: gitfile
 - **Historical evidence:** Fix round r4 repaired the original R4-F1/R4-F2 inputs. Fix round r3 repaired the original R3-F1/R3-F2 inputs. Review r5 identified the separate R5-F1 parsing gap, repaired in this round; earlier 452/682/851-node results and CI snapshots remain dated evidence.
 - **Next:** Obtain approving **review r6** and complete every CI shard before merge or re-enablement. Retention remains dormant.
 
-The saved PR snapshot's historical line replacements are in [pr-historical-replacements.json](2026-10-30-retention-pins-fix-r5-data/pr-historical-replacements.json), updated to distinguish the r3/r4 original repairs from R5-F1's completed repair.
+The saved PR snapshot's historical line replacements are in [pr-historical-replacements.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-30-retention-pins-fix-r5-data/pr-historical-replacements.json), updated to distinguish the r3/r4 original repairs from R5-F1's completed repair.
 
 ## Not run
 

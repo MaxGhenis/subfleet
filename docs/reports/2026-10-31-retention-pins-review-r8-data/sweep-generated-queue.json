@@ -1,1 +1,0 @@
-{"label": "sweep-generated", "queued": "2026-10-31T05:52:08.281281+00:00", "args": ["tests/unit/test_retention_sweep_race.py::test_no_schedule_of_sweep_moves_loses_or_orphans_a_tree"]}

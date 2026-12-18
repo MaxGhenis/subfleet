@@ -25,7 +25,7 @@ The reviewed-head regressions select **45 tests: 43 fail and 2 pass**, with zero
 
 ## Validation and mutation results
 
-All **12 final functional mutations were killed by runtime assertions**, with zero setup/compiler errors and no deadline expiry. They ran against isolated copies. There are **39 expected failing assertions and 2 passing controls** across 41 mutation-test invocations; repeated cases are not additional suite coverage. Machine-readable results (`mutations.json`), [exact diffs](mutations.patch) and per-slice commands and logs (`slices/`).
+All **12 final functional mutations were killed by runtime assertions**, with zero setup/compiler errors and no deadline expiry. They ran against isolated copies. There are **39 expected failing assertions and 2 passing controls** across 41 mutation-test invocations; repeated cases are not additional suite coverage. Machine-readable results (`mutations.json`), [exact diffs](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-04-visual-review-fixes/mutations.patch) and per-slice commands and logs (`slices/`).
 
 | Mutation | Result | Foreground seconds |
 | --- | --- | --- |

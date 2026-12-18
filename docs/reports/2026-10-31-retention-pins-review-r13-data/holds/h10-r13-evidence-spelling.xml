@@ -1,1 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="0" skipped="0" tests="1" time="63.461" timestamp="2026-10-31T18:03:22.587919-04:00" hostname="Mac.lan"><testcase classname="tests.unit.test_retention_location_review_r13" name="test_evidence_three_way[spelling]" time="47.161" /></testsuite></testsuites>

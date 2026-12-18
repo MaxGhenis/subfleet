@@ -460,7 +460,7 @@ At `804a0b533`, Haiku's current entry moved to a synthetic successor ID and a re
 resume source identity is missing or does not match this attempt; fix: resubmit the resume from the original job
 ```
 
-Pytest reported `DID NOT RAISE AdapterError`. The two other regressions also failed. With a retired alias shadowing an ID still held by `haiku_legacy`, the job pinned `haiku` and the adapter saw no call. The imported v1 case pinned the current key spelled `gpt-6-astra`, which pointed to a different ID, and the adapter again saw no call. The four existing controls passed. [Before-fix output](2026-11-12-effort-env-data/fix-r4/new-before.txt)
+Pytest reported `DID NOT RAISE AdapterError`. The two other regressions also failed. With a retired alias shadowing an ID still held by `haiku_legacy`, the job pinned `haiku` and the adapter saw no call. The imported v1 case pinned the current key spelled `gpt-6-astra`, which pointed to a different ID, and the adapter again saw no call. The four existing controls passed. [Before-fix output](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-12-effort-env-data/fix-r4/new-before.txt)
 
 The fallback passed the raw source ID to `resolve_model`, which checks current keys and retired aliases ahead of entry IDs. The fix round 3 summary's claim about fallback and submit-time refusal was false at `804a0b533` for these collisions. It holds after this round with the fallback now pinned by short name.
 
@@ -474,7 +474,7 @@ Both P3s stay with the hub's existing disposition. The hub owns the PR body's �
 
 ### Test commands and results
 
-Each pytest invocation used `uv run --no-sync --with 'pytest-xdist>=3.6' pytest -n 4 -p no:cacheprovider -p round4_isolation --basetemp=<fresh pytest directory> -q -rs` with the selections below. The logs record exact selectors, basetemps, free disk, exit codes and counts. [Validation output](2026-11-12-effort-env-data/fix-r4/validation.txt)
+Each pytest invocation used `uv run --no-sync --with 'pytest-xdist>=3.6' pytest -n 4 -p no:cacheprovider -p round4_isolation --basetemp=<fresh pytest directory> -q -rs` with the selections below. The logs record exact selectors, basetemps, free disk, exit codes and counts. [Validation output](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-12-effort-env-data/fix-r4/validation.txt)
 
 | Selection | Result | Exit |
 | --- | --- | --- |
@@ -498,6 +498,6 @@ The six legacy-hold skips require a macOS boot identity that the sandbox denied.
 
 The sandbox denied the DARWIN temp child and shared uv-cache writes. I used the job-private scratch folder `/private/var/folders/9l/_wztzgbx7mgc7l1r0416cy7m0000gn/T/subfleet-attempt-20261125-221915-eff-fix-r4-a1-7lydussp/sf-eff-fix4` and cloned the 50 MiB uv cache into it. The private `uv sync --group dev` succeeded with CPython 3.15.2 using the cache offline. A temporary pytest plugin redirected failed-test retention into scratch and limited native host PID enumeration to each worker's own PID. The selected tests ran in the requested order with four workers and no exclusions. The temporary launch observation ran only in the before-fix test. Each test started above 60 GB free.
 
-Guarded `shutil.rmtree` removed the named pytest basetemps, scratch including its private `uv-cache` and residual pytest temporary homes, and the generated worktree `.venv` and `.hypothesis`. The shared `uv-cache` remains. Setup, staging and cleanup commands and their results are in the evidence. [Command notes](2026-11-12-effort-env-data/fix-r4/commands.txt) · [Cleanup paths](2026-11-12-effort-env-data/fix-r4/cleanup.txt)
+Guarded `shutil.rmtree` removed the named pytest basetemps, scratch including its private `uv-cache` and residual pytest temporary homes, and the generated worktree `.venv` and `.hypothesis`. The shared `uv-cache` remains. Setup, staging and cleanup commands and their results are in the evidence. [Command notes](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-12-effort-env-data/fix-r4/commands.txt) · [Cleanup paths](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-12-effort-env-data/fix-r4/cleanup.txt)
 
 **Final head built** `804a0b533bd3368770a246a9ca24743178e9f269` plus the tested working-tree changes. All three named-file staging attempts exited 128 because the assigned worktree's `index.lock` was denied. The report and evidence are in the assigned workspace for the hub to collect. The pending work is to commit those files, merge the contract at the hub and run scoped review r5 and CI.

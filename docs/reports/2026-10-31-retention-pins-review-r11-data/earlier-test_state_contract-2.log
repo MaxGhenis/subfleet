@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 16:49:58Z slot A load 
-.................                                                        [100%]
-17 passed in 41.79s
-{"name": "earlier-test_state_contract-2", "start": "2026-10-31T16:50:03.529468+00:00", "load": [59.69140625, 55.693359375, 63.53466796875], "seconds": 45.55520070900093, "exit": 0}

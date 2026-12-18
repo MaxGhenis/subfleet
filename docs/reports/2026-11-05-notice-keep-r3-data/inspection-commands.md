@@ -55,7 +55,7 @@ diff whitespace check.
 
 | Command or operation | Observed result |
 | --- | --- |
-| First focused invocation of `tests/unit/test_retention_outcome_pages.py` | Exit 0; **8 passed in 119.11 s**. The retained [`pages-focused-1.xml`](pages-focused-1.xml) records 8 tests, 0 failures, 0 errors and 0 skips. Its testsuite duration is 78.559 s; 119.11 s is the reported pytest invocation duration. |
+| First focused invocation of `tests/unit/test_retention_outcome_pages.py` | Exit 0; **8 passed in 119.11 s**. The retained [`pages-focused-1.xml`](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/pages-focused-1.xml) records 8 tests, 0 failures, 0 errors and 0 skips. Its testsuite duration is 78.559 s; 119.11 s is the reported pytest invocation duration. |
 | Initial benchmark, **6,000 retirement events**, requested session absent | Complete lookup succeeded in **1.165777583 s**; maximum materialized page statement **0.025455917 s**. |
 | Initial benchmark, **100,000 retirement events**, requested session absent | Exit 1 with named `OUTCOMES_LOOKUP_DEADLINE` statement-deadline failure. No successful/truncated lookup was reported. This initial benchmark aborted before retaining its JSON result, so it supplies a failure observation rather than a retained JSON timing receipt. |
 
@@ -76,8 +76,8 @@ three samples each at 6,000, 100,000, 1,000,000 and 3,000,000 retirement
 events. Mutation **exit 0**, **4 controls passed, 4 mutants killed,
 0 survivors, 0 invalid**. Each mutant was applied alone to its own copy,
 restored to the pristine bytes, and verified by SHA-256; worktree source
-hashes also stayed unchanged. See [`measurements.json`](measurements.json)
-and [`mutants/summary.json`](mutants/summary.json) for detailed receipts.
+hashes also stayed unchanged. See [`measurements.json`](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/measurements.json)
+and [`mutants/summary.json`](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-05-notice-keep-r3-data/mutants/summary.json) for detailed receipts.
 
 The final regression script was launched at approximately **12:58 UTC**. It
 runs the required files individually, with new basetemps. Its exact commands

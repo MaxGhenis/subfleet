@@ -1,8 +1,0 @@
-tests/unit/test_retention_qos.py::test_a_clamped_git_runs
-tests/unit/test_retention_qos.py::test_every_child_retention_starts_is_clamped
-tests/unit/test_retention_qos.py::test_the_archive_and_the_deletion_run_throttled
-tests/unit/test_retention_qos.py::test_the_clamp_follows_its_setting[background-background]
-tests/unit/test_retention_qos.py::test_the_clamp_follows_its_setting[inherit-None]
-tests/unit/test_retention_qos.py::test_the_clamp_follows_its_setting[maintenance-maintenance]
-tests/unit/test_retention_qos.py::test_the_clamp_follows_its_setting[nonsense-utility]
-tests/unit/test_retention_qos.py::test_the_threads_disk_io_is_lowered_and_put_back

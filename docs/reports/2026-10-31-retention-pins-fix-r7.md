@@ -15,7 +15,7 @@ Base: `ccc534524ce0c51b7bb36c07e3f445bb05f5b068`, comprising fix r6 and review r
 
 Review r7 ended in a cold boot at about **02:21 UTC October 31**, roughly 55 minutes into its run. Its notes record passing r6 regressions (16 cases), turn-retention checks, T2, alternates/job-dependency tests, dependency fake/spelling tests and a source audit. Both generated-only reversions failed, showing reach into R6-F1 and R6-F2 without explicit examples. It executed R7-F1's valid-repository and vanished-target comparison: both retired the owner at `b2a357b6c`, and both falsely pinned it at `95e4a2f9a`.
 
-Its remaining checks and named mutants had not completed. These are partial observations, **not a completed review or approval**. The [preserved progress notes](2026-10-31-retention-pins-fix-r7-data/r7-partial-agent-messages.txt) remain a partial record. Review r8 judges this round's diff and reruns the earlier checks; completed CI remains a separate gate.
+Its remaining checks and named mutants had not completed. These are partial observations, **not a completed review or approval**. The [preserved progress notes](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-fix-r7-data/r7-partial-agent-messages.txt) remain a partial record. Review r8 judges this round's diff and reruns the earlier checks; completed CI remains a separate gate.
 
 ## Red and green, including earlier regressions
 
@@ -32,7 +32,7 @@ At `ccc534524`, review r7's file with `--runxfail` gives **1 passed / 2 failed**
 | Both preserved descriptor/path change probe controls | 2 passed |
 | Pointer read-failure controls, including vanished target | 7 passed |
 
-Red starts **02:35:53 UTC**, load **27.29 / 19.60 / 11.51**. Green r7 starts **02:37:44 UTC**, load **31.69 / 24.03 / 14.26**. The [source audit](2026-10-31-retention-pins-fix-r7-data/source-audit.json) checks the sole r7 mark removal, unchanged original property, protected modules and contract.
+Red starts **02:35:53 UTC**, load **27.29 / 19.60 / 11.51**. Green r7 starts **02:37:44 UTC**, load **31.69 / 24.03 / 14.26**. The [source audit](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-fix-r7-data/source-audit.json) checks the sole r7 mark removal, unchanged original property, protected modules and contract.
 
 ## Generated classes and real Git
 
@@ -98,7 +98,7 @@ The complete common-pointer/own-store cross table counts all generated inputs, i
 | target | symlink | 4 | 0 |
 | target | alternate | 9 | 0 |
 
-Every focused cell appears: absent **6/3/6**, LF-only **1/6/3**, CRLF-only **5/3/7**, ordered plain/symlink/alternates. Parent classes count **10 absent metadata, 6 ordinary containers, 16 repositories and 8 unrelated commondir directories**. No required focused combination is missing. Full vectors, Git return codes, paths, pointer sizes and outcomes remain in [the head run](2026-10-31-retention-pins-fix-r7-data/test_retention_pointer_inputs.json); [baseline observations](2026-10-31-retention-pins-fix-r7-data/pointer-original.json) and [class check](2026-10-31-retention-pins-fix-r7-data/original-class-check.json) establish the original thin spot and unchanged generation.
+Every focused cell appears: absent **6/3/6**, LF-only **1/6/3**, CRLF-only **5/3/7**, ordered plain/symlink/alternates. Parent classes count **10 absent metadata, 6 ordinary containers, 16 repositories and 8 unrelated commondir directories**. No required focused combination is missing. Full vectors, Git return codes, paths, pointer sizes and outcomes remain in [the head run](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-fix-r7-data/test_retention_pointer_inputs.json); [baseline observations](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-fix-r7-data/pointer-original.json) and [class check](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-fix-r7-data/original-class-check.json) establish the original thin spot and unchanged generation.
 
 ## D-R7-1: unused-parent alternates
 
@@ -121,7 +121,7 @@ Four runs receive no admission for 30 minutes. Each owned waiter is stopped befo
 | mutant-r5-gitfile-whitespace-stripping-restored | 03:39:18 | 40.76 / 41.34 / 42.88 |
 | test_retention_dependency_review_r3 | 04:11:23 | 36.64 / 36.00 / 36.90 |
 
-F/ means tests/fake/, U/ means tests/unit/, and Data/ means this report's data folder. Counts are unique passing nodes; starts/loads are each file's first successful ordinary hold. Grouped files share their hold's start/load. All dates are **2026-10-31 UTC**. Complete per-phase results, hashes, queue times and timings are in [ledger.json](2026-10-31-retention-pins-fix-r7-data/ledger.json).
+F/ means tests/fake/, U/ means tests/unit/, and Data/ means this report's data folder. Counts are unique passing nodes; starts/loads are each file's first successful ordinary hold. Grouped files share their hold's start/load. All dates are **2026-10-31 UTC**. Complete per-phase results, hashes, queue times and timings are in [ledger.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-fix-r7-data/ledger.json).
 
 | File | Passed | Start UTC (2026-10-31) | Load 1/5/15 |
 |---|---:|---|---|
@@ -160,7 +160,7 @@ F/ means tests/fake/, U/ means tests/unit/, and Data/ means this report's data f
 
 ## Named mutants
 
-All twenty are killed at their named assertions, with setup and teardown passing. R2–R7 denote the fake review files; W is the pointer-whitespace unit file, PF the pointer-failure file, P the preserved probes and PH the new parent-hint file. Each of the seventeen older names matches the assertion text in its fix-r6 log. The three r7 killers fail respectively at the no-incomplete assertion and the two owner-retention assertions. Definitions, source hashes and exact failure text remain in [mutants.json](2026-10-31-retention-pins-fix-r7-data/mutants.json), per-run evidence and [summary.json](2026-10-31-retention-pins-fix-r7-data/summary.json).
+All twenty are killed at their named assertions, with setup and teardown passing. R2–R7 denote the fake review files; W is the pointer-whitespace unit file, PF the pointer-failure file, P the preserved probes and PH the new parent-hint file. Each of the seventeen older names matches the assertion text in its fix-r6 log. The three r7 killers fail respectively at the no-incomplete assertion and the two owner-retention assertions. Definitions, source hashes and exact failure text remain in [mutants.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-fix-r7-data/mutants.json), per-run evidence and [summary.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-fix-r7-data/summary.json).
 
 | Mutant | Named killer | Killed | Same assertion as r6 |
 |---|---|---|---|
@@ -191,7 +191,7 @@ The sandbox denied the requested Darwin temporary folder, so scratch uses **/pri
 
 Shared Git staging is denied. The ordered commits use private metadata inside the worktree on `fix/retention-dependency-pins-217`; every commit ends with the required Claude Opus 5.5 footer. Three porcelain commit attempts stalled while refreshing unrelated checkout files and were stopped. Explicit named staging plus `write-tree`, `commit-tree` and a parent-checked `update-ref` create commits without rewriting history. Delivery is **retention-fix272r7.bundle**, requiring **ccc534524**; the preliminary two-commit bundle verifies, and the bundle is refreshed and verified after the text commit. Shared Git metadata and the release merge remain unchanged.
 
-Recorded scratch high-water is **298,220 KiB (291.23 MiB)**. Guarded incremental cleanup reduces it to 22 MiB after completed homes are removed; final scratch is **30,420 KiB** before deletion. All test drivers end before cleanup. The guarded lane cleanup removes scratch after making owned directories removable without following symlinks. No owned worktree cache/bytecode/build directory or kept failure root remains. [Cleanup evidence](2026-10-31-retention-pins-fix-r7-data/cleanup.json) and [incremental cleanup](2026-10-31-retention-pins-fix-r7-data/incremental-cleanup.json) record removal; raw logs and data stay in the worktree. Private metadata is removed only after final bundle verification.
+Recorded scratch high-water is **298,220 KiB (291.23 MiB)**. Guarded incremental cleanup reduces it to 22 MiB after completed homes are removed; final scratch is **30,420 KiB** before deletion. All test drivers end before cleanup. The guarded lane cleanup removes scratch after making owned directories removable without following symlinks. No owned worktree cache/bytecode/build directory or kept failure root remains. [Cleanup evidence](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-fix-r7-data/cleanup.json) and [incremental cleanup](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-fix-r7-data/incremental-cleanup.json) record removal; raw logs and data stay in the worktree. Private metadata is removed only after final bundle verification.
 
 ## PR-body lines
 

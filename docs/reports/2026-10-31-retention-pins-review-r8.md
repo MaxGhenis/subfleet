@@ -13,7 +13,7 @@ Two executed inputs use an outside checkout and a healthy external Git repositor
 
 For both inputs, real Git 2.55.0 returns 0 for `fsck --no-dangling`, clean `status --porcelain`, and `show <owner-commit>:owner-only.txt`. Discovery has **no incomplete evidence** and records only the external gitdir and objects. A running borrower is recorded with those dependencies. Retention prunes `owner`; the identical Git read then returns **128**. There is no external mutation, failed setup or incomplete read in this input.
 
-Both forms reproduce at **base `b2a357b6c` and head**. The base comparison loads the committed base discovery module under retention code that is byte-identical to base; HEAD is never moved. The base dependency source is byte-identical to `beabed1f7`; this is older than both fix rounds. It nevertheless meets the round's P2 definition: a running job reads metadata in the tree retention retires. In the second form the dependency is a regular file in that tree, rather than merely an external object-store target. [Four executed inputs](2026-10-31-retention-pins-review-r8-data/R8-F1-inputs.json) preserve Git outcomes, complete records and retirement results.
+Both forms reproduce at **base `b2a357b6c` and head**. The base comparison loads the committed base discovery module under retention code that is byte-identical to base; HEAD is never moved. The base dependency source is byte-identical to `beabed1f7`; this is older than both fix rounds. It nevertheless meets the round's P2 definition: a running job reads metadata in the tree retention retires. In the second form the dependency is a regular file in that tree, rather than merely an external object-store target. [Four executed inputs](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/R8-F1-inputs.json) preserve Git outcomes, complete records and retirement results.
 
 **Fix:** keep the physical locations of metadata files Git reads and the containing directories of required symlink entries, including intermediate components, as dependencies; otherwise report incomplete evidence when those dependencies cannot be established. Canonicalizing the symlink pathname itself loses the location of the required directory entry. Revalidating an alias only during discovery does not prevent retention from deleting it afterward.
 
@@ -30,7 +30,7 @@ The new `tests/fake/test_retention_dependency_review_r8.py` contains two strict 
 | 5. Properties | **PASS for the stated class counts, with bounded detection.** All six generated-only reversions ran; exact results and limitations follow. No claimed generated input class is missing. The focused property constructs R7-F1 inputs but its oracle accepts their false incomplete evidence. The named r7 regression detects that error. Neither strategy constructs R8-F1's metadata placement. |
 | 6. Text | C-8.3/C-8.4 and the named older readers are byte-identical to base. Both fix reports accurately describe their dated executions; their 947/475 unique pass totals recompute from the committed ledgers. The main report explicitly calls review r7 partial, with no verdict. The class tables reproduce. Current status must now identify R8-F1, and the PR's “all seven checks” scope sentence must say six checks with CI read by the hub. Exact replacements follow. |
 
-[Source/mark audit](2026-10-31-retention-pins-review-r8-data/source-audit.json), [independent inputs](2026-10-31-retention-pins-review-r8-data/independent-inputs.json), [age hashes](2026-10-31-retention-pins-review-r8-data/dependency-age-hashes.json), [historical count audit](2026-10-31-retention-pins-review-r8-data/historical-count-audit.json).
+[Source/mark audit](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/source-audit.json), [independent inputs](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/independent-inputs.json), [age hashes](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/dependency-age-hashes.json), [historical count audit](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/historical-count-audit.json).
 
 ## Check 5: generated-only reversions
 
@@ -67,7 +67,7 @@ Head executes **115 original inputs: 43 owner reads / 72 rejections**, with 32 c
 | CRLF-only | 8 / 4 / 1 | 5 / 3 / 7 |
 | Target | 7 / 4 / 9 | — |
 
-Every focused common/own combination appears. Original readable named gitfiles still draw absent/LF/CRLF **2/0/1**, with the CRLF case masked by an oversized gitfile. Thus the report's explicit thin-spot qualification is accurate. [Full counts, first failures, settings and vector comparison](2026-10-31-retention-pins-review-r8-data/coverage-results.json).
+Every focused common/own combination appears. Original readable named gitfiles still draw absent/LF/CRLF **2/0/1**, with the CRLF case masked by an oversized gitfile. Thus the report's explicit thin-spot qualification is accurate. [Full counts, first failures, settings and vector comparison](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/coverage-results.json).
 
 ## Listed differences
 
@@ -166,9 +166,9 @@ All **720 requested nodes pass**; no requested local node remains unrun. There a
 | r8-alias-location-recording-dropped | `R8::test_running_job_keeps_tree_containing_required_git_pointer[admin-path]` | Killed on positive trial baseline |
 | r8-pointer-file-location-recording-dropped | `R8::test_running_job_keeps_tree_containing_required_git_pointer[gitfile]` | Killed on positive trial baseline |
 
-[Complete ledger](2026-10-31-retention-pins-review-r8-data/ledger.json), [mutant assertion audit](2026-10-31-retention-pins-review-r8-data/mutant-audit.json), [run metrics](2026-10-31-retention-pins-review-r8-data/run-metrics.json).
+[Complete ledger](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/ledger.json), [mutant assertion audit](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/mutant-audit.json), [run metrics](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/run-metrics.json).
 
-The initial archive hold gives **102 passed / six failed / one deselected**. The six named failures are the documented temp-path trap and all **six pass** with TMPDIR in the new worktree folder `sf-r272r8-fixtures`. They are environment failures, not findings. [Exact names and original failures](2026-10-31-retention-pins-review-r8-data/archive-path-trap.json).
+The initial archive hold gives **102 passed / six failed / one deselected**. The six named failures are the documented temp-path trap and all **six pass** with TMPDIR in the new worktree folder `sf-r272r8-fixtures`. They are environment failures, not findings. [Exact names and original failures](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/archive-path-trap.json).
 
 The independent dangling-commondir probe initially expected Git to accept the link; actual Git rejects it with failed-to-read ENOENT. Discovery correctly reports incomplete. Correcting that probe expectation gives an isolated pass; product code is unchanged.
 
@@ -202,7 +202,7 @@ The dated fix-r6/fix-r7 evidence need not be rewritten as though these alias inp
 
 ## Delivery state
 
-No product file was changed. The added regression remains unstaged under the review's no-commit rule and read-only shared Git metadata. All review drivers and test processes have ended. At **06:52:47 UTC**, guarded cleanup removes both `/private/tmp/sf-r272r8` and the worktree's `sf-r272r8-fixtures` folder after making owned directories removable without following symlinks. Main scratch is **90,852 KiB (88.72 MiB)** immediately beforehand; the largest sampled rounded `du` result during the job is **203 MiB**, below 1.5 GB. No owned bytecode, build, Hypothesis or pytest cache remains. [Cleanup verification](2026-10-31-retention-pins-review-r8-data/cleanup.json) records removal.
+No product file was changed. The added regression remains unstaged under the review's no-commit rule and read-only shared Git metadata. All review drivers and test processes have ended. At **06:52:47 UTC**, guarded cleanup removes both `/private/tmp/sf-r272r8` and the worktree's `sf-r272r8-fixtures` folder after making owned directories removable without following symlinks. Main scratch is **90,852 KiB (88.72 MiB)** immediately beforehand; the largest sampled rounded `du` result during the job is **203 MiB**, below 1.5 GB. No owned bytecode, build, Hypothesis or pytest cache remains. [Cleanup verification](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-10-31-retention-pins-review-r8-data/cleanup.json) records removal.
 
 Deliverables left in the worktree: this report, its data folder, and `tests/fake/test_retention_dependency_review_r8.py`. Shared Git metadata is read-only and the review forbids commits, so the test remains unstaged. HEAD remains `382a6c05ce9816b7c65f9d36551fa0949a8924d7`.
 

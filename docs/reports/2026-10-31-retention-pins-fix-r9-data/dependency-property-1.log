@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 10:13:55Z slot A load 
-.                                                                        [100%]
-1 passed, 3 deselected in 60.84s (0:01:00)
-{"name": "dependency-property-1", "start": "2026-10-31T10:13:56.024968+00:00", "load": [33.8359375, 34.13232421875, 34.7197265625], "seconds": 61.63448941599927, "exit": 0}

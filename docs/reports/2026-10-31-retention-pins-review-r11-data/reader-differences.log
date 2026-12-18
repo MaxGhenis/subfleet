@@ -1,7 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 16:31:55Z slot B load 
-........                                                                 [100%]
-8 passed in 32.25s
-{"name": "reader-differences", "start": "2026-10-31T16:31:59.830286+00:00", "load": [50.84765625, 80.28564453125, 97.51708984375], "seconds": 34.839127541999915, "exit": 0}

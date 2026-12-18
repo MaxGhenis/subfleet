@@ -1,7 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 16:42:59Z slot B load 
-START detached_retention_fence-part2 2026-10-30T16:43:00.602295+00:00 load=(17.01220703125, 19.91943359375, 22.419921875)
-................                                                         [100%]
-16 passed, 73 deselected in 15.94s

@@ -67,7 +67,7 @@ Finalization commands all succeeded: report generation; named-file `git add` and
 <details>
 <summary>Command and result record</summary>
 
-Command evidence: [2026-11-12-notify-rebase-commands.json](2026-11-12-notify-rebase-commands.json). Exact shell invocations and results are preserved in `root_journal`; the table IDs map to `root_commands`. Agent inventories and job helper sources are preserved in full in the same artifact. Long stdin bodies and repeated failures are abbreviated here.
+Command evidence: [2026-11-12-notify-rebase-commands.json](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-12-notify-rebase-commands.json). Exact shell invocations and results are preserved in `root_journal`; the table IDs map to `root_commands`. Agent inventories and job helper sources are preserved in full in the same artifact. Long stdin bodies and repeated failures are abbreviated here.
 
 | ID | Command | Result |
 | --- | --- | --- |

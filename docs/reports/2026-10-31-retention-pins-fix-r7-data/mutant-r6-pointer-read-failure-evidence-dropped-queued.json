@@ -1,8 +1,0 @@
-{
-  "queued": "2026-10-31T04:24:55.702545+00:00",
-  "args": [
-    "--mutant",
-    "r6-pointer-read-failure-evidence-dropped",
-    "tests/fake/test_retention_dependency_review_r6.py::test_crlf_padded_pointer_keeps_the_storage_real_git_reads[padded-gitfile]"
-  ]
-}

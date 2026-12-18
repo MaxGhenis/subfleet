@@ -1,5 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 08:33:41Z slot A load 
-..                                                                       [100%]
-2 passed in 10.86s
-{"name": "linked-r8", "start": "2026-10-31T08:33:44.160592+00:00", "load": [24.77099609375, 25.123046875, 28.236328125], "seconds": 12.58538950000002, "exit": 0}

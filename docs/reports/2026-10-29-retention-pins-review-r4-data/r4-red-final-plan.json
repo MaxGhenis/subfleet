@@ -1,1 +1,0 @@
-[["own-red-final", ["tests/fake/test_retention_dependency_review_r4.py::test_objects_parent_swap_keeps_every_allocated_tree", "tests/fake/test_retention_dependency_review_r4.py::test_stable_objects_alias_keeps_the_tree_git_reads", "--runxfail"]]]

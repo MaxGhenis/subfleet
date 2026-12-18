@@ -1,3 +1,0 @@
-{"nodeid": "tests/frontend/test_review_r219_fix8_mutations.py::test_round7_mutation_fails_its_named_regression[reveal_never_lands]", "when": "setup", "outcome": "passed", "duration": 3.9108611669998936, "longrepr": null}
-{"nodeid": "tests/frontend/test_review_r219_fix8_mutations.py::test_round7_mutation_fails_its_named_regression[reveal_never_lands]", "when": "call", "outcome": "passed", "duration": 215.8437923750007, "longrepr": null}
-{"nodeid": "tests/frontend/test_review_r219_fix8_mutations.py::test_round7_mutation_fails_its_named_regression[reveal_never_lands]", "when": "teardown", "outcome": "passed", "duration": 0.0005747909999627154, "longrepr": null}

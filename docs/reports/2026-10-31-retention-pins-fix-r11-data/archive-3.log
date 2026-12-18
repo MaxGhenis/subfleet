@@ -1,7 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 19:06:32Z slot B load 
-.............                                                            [100%]
-13 passed in 140.17s (0:02:20)
-{"name": "archive-3", "start": "2026-10-31T19:06:49.450560+00:00", "load": [79.0078125, 68.287109375, 68.30078125], "seconds": 146.09929775000637, "exit": 0}

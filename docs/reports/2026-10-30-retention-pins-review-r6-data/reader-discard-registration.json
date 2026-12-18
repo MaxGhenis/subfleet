@@ -1,7 +1,0 @@
-{
-  "actual_common": "/private/tmp/sf-r272r6/cases-31863/pytest/test_registration_discard_uses0/common ",
-  "stripped_common": "/private/tmp/sf-r272r6/cases-31863/pytest/test_registration_discard_uses0/common",
-  "removed": "/private/tmp/sf-r272r6/cases-31863/pytest/test_registration_discard_uses0/common/worktrees/owner",
-  "actual_admin_exists": true,
-  "stripped_admin_exists": false
-}

@@ -167,7 +167,7 @@ The commits after 2cdecf9b3 change only `tools/` and `docs/reports/`, which no t
 
 ### Mutants
 
-Each mutant was applied alone to a `git archive` export of the head, never to the worktree, and restored from the export's pristine bytes, with a byte comparison. The control, unmutated, passed all six named tests. Every restored `daemon.py` hashes to `3544655e…` and the restored `contracts.py` to `9596ca87…`, both equal to the checkout's. The checkout's hashes were unchanged after every run. The final run was at 8b84fd835, 02:49:33–02:54:04 UTC, load 111.2 → 99.4 (slot B); its rows are in [fix-r1-mutants.jsonl](2026-11-07-wall-retry-data/fix-r1-mutants.jsonl).
+Each mutant was applied alone to a `git archive` export of the head, never to the worktree, and restored from the export's pristine bytes, with a byte comparison. The control, unmutated, passed all six named tests. Every restored `daemon.py` hashes to `3544655e…` and the restored `contracts.py` to `9596ca87…`, both equal to the checkout's. The checkout's hashes were unchanged after every run. The final run was at 8b84fd835, 02:49:33–02:54:04 UTC, load 111.2 → 99.4 (slot B); its rows are in [fix-r1-mutants.jsonl](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-07-wall-retry-data/fix-r1-mutants.jsonl).
 
 | # | Mutant (file) | Killed by | Failing check |
 | --- | --- | --- | --- |

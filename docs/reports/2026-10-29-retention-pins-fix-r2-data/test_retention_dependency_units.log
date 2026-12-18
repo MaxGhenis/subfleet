@@ -1,6 +1,0 @@
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-hold 10:51:58Z slot A load 
-OBSERVED_START test_retention_dependency_units 2026-10-29T10:51:58.786670+00:00 load=(25.33984375, 17.77099609375, 13.3408203125)
-...................                                                      [100%]
-19 passed in 21.59s
-OBSERVED_END test_retention_dependency_units seconds=23.26

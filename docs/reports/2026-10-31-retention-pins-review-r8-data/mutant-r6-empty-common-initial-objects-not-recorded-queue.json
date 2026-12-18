@@ -1,1 +1,0 @@
-{"label": "mutant-r6-empty-common-initial-objects-not-recorded", "queued": "2026-10-31T06:35:08.196401+00:00", "args": ["tests/fake/test_retention_dependency_review_r6.py::test_empty_common_target_keeps_the_own_store_git_reads[directory-live-control-lf]"], "pid": 64469}

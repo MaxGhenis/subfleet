@@ -1,3 +1,0 @@
-{"nodeid": "tests/unit/test_retention_shared_folders.py::test_interleavings_never_delete_a_folder_named_by_a_turn", "when": "setup", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/unit/test_retention_shared_folders.py::test_interleavings_never_delete_a_folder_named_by_a_turn", "when": "call", "outcome": "passed", "xfail": null}
-{"nodeid": "tests/unit/test_retention_shared_folders.py::test_interleavings_never_delete_a_folder_named_by_a_turn", "when": "teardown", "outcome": "passed", "xfail": null}

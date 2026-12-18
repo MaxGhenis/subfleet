@@ -68,7 +68,7 @@ Result: confirmed the unconditional local push inside `worlds()` and the exact r
 
 Separated GitHub argv/publish-helper search:
 
-The command is kept byte for byte in [write-command-exclusions-publish-search.txt](write-command-exclusions-publish-search.txt) (fix round 3 moved it there, because the hygiene test reads its regex as a markdown link).
+The command is kept byte for byte in [write-command-exclusions-publish-search.txt](https://github.com/MaxGhenis/subfleet/blob/review-data-2026-12-14/docs/reports/2026-11-12-effort-env-data/fix-r2/write-command-exclusions-publish-search.txt) (fix round 3 moved it there, because the hygiene test reads its regex as a markdown link).
 
 Result: only AST/source assertions referring to `wrapper_main`; no further executing GitHub command found.
 
