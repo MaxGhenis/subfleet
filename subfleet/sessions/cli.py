@@ -9,6 +9,7 @@ Reached three ways, all of them the same code:
 The verbs:
 
   sessions list                       live sessions, duplicates named
+  sessions find WORDS...              search Claude and Codex without the daemon
   sessions continue --scope S         nudge (interrupted), roll call (idle), or
                                       recover (cold — handoff unless --revive)
   sessions tickle | muster | revive   the same three scopes by their v1 names
@@ -168,6 +169,33 @@ def _guard(handler):
             return fail(getattr(exc, "code", Exit.INVALID_INPUT),
                         f"handoff: {exc}", getattr(exc, "fix", None))
     return wrapped
+
+
+# --- sessions find (C-23.56) -------------------------------------------------
+
+def cmd_find(args: argparse.Namespace) -> int:
+    from . import find
+
+    words = [word.strip() for word in args.words if word.strip()]
+    if not words or args.limit < 1:
+        return fail(Exit.INVALID_INPUT, "sessions find needs search words and a positive --limit")
+    if any(not prefix for prefix in args.exclude):
+        return fail(Exit.INVALID_INPUT, "--exclude needs a nonempty ID prefix")
+    rows = find.search(words, tool=args.tool, archived=args.archived,
+                       include_all=args.all, limit=args.limit, note=note,
+                       exclude=tuple(args.exclude), count_only=args.count_only)
+    for row in rows:
+        if args.json:
+            emit(row)
+        elif args.count_only:
+            out(find.render_counts(row))
+        else:
+            out(find.render(row))
+            for pair in row["paired"]:
+                out("  ↳ " + find.render(pair))
+    if not rows and not args.json:
+        out("no matching sessions")
+    return int(Exit.OK)
 
 
 # --- sessions list (C-23.30, C-23.31) ----------------------------------------
@@ -784,6 +812,31 @@ def add_verbs(sub, *, nested: bool = True) -> None:
                         help="include lane runs and dead rows")
     add_json(p_list)
 
+    p_find = sub.add_parser(
+        "find", help="search Claude sessions and Codex threads without the daemon",
+        description="Search titles, folder prefixes and transcript text, in that order. "
+                    "Logpile matches text per word (first 8 distinct words). "
+                    "Text matches can be up to 30 minutes old. "
+                    "Includes active and archived sessions by default.")
+    p_find.add_argument("words", nargs="+", metavar="WORD")
+    p_find.add_argument("--tool", choices=("claude", "codex"),
+                        help="limit results to this tool, keeping cross-tool pairs")
+    state = p_find.add_mutually_exclusive_group()
+    state.add_argument("--archived", dest="archived", action="store_true", default=None,
+                       help="only archived sessions")
+    state.add_argument("--no-archived", dest="archived", action="store_false",
+                       help="hide archived sessions")
+    p_find.add_argument("--all", action="store_true", default=argparse.SUPPRESS,
+                        help="also include Codex exec runs and subagents")
+    p_find.add_argument("--limit", type=int, default=20, metavar="N",
+                        help="maximum direct results (default %(default)s)")
+    p_find.add_argument("--exclude", action="append", default=[], metavar="ID",
+                        help="omit a Claude local ID (with or without local_), Claude CLI ID "
+                             "or Codex thread ID prefix from results and pairs (repeatable)")
+    p_find.add_argument("--count-only", action="store_true",
+                        help="show only direct result counts and IDs per tool after --limit")
+    add_json(p_find)
+
     p_continue = sub.add_parser("continue", help="nudge, roll-call, or recover sessions")
     add_continue_flags(p_continue)
     add_json(p_continue)
@@ -876,6 +929,7 @@ def add_handoff_flags(parser: argparse.ArgumentParser) -> None:
 
 HANDLERS = {
     "list": cmd_list,
+    "find": cmd_find,
     "continue": cmd_continue,
     "tickle": cmd_continue,
     "muster": cmd_continue,

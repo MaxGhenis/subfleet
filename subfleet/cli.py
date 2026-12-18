@@ -4521,7 +4521,7 @@ def build_parser() -> argparse.ArgumentParser:
     # registered by that module so the two surfaces cannot drift.
     from .sessions import cli as sessions_cli
     p_sessions = sub.add_parser(
-        "sessions", help="live sessions: list, continue, revive, mirror, handoff")
+        "sessions", help="find app sessions, list live sessions, continue, revive, mirror, handoff")
     # A bare `subfleet sessions` is `sessions list`, so the parent carries that
     # verb's flags — v1's `subfleet sessions --all` is a spelling C-17.1 keeps.
     p_sessions.add_argument("--all", action="store_true",

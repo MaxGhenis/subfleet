@@ -57,10 +57,11 @@ def open_state(path: str | Path, mode: str = "rb", **kwargs: Any):
 
 
 def read_state(path: str | Path, *, limit: int, digest: str | None = None,
-               size: int | None = None, private: bool = False) -> bytes:
+               size: int | None = None, private: bool = False, dir_fd: int | None = None) -> bytes:
     """Read a regular, non-symlink file without waiting for a FIFO's writer.
 
-    Refuse files larger than `limit` before reading, and read at most one byte
+    Resolve relative paths against `dir_fd` when supplied. Refuse files
+    larger than `limit` before reading, and read at most one byte
     past that limit (or the expected `size`) to catch growth. With `private`,
     require this user's own file with no second hard link or public mode bits,
     before and after reading. `digest` verifies the exact bytes returned.
@@ -68,7 +69,7 @@ def read_state(path: str | Path, *, limit: int, digest: str | None = None,
     """
     if limit < 0 or (size is not None and size < 0):
         raise ValueError("file limits and sizes must be nonnegative")
-    fd = _state_fd(path)
+    fd = _state_fd(path, dir_fd=dir_fd)
     try:
         def check() -> None:
             info = os.fstat(fd)
