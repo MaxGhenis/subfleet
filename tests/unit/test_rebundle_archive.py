@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import signal
 import struct
 import subprocess
@@ -12,9 +13,11 @@ from pathlib import Path
 
 import pytest
 
+from subfleet import retention_archive as rarch
 from subfleet import retention_git as rg
 from tests.unit.retention_world import git, snapshot
-from tests.unit.test_retention_bundle_pack import prerequisite_repo  # noqa: F401
+from tests.unit.test_retention_bundle_pack import prerequisite_repo, world  # noqa: F401
+from tests.unit.test_retention_bundle_pack import run as run_maintenance
 from tools import rebundle_archive as rb
 
 JOB = "job-nonexistent"
@@ -36,7 +39,7 @@ def write_manifest(folder, info):
     }))
 
 
-def archive(repo, *, sparse=True, extra=False, job=JOB):
+def archive(repo, *, sparse=True, extra=False, job=JOB, content=b"unique\n"):
     common = repo / ".git"
     base = git(repo, "rev-parse", "HEAD")
     subtree = git(repo, "rev-parse", "HEAD:pkg/sub")
@@ -50,7 +53,7 @@ def archive(repo, *, sparse=True, extra=False, job=JOB):
     parents = [arg for parent in prereqs for arg in ("-p", parent)]
     middle = git(repo, "commit-tree", tree, *parents, "-m", "middle")
     tip = git(repo, "commit-tree", tree, "-p", middle, "-m", "tip")
-    blob = rg.run(["hash-object", "-w", "--stdin"], git_dir=common, stdin=b"unique\n").stdout.decode().strip()
+    blob = rg.run(["hash-object", "-w", "--stdin"], git_dir=common, stdin=content).stdout.decode().strip()
     anchor = rg.make_anchor(common, job, {"blob": {shared, blob}, "tree": {subtree}}, [tip])
     ref = rg.anchor_ref(job, anchor)
     rg.create_ref(common, ref, anchor)
@@ -76,6 +79,16 @@ def case(prerequisite_repo):
     return archive(prerequisite_repo)
 
 
+@pytest.fixture
+def reverted(prerequisite_repo):
+    repo = prerequisite_repo
+    file = repo / "pkg/sub/f0"
+    original = file.read_bytes()
+    file.write_bytes(b"replacement\n")
+    git(repo, "commit", "-qam", "prerequisite with a parent")
+    return archive(repo, content=original)
+
+
 def examine(folder, **kwargs):
     out = folder.parents[2] / "copies"
     out.mkdir()
@@ -92,6 +105,78 @@ def pack_count(path):
 def keep_copies(monkeypatch):
     """For tests that read the copies after a run; the real run removes them (test_copies_go_when_a_check_fails)."""
     monkeypatch.setattr(rb, "remove_copies", lambda out, result: None)
+
+
+def archive_revert(w, *, delta=False):
+    readme = w.repo / "README.md"
+    if delta:
+        # A slightly larger, incompressible ancestor makes a good delta base.
+        readme.write_bytes(b"".join(hashlib.sha256(str(i).encode()).digest() for i in range(400)))
+        git(w.repo, "commit", "-qam", "original content")
+        w.push()
+    original = readme.read_bytes()
+    readme.write_bytes(b"replacement\n")
+    git(w.repo, "commit", "-qam", "prerequisite")
+    w.push()
+    worktree = w.job(JOB)
+    (worktree / "README.md").write_bytes(original[:-32] if delta else original)
+    git(worktree, "commit", "-qam", "reuse older content")
+    expected = snapshot(worktree)
+    result = run_maintenance(w)
+    assert result["pruned"] == [JOB], result
+    folder = w.root / "archive" / JOB
+    assert rb.header(folder / rb.BUNDLE, "sha1").prerequisites == {w.head()}
+    return folder, expected
+
+
+def restore_after_bitmap(w, *, delta=False):
+    folder, expected = archive_revert(w, delta=delta)
+    git(w.repo, "repack", "-adq", "--write-bitmap-index")
+    assert list((w.repo / ".git/objects/pack").glob("*.bitmap"))
+    result = examine(folder)
+    assert result["verdict"] in {"pass", "no-gain"}, result
+
+    # Only the second archive gets the replacement bundle and matching metadata.
+    copy_root = w.base / "copy"
+    copy = shutil.copytree(folder, copy_root / "archive" / JOB)
+    bundle = copy / rb.BUNDLE
+    shutil.copyfile(w.base / "copies/new.bundle", bundle)
+    manifest = json.loads((copy / "manifest.json").read_bytes())
+    manifest["git"]["bundle_bytes"] = bundle.stat().st_size
+    data = json.dumps(manifest).encode()
+    (copy / "manifest.json").write_bytes(data)
+    summary = json.loads((copy / "summary.json").read_bytes())
+    summary.update(bundle_bytes=bundle.stat().st_size, manifest_sha256=hashlib.sha256(data).hexdigest())
+    (copy / "summary.json").write_text(json.dumps(summary))
+
+    for name, root in (("old", w.root), ("new", copy_root)):
+        clone = w.base / f"clone-{name}"
+        git(w.base, "clone", "--quiet", "--depth=1", w.remote.as_uri(), str(clone))
+        assert git(clone, "rev-list", "HEAD") == w.head()
+        dest = w.base / f"restore-{name}"
+        report = rarch.restore(root, JOB, to=dest, repository=clone)
+        assert report["fetched"] == str(clone / ".git")
+        assert snapshot(dest / "worktree") == expected
+
+
+@pytest.mark.retention_catch_up
+def test_shallow_target_after_bitmap(world, keep_copies):
+    restore_after_bitmap(world)
+
+
+@pytest.mark.retention_catch_up
+def test_thin_delta_base_only_in_ancestors(world, keep_copies):
+    restore_after_bitmap(world, delta=True)
+
+
+@pytest.mark.parametrize("fixture", ["case", "reverted"])
+def test_old_bundle_restores_into_weak_target(request, fixture, tmp_path):
+    folder, info, _ = request.getfixturevalue(fixture)
+    bundle = folder / rb.BUNDLE
+    header = rb.header(bundle, "sha1")
+    result = {}
+    rb.restore(tmp_path, Path(info["common"]), "sha1", header, bundle, result)
+    assert result["commits_compared"] == 3
 
 
 def test_repack_oversized(case, monkeypatch, keep_copies):
@@ -114,8 +199,9 @@ def test_repack_oversized(case, monkeypatch, keep_copies):
     monkeypatch.setattr(rg, "run", record)
     result = examine(folder)
     assert result["verdict"] == "pass", result
-    assert commands == [("pack.useSparse=false",)]
-    assert result["held_disagrees"] is True
+    assert commands == [("pack.useSparse=false", "pack.useBitmaps=false")]
+    assert result["manifest_held_args"] == 1
+    assert "held_disagrees" not in result
     assert result["old_private_bytes"] == "unknown" or result["old_private_bytes"] >= 0
     assert result["new_bytes"] < result["old_bytes"]
     assert result["commits_compared"] == 3
@@ -145,7 +231,7 @@ def test_merge_tag_two_prerequisites_and_empty_commit(prerequisite_repo, keep_co
     result = examine(folder)
     assert result["verdict"] == "pass", result
     assert result["commits_compared"] == 3
-    assert not result["held_disagrees"]
+    assert result["manifest_held_args"] == 2
     new = prerequisite_repo.parent / "copies/new.bundle"
     header = rb.header(new, "sha1")
     assert header.heads == info["bundle_heads"]
@@ -170,13 +256,37 @@ def test_sha256(prerequisite_repo):
 
 def omit_object(monkeypatch, common, missing):
     def broken(packer, new, old):
-        all_needed = rb.reachable(common, old.heads.values()) - rb.reachable(common, old.prerequisites)
-        assert missing in all_needed
+        heads = rb.reachable(common, old.heads.values())
+        assert missing in heads
+        carried = heads - rb.reachable(common, old.prerequisites) - {missing}
         original = new.with_name("old.bundle")
-        pack = rb.run(packer, "pack-objects", "--stdout", stdin=rb.lines(sorted(all_needed - {missing})))
+        pack = rb.run(packer, "pack-objects", "--stdout", stdin=rb.lines(sorted(carried)))
         new.write_bytes(original.read_bytes()[:rg._pack_offset(original)] + pack)
 
     monkeypatch.setattr(rb, "create", broken)
+
+
+@pytest.mark.parametrize("only", ["complete", "drops", "restore"])
+def test_ancestor_only_drop_fails(reverted, only, monkeypatch):
+    folder, info, objects = reverted
+    common = Path(info["common"])
+    assert objects["blob"] == git(common, "rev-parse", "HEAD^:pkg/sub/f0")
+    omit_object(monkeypatch, common, objects["blob"])
+    for check in ("complete", "drops", "restore"):
+        if check != only:
+            monkeypatch.setattr(rb, "restore" if check == "restore" else "check_" + check, lambda *_: None)
+    result = examine(folder)
+    assert result["verdict"] == "keep-old", result
+    assert {name for name, value in result["checks"].items() if value != "pass"} == {only}, result
+    if only == "drops":
+        assert result["reason"] == "ancestor-only-drop"
+        assert result["old_pack"]["ancestor-only"]["count"] == 1
+        assert result["old_pack"]["ancestor-only"]["bytes"] > 0
+    elif only == "complete":
+        assert result["reason"] == "missing-needed-objects"
+        assert result["missing"] == 1
+    else:
+        assert result["reason"] in {"restore-fetch-failed", "restore-fsck-failed"}
 
 
 @pytest.mark.parametrize("kind", ["blob", "tree", "commit"])
@@ -374,6 +484,27 @@ def inputs(folder, jobs=(JOB,)):
     listing = root.parent / "jobs"
     listing.write_text("\n".join(jobs))
     return root, listing, root.parent / "out"
+
+
+def test_result_pins_both_bundles(case, monkeypatch):
+    folder, _, _ = case
+    root, jobs, out = inputs(folder)
+    copies = {}
+    remove = rb.remove_copies
+
+    def capture(target, result):
+        for name in ("old", "new"):
+            copies[name] = (target / f"{name}.bundle").read_bytes()
+        remove(target, result)
+
+    monkeypatch.setattr(rb, "remove_copies", capture)
+    assert rb.canary(root, jobs, out)["passed"] == 1
+    result = json.loads((out / JOB / "result.json").read_bytes())
+    assert copies["old"] == (folder / rb.BUNDLE).read_bytes()
+    for name, data in copies.items():
+        assert result[f"{name}_sha256"] == hashlib.sha256(data).hexdigest()
+        assert result[f"{name}_bytes"] == len(data)
+        assert not (out / JOB / f"{name}.bundle").exists()
 
 
 def test_dry_estimate_and_projected_floor(case, monkeypatch):

@@ -220,13 +220,19 @@ def closure_size(repo, prerequisites):
         raise Refusal("missing-prerequisite") from exc
 
 
-def reachable(repo, tips):
+def reachable(repo, tips, *, walk=True):
     if not tips:
         return set()
-    data = run(repo, "rev-list", "--objects", "--no-object-names", "--stdin", stdin=lines(tips))
+    options = () if walk else ("--no-walk",)
+    data = run(repo, "rev-list", "--objects", "--no-object-names", *options, "--stdin", stdin=lines(tips))
     objects = set(data.decode("ascii").splitlines())
     require(set(tips) <= objects, "incomplete-walk")
     return objects
+
+
+def added_commits(repo, old):
+    revisions = [*old.heads.values(), *("^" + oid for oid in old.prerequisites)]
+    return run(repo, "rev-list", "--stdin", stdin=lines(revisions)).decode("ascii").splitlines()
 
 
 def index_pack(repo, bundle, fmt):
@@ -261,37 +267,48 @@ def create(repo, new, old):
     for ref, oid in old.heads.items():
         run(repo, "update-ref", ref, oid)
     exclude = ["--not", *sorted(old.prerequisites)] if old.prerequisites else []
-    run(repo, "bundle", "create", str(new), *old.heads, *exclude, config=("pack.useSparse=false",))
+    # A borrowed bitmap can omit objects or use delta bases that only an
+    # ancestor of a prerequisite holds. A shallow receiver lacks that history.
+    run(repo, "bundle", "create", str(new), *old.heads, *exclude,
+        config=("pack.useSparse=false", "pack.useBitmaps=false"))
 
 
-def check_complete(repo, old, held, packed, result):
+def check_complete(repo, old, held, held_tips, packed, result):
+    # Include each added commit's entire snapshot and any annotated heads.
+    # A depth-one receiver can supply only the prerequisite snapshots.
+    tips = set(added_commits(repo, old)) | set(old.heads.values())
+    need = reachable(repo, tips, walk=False) - held_tips
     # A negative revision walk can omit shared subtrees at different paths.
     # Walk both closures independently, then take the exact set difference.
-    need = reachable(repo, old.heads.values()) - held
+    need |= reachable(repo, old.heads.values()) - held
     missing = need - packed.keys()
     result.update(needed=len(need), missing=len(missing))
     require(not missing, "missing-needed-objects")
 
 
-def check_drops(original, packed, held, result):
+def check_drops(original, packed, held, held_tips, result):
     dropped = original.keys() - packed.keys()
     groups = {"retained": original.keys() & packed.keys(),
-              "prerequisite": dropped & held, "unexplained": dropped - held}
+              "prerequisite": dropped & held_tips,
+              "ancestor-only": (dropped & held) - held_tips,
+              "unexplained": dropped - held}
     result["old_pack"] = {
         name: {"count": len(ids), "bytes": sum(original[oid] for oid in ids)}
         for name, ids in groups.items()
     }
+    require(not groups["ancestor-only"], "ancestor-only-drop")
     require(not groups["unexplained"], "unexplained-drop")
 
 
 def restore(parent, repo, fmt, old, new, result):
     with bare(parent, fmt) as fresh:
         if old.prerequisites:
-            # Write a self-contained pack straight into the receiver. No
-            # alternates, hardlinks, remotes, local clone, or shared refs.
+            # Give the receiver only the objects in the prerequisite snapshots.
+            # Passing explicit object IDs keeps pack-objects from walking parents.
+            held_tips = reachable(repo, old.prerequisites, walk=False)
             with bare(parent, fmt, repo) as sender:
-                run(sender, "pack-objects", "--revs", str(fresh / "objects/pack/pack"),
-                    stdin=lines(old.prerequisites))
+                run(sender, "pack-objects", str(fresh / "objects/pack/pack"), stdin=lines(held_tips))
+            (fresh / "shallow").write_bytes(lines(sorted(old.prerequisites)))
             for i, oid in enumerate(sorted(old.prerequisites)):
                 run(fresh, "update-ref", f"refs/base/{i}", oid)
         targets = {f"refs/restored/{i}": oid for i, oid in enumerate(old.heads.values())}
@@ -307,8 +324,7 @@ def restore(parent, repo, fmt, old, new, result):
             run(fresh, "fsck", "--connectivity-only", "--no-dangling")
         except git.GitError as exc:
             raise Refusal("restore-fsck-failed") from exc
-        revisions = [*old.heads.values(), *("^" + oid for oid in old.prerequisites)]
-        commits = run(repo, "rev-list", "--stdin", stdin=lines(revisions)).decode().splitlines()
+        commits = added_commits(repo, old)
         require(commits, "missing-anchor")
         for commit in commits:
             args = ("ls-tree", "-r", "-t", "--full-tree", "-z", commit)
@@ -335,15 +351,15 @@ def audit(parent, repo, fmt, old, original, new, result, restore_limit):
     checks["heads"] = "pass" if actual.heads == old.heads else "heads-mismatch"
     checks["prerequisites"] = ("pass" if actual.prerequisites == old.prerequisites
                                else "prerequisites-mismatch")
-    result["new_bytes"] = new.stat().st_size
     checks["smaller"] = "pass" if result["new_bytes"] < result["old_bytes"] else "no-gain"
 
     def inventory():
         with bare(parent, fmt, repo) as probe:
             packed = index_pack(probe, new, fmt)
         held = reachable(repo, old.prerequisites)
-        check(result, "complete", check_complete, repo, old, held, packed, result)
-        check(result, "drops", check_drops, original, packed, held, result)
+        held_tips = reachable(repo, old.prerequisites, walk=False)
+        check(result, "complete", check_complete, repo, old, held, held_tips, packed, result)
+        check(result, "drops", check_drops, original, packed, held, held_tips, result)
 
     check(result, "inventory", inventory)
     check(result, "verify", git.verify_bundle, repo, new, old.heads, fmt, parent / "verify.git")
@@ -363,7 +379,7 @@ def inspect(folder, out, result, restore_limit, dry):
     require(old.heads == info["bundle_heads"], "manifest-heads-mismatch")
     if info.get("anchor_ref"):
         require(old.heads.get(info["anchor_ref"]) == info["anchor"], "manifest-anchor-mismatch")
-    result["held_disagrees"] = set(info.get("held", [])) != old.prerequisites
+    result["manifest_held_args"] = len(info.get("held", []))
     size = closure_size(repo, old.prerequisites)
     result["closure_bytes"] = size
     result["peak_bytes"] = 3 * before.size + (size if size <= restore_limit else 0)
@@ -376,11 +392,14 @@ def inspect(folder, out, result, restore_limit, dry):
         copy = out / "old.bundle"
         with (folder / BUNDLE).open("rb") as src, copy.open("xb") as dest:
             shutil.copyfileobj(src, dest)
-        require(digest(copy) == before.sha256, "copy-mismatch")
+        old_sha256 = digest(copy)
+        require(old_sha256 == before.sha256, "copy-mismatch")
+        result.update(old_sha256=old_sha256, old_bytes=copy.stat().st_size)
         new = out / "new.bundle"
         with bare(out, fmt, repo) as packer:
             original = index_pack(packer, copy, fmt)
             create(packer, new, old)
+        result.update(new_sha256=digest(new), new_bytes=new.stat().st_size)
         audit(out, repo, fmt, old, original, new, result, restore_limit)
     finally:
         check(result, "untouched", check_unchanged, folder, before)
