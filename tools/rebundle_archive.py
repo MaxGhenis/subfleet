@@ -3,6 +3,11 @@
 plan writes a JSON candidate list, largest first. canary accepts that list
 (limit it to ten), a JSON array of job ids, or one id per line. Use --dry
 for a space estimate. Each non-dry job gets its own new output directory.
+
+plan needs --exclude: job ids it must not read (a JSON array or one per line;
+the file may be empty). canary refuses any job on an --exclude list. Both
+always exclude a job id containing "d4315" (an evidence hold). The disk floor
+is --floor-gb decimal GB (default 58.5) plus each job's projected peak.
 """
 from __future__ import annotations
 
@@ -24,7 +29,9 @@ from subfleet import retention_fs as rfs
 from subfleet import retention_git as git
 from subfleet.retention_delete_guard import ISOLATED_CONFIG
 
-FLOOR = 57_000_000_000
+FLOOR = 58_500_000_000
+MIN_FLOOR = 57_000_000_000
+HELD = ("d4315",)
 RESTORE_LIMIT = 200_000_000
 TIMEOUT = 600
 BUNDLE = "commits.bundle"
@@ -422,6 +429,20 @@ def valid_job(job):
     return isinstance(job, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", job)
 
 
+def id_set(path):
+    data = rfs.read_regular(path, limit=4 << 20).decode()
+    values = (json.loads(data) if data.lstrip().startswith("[")
+              else [line.strip() for line in data.splitlines() if line.strip()])
+    ids = {item.get("job_id") if isinstance(item, dict) else item for item in values}
+    require(all(map(valid_job, ids)), "invalid-exclude")
+    return {job.casefold() for job in ids}
+
+
+def excluded(job, exclude):
+    folded = job.casefold()
+    return folded in exclude or any(mark in folded for mark in HELD)
+
+
 def job_ids(path):
     data = rfs.read_regular(path, limit=1 << 20).decode()
     values = (json.loads(data) if data.lstrip().startswith("[")
@@ -438,10 +459,11 @@ def write_json(path, data):
         stream.write("\n")
 
 
-def canary(root, jobs, out, *, restore_limit=RESTORE_LIMIT, dry=False):
+def canary(root, jobs, out, *, restore_limit=RESTORE_LIMIT, dry=False, exclude=frozenset()):
     out = destination(root, out)
     require(free_bytes(out) >= FLOOR, "low-space")
     selected = job_ids(jobs)
+    require(not any(excluded(job, exclude) for job in selected), "excluded-job")
     if not dry:
         require(not any(present(out / job) for job in selected), "output-exists")
     peak = restored = processed = passed = 0
@@ -468,13 +490,16 @@ def canary(root, jobs, out, *, restore_limit=RESTORE_LIMIT, dry=False):
             "verdict": "dry" if dry else "inconclusive" if restored < 3 or stopped else "complete"}
 
 
-def plan(root, out, limit=None):
+def plan(root, out, limit=None, *, exclude):
     out = destination(root, out)
     require(limit is None or limit >= 0, "invalid-limit")
     candidates = []
-    skipped = 0
+    skipped = left_out = 0
     for folder in (root / "archive").iterdir():
         if not valid_job(folder.name):
+            continue
+        if excluded(folder.name, exclude):
+            left_out += 1
             continue
         try:
             available(folder)
@@ -490,10 +515,11 @@ def plan(root, out, limit=None):
     write_json(out, selected)
     return {"candidates": len(candidates), "bundle_bytes": sum(row["bundle_bytes"] for row in candidates),
             "selected": len(selected), "selected_bytes": sum(row["bundle_bytes"] for row in selected),
-            "skipped": skipped}
+            "skipped": skipped, "excluded": left_out}
 
 
 def main(argv=None):
+    global FLOOR
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("plan")
@@ -502,17 +528,25 @@ def main(argv=None):
         command.add_argument("--root", type=Path, required=True)
         command.add_argument("--out", type=Path, required=True)
     listing.add_argument("--limit", type=int)
+    listing.add_argument("--exclude", type=Path, required=True, help="job ids not to read")
+    trial.add_argument("--exclude", type=Path, help="job ids to refuse")
+    for command in (listing, trial):
+        command.add_argument("--floor-gb", type=float, default=FLOOR / 1e9,
+                             help="decimal GB that must stay free (default 58.5; at least 57)")
     trial.add_argument("--jobs", type=Path, required=True)
     trial.add_argument("--dry", action="store_true")
     trial.add_argument("--restore-limit-mb", type=int, default=200, help="decimal MB (default 200)")
     args = parser.parse_args(argv)
     try:
+        require(args.floor_gb * 1e9 >= MIN_FLOOR, "invalid-floor")
+        FLOOR = int(args.floor_gb * 1e9)
+        exclude = id_set(args.exclude) if args.exclude else frozenset()
         if args.command == "plan":
-            result = plan(args.root, args.out, args.limit)
+            result = plan(args.root, args.out, args.limit, exclude=exclude)
         else:
             require(args.restore_limit_mb >= 0, "invalid-restore-limit")
             result = canary(args.root, args.jobs, args.out, dry=args.dry,
-                            restore_limit=args.restore_limit_mb * 1_000_000)
+                            restore_limit=args.restore_limit_mb * 1_000_000, exclude=exclude)
     except Refusal as exc:
         print(json.dumps({"error": str(exc)}))
         return 1

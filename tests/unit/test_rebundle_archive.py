@@ -471,10 +471,12 @@ def test_plan_summary_only_and_cli(case, monkeypatch, capsys):
         other = folder.parent / name
         other.mkdir()
         (other / "summary.json").write_text(json.dumps({**summary, "bundle_bytes": size}))
+    none = root.parent / "exclude-none.txt"
+    none.write_text("")
     before = snapshot(root)
 
     def only_summary(path, *args, **kwargs):
-        assert path.name == "summary.json"
+        assert path.name == "summary.json" or path == none
         return read(path, *args, **kwargs)
 
     read = rb.rfs.read_regular
@@ -483,10 +485,11 @@ def test_plan_summary_only_and_cli(case, monkeypatch, capsys):
         original = Path.open
         guard.setattr(Path, "open", lambda *_a, **_kw: pytest.fail("unexpected open")
                       if _a[0] != jobs else original(*_a, **_kw))
-        assert rb.main(["plan", "--root", str(root), "--limit", "1", "--out", str(jobs)]) == 0
+        assert rb.main(["plan", "--root", str(root), "--limit", "1", "--out", str(jobs),
+                        "--exclude", str(none)]) == 0
     totals = json.loads(capsys.readouterr().out)
     assert totals == {"candidates": 2, "bundle_bytes": info["bundle_bytes"] + 1,
-                      "selected": 1, "selected_bytes": info["bundle_bytes"], "skipped": 1}
+                      "selected": 1, "selected_bytes": info["bundle_bytes"], "skipped": 1, "excluded": 0}
     assert json.loads(jobs.read_bytes()) == [{"job_id": JOB, "bundle_bytes": info["bundle_bytes"],
                                             "created_at": summary["created_at"]}]
     args = ["canary", "--root", str(root), "--jobs", str(jobs), "--out", str(out)]
@@ -499,3 +502,110 @@ def test_plan_summary_only_and_cli(case, monkeypatch, capsys):
     assert result["restored"] == 0
     assert json.loads((out / JOB / "result.json").read_bytes())["reason"] == "restore-skipped-size"
     assert snapshot(root) == before
+
+
+def test_plan_needs_an_exclude_list(case, capsys):
+    root, jobs, out = inputs(case[0])
+    with pytest.raises(SystemExit):
+        rb.main(["plan", "--root", str(root), "--out", str(jobs)])
+    capsys.readouterr()
+
+
+def test_plan_reads_nothing_of_excluded_or_held_jobs(case, monkeypatch, capsys):
+    folder, info, _ = case
+    root, jobs, out = inputs(folder)
+    jobs.unlink()
+    for name in ("nonexistent-listed", "nonexistent-D4315-card"):
+        other = folder.parent / name
+        other.mkdir()
+        (other / "summary.json").write_text("{}")
+    exclude = root.parent / "exclude.json"
+    exclude.write_text(json.dumps(["NONEXISTENT-LISTED"]))
+    read = rb.rfs.read_regular
+
+    def guarded(path, *args, **kwargs):
+        assert "listed" not in str(path) and "d4315" not in str(path).casefold(), path
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(rb.rfs, "read_regular", guarded)
+    assert rb.main(["plan", "--root", str(root), "--out", str(jobs), "--exclude", str(exclude)]) == 0
+    totals = json.loads(capsys.readouterr().out)
+    assert totals["excluded"] == 2 and totals["candidates"] == 1 and totals["skipped"] == 0
+    assert [row["job_id"] for row in json.loads(jobs.read_bytes())] == [JOB]
+
+
+@pytest.mark.parametrize("listed, held", [(True, False), (False, True)])
+def test_canary_refuses_excluded_and_held_jobs(case, monkeypatch, listed, held):
+    folder, _, _ = case
+    root, jobs, out = inputs(folder)
+    job = "job-nonexistent-d4315" if held else JOB
+    jobs.write_text(json.dumps([job]))
+    exclude = {JOB.casefold()} if listed else frozenset()
+    monkeypatch.setattr(rb, "examine", lambda *_a, **_kw: pytest.fail("examined an excluded job"))
+    with pytest.raises(rb.Refusal, match="excluded-job"):
+        rb.canary(root, jobs, out, exclude=exclude)
+    assert not (out / job).exists()
+
+
+def test_floor_default_and_option(case, monkeypatch, capsys):
+    assert rb.FLOOR == 58_500_000_000
+    monkeypatch.setattr(rb, "FLOOR", rb.FLOOR)   # main() sets the global; restore it after this test
+    root, jobs, out = inputs(case[0])
+    monkeypatch.setattr(rb, "free_bytes", lambda _: 60_000_000_000)
+    args = ["canary", "--root", str(root), "--jobs", str(jobs), "--out", str(out), "--dry"]
+    assert rb.main([*args, "--floor-gb", "61"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "low-space"}
+    assert rb.main([*args, "--floor-gb", "56.9"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "invalid-floor"}
+    rb.FLOOR = 58_500_000_000
+    assert rb.main(args) == 0
+    capsys.readouterr()
+    assert rb.FLOOR == 58_500_000_000
+
+
+# Written out, not read from rb.REQUIRED: a shrunken set must not shrink this test with it.
+EVERY_CHECK = ["heads", "prerequisites", "complete", "drops", "verify", "restore", "smaller", "inventory", "untouched"]
+
+
+def test_required_checks_are_the_full_set():
+    assert rb.REQUIRED == set(EVERY_CHECK)
+
+
+@pytest.mark.parametrize("name", EVERY_CHECK)
+def test_a_check_that_never_ran_keeps_the_old_bundle(case, name, monkeypatch):
+    """No current path skips a check silently; REQUIRED is the guard against a future one that does."""
+    folder, _, _ = case
+    real = rb.inspect
+
+    def without(folder, out, result, restore_limit, dry):
+        try:
+            real(folder, out, result, restore_limit, dry)
+        finally:
+            result["checks"].pop(name, None)
+
+    monkeypatch.setattr(rb, "inspect", without)
+    result = examine(folder)
+    assert name not in result["checks"], result
+    assert result["verdict"] == "keep-old", result
+    assert result["reason"] == "incomplete-checks", result
+
+
+def test_restored_heads_must_match_the_old_heads(case, monkeypatch):
+    """The fetch writes the bundle's heads into fresh refs; a mismatch there must refuse, even when every other check passes."""
+    folder, _, _ = case
+    real = rb.run
+    lied = []
+
+    def lying(repo, *args, **kwargs):
+        out = real(repo, *args, **kwargs)
+        if args[:1] == ("for-each-ref",) and "refs/restored" in args and out.strip():
+            ref, oid = out.decode().splitlines()[0].split()
+            out = out.replace(oid.encode(), ("0" * len(oid)).encode(), 1)
+            lied.append(ref)
+        return out
+
+    monkeypatch.setattr(rb, "run", lying)
+    result = examine(folder)
+    assert lied, "the restore's ref listing never ran"
+    assert result["checks"]["restore"] == "restore-heads", result
+    assert result["verdict"] == "keep-old", result
