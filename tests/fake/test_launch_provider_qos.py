@@ -66,6 +66,10 @@ def launch_again(daemon, calls, attempt) -> tuple[dict, list[str]]:
     """The job's next attempt, reserved as admission reserves one, then launched."""
     row = {key: value for key, value in daemon.store.get_attempt(attempt["attempt_id"]).items()
            if key in ("job_id", "lane_id", "model_requested", "evidence_json")}
+    # C-5.1: a reservation carries no launch decision; that is made at its own launch.
+    evidence = json.loads(row["evidence_json"])
+    evidence.pop("launch_qos", None)
+    row["evidence_json"] = json.dumps(evidence)
     seq = attempt["seq"] + 1
     daemon.store.update_attempt(attempt["attempt_id"], state="failed")
     daemon.store.add_attempt(row, attempt_id=f"{attempt['job_id']}/a{seq}", seq=seq)
@@ -240,7 +244,7 @@ def test_d_qos_booked1_why_says_an_unhonoured_request_and_why(launch_state):  # 
     daemon.policy["admission"]["priority_callers"] = [CHOSEN]
     job_id = submit(daemon, harness, caller_session=OTHER, provider_qos="default")
     why = daemon.dispatch("why", {"job_id": job_id})
-    reason = "qos default requested; caller is not in admission.priority_callers; provider clamped to utility"
+    reason = "qos default requested; caller is not in admission.priority_callers; daemon would decline inherit"
     assert reason in why["queue"] and reason in why["text"].splitlines()
     assert why["job"]["qos"] == {"requested": "default", "provider_qos": "utility", "reason": reason,
                                  "started": None}
@@ -258,9 +262,9 @@ def test_d_qos_booked1_why_names_what_the_provider_was_given(priority):
     why = daemon.dispatch("why", {"job_id": job_id})
     assert why["job"]["qos"]["started"] == {"seq": 1, "provider_qos": "inherit"}
     lines = why["text"].splitlines()
-    assert ("qos default requested; class priority (admission.priority_callers); provider starts unclamped"
+    assert ("qos default requested; class priority (admission.priority_callers); daemon would grant inherit"
             in lines)
-    assert "a1's provider started at inherit (start.json)" in lines
+    assert "a1 provider QoS inherit (start.json)" in lines
     # A utility job's why gains nothing (the clamp is every job's, C-5.1).
     plain = submit(daemon, harness, caller_session=CHOSEN)
     assert not [line for line in daemon.dispatch("why", {"job_id": plain})["text"].splitlines() if "qos" in line]

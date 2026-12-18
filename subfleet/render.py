@@ -363,6 +363,8 @@ def status(view: Mapping[str, Any]) -> str:
         lines.append(disk_line(view["disk"]))
     if view.get("ramp") is not None:
         lines.append(ramp_line(view["ramp"]))
+    if view.get("normal_qos") is not None:
+        lines.append(normal_qos_line(view["normal_qos"]))
     if view.get("task_holds"):
         # C-11.10: the operator's holds on tasks; lanes stay open to every other task.
         lines.append("Task holds: " + "; ".join(task_hold_line(hold) for hold in view["task_holds"]))
@@ -491,6 +493,10 @@ def disk_floor_detail(reading: Mapping[str, Any]) -> str:
         if key in reading:
             parts.append(f"{key}: {reading[key]}")
     return "; ".join(parts)
+
+
+def normal_qos_line(reading: Mapping[str, Any]) -> str:
+    return f"{reading['in_use']} of {reading['max_running']} normal-priority starts are in use"
 
 
 def ramp_line(reading: Mapping[str, Any]) -> str:
@@ -703,6 +709,13 @@ def _retiring(hold: Mapping[str, Any]) -> dict[str, str]:
             "others": "; a lease it needs is also held by another job: " + ", ".join(others) if others else ""}
 
 
+def launch_qos_lines(qos: Mapping[str, Any]) -> list[str]:
+    lines = [qos["reason"]]
+    if started := qos.get("started"):
+        lines.append(f"a{started['seq']} provider QoS {started['provider_qos']} (start.json)")
+    return lines
+
+
 def why_queue(standing: Mapping[str, Any]) -> list[str]:
     """C-6.11: where a job stands in admission, in lines a person can act on.
 
@@ -735,12 +748,7 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
             lines.append(f"session work: session {waiting} is waiting on this job")
     qos = standing.get("qos") or {}
     if qos.get("requested") == "default" and qos.get("reason"):
-        # D-QOS-BOOKED1: a `run --qos default` says whether a launch now honours it, and
-        # why; the clamp every other job runs under (C-5.1) has nothing to explain.
-        lines.append(qos["reason"])
-        started = qos.get("started")
-        if started:
-            lines.append(f"a{started['seq']}'s provider started at {started['provider_qos']} (start.json)")
+        lines.extend(launch_qos_lines(qos))
     hold, recheck = standing.get("hold"), standing.get("recheck")
     if state not in ("queued", "waiting"):
         return lines
