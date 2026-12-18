@@ -35,7 +35,7 @@ from subfleet import daemon as daemon_module, folders, procs, retention
 from subfleet import retention_archive as rarch
 from subfleet.adapters.base import AdapterError
 from tests.unit.retention_world import World, git, snapshot
-from tests.unit.test_retention_shared_folders import nested_repository, run
+from tests.unit.test_retention_shared_folders import blind_quarantine, nested_repository, run
 
 # One listing a pass (D-HOLDERS-LSOF1): a retirement finishes in the pass after its
 # archive, as the daemon's catch-up runs it; see `catch_up` in tests/conftest.py.
@@ -177,14 +177,19 @@ def test_a_turn_spelled_while_its_tree_is_in_quarantine_reserves_no_row(tmp_path
         assert turn_rows(daemon, turn) == [folders.turn_key(folder, turn, writable=writable)]
         # Its job ends with the row kept: the row still keeps the tree.
         lose(daemon, turn)
+        blind_quarantine(patch)
         assert retention._pin_reasons(daemon.store, set(), None, only="Job", root=daemon.root).get("Job") \
             == "turn-folder"
         result = retire(daemon)
         assert "Job" not in result["pruned"] and wt.is_dir(), result
 
 
-@pytest.mark.parametrize("writable", [True, False], ids=["TURN", "READER"])
-def test_a_folder_spelled_while_it_was_away_is_spelled_again_at_reservation(tmp_path, writable):
+@pytest.mark.parametrize("writable,expected", [
+    pytest.param(True, "turn-folder", id="TURN"),
+    pytest.param(False, "turn-folder", id="READER"),
+    pytest.param(True, "worktree-in-use", id="quarantined"),
+])
+def test_a_folder_spelled_while_it_was_away_is_spelled_again_at_reservation(tmp_path, writable, expected):
     """The spelling submit recorded is not the one a row is keyed on. The tree is
     held aside while submit spells the folder (`jOB` recorded) and is back before
     admission: the row is keyed on the folder's one spelling, `Job`, so after the
@@ -207,10 +212,12 @@ def test_a_folder_spelled_while_it_was_away_is_spelled_again_at_reservation(tmp_
         assert _live(daemon, turn), daemon._holds.get(turn)
         assert turn_rows(daemon, turn) == [folders.turn_key(folder, turn, writable=writable)]
         lose(daemon, turn)
+        if expected == "turn-folder":
+            blind_quarantine(patch)
         result = retire(daemon)
         assert "Job" not in result["pruned"] and wt.is_dir(), result
         assert retention._pin_reasons(daemon.store, set(), None, only="Job", root=daemon.root).get("Job") \
-            == "turn-folder"
+            == expected
 
 
 def renamed_after_submit(daemon, harness, where: str, writable: bool | None) -> tuple[str, str, str]:

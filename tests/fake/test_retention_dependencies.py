@@ -148,7 +148,8 @@ def test_c8_4_a_queued_job_that_needs_a_place_in_a_tree_keeps_it_until_it_ends(t
     """Gaps 1 to 4, the pin side: a job queued before the pass that needs a place in a
     finished job's tree (its review root, its folder typed in another case, the
     repository its outside checkout uses, its `-o` path) keeps the tree whole:
-    `worktree-in-use`, nothing moved. Once the job ends the next pass retires it.
+    `worktree-in-use`, nothing moved. Once the job ends, a tree lending Git
+    storage waits one more pass for the borrower's rows to retire.
     Failed on 0a91f070: `pruned ['retired']` with the job still queued."""
     with fleet_daemon(tmp_path / "state") as (daemon, harness, patch):
         measured(daemon, harness)
@@ -167,7 +168,12 @@ def test_c8_4_a_queued_job_that_needs_a_place_in_a_tree_keeps_it_until_it_ends(t
             assert place == recorded or place in recorded, needs
         _end(daemon, job)
         result = retire(daemon)
-        assert "retired" in result["pruned"], result         # the job, ended, may go too
+        if kind in ("review-root", "linked"):
+            assert result["pin_reasons"].get("retired") == f"git-borrow: {job}", result
+            assert job in result["pruned"] and "retired" not in result["pruned"], result
+            assert Path(tree).is_dir() and daemon.store.get_job(job) is None
+            result = retire(daemon)
+        assert "retired" in result["pruned"], result
         assert not Path(tree).exists()
 
 

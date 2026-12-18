@@ -227,6 +227,20 @@ def test_repeated_alias_failures_cannot_be_erased_by_deduplication(tmp_path, mon
     assert "R4 alias observation denied" in errors[0]["reason"]
 
 
+def check_exporting_borrower(world, tree, result, outside, object_name, contents):
+    """The export keeps the borrower, whose checkout still needs the owner's objects."""
+    assert "owner" not in result["pruned"] and tree.is_dir(), result
+    assert result["pin_reasons"]["owner"] == "git-borrow: borrower", result
+    assert git(outside, "show", object_name) == contents
+
+    world.store.release_leases("borrower")
+    result = maintain(world)
+    assert result["pruned"] == ["borrower"] and tree.is_dir(), result
+    assert world.store.get_job("borrower") is None
+    result = maintain(world)
+    assert "owner" in result["pruned"] and not tree.exists(), result
+
+
 @pytest.mark.parametrize("state", [
     pytest.param("running", id="live"),
     pytest.param("succeeded", id="exporting-control"),
@@ -250,7 +264,6 @@ def test_stable_objects_alias_keeps_the_tree_git_reads(world, state):
         world.store.acquire_lease("out:/outside/result", "borrower")
     result = maintain(world)
     if state == "succeeded":
-        # With complete discovery, a terminal exporter keeps its output paths.
-        assert "owner" in result["pruned"] and not tree.exists(), result
+        check_exporting_borrower(world, tree, result, outside, commit + ":unique.txt", "R4 stable objects alias")
     else:
         assert "owner" not in result["pruned"] and tree.is_dir(), (recorded, result)

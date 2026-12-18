@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from hypothesis import HealthCheck, event, example, given, settings, strategies as st
 
-from subfleet import folders, retention, scheduler
+from subfleet import dependencies, folders, retention, scheduler
 from subfleet import retention_archive as rarch
 from subfleet.daemon import after
 from subfleet.store import Store
@@ -28,6 +28,18 @@ pytestmark = pytest.mark.retention_catch_up
 def run(w):
     return retention.maintenance(w.store, w.root, max_jobs=0, max_bytes=0,
                                  holders=lambda watches, **_: {}, clock=Clock())
+
+
+def blind_quarantine(monkeypatch):
+    """Isolate a lease or row check from the earlier worktree-in-use pin."""
+    # _DISCOVERING embeds _LIVE at import time. Keep unfinished jobs and
+    # terminal exports visible in both the census and transaction rechecks.
+    for name in ("_LIVE", "_DISCOVERING"):
+        sql = getattr(dependencies, name)
+        # Fail loudly if the census SQL is reworded: a silent no-op would leave
+        # the quarantine arm on and the "blinded" tests would test nothing new.
+        assert sql.count("state='quarantined'") == 1, name
+        monkeypatch.setattr(dependencies, name, sql.replace("state='quarantined'", "0"))
 
 
 @pytest.fixture
@@ -1135,14 +1147,19 @@ def test_a_restart_mid_retirement_keeps_the_canonical_fence(world):
     assert world.store.one("SELECT 1 FROM leases WHERE holder='retention:job'") is None
 
 
-@pytest.mark.parametrize("turn_state", ["running", "lost"])
-def test_a_turn_in_a_repository_nested_in_the_job_worktree_keeps_it(world, turn_state):
+@pytest.mark.parametrize("turn_state,expected", [
+    pytest.param("running", "worktree-in-use", id="running"),
+    pytest.param("lost", "turn-folder", id="lost"),
+    pytest.param("lost", "worktree-in-use", id="quarantined"),
+])
+def test_a_turn_in_a_repository_nested_in_the_job_worktree_keeps_it(world, monkeypatch, turn_state, expected):
     """I5 for a folder inside the job's worktree (review of 599af189, P3-1): a
     conversation opened in a repository nested there keys its row on that
-    repository's top level. While its job runs, #76's worktree-in-use pin keeps
-    the host; a quarantined turn's job is `lost` and keeps its TURN row (daemon
-    `_quarantine`), and then only the row says the folder is in use. Failed on
-    ceb1f15f for `lost`: the job was pruned and its tree deleted."""
+    repository's top level. The census sees both running and quarantined
+    attempts. Blind quarantine to check that the TURN row alone suffices
+    for a lost job (failed on ceb1f15f)."""
+    if expected == "turn-folder":
+        blind_quarantine(monkeypatch)
     wt = world.job("job")
     folder = nested_repository(wt)
     world.store.add_job(job_id="turnjob", request_id="req-turnjob", payload_digest="d", kind="turn",
@@ -1151,13 +1168,12 @@ def test_a_turn_in_a_repository_nested_in_the_job_worktree_keeps_it(world, turn_
     world.attempt("turnjob", state="running" if turn_state == "running" else "quarantined")
     world.store.acquire_lease(folders.turn_key(folder, "turnjob", writable=True), "turnjob")
     before = snapshot(wt)
-    assert retention._pin_reasons(world.store, set(), None)["job"] == (
-        "worktree-in-use" if turn_state == "running" else "turn-folder")
+    assert retention._pin_reasons(world.store, set(), None)["job"] == expected
     result = run(world)
     assert "job" not in result["pruned"] and "job" in result["protected"], result
     assert snapshot(wt) == before and world.store.get_job("job") and world.admin("job").is_dir()
-    if turn_state == "lost":
-        world.store.release_leases("turnjob")         # the quarantine is resolved: the row goes
+    if expected == "turn-folder":
+        world.store.release_leases("turnjob")
         result = run(world)
         assert "job" in result["pruned"], result
         assert not wt.exists() and not world.admin("job").exists()
