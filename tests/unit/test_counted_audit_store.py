@@ -64,6 +64,19 @@ def test_interrupted_zero_restores_timeout_before_retry(daemon):
     assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
 
 
+def test_interrupted_restore_then_next_flush_keeps_the_writer(daemon):
+    # The next run of an interrupted PRAGMA's cached text can skip the setting.
+    # The restore after the next flush must still verify 5000 and keep the writer.
+    daemon._counted_audits = {ATTEMPT: _CountedAudit(JOB, pids=(151,))}
+    interrupt_pragma(daemon, "PRAGMA busy_timeout=5000")
+    db = daemon.store.connection
+    assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    daemon._counted_audits[ATTEMPT] = _CountedAudit(JOB, pids=(152,))
+    daemon._flush_counted(ATTEMPT)
+    assert counted_rows(daemon) == [{"pids": [151]}, {"pids": [152]}]
+    assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+
 def test_counted_flush_never_queues_for_the_writer(daemon):
     daemon._counted_audits = {ATTEMPT: _CountedAudit(JOB, pids=(151,))}
     held, release = threading.Event(), threading.Event()

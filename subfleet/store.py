@@ -418,6 +418,17 @@ class SnapshotWriteError(RuntimeError):
     anything is written."""
 
 
+def _busy_timeout_sql(timeout: int) -> tuple[str, str]:
+    """Two spellings of one setting, tried in turn (C-5.12).
+
+    SQLite applies busy_timeout when it prepares the PRAGMA, and Python caches
+    the prepared statement by its text. After an interrupted run, the next run
+    of the cached text can return without applying it, so a read back that
+    disagrees is retried once with text the cache has not seen interrupted.
+    """
+    return f"PRAGMA busy_timeout={timeout}", f"PRAGMA busy_timeout = {timeout}"
+
+
 class Store:
     def __init__(self, path: str | Path, read_only: bool = False, *, readonly: bool | None = None,
                  readers: int = 0, read_wait_s: float = READ_WAIT_S, initialize: bool = True):
@@ -1373,9 +1384,9 @@ class Store:
         SQLite can apply a PRAGMA even if stepping it is interrupted. Neither
         a failed restore nor a failed readback should replay a committed event.
         """
-        for _ in range(2):
+        for sql in _busy_timeout_sql(timeout):
             try:
-                self.connection.execute(f"PRAGMA busy_timeout={timeout}")
+                self.connection.execute(sql)
                 if self.connection.execute("PRAGMA busy_timeout").fetchone()[0] == timeout:
                     return
             except Exception:
@@ -1395,8 +1406,11 @@ class Store:
             try:
                 timeout = self.connection.execute("PRAGMA busy_timeout").fetchone()[0]
                 try:
-                    self.connection.execute("PRAGMA busy_timeout=0")
-                    if self.connection.execute("PRAGMA busy_timeout").fetchone()[0] != 0:
+                    for sql in _busy_timeout_sql(0):
+                        self.connection.execute(sql)
+                        if self.connection.execute("PRAGMA busy_timeout").fetchone()[0] == 0:
+                            break
+                    else:
                         raise sqlite3.OperationalError("could not set nonblocking timeout")
                     with self.transaction(kind, job_id=job_id, attempt_id=attempt_id) as tx:
                         # This insert is itself the audit. No second empty row.
