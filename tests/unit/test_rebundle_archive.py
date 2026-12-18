@@ -693,8 +693,10 @@ def test_floor_default_and_option(case, monkeypatch, capsys):
     args = ["canary", "--root", str(root), "--jobs", str(jobs), "--out", str(out), "--dry"]
     assert rb.main([*args, "--floor-gb", "61"]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "low-space"}
-    assert rb.main([*args, "--floor-gb", "56.9"]) == 1
+    assert rb.main([*args, "--floor-gb", "52.9"]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "invalid-floor"}
+    assert rb.main([*args, "--floor-gb", "53"]) == 0       # the lowest floor allowed: Fleet ops' line for this test
+    capsys.readouterr()
     rb.FLOOR = 58_500_000_000
     assert rb.main(args) == 0
     capsys.readouterr()
