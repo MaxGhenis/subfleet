@@ -525,8 +525,7 @@ class _Scan:
         name = path.lower()
         if data.startswith((b"PACK", b"# v2 git bundle", b"# v3 git bundle")):
             raise Hold("git")
-        if (len(data) >= 2 and data[0] & 15 == 8 and data[0] >> 4 <= 7
-                and int.from_bytes(data[:2], "big") % 31 == 0):
+        if _loose_git_object(data):
             # A loose Git object may have been moved away from objects/xx/.
             raise Hold("git")
         if name.endswith(_OPAQUE_SUFFIXES) or data.startswith(_OPAQUE_MAGIC):
@@ -600,6 +599,20 @@ _OPAQUE_SUFFIXES = (".7z", ".rar", ".xz", ".bz", ".bz2", ".zst", ".zstd", ".lz",
 _OPAQUE_MAGIC = (b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07", b"BZh", b"\xfd7zXZ\0", b"\x28\xb5\x2f\xfd",
                  b"\x04\x22\x4d\x18", b"\x1f\x9d", b"!<arch>\n", b"070701", b"070702", b"070707",
                  b"MSCF", b"xar!", b"\xed\xab\xee\xdb", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+
+
+_LOOSE_GIT_HEADER = re.compile(rb"(?:blob|tree|commit|tag) [0-9]+\0")
+
+
+def _loose_git_object(data: bytes) -> bool:
+    if not (len(data) >= 2 and data[0] & 15 == 8 and data[0] >> 4 <= 7
+            and int.from_bytes(data[:2], "big") % 31 == 0 and not data[1] & 32):
+        return False
+    try:
+        head = zlib.decompressobj().decompress(data[:4096], 64)
+    except zlib.error:
+        return False
+    return bool(_LOOSE_GIT_HEADER.match(head))
 
 
 def _tar_header(data: bytes) -> bool:

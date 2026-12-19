@@ -764,10 +764,32 @@ def test_name_only_in_pack_of_cleared_nested_repository(synthetic):
     held(a, "git", "SPI-2021")
 
 
-def test_renamed_loose_object(synthetic):
+@pytest.mark.parametrize("payload", [
+    b"tree 0\0",
+    b"blob 5\0hello",
+    b"commit 12\0tree 0000000",
+    b"tag 10\0object 000",
+    b"blob 6400\0" + b"".join(hashlib.sha256(str(i).encode()).digest() for i in range(200)),
+])
+def test_renamed_loose_object(synthetic, payload):
     a = synthetic(1, bundle=False)
-    stored(a, "neutral", zlib.compress(b"tree 0\0"))
+    compressed = zlib.compress(payload)
+    if len(payload) > 4096:
+        assert len(compressed) > 4096
+    stored(a, "neutral", compressed)
     held(a, "git")
+
+
+@pytest.mark.parametrize("data", [
+    b"80a1b2c3d4e5f6789012345678901234567890ab\n",  # 0x3830 % 31 == 0 (FDICT=1)
+    b"80",
+    b"xA plain text starting with a valid zlib header",  # 0x7841 % 31 == 0 (FDICT=0)
+    zlib.compress(b"plain non-git compressed payload"),
+])
+def test_zlib_header_prefix_does_not_false_hold_as_loose_git_object(synthetic, data):
+    a = synthetic(1, bundle=False)
+    stored(a, "neutral", data)
+    assert dry(a)["batch_archives"] == 1
 
 
 @pytest.mark.parametrize("change", ["policy", "rows"])
