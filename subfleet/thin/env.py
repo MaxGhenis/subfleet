@@ -322,9 +322,20 @@ def _atomic_write_private_bytes(target: Path, data: bytes, *, prefix: str) -> No
         raise
 
 
+def codex_lane_home_path(lane: ThinLane) -> Path | None:
+    """Resolve a Codex lane's persistent home directory consistently across router, runner, and CLI."""
+    if lane.provider != "codex":
+        return None
+    raw = (lane.home or lane.credential_ref or "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
 def is_codex_login_leased(source_home: Path) -> bool:
     """Return True if another active `sf` process currently holds this Codex lane's login lease.
 
+    Probes with a non-blocking shared lock (`LOCK_SH | LOCK_NB`) so concurrent
+    read-only probes (`sf lanes`, `rank_lanes_detailed`) never contend with each
+    other while still detecting an active runner's exclusive `LOCK_EX` lease.
     Never creates or modifies files in `source_home`.
     """
     lease_path = Path(source_home).expanduser() / CODEX_LOGIN_LEASE_NAME
@@ -339,7 +350,7 @@ def is_codex_login_leased(source_home: Path) -> bool:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError as exc:
             if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                 return True

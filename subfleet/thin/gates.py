@@ -216,7 +216,9 @@ def list_active_runs(cache_dir: Path, *, prune_stale: bool = True) -> list[dict[
             continue
         raw_pid = data.get("pid")
         pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else -1
-        if not pid_alive(pid):
+        run_id = str(data.get("run_id") or "")
+        receipt_done = bool(run_id) and (Path(cache_dir) / "runs" / run_id / "receipt.json").is_file()
+        if receipt_done or not pid_alive(pid):
             if prune_stale:
                 try:
                     path.unlink(missing_ok=True)

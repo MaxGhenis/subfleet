@@ -11,6 +11,7 @@ Reuses `~/.subfleet/lanes.json` (20 Claude + 6 Codex accounts) plus a virtual
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import math
@@ -28,7 +29,7 @@ from ..capacity import credential_latched, fresh_provider
 from ..client import LOCK_NAME, SOCKET_NAME, Client, state_root as _guarded_state_root
 from ..contracts import READING_TTL_S, Credential, Lane, LaneOwner
 from ..home_paths import PersonalPathRefused, checked_override, under_pytest
-from .env import is_codex_login_leased, resolve_lane_credential
+from .env import codex_lane_home_path, is_codex_login_leased, resolve_lane_credential
 from .models import ModelSpec, ThinLane
 
 DEFAULT_QUOTA_COOLDOWN_S = 1800  # 30 minutes after a 429 / usage-limit hit
@@ -647,8 +648,12 @@ def is_subfleetd_active(subfleet_home: Path) -> tuple[bool, str | None]:
             return True, f"subfleetd socket accepting connections at {sock}"
         except (TimeoutError, BlockingIOError):
             return True, f"subfleetd socket busy/stopped at {sock}"
-        except OSError:
-            pass
+        except OSError as exc:
+            # Only ENOENT, ECONNREFUSED, and ENOTSOCK prove no daemon is listening.
+            # All other errors (EPERM/EACCES under Seatbelt, AF_UNIX path too long,
+            # EMFILE/ENOBUFS, etc.) fail closed.
+            if exc.errno not in (errno.ENOENT, errno.ECONNREFUSED, errno.ENOTSOCK):
+                return True, f"subfleetd socket at {sock} could not be probed ({exc})"
         finally:
             try:
                 conn.close()
@@ -657,15 +662,15 @@ def is_subfleetd_active(subfleet_home: Path) -> tuple[bool, str | None]:
     return False, None
 
 
-def read_active_daemon_lanes(subfleet_home: Path) -> set[str]:
-    """Read lane_ids with active daemon attempts or `lane:*` slot leases in `state.sqlite3`."""
+def _inspect_active_daemon_lanes(subfleet_home: Path) -> tuple[set[str], str | None]:
+    """Read `(active_lane_ids, error_reason)` from `state.sqlite3`, failing closed on DB errors."""
     from ..offline import LIVE_ATTEMPT_STATES, Offline
 
     reader = Offline(Path(subfleet_home).expanduser())
     raw_store_path = reader.store_path
     store_path = raw_store_path() if callable(raw_store_path) else raw_store_path
     if not Path(store_path).is_file():
-        return set()
+        return set(), None
     active: set[str] = set()
     if hasattr(reader, "reading") and callable(reader.reading):
         try:
@@ -690,30 +695,69 @@ def read_active_daemon_lanes(subfleet_home: Path) -> set[str]:
                             parts = key.split(":")
                             if len(parts) >= 2 and parts[1]:
                                 active.add(parts[1])
-        except Exception:
-            return set()
+            return active, None
+        except Exception as exc:
+            return set(), f"state.sqlite3 unreadable or locked at {store_path} ({exc})"
+    # Compatibility fallback for simplified Offline test doubles exposing `.status()`.
+    if hasattr(reader, "status") and callable(reader.status):
+        try:
+            status = reader.status()
+            for row in status.get("running") or ():
+                if isinstance(row, Mapping):
+                    lid = row.get("lane_id") or row.get("lane")
+                    if isinstance(lid, str) and lid:
+                        active.add(lid)
+            for row in status.get("leases") or ():
+                if isinstance(row, Mapping):
+                    key = row.get("lease_key")
+                    if isinstance(key, str) and key.startswith("lane:"):
+                        parts = key.split(":")
+                        if len(parts) >= 2 and parts[1]:
+                            active.add(parts[1])
+            return active, None
+        except Exception as exc:
+            return set(), f"offline store status unreadable at {store_path} ({exc})"
+    return set(), f"offline store reader at {store_path} lacks read capability"
+
+
+def read_active_daemon_lanes(subfleet_home: Path) -> set[str]:
+    """Read lane_ids with active daemon attempts or `lane:*` slot leases in `state.sqlite3`."""
+    active, _ = _inspect_active_daemon_lanes(subfleet_home)
     return active
 
 
 def _candidate_daemon_roots_for_codex_lane(lane: ThinLane, subfleet_home: Path | None) -> list[Path]:
-    """Return distinct candidate subfleet roots that could own `lane`."""
+    """Return distinct candidate subfleet roots that could own `lane`.
+
+    Inspects both the unresolved absolute path and the symlink-resolved path of
+    the Codex lane home so both symlink directions (`<ext> -> <sf>/lanes/<id>`
+    and `<sf>/lanes/<id> -> <ext>`) are checked.
+    """
     roots: list[Path] = []
-    if subfleet_home is not None:
-        roots.append(Path(subfleet_home).expanduser().resolve())
-    raw_home = (
-        lane.home
-        or (lane.credential_ref if lane.credential_kind == "home" else "")
-        or ""
-    ).strip()
-    if raw_home:
+
+    def _add_root(candidate: Path) -> None:
         try:
-            lane_home = Path(raw_home).expanduser().resolve()
+            norm = candidate.expanduser().resolve()
         except OSError:
-            lane_home = Path(raw_home).expanduser()
-        if lane_home.parent.name == "lanes":
-            inferred = lane_home.parent.parent
-            if inferred not in roots:
-                roots.append(inferred)
+            norm = Path(os.path.abspath(str(candidate.expanduser())))
+        if norm not in roots:
+            roots.append(norm)
+
+    if subfleet_home is not None:
+        _add_root(Path(subfleet_home))
+    lane_home = codex_lane_home_path(lane)
+    if lane_home is not None:
+        unresolved = Path(os.path.abspath(str(lane_home)))
+        candidates = [unresolved]
+        try:
+            resolved = lane_home.resolve()
+            if resolved != unresolved:
+                candidates.append(resolved)
+        except OSError:
+            pass
+        for path in candidates:
+            if path.parent.name == "lanes":
+                _add_root(path.parent.parent)
     return roots
 
 
@@ -722,7 +766,7 @@ def codex_lane_daemon_block_reason(
     subfleet_home: Path | None,
     *,
     _daemon_cache: dict[Path, tuple[bool, str | None]] | None = None,
-    _active_lanes_cache: dict[Path, set[str]] | None = None,
+    _active_lanes_cache: dict[Path, tuple[set[str], str | None]] | None = None,
 ) -> str | None:
     """Return a refusal reason if `subfleetd` owns/has open this Codex lane, else None.
 
@@ -730,8 +774,9 @@ def codex_lane_daemon_block_reason(
     `auth.json` with a live `subfleetd` daemon (which can launch jobs, probes,
     or refreshes directly inside `<lane_home>`) can burn the refresh token and
     invalidate the lane login. Therefore `sf` refuses any Codex lane owned by
-    an active `subfleetd` (or carrying an active daemon attempt/slot lease in
-    `state.sqlite3`) fail-closed — even when explicitly pinned with `--lane`.
+    an active `subfleetd` (or carrying an active daemon attempt/slot lease or
+    unreadable/locked `state.sqlite3`) fail-closed — even when explicitly pinned
+    with `--lane`.
     """
     if lane.provider != "codex":
         return None
@@ -749,11 +794,16 @@ def codex_lane_daemon_block_reason(
                 "(stop subfleetd or use `subfleet run`)"
             )
         if _active_lanes_cache is not None and root in _active_lanes_cache:
-            active_lanes = _active_lanes_cache[root]
+            active_lanes, db_error = _active_lanes_cache[root]
         else:
-            active_lanes = read_active_daemon_lanes(root)
+            active_lanes, db_error = _inspect_active_daemon_lanes(root)
             if _active_lanes_cache is not None:
-                _active_lanes_cache[root] = active_lanes
+                _active_lanes_cache[root] = (active_lanes, db_error)
+        if db_error is not None:
+            return (
+                f"refusing Codex lane {lane.lane_id}: {db_error}; "
+                "failing closed to protect single-use refresh token"
+            )
         if lane.lane_id in active_lanes:
             return (
                 f"refusing Codex lane {lane.lane_id}: active subfleetd attempt or slot lease "
@@ -796,7 +846,7 @@ def rank_lanes_detailed(
         )
 
     daemon_cache: dict[Path, tuple[bool, str | None]] = {}
-    active_lanes_cache: dict[Path, set[str]] = {}
+    active_lanes_cache: dict[Path, tuple[set[str], str | None]] = {}
     daemon_refusals: dict[str, str] = {}
     candidates: list[tuple[tuple[Any, ...], RankedLane]] = []
     for lane in lanes:
@@ -869,14 +919,9 @@ def rank_lanes_detailed(
         # 5. Least recently used first (spreads load evenly across accounts)
         # 6. Stable lane_id tie-breaker
         codex_leased = 0
-        if lane.provider == "codex":
-            raw_home = (
-                lane.home
-                or (lane.credential_ref if lane.credential_kind == "home" else "")
-                or ""
-            ).strip()
-            if raw_home and is_codex_login_leased(Path(raw_home)):
-                codex_leased = 1
+        lane_home = codex_lane_home_path(lane)
+        if lane_home is not None and is_codex_login_leased(lane_home):
+            codex_leased = 1
 
         if headroom is not None and headroom >= 0.05:
             bucket = 0

@@ -35,6 +35,7 @@ from .env import (
     CodexLoginLeaseBusyError,
     ThinCodexHome,
     build_thin_env,
+    codex_lane_home_path,
     resolve_lane_credential,
 )
 from .gates import (
@@ -124,6 +125,10 @@ class _LaneSetupError(RuntimeError):
 
 class _CodexDaemonOwnedError(RuntimeError):
     """Codex lane is owned/opened by an active subfleetd daemon (fail-closed refusal)."""
+
+
+class _WorktreeResetError(RuntimeError):
+    """Failed to reset the ephemeral worktree cleanly before launching a failover retry."""
 
 
 def find_provider_binary(provider: str) -> str:
@@ -539,6 +544,7 @@ def _execute_single_attempt(
     ca_bundle: str | None,
     codex_network_access: bool = False,
     subfleet_home: Path | None = None,
+    on_lane_acquired: Callable[[], None] | None = None,
     proc_runner: Callable[..., subprocess.CompletedProcess[str]],
     credential_runner: Any = None,
 ) -> tuple[int, str, str, str, str, str | None]:
@@ -552,11 +558,12 @@ def _execute_single_attempt(
         daemon_block = codex_lane_daemon_block_reason(lane, subfleet_home)
         if daemon_block is not None:
             raise _CodexDaemonOwnedError(daemon_block)
-        raw_home = (lane.home or lane.credential_ref or "").strip()
-        if not raw_home:
+        lane_home = codex_lane_home_path(lane)
+        if lane_home is None:
             raise _LaneSetupError(f"Codex lane {lane.lane_id} has no home configured")
-        lane_home = Path(raw_home)
-        codex_ctx = ThinCodexHome(lane_home)
+        # Small grace window prevents transient LOCK_SH read probes (`sf lanes`)
+        # from tripping false CodexLoginLeaseBusyError on pinned runs.
+        codex_ctx = ThinCodexHome(lane_home, lease_wait_s=0.05)
         try:
             ephemeral_home = codex_ctx.__enter__()
         except CodexLoginLeaseBusyError:
@@ -565,6 +572,8 @@ def _execute_single_attempt(
             raise _LaneSetupError(str(exc)) from exc
         sync_error: str | None = None
         try:
+            if on_lane_acquired is not None:
+                on_lane_acquired()
             with tempfile.TemporaryDirectory(prefix="sf-out-") as out_tmp:
                 last_md = Path(out_tmp) / "last.md"
                 cmd = build_codex_command(
@@ -623,6 +632,8 @@ def _execute_single_attempt(
             cred_env = resolve_lane_credential(lane, runner=credential_runner)
         except Exception as exc:
             raise _LaneSetupError(str(exc)) from exc
+        if on_lane_acquired is not None:
+            on_lane_acquired()
         cmd = build_claude_command(
             claude_bin=binary,
             model=request.model,
@@ -668,6 +679,8 @@ def _execute_single_attempt(
                     f"installed agy binary ({binary}) does not advertise --mode and --settings; "
                     "refusing read-only execution"
                 )
+        if on_lane_acquired is not None:
+            on_lane_acquired()
         cmd = build_agy_command(
             agy_bin=binary,
             model=request.model,
@@ -779,7 +792,14 @@ def execute_thin_run(
             duration_s=time.monotonic() - t0,
             error=gate_msg,
         )
-        write_run_artifacts(runs_dir, result, out_path=None)
+        # Under WRITE_STOP (emergency low-disk / stop-writes gate), avoid writing
+        # foreground artifacts; only detached children write a best-effort receipt
+        # so `sf wait` resolves without hanging, tolerating ENOSPC/read-only errors.
+        if gate_kind != "write_stop" or detached:
+            try:
+                write_run_artifacts(runs_dir, result, out_path=None)
+            except OSError:
+                pass
         return result
 
     all_lanes = list(lanes) if lanes is not None else load_lanes(sf_home)
@@ -820,7 +840,7 @@ def execute_thin_run(
             duration_s=time.monotonic() - t0,
             error=refusal_detail or f"no eligible {request.model.provider} lane available",
         )
-        write_run_artifacts(runs_dir, result, out_path=None if refusal_detail else request.out_path)
+        write_run_artifacts(runs_dir, result, out_path=None)
         return result
 
     attempts: list[AttemptRecord] = []
@@ -883,27 +903,37 @@ def execute_thin_run(
             for ranked_lane in candidates:
                 if executed_attempts >= max_attempts:
                     break
-                if executed_attempts > 0 and info.worktree_used:
-                    if info.worktree_root is None or head_before is None or not reset_worktree(info.worktree_root, head_before):
-                        final_status = "failed"
-                        final_exit = 1
-                        final_error = "failed to reset ephemeral worktree before failover retry; aborting"
-                        break
 
                 lane = ranked_lane.lane
                 a_t0 = time.monotonic()
-                register_active_run(
-                    c_dir,
-                    run_id=run_id,
-                    provider=request.model.provider,
-                    model_alias=request.model.alias,
-                    model_id=request.model.model_id,
-                    sandbox=request.sandbox,
-                    workdir=resolved_workdir,
-                    lane_id=lane.lane_id,
-                    detached=detached,
-                    started_at=started_wall,
-                )
+
+                def _on_lane_acquired(
+                    _lane: ThinLane = lane,
+                    _prior_attempts: int = executed_attempts,
+                ) -> None:
+                    if _prior_attempts > 0 and info.worktree_used:
+                        if (
+                            info.worktree_root is None
+                            or head_before is None
+                            or not reset_worktree(info.worktree_root, head_before)
+                        ):
+                            raise _WorktreeResetError(
+                                "failed to reset ephemeral worktree before failover retry; aborting"
+                            )
+                    state_store.record_used(_lane.lane_id)
+                    register_active_run(
+                        c_dir,
+                        run_id=run_id,
+                        provider=request.model.provider,
+                        model_alias=request.model.alias,
+                        model_id=request.model.model_id,
+                        sandbox=request.sandbox,
+                        workdir=resolved_workdir,
+                        lane_id=_lane.lane_id,
+                        detached=detached,
+                        started_at=started_wall,
+                    )
+
                 try:
                     exit_code, outcome, text, err, cd_scope, auth_sync_err = _execute_single_attempt(
                         request=request,
@@ -912,9 +942,15 @@ def execute_thin_run(
                         ca_bundle=ca_bundle,
                         codex_network_access=codex_net,
                         subfleet_home=sf_home,
+                        on_lane_acquired=_on_lane_acquired,
                         proc_runner=proc_runner,
                         credential_runner=credential_runner,
                     )
+                except _WorktreeResetError as exc:
+                    final_status = "failed"
+                    final_exit = 1
+                    final_error = str(exc)
+                    break
                 except _CodexDaemonOwnedError as exc:
                     dur = time.monotonic() - a_t0
                     scrubbed_exc = _scrub_tail(str(exc))
@@ -957,7 +993,6 @@ def execute_thin_run(
                 except subprocess.TimeoutExpired:
                     executed_attempts += 1
                     final_lane = lane
-                    state_store.record_used(lane.lane_id)
                     dur = time.monotonic() - a_t0
                     attempts.append(
                         AttemptRecord(
@@ -1018,7 +1053,6 @@ def execute_thin_run(
                 executed_attempts += 1
                 final_lane = lane
 
-                state_store.record_used(lane.lane_id)
                 if auth_sync_err is not None:
                     last_auth_sync_error = auth_sync_err
 
@@ -1130,7 +1164,7 @@ def execute_thin_run(
                     runs_dir,
                     result,
                     patch_bytes=patch_raw,
-                    out_path=request.out_path,
+                    out_path=(request.out_path if executed_attempts > 0 else None),
                     preserve_full_result=preserve_full_result,
                 )
             except BaseException:

@@ -2273,3 +2273,204 @@ def test_sf_lanes_reports_daemon_owned_and_leased_codex_states(
         assert rows2["codex-1"]["daemon_owned"] is False
         assert rows2["codex-1"]["login_leased"] is True
         assert rows2["codex-2"]["login_leased"] is False
+
+
+def test_carbon_r4_fail_closed_and_concurrency_regression_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import errno
+    import fcntl
+    import socket
+    from subfleet.client import Client
+    from subfleet.thin.env import CODEX_LOGIN_LEASE_NAME, is_codex_login_leased
+    from subfleet.thin.gates import list_active_runs, register_active_run
+    from subfleet.thin.router import codex_lane_daemon_block_reason, is_subfleetd_active
+
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    # P1-1a: daemon.sock probe fails closed on EPERM/EACCES (e.g. macOS Seatbelt) and path-too-long,
+    # while still treating ECONNREFUSED as inactive.
+    sock_home = tmp_path / "sf-sock-eperm"
+    sock_home.mkdir()
+    (sock_home / "daemon.sock").write_bytes(b"")
+
+    class _FakeSock:
+        def __init__(self, err: OSError) -> None:
+            self._err = err
+
+        def settimeout(self, _t: float) -> None:
+            pass
+
+        def connect(self, _addr: str) -> None:
+            raise self._err
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(socket, "socket", lambda *a, **kw: _FakeSock(PermissionError(errno.EPERM, "Seatbelt")))
+    active_ep, why_ep = is_subfleetd_active(sock_home)
+    assert active_ep is True and "could not be probed" in (why_ep or "")
+
+    monkeypatch.setattr(socket, "socket", lambda *a, **kw: _FakeSock(ConnectionRefusedError(errno.ECONNREFUSED, "refused")))
+    active_cr, _ = is_subfleetd_active(sock_home)
+    assert active_cr is False
+    monkeypatch.undo()
+
+    # P1-1b: unreadable/corrupt state.sqlite3 fails closed for Codex lanes.
+    bad_db_home = tmp_path / "sf-corrupt-db"
+    bad_db_home.mkdir()
+    (bad_db_home / "state.sqlite3").write_bytes(b"not a valid sqlite database")
+    bad_lane = ThinLane("codex-2", "codex", "codex:2", str(tmp_path / "h"), "home")
+    reason_db = codex_lane_daemon_block_reason(bad_lane, bad_db_home)
+    assert reason_db is not None and "failing closed" in reason_db
+
+    # P1-2: state_store.record_used() runs BEFORE proc_runner returns, spreading concurrent Claude runs!
+    claude_cache = tmp_path / "cache-claude-spread"
+    claude_lanes = [
+        ThinLane("claude-1", "claude", "claude:1", "tok-1", "keychain-token"),
+        ThinLane("claude-2", "claude", "claude:2", "tok-2", "keychain-token"),
+    ]
+    claude_model = ModelSpec("opus", "claude", "claude-opus-5-5", "high")
+    second_pick_during_run: list[str] = []
+
+    def claude_proc(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        # While claude-1 is still running, a concurrent caller ranking lanes must pick claude-2 first!
+        ranked_now = rank_lanes(claude_lanes, claude_model, state_store=ThinStateStore(claude_cache))
+        second_pick_during_run.append(ranked_now[0].lane.lane_id)
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"is_error": False, "result": "OK"}), stderr=""
+        )
+
+    res_c = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=claude_model, sandbox="read-only"),
+        subfleet_home=tmp_path / "sf-empty-c",
+        cache_dir=claude_cache,
+        lanes=claude_lanes,
+        policy=policy,
+        proc_runner=claude_proc,
+        credential_runner=lambda *a, **kw: subprocess.CompletedProcess(["agent-secret"], 0, stdout="tok\n", stderr=""),
+    )
+    assert res_c.status == "ok" and res_c.lane_id == "claude-1"
+    assert second_pick_during_run == ["claude-2"]
+
+    # P2-1: Reverse symlink (<live_sf>/lanes/codex-2 -> external_dir) + credential_kind != "home" STILL caught!
+    live_sf = tmp_path / "sf-live-rev"
+    (live_sf / "lanes").mkdir(parents=True)
+    ext_dir = _make_codex_lane_home(tmp_path / "external", "codex-ext")
+    rev_link = live_sf / "lanes" / "codex-2"
+    rev_link.symlink_to(ext_dir)
+    (live_sf / "daemon.lock").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    monkeypatch.setattr(Client, "holder_report", lambda self, **kw: (os.getpid(), True, "running", "S"))
+    rev_lane = ThinLane("codex-2", "codex", "codex:2", str(rev_link), "custom-kind", home=None)
+    assert codex_lane_daemon_block_reason(rev_lane, tmp_path / "sf-decoy-rev") is not None
+    monkeypatch.undo()
+
+    # P2-2: Concurrent LOCK_SH probe does not cause is_codex_login_leased to report True!
+    h_sh = _make_codex_lane_home(tmp_path / "lanes-sh", "codex-sh")
+    lease_file = h_sh / CODEX_LOGIN_LEASE_NAME
+    fd = os.open(lease_file, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        assert is_codex_login_leased(h_sh) is False
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    # P2-3: In-loop `busy` and pre-loop `no_lane` NEVER clobber existing --out!
+    codex_model = ModelSpec("astra", "codex", "gpt-6.3-astra", "low")
+    out_busy = tmp_path / "keep-busy.md"
+    out_busy.write_text("PRESERVE_ME\n", encoding="utf-8")
+    lane_sh = ThinLane("codex-sh", "codex", "codex:sh", str(h_sh), "home", home=str(h_sh))
+    with ThinCodexHome(h_sh):
+        res_busy = execute_thin_run(
+            ThinRunRequest(prompt="Hi", workdir=repo, model=codex_model, lane_pin="codex-sh", out_path=out_busy),
+            subfleet_home=tmp_path / "sf-empty-b",
+            cache_dir=tmp_path / "cache-busy",
+            lanes=[lane_sh],
+            policy=policy,
+            proc_runner=_make_codex_runner(),
+        )
+    assert res_busy.status == "busy"
+    assert out_busy.read_text(encoding="utf-8") == "PRESERVE_ME\n"
+
+    res_nolane = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=codex_model, out_path=out_busy),
+        subfleet_home=tmp_path / "sf-empty-n",
+        cache_dir=tmp_path / "cache-nolane",
+        lanes=[],
+        policy=policy,
+        proc_runner=_make_codex_runner(),
+    )
+    assert res_nolane.status == "no_lane"
+    assert out_busy.read_text(encoding="utf-8") == "PRESERVE_ME\n"
+
+    # P2-4 & P3-1b: Foreground WRITE_STOP performs ZERO disk writes under runs_dir,
+    # while detached WRITE_STOP writes receipt.json; list_active_runs reaps finished runs even if PID alive.
+    ws_path = tmp_path / "WS_ZERO_WRITE"
+    ws_path.write_text("stop\n", encoding="utf-8")
+    fg_cache = tmp_path / "cache-ws-fg"
+    res_fg = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=ModelSpec("neon", "agy", "gemini-4-neon-high", "high")),
+        subfleet_home=tmp_path / "sf-empty-ws",
+        cache_dir=fg_cache,
+        policy=policy,
+        write_stop_path=ws_path,
+        detached=False,
+    )
+    assert res_fg.status == "write_stop" and res_fg.exit_code == 3
+    assert not (fg_cache / "runs").exists()
+
+    det_cache = tmp_path / "cache-ws-det"
+    res_det = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=ModelSpec("neon", "agy", "gemini-4-neon-high", "high"), run_id="sf-det-ws"),
+        subfleet_home=tmp_path / "sf-empty-ws",
+        cache_dir=det_cache,
+        policy=policy,
+        write_stop_path=ws_path,
+        detached=True,
+    )
+    assert res_det.status == "write_stop" and (det_cache / "runs" / "sf-det-ws" / "receipt.json").is_file()
+
+    # Active marker whose receipt.json is already published is reaped even if PID is alive (PID reuse guard).
+    m_done = register_active_run(
+        det_cache,
+        run_id="sf-det-ws",
+        provider="agy",
+        model_alias="neon",
+        model_id="gemini-4-neon-high",
+        sandbox="read-only",
+        workdir=str(repo),
+        pid=os.getpid(),
+    )
+    assert m_done.is_file()
+    assert list_active_runs(det_cache) == []
+    assert not m_done.exists()
+
+    # P3-1a: reset_worktree must NOT run when next failover candidate is skipped as lane_busy!
+    import subfleet.thin.runner as thin_runner
+
+    h_wt1 = _make_codex_lane_home(tmp_path / "lanes-wt", "codex-wt1")
+    h_wt2 = _make_codex_lane_home(tmp_path / "lanes-wt", "codex-wt2")
+    l_wt1 = ThinLane("codex-wt1", "codex", "codex:wt1", str(h_wt1), "home", home=str(h_wt1))
+    l_wt2 = ThinLane("codex-wt2", "codex", "codex:wt2", str(h_wt2), "home", home=str(h_wt2))
+    reset_calls: list[Path] = []
+    orig_reset = thin_runner.reset_worktree
+    monkeypatch.setattr(thin_runner, "reset_worktree", lambda p, h: (reset_calls.append(p), orig_reset(p, h))[1])
+
+    def quota_fail(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 429 usage limit reached")
+
+    with ThinCodexHome(h_wt2):
+        res_wt = execute_thin_run(
+            ThinRunRequest(prompt="Hi", workdir=repo, model=codex_model, sandbox="workspace-write", worktree=True),
+            subfleet_home=tmp_path / "sf-empty-wt",
+            cache_dir=tmp_path / "cache-wt-busy",
+            lanes=[l_wt1, l_wt2],
+            policy=policy,
+            proc_runner=quota_fail,
+        )
+    assert res_wt.status == "failed"
+    assert reset_calls == []
+    assert [a.outcome for a in res_wt.attempts] == ["quota", "lane_busy"]

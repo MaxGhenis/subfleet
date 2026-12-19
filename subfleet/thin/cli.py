@@ -22,13 +22,14 @@ from typing import Any, Sequence
 
 from ..policy import PolicyError
 from .artifacts import _atomic_write_text, list_saved_runs, reserve_run_dir, write_run_artifacts
-from .env import is_codex_login_leased
+from .env import codex_lane_home_path, is_codex_login_leased
 from .gates import (
     check_launch_gates,
     clear_thin_pause,
     gate_status,
     list_active_runs,
     pid_alive,
+    register_active_run,
     set_thin_pause,
 )
 from .models import (
@@ -119,7 +120,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 0
 
     if args.detach:
-        return _spawn_detached(args, cache_dir=cache_dir, policy=policy, artifacts_dir=artifacts_dir)
+        return _spawn_detached(
+            args,
+            cache_dir=cache_dir,
+            policy=policy,
+            model=model,
+            sandbox=sandbox,
+            artifacts_dir=artifacts_dir,
+        )
 
     prompt = _read_prompt(args)
     if getattr(args, "cleanup_prompt", False) and args.prompt_file:
@@ -218,6 +226,8 @@ def _spawn_detached(
     *,
     cache_dir: Path,
     policy: dict[str, Any] | None = None,
+    model: Any = None,
+    sandbox: str = "read-only",
     artifacts_dir: Path | None = None,
 ) -> int:
     gate_kind, gate_msg = check_launch_gates(cache_dir, policy=policy)
@@ -328,10 +338,28 @@ def _spawn_detached(
         )
         raise
 
+    started_wall = time.time()
     _atomic_write_text(
         run_dir / "detached.json",
-        json.dumps({"run_id": run_id, "pid": proc.pid, "started_at": time.time()}, sort_keys=True) + "\n",
+        json.dumps({"run_id": run_id, "pid": proc.pid, "started_at": started_wall}, sort_keys=True) + "\n",
     )
+    if model is not None:
+        try:
+            register_active_run(
+                cache_dir,
+                run_id=run_id,
+                provider=model.provider,
+                model_alias=model.alias,
+                model_id=model.model_id,
+                sandbox=sandbox,
+                workdir=str(workdir),
+                lane_id=None,
+                detached=True,
+                pid=proc.pid,
+                started_at=started_wall,
+            )
+        except OSError:
+            pass
 
     payload = {
         "run_id": run_id,
@@ -366,7 +394,7 @@ def _cmd_lanes(args: argparse.Namespace) -> int:
     now = time.time()
 
     daemon_cache: dict[Path, tuple[bool, str | None]] = {}
-    active_lanes_cache: dict[Path, set[str]] = {}
+    active_lanes_cache: dict[Path, tuple[set[str], str | None]] = {}
     rows: list[dict[str, Any]] = []
     for ln in lanes:
         cooled_until, cd_reason = _active_thin_cooldown(
@@ -381,12 +409,8 @@ def _cmd_lanes(args: argparse.Namespace) -> int:
             _daemon_cache=daemon_cache,
             _active_lanes_cache=active_lanes_cache,
         )
-        raw_home = (
-            ln.home
-            or (ln.credential_ref if ln.credential_kind == "home" else "")
-            or ""
-        ).strip()
-        leased = bool(ln.provider == "codex" and raw_home and is_codex_login_leased(Path(raw_home)))
+        lane_home = codex_lane_home_path(ln)
+        leased = bool(lane_home is not None and is_codex_login_leased(lane_home))
 
         hr = _cached_headroom_for_model(
             readings.get(ln.lane_id),
