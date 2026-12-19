@@ -804,22 +804,28 @@ def test_corrupt_loose_object_is_still_held_as_git(synthetic, corrupt):
         raw = zlib.compress(b"blob 5\0hello")
         data = raw[:-1] + bytes([raw[-1] ^ 1]) if corrupt == "bad_checksum" else raw[:-4]
     elif corrupt == "small_post_header_error":
-        # Flipping byte 10 raises zlib.error in the same slice after "blob 5\0" decodes.
-        raw = zlib.compress(b"blob 5\0hello")
-        data = raw[:10] + bytes([raw[10] ^ 0xFF]) + raw[11:]
+        # Flipping byte 14 raises zlib.error in the same slice after "blob 5\0" decodes.
+        raw = zlib.compress(b"blob 5\0hello", 6)
+        data = raw[:14] + bytes([raw[14] ^ 0xFF]) + raw[15:]
+        with pytest.raises(zlib.error):
+            zlib.decompressobj(-15).decompress(data[2:])
     elif corrupt == "text_level6_post_header_error":
-        # Compressible text body so level 6 uses Huffman blocks and a flip raises zlib.error.
+        # Compressible text body so level 6 uses Huffman blocks and byte 41 flip raises zlib.error.
         text = ("line of realistic source code and prose\n" * 400).encode()
         raw = zlib.compress(f"blob {len(text)}\0".encode() + text, 6)
-        data = raw[:60] + bytes([raw[60] ^ 0xFF]) + raw[61:]
+        data = raw[:41] + bytes([raw[41] ^ 0xFF]) + raw[42:]
+        with pytest.raises(zlib.error):
+            zlib.decompressobj(-15).decompress(data[2:])
     else:
-        # >4096 bytes of empty stored blocks before a level-6 loose Git object with a mid-stream flip.
+        # >4096 bytes of empty stored blocks before a level-6 loose Git object with a zlib.error flip.
         text = ("line of realistic source code and prose\n" * 400).encode()
         body = f"blob {len(text)}\0".encode() + text
         raw_comp = zlib.compress(body, 6)
         padded = b"\x78\x01" + (b"\x00\x00\x00\xff\xff" * 1000) + raw_comp[2:]
-        flip = 2 + 5000 + 60
+        flip = 2 + 5000 + (41 - 2)
         data = padded[:flip] + bytes([padded[flip] ^ 0xFF]) + padded[flip + 1:]
+        with pytest.raises(zlib.error):
+            zlib.decompressobj(-15).decompress(data[2:])
     a = synthetic(1, bundle=False)
     stored(a, "neutral", data)
     held(a, "git")
