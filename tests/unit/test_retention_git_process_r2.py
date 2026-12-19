@@ -86,10 +86,10 @@ def test_per_command_config_cannot_override_git_hardening(monkeypatch, setting):
         rgit.run(["config", "--list"], config=(setting,))
 
 
-@pytest.mark.parametrize("setting", ["pack.useSparse=false", "PACK.USESPARSE=false"])
-def test_a_command_guard_admits_only_the_non_sparse_pack_setting(monkeypatch, tmp_path, setting):
+@pytest.mark.parametrize("setting", ["pack.useSparse=false", "PACK.USESPARSE=false", "pack.useBitmaps=false"])
+def test_a_command_guard_admits_the_pack_settings(monkeypatch, tmp_path, setting):
     """C-8.4: under a command guard with the delete path's isolated config, the
-    allowlisted pair `pack.useSparse=false` (its key in any case, as Git reads
+    allowlisted pair (its key in any case, as Git reads
     keys) reaches Git and the guard's check sees the command. A key outside
     the allowlist is refused before Git starts."""
     git_dir = tmp_path / "repo.git"
@@ -104,9 +104,10 @@ def test_a_command_guard_admits_only_the_non_sparse_pack_setting(monkeypatch, tm
     monkeypatch.setattr(rgit.subprocess, "Popen", popen)
     checked = []
     with rgit.command_guard(lambda args, git_dir, cwd: checked.append((args, git_dir)), env=ISOLATED_CONFIG):
-        result = rgit.run(["config", "--get", "pack.useSparse"], git_dir=git_dir, config=(setting,))
+        key = setting.partition("=")[0]
+        result = rgit.run(["config", "--get", key], git_dir=git_dir, config=(setting,))
         assert result.stdout == b"false\n"
-        assert checked == [(("config", "--get", "pack.useSparse"), git_dir)]
+        assert checked == [(("config", "--get", key), git_dir)]
         assert len(launches) == 1
         with pytest.raises(ValueError, match="under a command guard"):
             rgit.run(["config", "--get", "pack.threads"], git_dir=git_dir, config=("pack.threads=1",))
@@ -139,11 +140,12 @@ def test_a_command_guard_refuses_overrides_of_git_hardening(monkeypatch, setting
     "pack.useSparse",
     "pack.useSparse=true",
     "pack.useSparse=no",
+    "pack.useBitmaps=true",
 ], ids=["other-pack-key", "command-key", "non-sparse-key-without-value", "non-sparse-key-true",
-        "non-sparse-key-other-false-spelling"])
+        "non-sparse-key-other-false-spelling", "bitmaps-true"])
 def test_a_command_guard_refuses_config_outside_its_allowlist(monkeypatch, setting):
-    """C-8.4: under a command guard, only the exact pair `pack.useSparse=false`
-    is admitted. Another key, the bare key (Git reads it as true), `true`, and
+    """C-8.4: under a command guard, only the exact allowlisted pairs
+    are admitted. Another key, the bare key (Git reads it as true), `true`, and
     another spelling of false are each refused before Git starts."""
     def unexpected_popen(*args, **kwargs):
         pytest.fail("Git started with per-command config outside the guard's allowlist")
@@ -158,7 +160,7 @@ def test_the_guard_allowlist_names_no_hardening_key():
     """C-8.4: no key a command guard admits is one GIT_CONFIG sets, so the
     allowlist can never override the hardening settings."""
     allowed = {key for key, _ in rgit._GUARDED_CONFIG}
-    assert allowed == {"pack.usesparse"}
+    assert allowed == {"pack.usesparse", "pack.usebitmaps"}
     assert allowed.isdisjoint(rgit._GIT_CONFIG_KEYS)
 
 
