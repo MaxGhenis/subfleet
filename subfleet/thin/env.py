@@ -28,7 +28,13 @@ from typing import Any
 
 from ..contracts import Credential
 from ..credentials import resolve_credential
+from ..home_paths import PYTEST_MARKER, under_pytest
+from ..launch_env import SESSION_PROBE_NAMES, session_name
 from .models import ThinLane
+
+
+class AuthSyncError(RuntimeError):
+    """Raised when syncing a refreshed Codex auth.json back to persistent storage fails."""
 
 #: Environment variables preserved for native-subagent parity (shared caches, toolchains, locale).
 SHARED_ENV_NAMES: frozenset[str] = frozenset({
@@ -127,12 +133,23 @@ def build_thin_env(
     base_env: Mapping[str, str] | None = None,
     ca_bundle: str | None = None,
 ) -> dict[str, str]:
-    """Build a child environment reusing host caches while scrubbing foreign credentials."""
+    """Build a child environment reusing host caches while scrubbing foreign credentials.
+
+    Preserves active pytest session-isolation markers (`subfleet.launch_env`) so
+    child processes launched inside tests remain subject to live-store guards.
+    """
     source = os.environ if base_env is None else base_env
     env: dict[str, str] = {}
     for key in SHARED_ENV_NAMES:
         if key in source:
             env[key] = source[key]
+
+    # Preserve test-session isolation markers when launched inside a live pytest session.
+    probe = {k: source[k] for k in SESSION_PROBE_NAMES if k in source}
+    if PYTEST_MARKER in probe and under_pytest(probe):
+        for key, value in source.items():
+            if session_name(key):
+                env[key] = value
 
     # Ensure shared cache roots exist explicitly even when unset in launchd/minimal shells.
     home = env.get("HOME") or str(Path.home())
@@ -238,28 +255,30 @@ def _should_sync_auth(
     *,
     initial_data: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Return True only when the ephemeral auth.json is valid and strictly newer."""
+    """Return True only when the live source is valid and ephemeral `last_refresh` strictly advanced.
+
+    Never recreates a deleted, unreadable, or malformed persistent `auth.json`
+    (preserving explicit operator logout) and never overwrites persistent auth
+    without a verified `last_refresh` progression.
+    """
     if not ephemeral_data or not _has_tokens(ephemeral_data):
         return False
-    if source_data is None:
-        return True
+    if source_data is None or not _has_tokens(source_data):
+        return False
     if ephemeral_data == source_data:
         return False
 
-    src_ts = _parse_refresh_epoch(source_data.get("last_refresh"))
     eph_ts = _parse_refresh_epoch(ephemeral_data.get("last_refresh"))
-    if eph_ts is not None and src_ts is not None:
-        return eph_ts > src_ts
-    if eph_ts is not None and src_ts is None:
-        return True
-    if eph_ts is None and src_ts is not None:
-        # Never overwrite a timestamped token with an untimestamped/unparseable one.
+    if eph_ts is None:
         return False
-    # Neither carries a valid last_refresh: compare-and-swap against initial snapshot
-    # so concurrent refreshes without timestamps cannot regress a newer peer write.
+    src_ts = _parse_refresh_epoch(source_data.get("last_refresh"))
+    if src_ts is not None:
+        return eph_ts > src_ts
+    # Source existed with valid tokens but lacked a timestamp; require initial_data match
+    # (if provided) so we only upgrade from the snapshot we seeded from.
     if initial_data is not None:
-        return source_data == initial_data and ephemeral_data != initial_data
-    return ephemeral_data != source_data
+        return source_data == initial_data
+    return True
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -361,11 +380,15 @@ class ThinCodexHome:
         source_auth = self.source_home / "auth.json"
         lock_path = self.source_home / "auth.lock"
         lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        lock_fd = os.open(lock_path, lock_flags, 0o600)
+        try:
+            lock_fd = os.open(lock_path, lock_flags, 0o600)
+        except OSError as exc:
+            raise AuthSyncError(f"failed to open auth.lock for {self.source_home}: {exc}") from exc
         try:
             os.fchmod(lock_fd, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            # Re-check against the live source file under lock so concurrent refreshes don't regress.
+            # Re-check against the live source file under lock so concurrent refreshes
+            # or an operator logout/delete cannot be overwritten or resurrected.
             current_source = _parse_auth_bytes(_read_regular_bytes(source_auth))
             if not _should_sync_auth(
                 current_source, ephemeral_data, initial_data=self._initial_auth
@@ -373,6 +396,8 @@ class ThinCodexHome:
                 return
             _atomic_write_private_bytes(source_auth, raw, prefix=".auth.json.thin.")
             self.auth_synced = True
+        except OSError as exc:
+            raise AuthSyncError(f"failed to sync refreshed auth.json to {source_auth}: {exc}") from exc
         finally:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)

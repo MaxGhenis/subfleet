@@ -451,10 +451,10 @@ def test_codex_failover_across_accounts_on_quota_limit(tmp_path: Path):
         # Ensure ephemeral home is NOT the persistent lane directory!
         assert env["CODEX_HOME"] not in (str(h1), str(h2))
         if len(seen_homes) == 1:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Error: You hit your usage limit (429)")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Error: You hit your usage limit (HTTP/1.1 429)")
         out_idx = cmd.index("-o") + 1
         Path(cmd[out_idx]).write_text("Approved after failover!\n", encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"type":"turn.completed"}\n', stderr="")
 
     cache_dir = tmp_path / "cache"
     req = ThinRunRequest(
@@ -670,7 +670,8 @@ def test_cli_dry_run_lanes_status_and_detached_wait(tmp_path: Path, capsys: pyte
         "from pathlib import Path\n"
         "args = sys.argv[1:]\n"
         "out = args[args.index('-o') + 1]\n"
-        "Path(out).write_text('Detached hello!\\n', encoding='utf-8')\n",
+        "Path(out).write_text('Detached hello!\\n', encoding='utf-8')\n"
+        "print('{\"type\":\"turn.completed\"}')\n",
         encoding="utf-8",
     )
     os.chmod(fake_codex, 0o755)
@@ -925,14 +926,14 @@ def test_worktree_failover_resets_dirty_attempt_and_keep_worktree_preserves_inde
         wt_root = cwd.parent
         if attempt_num == 1:
             (wt_root / "dirty_from_attempt1.txt").write_text("stale\n", encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 429 rate limit")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP/1.1 429 Too Many Requests")
         # Attempt 2 must see a cleanly reset worktree without attempt 1's untracked garbage!
         assert not (wt_root / "dirty_from_attempt1.txt").exists()
         # Create a root-level untracked file while exec_dir is nested subdir!
         (wt_root / "root_created.txt").write_text("from root\n", encoding="utf-8")
         out_idx = cmd.index("-o") + 1
         Path(cmd[out_idx]).write_text("Clean failover ok\n", encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"type":"turn.completed"}\n', stderr="")
 
     req = ThinRunRequest(
         prompt="Edit",
@@ -1084,3 +1085,573 @@ def test_probe_lane_live_uses_claude_probe_status_not_llm_turn(tmp_path: Path, m
     assert res["status"] == "limited"
     assert res["headroom"] == 0.0
     assert "claude-2" in store.load()["cooldowns"]
+
+
+# --- Regression tests for cross-family astra63 review (P1-1 through P3-17) ---
+
+
+def test_worktree_preserved_on_truncated_patch_or_capture_failure_or_artifact_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from subfleet.thin import artifacts as thin_artifacts, runner as thin_runner
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    lanes_root = tmp_path / "lanes"
+    h1 = _make_codex_lane_home(lanes_root, "codex-1")
+    lanes = [ThinLane("codex-1", "codex", "codex:1@example.com", str(h1), "home", home=str(h1))]
+
+    # 1. Large uncommitted diff (>64 KB) truncates patch -> worktree MUST be preserved for recovery.
+    def big_diff_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cwd = Path(kwargs["cwd"])
+        (cwd / "big.txt").write_text("X" * 100_000 + "\n", encoding="utf-8")
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text("Big edit done\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"type":"turn.completed"}\n', stderr="")
+
+    req = ThinRunRequest(
+        prompt="Big edit",
+        workdir=repo,
+        model=ModelSpec("astra", "codex", "gpt-6.3-astra", "low"),
+        sandbox="workspace-write",
+        worktree=True,
+        keep_worktree=False,
+    )
+    res = execute_thin_run(
+        req,
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache-1",
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=big_diff_runner,
+    )
+    assert res.status == "ok"
+    assert res.patch_truncated is True
+    assert res.worktree_cleaned is False
+    assert res.worktree_preserved_reason == "patch_truncated"
+    assert res.worktree_path is not None and Path(res.worktree_path).is_dir()
+    assert (Path(res.worktree_path) / "big.txt").stat().st_size > 90_000
+    _git(repo, "worktree", "remove", "--force", res.worktree_path)
+
+    # 2. Failed patch capture -> worktree MUST be preserved.
+    monkeypatch.setattr(
+        thin_runner,
+        "capture_git_patch_bytes",
+        lambda *a, **kw: thin_artifacts.PatchCapture(b"", 0, False, ok=False, error="git diff boom"),
+    )
+    res_fail = execute_thin_run(
+        req,
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache-2",
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=big_diff_runner,
+    )
+    assert res_fail.worktree_cleaned is False
+    assert res_fail.worktree_preserved_reason is not None
+    assert "patch_capture_failed" in res_fail.worktree_preserved_reason
+    assert res_fail.worktree_path is not None and Path(res_fail.worktree_path).is_dir()
+    _git(repo, "worktree", "remove", "--force", res_fail.worktree_path)
+
+    # 3. Artifact publication failure -> worktree MUST be preserved (cleanup does not destroy it).
+    created_wt: list[Path] = []
+    orig_write = thin_runner.write_run_artifacts
+
+    def failing_write(*a: Any, **kw: Any) -> Path:
+        raise OSError("disk full during publish")
+
+    def track_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        created_wt.append(Path(kwargs["cwd"]))
+        return big_diff_runner(cmd, **kwargs)
+
+    monkeypatch.setattr(thin_runner, "write_run_artifacts", failing_write)
+    with pytest.raises(OSError, match="disk full"):
+        execute_thin_run(
+            req,
+            subfleet_home=tmp_path / "sf-home",
+            cache_dir=tmp_path / "cache-3",
+            lanes=lanes,
+            policy=load_policy(DEFAULT_POLICY_PATH),
+            proc_runner=track_runner,
+        )
+    monkeypatch.setattr(thin_runner, "write_run_artifacts", orig_write)
+    assert created_wt and created_wt[0].is_dir()
+    _git(repo, "worktree", "remove", "--force", str(created_wt[0]))
+
+
+def test_writable_in_place_disables_retry_on_dirty_repo_and_non_git_dir(tmp_path: Path):
+    lanes_root = tmp_path / "lanes"
+    h1 = _make_codex_lane_home(lanes_root, "codex-1")
+    h2 = _make_codex_lane_home(lanes_root, "codex-2")
+    lanes = [
+        ThinLane("codex-1", "codex", "codex:1@example.com", str(h1), "home", home=str(h1)),
+        ThinLane("codex-2", "codex", "codex:2@example.com", str(h2), "home", home=str(h2)),
+    ]
+
+    # 1. Initially dirty git repo (already-modified tracked file) must NOT replay on quota failure.
+    repo = tmp_path / "dirty-repo"
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("already dirty before run\n", encoding="utf-8")
+
+    calls_dirty = 0
+
+    def dirty_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls_dirty
+        calls_dirty += 1
+        (repo / "README.md").write_text("mutated further by attempt 1\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP/1.1 429 Too Many Requests")
+
+    res_dirty = execute_thin_run(
+        ThinRunRequest(
+            prompt="Edit dirty repo",
+            workdir=repo,
+            model=ModelSpec("astra", "codex", "gpt-6.3-astra", "low"),
+            sandbox="workspace-write",
+            worktree=False,
+        ),
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache-dirty",
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=dirty_runner,
+    )
+    assert calls_dirty == 1
+    assert res_dirty.status == "failed"
+
+    # 2. Writable non-git directory must NOT replay on quota failure.
+    non_git = tmp_path / "plain-dir"
+    non_git.mkdir()
+    calls_plain = 0
+
+    def plain_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls_plain
+        calls_plain += 1
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP/1.1 429 Too Many Requests")
+
+    res_plain = execute_thin_run(
+        ThinRunRequest(
+            prompt="Edit plain dir",
+            workdir=non_git,
+            model=ModelSpec("astra", "codex", "gpt-6.3-astra", "low"),
+            sandbox="workspace-write",
+            worktree=False,
+        ),
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache-plain",
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=plain_runner,
+    )
+    assert calls_plain == 1
+    assert res_plain.status == "failed"
+
+
+def test_reset_worktree_detaches_without_moving_branch_and_aborts_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from subfleet.thin import runner as thin_runner
+    from subfleet.thin.artifacts import reset_worktree
+
+    repo = tmp_path / "repo"
+    base_head = _init_git_repo(repo)
+    _git(repo, "branch", "shared-feature")
+    _git(repo, "checkout", "shared-feature")
+    (repo / "feat.txt").write_text("branch work\n", encoding="utf-8")
+    _git(repo, "add", "feat.txt")
+    _git(repo, "commit", "-q", "-m", "shared commit")
+    shared_head = _git(repo, "rev-parse", "shared-feature").stdout.strip()
+    _git(repo, "checkout", "-")
+
+    wt = tmp_path / "wt"
+    _git(repo, "worktree", "add", "--detach", str(wt), base_head)
+    # Simulate provider checking out a shared branch inside the worktree!
+    _git(wt, "checkout", "shared-feature")
+    assert reset_worktree(wt, base_head) is True
+    # Shared branch ref MUST NOT have moved!
+    assert _git(repo, "rev-parse", "shared-feature").stdout.strip() == shared_head
+    assert _git(wt, "rev-parse", "HEAD").stdout.strip() == base_head
+    _git(repo, "worktree", "remove", "--force", str(wt))
+
+    # Failed reset_worktree MUST abort failover before starting attempt 2.
+    lanes_root = tmp_path / "lanes"
+    h1 = _make_codex_lane_home(lanes_root, "codex-1")
+    h2 = _make_codex_lane_home(lanes_root, "codex-2")
+    lanes = [
+        ThinLane("codex-1", "codex", "codex:1@example.com", str(h1), "home", home=str(h1)),
+        ThinLane("codex-2", "codex", "codex:2@example.com", str(h2), "home", home=str(h2)),
+    ]
+    calls = 0
+
+    def quota_first(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP/1.1 429 Too Many Requests")
+
+    monkeypatch.setattr(thin_runner, "reset_worktree", lambda *a, **kw: False)
+    res = execute_thin_run(
+        ThinRunRequest(
+            prompt="Edit",
+            workdir=repo,
+            model=ModelSpec("astra", "codex", "gpt-6.3-astra", "low"),
+            sandbox="workspace-write",
+            worktree=True,
+        ),
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache",
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=quota_first,
+    )
+    assert calls == 1
+    assert res.status == "failed"
+    assert "reset ephemeral worktree" in (res.error or "")
+
+
+def test_codex_auth_sync_never_resurrects_deleted_or_unreadable_or_untimestamped_auth(tmp_path: Path):
+    from subfleet.thin.env import _should_sync_auth
+
+    initial = {"tokens": {"access_token": "tok-1"}, "last_refresh": "2026-12-19T06:00:00Z"}
+    newer = {"tokens": {"access_token": "tok-2"}, "last_refresh": "2026-12-19T07:00:00Z"}
+    untimestamped = {"tokens": {"access_token": "tok-3"}}
+
+    # Deleted/missing/malformed source (None) must NEVER be recreated.
+    assert _should_sync_auth(None, newer, initial_data=initial) is False
+    # Untimestamped ephemeral token must NEVER overwrite persistent auth.
+    assert _should_sync_auth(initial, untimestamped, initial_data=initial) is False
+    assert _should_sync_auth({"tokens": {"access_token": "tok-1"}}, untimestamped) is False
+    # Strictly newer timestamped token over valid live source syncs.
+    assert _should_sync_auth(initial, newer, initial_data=initial) is True
+
+    # End-to-end: operator logs out (deletes auth.json) while run is in flight -> must stay deleted!
+    lane_home = tmp_path / "codex-logout"
+    lane_home.mkdir()
+    src_auth = lane_home / "auth.json"
+    src_auth.write_text(json.dumps(initial), encoding="utf-8")
+    with ThinCodexHome(lane_home) as eph:
+        (eph / "auth.json").write_text(json.dumps(newer), encoding="utf-8")
+        src_auth.unlink()
+    assert not src_auth.exists()
+
+
+def test_agy_read_only_uses_plan_mode_and_sandbox_and_dry_run_shows_temp_worktree(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    ro_cmd = build_agy_command(
+        agy_bin="agy",
+        model=ModelSpec("neon", "agy", "gemini-4-neon-high", "high"),
+        sandbox="read-only",
+        prompt="Inspect",
+        timeout_s=60,
+    )
+    assert "--mode" in ro_cmd and ro_cmd[ro_cmd.index("--mode") + 1] == "plan"
+    assert "--sandbox" in ro_cmd
+    assert "--settings" in ro_cmd
+    assert "--dangerously-skip-permissions" not in ro_cmd
+
+    rw_cmd = build_agy_command(
+        agy_bin="agy",
+        model=ModelSpec("neon", "agy", "gemini-4-neon-high", "high"),
+        sandbox="workspace-write",
+        prompt="Edit",
+        timeout_s=60,
+    )
+    assert "--mode" in rw_cmd and rw_cmd[rw_cmd.index("--mode") + 1] == "auto"
+    assert "--dangerously-skip-permissions" in rw_cmd
+
+    # Dry-run with --worktree must show <temp-worktree> in planned_exec_dir and Codex -C.
+    h1 = _make_codex_lane_home(tmp_path / "lanes", "codex-1")
+    lanes = [ThinLane("codex-1", "codex", "codex:1@example.com", str(h1), "home", home=str(h1))]
+    plan = plan_thin_run(
+        ThinRunRequest(
+            prompt="Edit",
+            workdir=repo,
+            model=ModelSpec("astra", "codex", "gpt-6.3-astra", "low"),
+            sandbox="workspace-write",
+            worktree=True,
+        ),
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache",
+        lanes=lanes,
+    )
+    assert plan["planned_exec_dir"] == "<temp-worktree>"
+    assert plan["argv"][plan["argv"].index("-C") + 1] == "<temp-worktree>"
+    assert plan["workdir"] == str(repo.resolve())
+
+
+def test_codex_rejects_interrupted_turn_without_turn_completed_and_mcp_401_not_auth(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    h1 = _make_codex_lane_home(tmp_path / "lanes", "codex-1")
+    lanes = [ThinLane("codex-1", "codex", "codex:1@example.com", str(h1), "home", home=str(h1))]
+
+    # Exit 0 + leftover last.md WITHOUT turn.completed MUST NOT be reported as ok!
+    def interrupted_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert "--json" in cmd
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text("Interim partial message\n", encoding="utf-8")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout='{"type":"thread.started","thread_id":"t1"}\n{"type":"error","message":"stream disconnected"}\n',
+            stderr="",
+        )
+
+    res = execute_thin_run(
+        ThinRunRequest(
+            prompt="Analyze",
+            workdir=repo,
+            model=ModelSpec("astra", "codex", "gpt-6.3-astra", "low"),
+            sandbox="read-only",
+        ),
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache",
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=interrupted_runner,
+    )
+    assert res.status == "failed"
+    assert res.exit_code != 0
+    assert "turn.completed" in (res.error or "") or "stream disconnected" in (res.error or "")
+
+    # Unrelated MCP 401 unauthorized must NOT be classified as subscription auth failure!
+    mcp_401 = "MCP server 'linear' failed: HTTP 401 Unauthorized from upstream tool"
+    assert classify_failure(1, mcp_401, "") == "error"
+
+
+def test_pins_never_bypass_disabled_operator_hold_desktop_or_latched_verdict(tmp_path: Path):
+    import sqlite3
+
+    sf_home = tmp_path / "sf-home"
+    sf_home.mkdir()
+    db = sf_home / "state.sqlite3"
+    conn = sqlite3.connect(db)
+    # Use the real production store schema columns (no invented lanes.probe_status column).
+    conn.executescript(
+        """
+        CREATE TABLE lanes (
+            lane_id TEXT PRIMARY KEY,
+            provider TEXT,
+            account_key TEXT,
+            enabled INTEGER,
+            desktop INTEGER,
+            identity_status TEXT
+        );
+        CREATE TABLE readings (
+            reading_id INTEGER PRIMARY KEY,
+            lane_id TEXT,
+            scope TEXT,
+            window TEXT,
+            utilization REAL,
+            resets_at TEXT,
+            label TEXT,
+            observed_at TEXT
+        );
+        CREATE TABLE closures (
+            closure_id INTEGER PRIMARY KEY,
+            lane_id TEXT,
+            scope TEXT,
+            reason TEXT,
+            until_at TEXT,
+            released_at TEXT
+        );
+        CREATE TABLE events (
+            event_id INTEGER PRIMARY KEY,
+            kind TEXT,
+            lane_id TEXT,
+            data_json TEXT
+        );
+        INSERT INTO lanes VALUES ('codex-disabled', 'codex', 'codex:1', 0, 0, 'verified');
+        INSERT INTO lanes VALUES ('codex-held', 'codex', 'codex:2', 1, 0, 'verified');
+        INSERT INTO lanes VALUES ('codex-revoked', 'codex', 'codex:3', 1, 0, 'verified');
+        INSERT INTO lanes VALUES ('codex-desktop', 'codex', 'codex:4', 1, 1, 'verified');
+        INSERT INTO closures VALUES (1, 'codex-held', 'account', 'operator-hold', NULL, NULL);
+        INSERT INTO events VALUES (1, 'timer.verdict', 'codex-revoked', '{"probe_status":"revoked","revoked_epoch":1}');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    lanes = [
+        ThinLane("codex-disabled", "codex", "codex:1", "/tmp/1", "home", enabled=True, desktop=False),
+        ThinLane("codex-held", "codex", "codex:2", "/tmp/2", "home", enabled=True, desktop=False),
+        ThinLane("codex-revoked", "codex", "codex:3", "/tmp/3", "home", enabled=True, desktop=False),
+        ThinLane("codex-desktop", "codex", "codex:4", "/tmp/4", "home", enabled=True, desktop=True),
+    ]
+    model = ModelSpec("astra", "codex", "gpt-6.3-astra", "low")
+    for blocked_id in ("codex-disabled", "codex-held", "codex-revoked", "codex-desktop"):
+        ranked = rank_lanes(lanes, model, subfleet_home=sf_home, lane_pin=blocked_id, allow_desktop=False)
+        assert ranked == [], f"pinning {blocked_id} must NOT bypass mandatory eligibility restriction"
+
+    # Desktop lane becomes selectable only when allow_desktop=True.
+    ranked_dt = rank_lanes(lanes, model, subfleet_home=sf_home, lane_pin="codex-desktop", allow_desktop=True)
+    assert [r.lane.lane_id for r in ranked_dt] == ["codex-desktop"]
+
+
+def test_thin_env_preserves_pytest_session_isolation_and_guards_personal_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from subfleet.home_paths import PYTEST_MARKER, PersonalPathRefused, under_pytest
+    from subfleet.thin.router import default_thin_cache_dir, resolve_subfleet_home, resolve_thin_cache_dir
+
+    # Child env built inside an active pytest session MUST keep under_pytest(env) == True!
+    parent = dict(os.environ)
+    parent[PYTEST_MARKER] = "1"
+    for provider in ("codex", "claude", "agy"):
+        child_env = build_thin_env(provider, {}, base_env=parent)
+        assert under_pytest(child_env) is True, f"{provider} child env lost pytest isolation"
+
+    # Personal paths via SF_CACHE_DIR, --cache-dir, or --subfleet-home MUST be refused under pytest.
+    import pwd
+
+    account_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    personal_cache = account_home / ".cache" / "subfleet-thin"
+    monkeypatch.setenv("SF_CACHE_DIR", str(personal_cache))
+    with pytest.raises(PersonalPathRefused):
+        default_thin_cache_dir()
+    with pytest.raises(PersonalPathRefused):
+        resolve_thin_cache_dir(str(personal_cache))
+    with pytest.raises(PersonalPathRefused):
+        resolve_subfleet_home(str(account_home / ".subfleet"))
+
+
+def test_offline_freshness_ttl_resets_at_and_scoped_probe_cache(tmp_path: Path):
+    import sqlite3
+    from subfleet.thin.router import read_offline_quota
+
+    sf_home = tmp_path / "sf-home"
+    sf_home.mkdir()
+    db = sf_home / "state.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE lanes (lane_id TEXT PRIMARY KEY, enabled INTEGER);
+        CREATE TABLE readings (
+            reading_id INTEGER PRIMARY KEY,
+            lane_id TEXT,
+            scope TEXT,
+            window TEXT,
+            utilization REAL,
+            resets_at TEXT,
+            label TEXT,
+            observed_at TEXT
+        );
+        CREATE TABLE closures (closure_id INTEGER PRIMARY KEY, lane_id TEXT, scope TEXT, reason TEXT, until_at TEXT, released_at TEXT);
+        INSERT INTO lanes VALUES ('codex-fresh', 1);
+        INSERT INTO lanes VALUES ('codex-stale', 1);
+        INSERT INTO lanes VALUES ('codex-reset', 1);
+        -- now = 2026-12-19T12:01:00Z (epoch 1797681660)
+        INSERT INTO readings VALUES (1, 'codex-fresh', 'account', 'five_hour', 0.20, '2026-12-19T15:00:00Z', 'provider', '2026-12-19T12:00:00Z');
+        -- 55 minutes old (> 120s READING_TTL_S) -> MUST be ignored!
+        INSERT INTO readings VALUES (2, 'codex-stale', 'account', 'five_hour', 0.05, '2026-12-19T15:00:00Z', 'provider', '2026-12-19T11:06:00Z');
+        -- resets_at already in the past -> MUST be ignored!
+        INSERT INTO readings VALUES (3, 'codex-reset', 'account', 'five_hour', 0.01, '2026-12-19T12:00:30Z', 'provider', '2026-12-19T12:00:10Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    now_ts = 1_797_681_660.0  # 2026-12-19T12:01:00Z
+    hr, _ = read_offline_quota(sf_home, model_id="gpt-6.3-astra", now=now_ts)
+    assert hr == {"codex-fresh": 0.8}
+
+    # Scoped thin probe cache keeps opus vs sonnet model windows distinct.
+    store = ThinStateStore(tmp_path / "cache")
+    store.record_headroom(
+        "claude-1",
+        0.5,
+        scopes={
+            "account": {"headroom": 0.9, "resets_at": None},
+            "claude-opus-5-5": {"headroom": 0.1, "resets_at": None},
+            "claude-sonnet-5-5": {"headroom": 0.8, "resets_at": None},
+        },
+        now=now_ts,
+    )
+    lanes = [ThinLane("claude-1", "claude", "claude:a@example.com", "ref", "keychain-token")]
+    r_opus = rank_lanes(lanes, ModelSpec("opus", "claude", "claude-opus-5-5", "high"), state_store=store, now=now_ts)
+    r_sonnet = rank_lanes(lanes, ModelSpec("sonnet", "claude", "claude-sonnet-5-5", "high"), state_store=store, now=now_ts)
+    assert r_opus[0].headroom == 0.1
+    assert r_sonnet[0].headroom == 0.8
+
+
+def test_detached_exclusive_run_dir_immutable_receipt_and_strict_size_budgets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from subfleet.thin import artifacts as thin_artifacts
+    from subfleet.thin.artifacts import reserve_run_dir, write_run_artifacts
+    from subfleet.thin.models import AttemptRecord, DEFAULT_MAX_RECEIPT_BYTES, ThinRunResult
+
+    runs_dir = tmp_path / "runs"
+    rid, rdir = reserve_run_dir(runs_dir, "sf-unique-1")
+    assert rid == "sf-unique-1" and rdir.is_dir()
+    with pytest.raises(FileExistsError):
+        reserve_run_dir(runs_dir, "sf-unique-1")
+
+    # Huge result (>100 KB) + huge errors across multiple attempts:
+    # - --out receives FULL untruncated deliverable
+    # - cached result.md <= 32 KB
+    # - receipt.json <= 4 KB
+    # - concurrent pruning failure MUST NOT fail publication or overwrite receipt.json!
+    out_file = tmp_path / "full-out.md"
+    huge_text = "A" * 80_000
+    huge_err = "E" * 5_000
+    res = ThinRunResult(
+        run_id="sf-unique-1",
+        status="ok",
+        exit_code=0,
+        provider="codex",
+        model_alias="astra",
+        model_id="gpt-6.3-astra",
+        effort="high",
+        lane_id="codex-1",
+        account_key="codex:a",
+        workdir=str(tmp_path),
+        sandbox="read-only",
+        worktree_used=False,
+        worktree_cleaned=False,
+        head_before=None,
+        head_after=None,
+        duration_s=1.2,
+        result_text=huge_text,
+        error=huge_err,
+        attempts=[AttemptRecord("codex-1", "codex:a", 1, "quota", 0.5, huge_err) for _ in range(4)],
+    )
+    monkeypatch.setattr(thin_artifacts, "prune_old_runs", lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("raced")))
+    write_run_artifacts(runs_dir, res, out_path=out_file)
+    assert out_file.read_text(encoding="utf-8") == huge_text + "\n"
+    assert (rdir / "result.md").stat().st_size <= thin_artifacts.DEFAULT_MAX_RESULT_CACHE_BYTES
+    assert (rdir / "receipt.json").stat().st_size <= DEFAULT_MAX_RECEIPT_BYTES
+    assert json.loads((rdir / "receipt.json").read_text(encoding="utf-8"))["status"] == "ok"
+
+
+def test_patch_capture_preserves_crlf_bytes_losslessly(tmp_path: Path):
+    from subfleet.thin.artifacts import capture_git_patch_bytes
+
+    repo = tmp_path / "repo-crlf"
+    head = _init_git_repo(repo)
+    (repo / "crlf.txt").write_bytes(b"line1\r\nline2\r\n")
+    cap = capture_git_patch_bytes(repo, base_ref=head, include_untracked=True, preserve_index=True)
+    assert cap.ok is True
+    assert cap.truncated is False
+    assert b"+line1\r\n+line2\r\n" in cap.data
+
+
+def test_claude_builder_read_only_and_writable_watchdog_and_effort_invariants():
+    for sandbox in ("read-only", "workspace-write", "danger-full-access"):
+        for effort in ("low", "high", None):
+            cmd = build_claude_command(
+                claude_bin="claude",
+                model=ModelSpec("opus", "claude", "claude-opus-5-5", effort),
+                sandbox=sandbox,
+            )
+            assert cmd.count("--settings") == 1
+            payload = json.loads(cmd[cmd.index("--settings") + 1])
+            assert payload["env"]["CLAUDE_CODE_RETRY_WATCHDOG"] == "0"
+            if effort is not None:
+                assert payload["env"]["CLAUDE_CODE_EFFORT_LEVEL"] == effort
+            if sandbox == "read-only":
+                assert "--safe-mode" in cmd
+                assert "--setting-sources" in cmd
+                assert cmd[cmd.index("--setting-sources") + 1] == ""
+                assert "--dangerously-skip-permissions" not in cmd
+            else:
+                assert "--dangerously-skip-permissions" in cmd

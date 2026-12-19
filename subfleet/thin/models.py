@@ -142,9 +142,22 @@ class AttemptRecord:
     error: str | None = None
 
 
+DEFAULT_MAX_RECEIPT_BYTES = 4096
+DEFAULT_MAX_ERROR_CHARS = 512
+DEFAULT_MAX_ATTEMPT_ERROR_CHARS = 300
+
+
+def _clip_str(text: str | None, limit: int) -> str | None:
+    if text is None or len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[: limit - 3] + "..."
+
+
 @dataclass
 class ThinRunResult:
-    """Structured outcome of a thin run (<4 KB when serialized as receipt.json)."""
+    """Structured outcome of a thin run (strictly <=4 KB when serialized as receipt.json)."""
 
     run_id: str
     status: str  # "ok" | "failed" | "timeout" | "no_lane"
@@ -163,53 +176,72 @@ class ThinRunResult:
     head_after: str | None
     duration_s: float
     worktree_path: str | None = None
+    worktree_preserved_reason: str | None = None
     result_text: str = ""
     result_path: str | None = None
     patch_path: str | None = None
+    patch_scope: str | None = None
     receipt_path: str | None = None
     patch_bytes: int = 0
     patch_truncated: bool = False
     error: str | None = None
     attempts: list[AttemptRecord] = field(default_factory=list)
 
-    def receipt_dict(self) -> dict[str, Any]:
-        return {
-            "run_id": self.run_id,
-            "status": self.status,
-            "exit_code": self.exit_code,
-            "provider": self.provider,
-            "model_alias": self.model_alias,
-            "model_id": self.model_id,
-            "effort": self.effort,
-            "lane_id": self.lane_id,
-            "account_key": self.account_key,
-            "workdir": self.workdir,
-            "sandbox": self.sandbox,
-            "worktree_used": self.worktree_used,
-            "worktree_cleaned": self.worktree_cleaned,
-            "worktree_path": self.worktree_path,
-            "head_before": self.head_before,
-            "head_after": self.head_after,
-            "duration_s": round(self.duration_s, 3),
-            "result_bytes": len(self.result_text.encode("utf-8", errors="replace")),
-            "result_path": self.result_path,
-            "patch_path": self.patch_path,
-            "receipt_path": self.receipt_path,
-            "patch_bytes": self.patch_bytes,
-            "patch_truncated": self.patch_truncated,
-            "error": self.error,
-            "attempts": [
-                {
-                    "lane_id": a.lane_id,
-                    "account_key": a.account_key,
-                    "exit_code": a.exit_code,
-                    "outcome": a.outcome,
-                    "duration_s": round(a.duration_s, 3),
-                    "error": a.error,
-                }
-                for a in self.attempts
-            ],
-        }
+    def receipt_dict(self, *, max_bytes: int = DEFAULT_MAX_RECEIPT_BYTES) -> dict[str, Any]:
+        import json as _json
+
+        def _build(err_lim: int, att_err_lim: int, max_attempts: int | None = None) -> dict[str, Any]:
+            atts = self.attempts if max_attempts is None else self.attempts[-max_attempts:]
+            return {
+                "run_id": self.run_id,
+                "status": self.status,
+                "exit_code": self.exit_code,
+                "provider": self.provider,
+                "model_alias": self.model_alias,
+                "model_id": self.model_id,
+                "effort": self.effort,
+                "lane_id": self.lane_id,
+                "account_key": self.account_key,
+                "workdir": self.workdir,
+                "sandbox": self.sandbox,
+                "worktree_used": self.worktree_used,
+                "worktree_cleaned": self.worktree_cleaned,
+                "worktree_path": self.worktree_path,
+                "worktree_preserved_reason": self.worktree_preserved_reason,
+                "head_before": self.head_before,
+                "head_after": self.head_after,
+                "duration_s": round(self.duration_s, 3),
+                "result_bytes": len(self.result_text.encode("utf-8", errors="replace")),
+                "result_path": self.result_path,
+                "patch_path": self.patch_path,
+                "patch_scope": self.patch_scope,
+                "receipt_path": self.receipt_path,
+                "patch_bytes": self.patch_bytes,
+                "patch_truncated": self.patch_truncated,
+                "error": _clip_str(self.error, err_lim),
+                "attempts": [
+                    {
+                        "lane_id": a.lane_id,
+                        "account_key": a.account_key,
+                        "exit_code": a.exit_code,
+                        "outcome": a.outcome,
+                        "duration_s": round(a.duration_s, 3),
+                        "error": _clip_str(a.error, att_err_lim),
+                    }
+                    for a in atts
+                ],
+            }
+
+        for err_lim, att_lim, max_att in (
+            (DEFAULT_MAX_ERROR_CHARS, DEFAULT_MAX_ATTEMPT_ERROR_CHARS, None),
+            (256, 120, None),
+            (128, 60, 4),
+            (64, 0, 2),
+        ):
+            payload = _build(err_lim, att_lim, max_att)
+            if len(_json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")) <= max_bytes:
+                return payload
+        return _build(64, 0, 1)
 
 
 def load_effective_policy(subfleet_home: Path) -> dict[str, Any]:

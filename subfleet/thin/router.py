@@ -23,33 +23,63 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from ..capacity import credential_latched, fresh_provider
 from ..client import state_root as _guarded_state_root
-from ..contracts import Credential, Lane, LaneOwner
-from ..home_paths import under_pytest
+from ..contracts import READING_TTL_S, Credential, Lane, LaneOwner
+from ..home_paths import PersonalPathRefused, checked_override, under_pytest
 from .env import resolve_lane_credential
 from .models import ModelSpec, ThinLane
 
 DEFAULT_QUOTA_COOLDOWN_S = 1800  # 30 minutes after a 429 / usage-limit hit
 DEFAULT_AUTH_COOLDOWN_S = 3600   # 60 minutes after an auth failure
-DEFAULT_PROBE_CACHE_TTL_S = 300  # 5 minutes
+DEFAULT_PROBE_CACHE_TTL_S = READING_TTL_S  # 120 seconds, matching subfleet/contracts.py
+
+
+def _guard_personal_thin_cache(candidate: str | Path, *, source: str) -> Path:
+    if under_pytest():
+        checked_override(source, str(candidate))
+        import pwd
+
+        account_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        personal_cache = Path(os.path.normpath(str(account_home / ".cache" / "subfleet-thin")))
+        cand_norm = Path(os.path.normpath(os.path.abspath(os.path.expanduser(str(candidate)))))
+        if cand_norm == personal_cache or personal_cache in cand_norm.parents:
+            raise PersonalPathRefused(
+                f"refusing personal thin cache path {cand_norm} from {source} under pytest"
+            )
+    return Path(candidate).expanduser()
 
 
 def default_subfleet_home() -> Path:
     return _guarded_state_root()
 
 
+def resolve_subfleet_home(override: str | Path | None) -> Path:
+    if override is None:
+        return default_subfleet_home()
+    if under_pytest():
+        checked_override("--subfleet-home", str(override))
+    return Path(override).expanduser()
+
+
 def default_thin_cache_dir() -> Path:
     raw = os.environ.get("SF_CACHE_DIR")
     if raw:
-        return Path(raw).expanduser()
+        return _guard_personal_thin_cache(Path(raw), source="SF_CACHE_DIR")
     if under_pytest():
-        raise RuntimeError(
+        raise PersonalPathRefused(
             "refusing personal thin cache directory (~/.cache/subfleet-thin) under pytest; "
             "pass --cache-dir or set SF_CACHE_DIR"
         )
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
     return base / "subfleet-thin"
+
+
+def resolve_thin_cache_dir(override: str | Path | None) -> Path:
+    if override is None:
+        return default_thin_cache_dir()
+    return _guard_personal_thin_cache(Path(override), source="--cache-dir")
 
 
 def _now_epoch() -> float:
@@ -138,12 +168,23 @@ class ThinStateStore:
     def save(self, data: Mapping[str, Any]) -> None:
         _atomic_write_json(self.state_path, data)
 
-    def record_cooldown(self, lane_id: str, reason: str, duration_s: int, *, now: float | None = None) -> None:
+    def record_cooldown(
+        self,
+        lane_id: str,
+        reason: str,
+        duration_s: int,
+        *,
+        scope: str = "account",
+        now: float | None = None,
+    ) -> None:
         with self._locked():
             ts = _now_epoch() if now is None else now
             state = self.load()
             cooldowns = dict(state.get("cooldowns") or {})
-            cooldowns[lane_id] = {
+            key = lane_id if scope == "account" else f"{lane_id}@{scope}"
+            cooldowns[key] = {
+                "lane_id": lane_id,
+                "scope": scope,
                 "until": ts + max(1, duration_s),
                 "reason": reason,
                 "recorded_at": ts,
@@ -151,12 +192,22 @@ class ThinStateStore:
             state["cooldowns"] = cooldowns
             self.save(state)
 
-    def clear_cooldown(self, lane_id: str) -> None:
+    def clear_cooldown(self, lane_id: str, *, scope: str | None = None) -> None:
         with self._locked():
             state = self.load()
             cooldowns = dict(state.get("cooldowns") or {})
-            if lane_id in cooldowns:
-                del cooldowns[lane_id]
+            changed = False
+            if scope is None:
+                for k in list(cooldowns):
+                    if k == lane_id or k.startswith(f"{lane_id}@"):
+                        del cooldowns[k]
+                        changed = True
+            else:
+                key = lane_id if scope == "account" else f"{lane_id}@{scope}"
+                if key in cooldowns:
+                    del cooldowns[key]
+                    changed = True
+            if changed:
                 state["cooldowns"] = cooldowns
                 self.save(state)
 
@@ -175,17 +226,21 @@ class ThinStateStore:
         headroom: float | None,
         *,
         status: str = "ok",
+        scopes: Mapping[str, Mapping[str, Any]] | None = None,
         now: float | None = None,
     ) -> None:
         with self._locked():
             ts = _now_epoch() if now is None else now
             state = self.load()
             readings = dict(state.get("readings") or {})
-            readings[lane_id] = {
+            entry: dict[str, Any] = {
                 "headroom": headroom,
                 "status": status,
                 "observed_at": ts,
             }
+            if scopes is not None:
+                entry["scopes"] = {k: dict(v) for k, v in scopes.items()}
+            readings[lane_id] = entry
             state["readings"] = readings
             self.save(state)
 
@@ -256,15 +311,22 @@ def load_lanes(subfleet_home: Path | None = None, *, include_agy: bool = True) -
     return lanes
 
 
-def _read_offline_rows(subfleet_home: Path) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], list[Mapping[str, Any]]]:
-    """Read `(lanes, readings, closures)` read-only from `state.sqlite3` without daemon overhead."""
+def _read_offline_rows(
+    subfleet_home: Path,
+) -> tuple[
+    list[Mapping[str, Any]],
+    list[Mapping[str, Any]],
+    list[Mapping[str, Any]],
+    dict[str, Mapping[str, Any]],
+]:
+    """Read `(lanes, readings, closures, verdicts_by_lane)` read-only from `state.sqlite3`."""
     from ..offline import Offline
 
     reader = Offline(subfleet_home)
     raw_store_path = reader.store_path
     store_path = raw_store_path() if callable(raw_store_path) else raw_store_path
     if not Path(store_path).is_file():
-        return [], [], []
+        return [], [], [], {}
 
     # Fast direct read-only SQLite query when using the real Offline class (skips full job-ledger/card scans).
     if hasattr(reader, "reading") and callable(reader.reading):
@@ -298,7 +360,23 @@ def _read_offline_rows(subfleet_home: Path) -> tuple[list[Mapping[str, Any]], li
                 if "closures" in tables
                 else []
             )
-        return lane_rows, reading_rows, closure_rows
+            verdicts: dict[str, Mapping[str, Any]] = {}
+            if "events" in tables:
+                for row in conn.execute(
+                    """SELECT e.lane_id, e.data_json FROM events e
+                        JOIN (SELECT lane_id, MAX(event_id) AS max_id FROM events
+                               WHERE kind = 'timer.verdict' AND lane_id IS NOT NULL
+                               GROUP BY lane_id) m
+                          ON e.event_id = m.max_id"""
+                ):
+                    lid = row["lane_id"]
+                    try:
+                        parsed = json.loads(row["data_json"])
+                        if lid and isinstance(parsed, Mapping):
+                            verdicts[lid] = parsed
+                    except (TypeError, ValueError):
+                        continue
+        return lane_rows, reading_rows, closure_rows, verdicts
 
     # Compatibility fallback for simplified Offline test doubles exposing `.status()`.
     status = reader.status()
@@ -306,6 +384,23 @@ def _read_offline_rows(subfleet_home: Path) -> tuple[list[Mapping[str, Any]], li
         list(status.get("lanes") or ()),
         list(status.get("readings") or ()),
         list(status.get("closures") or ()),
+        {},
+    )
+
+
+def _mandatory_offline_reason(reason: str) -> bool:
+    """Return True if an offline closure/lane state is a mandatory restriction (never bypassed by pins)."""
+    lowered = reason.strip().lower()
+    return lowered in (
+        "disabled",
+        "operator-hold",
+        "credential-latched",
+        "identity-mismatch",
+        "auth-dead",
+        "revoked",
+        "auth-revoked",
+        "expired-token",
+        "no-auth",
     )
 
 
@@ -314,42 +409,44 @@ def read_offline_quota(
     *,
     model_id: str | None = None,
     now: float | None = None,
+    reading_ttl_s: int = READING_TTL_S,
 ) -> tuple[dict[str, float], dict[str, tuple[float, str]]]:
-    """Best-effort read of fresh headroom and active closures from the local store.
+    """Best-effort read of fresh headroom and active closures/blocks from the local store.
 
-    Respects closure `scope` (`"account"` always applies; a model-scoped closure
-    applies only when `model_id` matches or when `model_id` is None). Also honors
-    indefinite closures (`until_at is None`) and `enabled == 0` / `auth-dead`
-    lanes recorded in `state.sqlite3`.
-    Returns `(headroom_by_lane, closures_by_lane)` without ever requiring the daemon.
+    Reuses `subfleet.capacity.fresh_provider` (`READING_TTL_S=120s`, checking
+    `0 <= age <= reading_ttl_s`, `label == "provider"`, and `resets_at > now`)
+    and `subfleet.capacity.credential_latched` merged with latest `timer.verdict`
+    events from `state.sqlite3`.
     """
     ts = _now_epoch() if now is None else now
+    now_dt = datetime.fromtimestamp(ts, tz=timezone.utc)
     try:
-        lane_rows, reading_rows, closure_rows = _read_offline_rows(subfleet_home)
+        lane_rows, reading_rows, closure_rows, verdicts = _read_offline_rows(subfleet_home)
     except Exception:
         return {}, {}
 
-    # Compute worst-window remaining headroom (1.0 - max(utilization)) per lane from readings.
+    # Compute worst-window remaining headroom (1.0 - max(utilization)) per lane from fresh provider readings.
     max_util: dict[str, float] = {}
     for row in reading_rows:
         if not isinstance(row, Mapping):
             continue
         lane_id = row.get("lane_id")
-        util = row.get("utilization")
-        label = str(row.get("label") or "provider")
+        if not lane_id:
+            continue
         scope = str(row.get("scope") or "account")
         if model_id is not None and scope not in ("account", model_id):
             continue
-        if label == "unknown":
+        # Normalize rows from simplified fakes lacking `observed_at` or `label`.
+        if "observed_at" not in row:
             continue
-        if not lane_id or isinstance(util, bool) or not isinstance(util, (int, float)):
+        normalized = dict(row)
+        normalized.setdefault("label", "provider")
+        try:
+            if not fresh_provider(normalized, now=now_dt, reading_ttl_s=reading_ttl_s):
+                continue
+        except Exception:
             continue
-        if not math.isfinite(float(util)):
-            continue
-        obs = _parse_iso_epoch(row.get("observed_at"))
-        if obs is not None and (ts - obs) > 3600:
-            continue
-        u = max(0.0, min(1.0, float(util)))
+        u = max(0.0, min(1.0, float(normalized["utilization"])))
         if lane_id not in max_util or u > max_util[lane_id]:
             max_util[lane_id] = u
 
@@ -373,7 +470,9 @@ def read_offline_quota(
         if until is not None and until > ts:
             reason = str(row.get("reason") or row.get("kind") or "closed")
             prev = closures.get(lane_id)
-            if prev is None or until > prev[0]:
+            if prev is None or (_mandatory_offline_reason(reason) and not _mandatory_offline_reason(prev[1])) or (
+                _mandatory_offline_reason(reason) == _mandatory_offline_reason(prev[1]) and until > prev[0]
+            ):
                 closures[lane_id] = (until, reason)
 
     for row in lane_rows:
@@ -382,18 +481,95 @@ def read_offline_quota(
         lane_id = row.get("lane_id")
         if not lane_id:
             continue
-        if row.get("enabled") == 0:
-            prev = closures.get(lane_id)
-            if prev is None or indefinite_until > prev[0]:
-                closures[lane_id] = (indefinite_until, "disabled")
+        merged = dict(row)
+        if lane_id in verdicts:
+            merged.update(verdicts[lane_id])
+        if merged.get("enabled") == 0:
+            closures[lane_id] = (indefinite_until, "disabled")
             continue
-        probe_status = str(row.get("probe_status") or "").strip().lower()
-        if probe_status in ("auth-dead", "revoked"):
-            prev = closures.get(lane_id)
-            if prev is None or indefinite_until > prev[0]:
-                closures[lane_id] = (indefinite_until, probe_status)
+        if str(merged.get("identity_status") or "").strip().lower() == "mismatch":
+            closures[lane_id] = (indefinite_until, "identity-mismatch")
+            continue
+        if credential_latched(merged):
+            status_tag = str(merged.get("probe_status") or "credential-latched").strip().lower()
+            closures[lane_id] = (indefinite_until, status_tag or "credential-latched")
+            continue
+        probe_status = str(merged.get("probe_status") or "").strip().lower()
+        if probe_status == "auth-dead":
+            closures[lane_id] = (indefinite_until, "auth-dead")
 
     return headroom, closures
+
+
+def _cached_headroom_for_model(
+    cached: Mapping[str, Any] | None,
+    *,
+    model_id: str | None,
+    now_ts: float,
+    ttl_s: int = DEFAULT_PROBE_CACHE_TTL_S,
+) -> float | None:
+    """Read fresh, non-reset headroom for `model_id` from a thin probe cache entry."""
+    if not isinstance(cached, Mapping):
+        return None
+    obs = cached.get("observed_at")
+    if not isinstance(obs, (int, float)) or isinstance(obs, bool):
+        return None
+    age = now_ts - float(obs)
+    if age < 0 or age > ttl_s:
+        return None
+
+    scopes = cached.get("scopes")
+    if isinstance(scopes, Mapping) and scopes:
+        vals: list[float] = []
+        for scope, info in scopes.items():
+            if model_id is not None and scope not in ("account", model_id):
+                continue
+            if not isinstance(info, Mapping):
+                continue
+            resets_at = info.get("resets_at")
+            if isinstance(resets_at, str) and resets_at:
+                reset_ts = _parse_iso_epoch(resets_at)
+                if reset_ts is not None and reset_ts <= now_ts:
+                    continue
+            hr = info.get("headroom")
+            if isinstance(hr, (int, float)) and not isinstance(hr, bool) and math.isfinite(float(hr)):
+                vals.append(max(0.0, min(1.0, float(hr))))
+        if vals:
+            return round(min(vals), 4)
+        return None
+
+    val = cached.get("headroom")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return max(0.0, min(1.0, float(val)))
+    return None
+
+
+def _active_thin_cooldown(
+    cooldowns: Mapping[str, Any],
+    lane_id: str,
+    *,
+    model_id: str | None,
+    now_ts: float,
+) -> tuple[float | None, str | None]:
+    """Return `(until, reason)` for the strongest active thin cooldown matching `model_id`."""
+    best_until: float | None = None
+    best_reason: str | None = None
+    candidate_keys = [lane_id]
+    if model_id:
+        candidate_keys.append(f"{lane_id}@{model_id}")
+    for key in candidate_keys:
+        cd = cooldowns.get(key)
+        if not isinstance(cd, Mapping):
+            continue
+        scope = str(cd.get("scope") or "account")
+        if model_id is not None and scope not in ("account", model_id):
+            continue
+        until = cd.get("until")
+        if isinstance(until, (int, float)) and not isinstance(until, bool) and until > now_ts:
+            if best_until is None or float(until) > best_until:
+                best_until = float(until)
+                best_reason = str(cd.get("reason") or "cooldown")
+    return best_until, best_reason
 
 
 def rank_lanes(
@@ -409,9 +585,10 @@ def rank_lanes(
 ) -> list[RankedLane]:
     """Rank eligible lanes for `model.provider` from highest headroom to lowest.
 
-    Respects enabled status, desktop protection, explicit pins (`-a`/`--lane`),
-    exclusions (`-x`), local cooldowns, and optional offline daemon readings.
-    Least-recently-used breaks ties so work spreads naturally across accounts.
+    Enforces mandatory restrictions (`enabled`, `desktop` unless `allow_desktop`,
+    SQLite `disabled`/`operator-hold`/`credential-latched`/`identity-mismatch`)
+    even when `lane_pin` is set. Only temporary local cooldowns can be overridden
+    by an explicit `lane_pin`.
     """
     ts = _now_epoch() if now is None else now
     state = state_store.load() if state_store is not None else {}
@@ -432,43 +609,39 @@ def rank_lanes(
             continue
         if not lane.enabled:
             continue
-        if lane_pin is not None:
-            if not lane.matches_pin(lane_pin):
-                continue
-        else:
-            if lane.desktop and not allow_desktop:
-                continue
+        if lane.desktop and not allow_desktop:
+            continue
+        if lane_pin is not None and not lane.matches_pin(lane_pin):
+            continue
         if any(lane.matches_pin(ex) for ex in exclusions):
             continue
 
-        # Merge cooldowns from thin state + offline closures.
-        cooled_until: float | None = None
-        cooldown_reason: str | None = None
-        cd = cooldowns.get(lane.lane_id)
-        if isinstance(cd, Mapping):
-            until = cd.get("until")
-            if isinstance(until, (int, float)) and until > ts:
-                cooled_until = float(until)
-                cooldown_reason = str(cd.get("reason") or "cooldown")
+        # Enforce mandatory offline restrictions (disabled, operator-hold, credential-latched,
+        # identity-mismatch) regardless of explicit lane_pin.
         off_cd = offline_closures.get(lane.lane_id)
-        if off_cd is not None and (cooled_until is None or off_cd[0] > cooled_until):
+        if off_cd is not None and off_cd[0] > ts and _mandatory_offline_reason(off_cd[1]):
+            continue
+
+        # Merge temporary cooldowns from thin state + non-mandatory offline closures (e.g. provider-limit).
+        cooled_until, cooldown_reason = _active_thin_cooldown(
+            cooldowns, lane.lane_id, model_id=model.model_id, now_ts=ts
+        )
+        if off_cd is not None and off_cd[0] > ts and (cooled_until is None or off_cd[0] > cooled_until):
             cooled_until, cooldown_reason = off_cd
 
-        # Merge headroom from fresh thin probe cache, falling back to offline readings.
+        # Merge headroom from fresh scope-aware thin probe cache, falling back to fresh offline readings.
         headroom: float | None = None
         source = "roster"
         cached = cached_readings.get(lane.lane_id)
-        if isinstance(cached, Mapping):
-            obs = cached.get("observed_at")
-            val = cached.get("headroom")
-            if isinstance(obs, (int, float)) and (ts - obs) <= DEFAULT_PROBE_CACHE_TTL_S and isinstance(val, (int, float)):
-                headroom = max(0.0, min(1.0, float(val)))
-                source = "probe-cache"
+        cached_hr = _cached_headroom_for_model(cached, model_id=model.model_id, now_ts=ts)
+        if cached_hr is not None:
+            headroom = cached_hr
+            source = "probe-cache"
         if headroom is None and lane.lane_id in offline_headroom:
             headroom = offline_headroom[lane.lane_id]
             source = "offline-db"
 
-        # Skip cooled lanes unless the caller explicitly pinned this exact lane.
+        # Skip temporarily cooled lanes unless the caller explicitly pinned this exact lane.
         if cooled_until is not None and cooled_until > ts and lane_pin is None:
             continue
 
@@ -564,25 +737,52 @@ def probe_lane_live(
     if limit_reached and status == "ok":
         status = "limited"
 
-    utils = [
-        max(0.0, min(1.0, float(r.utilization)))
-        for r in readings
-        if getattr(r, "utilization", None) is not None
-        and not isinstance(r.utilization, bool)
-        and math.isfinite(float(r.utilization))
-    ]
-    headroom = round(1.0 - max(utils), 4) if utils else None
+    now_ts = _now_epoch()
+    by_scope_util: dict[str, tuple[float, str | None]] = {}
+    for r in readings:
+        util = getattr(r, "utilization", None)
+        if util is None or isinstance(util, bool) or not math.isfinite(float(util)):
+            continue
+        resets_at = getattr(r, "resets_at", None)
+        if isinstance(resets_at, str) and resets_at:
+            reset_ts = _parse_iso_epoch(resets_at)
+            if reset_ts is not None and reset_ts <= now_ts:
+                continue
+        scope = str(getattr(r, "scope", None) or "account")
+        u = max(0.0, min(1.0, float(util)))
+        prev = by_scope_util.get(scope)
+        if prev is None or u > prev[0]:
+            by_scope_util[scope] = (u, resets_at if isinstance(resets_at, str) else None)
+
+    scopes_payload: dict[str, dict[str, Any]] = {
+        scope: {"headroom": round(1.0 - util, 4), "resets_at": resets_at}
+        for scope, (util, resets_at) in by_scope_util.items()
+    }
+    account_hr = scopes_payload.get("account", {}).get("headroom")
+    headroom = (
+        account_hr
+        if account_hr is not None
+        else (min(v["headroom"] for v in scopes_payload.values()) if scopes_payload else None)
+    )
     if state_store is not None:
-        state_store.record_headroom(lane.lane_id, headroom, status=status)
+        state_store.record_headroom(
+            lane.lane_id,
+            headroom,
+            status=status,
+            scopes=scopes_payload or None,
+            now=now_ts,
+        )
         if status in ("limited", "rate-limited", "revoked", "auth-dead", "no-auth"):
             state_store.record_cooldown(
                 lane.lane_id,
                 status,
                 DEFAULT_AUTH_COOLDOWN_S if status in ("revoked", "auth-dead", "no-auth") else DEFAULT_QUOTA_COOLDOWN_S,
+                now=now_ts,
             )
     return {
         "lane_id": lane.lane_id,
         "provider": lane.provider,
         "status": status,
         "headroom": headroom,
+        "scopes": scopes_payload,
     }

@@ -20,14 +20,14 @@ from ..policy import codex_ca_bundle
 from ..sessions.handoff import scrub_secrets
 from .artifacts import (
     WorkspaceSession,
-    capture_git_patch,
+    capture_git_patch_bytes,
     git_head,
     git_status_porcelain,
     new_run_id,
     reset_worktree,
     write_run_artifacts,
 )
-from .env import ThinCodexHome, build_thin_env, resolve_lane_credential
+from .env import AuthSyncError, ThinCodexHome, build_thin_env, resolve_lane_credential
 from .models import (
     AttemptRecord,
     ModelSpec,
@@ -79,20 +79,24 @@ _QUOTA_RE = re.compile(
     r"usage limit reached|usage_limit_reached|quota exceeded|"
     r"\b(?:5-hour|five[- ]hour|weekly|session|subscription|monthly spend) limit\b|"
     r"out of (?:usage credits|extra usage)|"
-    r"\brate_limit_error\b|(?<![a-z0-9_])rate[- ]limit(?:ed|s|ing)?(?![a-z0-9_])|"
-    r"too many requests|\b429\b|"
+    r"\brate_limit_error\b|too many requests|\bhttp[/ ]?1\.[01]\s+429\b|\bstatus[:= ]+429\b|"
     r"(?:insufficient|not enough|out of|exhausted|no remaining)[ _-]credits|"
     r"credits?.{0,35}(?:exhausted|depleted|insufficient|too low)",
     re.I,
 )
 
+# Restrict to verified provider/subscription auth rejections (never generic tool/MCP 401s).
 _AUTH_RE = re.compile(
-    r"incorrect api key provided|\binvalid_api_key\b|authentication_error|"
+    r"incorrect api key provided|\binvalid_api_key\b|\bauthentication_error\b|"
     r"\boauth_org_not_allowed\b|organization has disabled|"
     r"refresh[ _-]token.{0,60}revoked|"
     r"(?:organi[sz]ation|organization_id).{0,60}(?:blocked|disabled|deactivated)|"
-    r"\b401\b.{0,80}(?:unauthorized|invalid|expired|auth)|"
     r"oauth.{0,40}(?:expired|invalid|revoked)",
+    re.I,
+)
+
+_MODEL_CAPACITY_RE = re.compile(
+    r"selected model is at capacity|model is currently overloaded|model is at capacity",
     re.I,
 )
 
@@ -132,6 +136,7 @@ def build_codex_command(
     cmd: list[str] = [
         codex_bin,
         "exec",
+        "--json",
         "--ephemeral",
         "--skip-git-repo-check",
         "-m",
@@ -235,9 +240,15 @@ def build_agy_command(
     for extra in extra_dirs:
         cmd += ["--add-dir", str(extra)]
     if sandbox == "read-only":
-        cmd += ["--settings", json.dumps(AGY_READ_ONLY_SETTINGS, separators=(",", ":"))]
+        cmd += [
+            "--mode",
+            "plan",
+            "--sandbox",
+            "--settings",
+            json.dumps(AGY_READ_ONLY_SETTINGS, separators=(",", ":")),
+        ]
     else:
-        cmd += ["--dangerously-skip-permissions"]
+        cmd += ["--mode", "auto", "--dangerously-skip-permissions"]
     return cmd
 
 
@@ -267,10 +278,74 @@ def classify_failure(exit_code: int, stdout: str, stderr: str) -> str:
     combined = f"{stderr}\n{stdout}"
     if _AUTH_RE.search(combined):
         return "auth"
+    if _MODEL_CAPACITY_RE.search(combined):
+        return "error"
     scrubbed_non_limit = _NON_LIMIT_RE.sub("", combined)
     if _QUOTA_RE.search(scrubbed_non_limit):
         return "quota"
     return "error" if exit_code != 0 else "ok"
+
+
+def _parse_codex_ndjson(stdout: str) -> tuple[bool, bool, list[dict[str, Any]], str]:
+    """Parse Codex `--json` NDJSON output.
+
+    Returns `(turn_completed, terminal_failed, failure_events, last_agent_message)`.
+    Mirrors `subfleet/adapters/codex.py`'s completion invariant (`turn.completed`
+    required, `turn.failed` always terminal, `agent_message` never fed into
+    failure/quota regexes).
+    """
+    turn_completed = False
+    terminal_failed = False
+    failures: list[dict[str, Any]] = []
+    last_message = ""
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            event = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        etype = event.get("type")
+        if etype == "turn.completed":
+            turn_completed = True
+        elif etype == "turn.failed":
+            terminal_failed = True
+            failures.append(event)
+        elif etype == "error":
+            failures.append(event)
+        elif etype == "item.completed":
+            item = event.get("item")
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "agent_message"
+                and isinstance(item.get("text"), str)
+                and item["text"].strip()
+            ):
+                last_message = item["text"].strip()
+    return turn_completed, terminal_failed, failures, last_message
+
+
+def _extract_codex_quota_scope(failures: Sequence[Mapping[str, Any]], default_scope: str = "account") -> str:
+    """Inspect structured Codex failure events for explicit scope (account vs model)."""
+    for ev in failures:
+        for obj in (ev, ev.get("error") if isinstance(ev.get("error"), Mapping) else {}):
+            if not isinstance(obj, Mapping):
+                continue
+            scope = obj.get("scope")
+            if isinstance(scope, str) and scope and scope != "model":
+                return scope
+    for ev in failures:
+        for obj in (ev, ev.get("error") if isinstance(ev.get("error"), Mapping) else {}):
+            if not isinstance(obj, Mapping):
+                continue
+            for key in ("model_id", "model"):
+                val = obj.get(key)
+                if isinstance(val, str) and val and val not in ("model", "account"):
+                    return val
+    return default_scope
 
 
 def _classify_claude_envelope(
@@ -346,13 +421,15 @@ def plan_thin_run(
     chosen = ranked[0] if ranked else None
     provider = request.model.provider
     binary = find_provider_binary(provider)
+    resolved_workdir = request.workdir.expanduser().resolve()
+    planned_exec_dir = Path("<temp-worktree>") if request.worktree else resolved_workdir
     if provider == "codex":
         eff_policy = load_effective_policy(sf_home)
         argv = build_codex_command(
             codex_bin=binary,
             model=request.model,
             sandbox=request.sandbox,
-            exec_dir=request.workdir,
+            exec_dir=planned_exec_dir,
             last_message_path=Path("<temp>/last.md"),
             extra_dirs=request.extra_dirs,
             network_access=_codex_network_access(eff_policy),
@@ -381,7 +458,8 @@ def plan_thin_run(
         "model_id": request.model.model_id,
         "effort": request.model.effort,
         "sandbox": request.sandbox,
-        "workdir": str(request.workdir.expanduser().resolve()),
+        "workdir": str(resolved_workdir),
+        "planned_exec_dir": str(planned_exec_dir),
         "worktree": request.worktree,
         "keep_worktree": request.keep_worktree,
         "lane": chosen.lane.lane_id if chosen else None,
@@ -401,8 +479,8 @@ def _execute_single_attempt(
     codex_network_access: bool = False,
     proc_runner: Callable[..., subprocess.CompletedProcess[str]],
     credential_runner: Any = None,
-) -> tuple[int, str, str, str, str | None]:
-    """Run one attempt on `lane`. Returns `(exit_code, outcome, result_text, error_detail, agy_cid)`."""
+) -> tuple[int, str, str, str, str]:
+    """Run one attempt on `lane`. Returns `(exit_code, outcome, result_text, error_detail, cooldown_scope)`."""
     provider = request.model.provider
     binary = find_provider_binary(provider)
 
@@ -416,6 +494,7 @@ def _execute_single_attempt(
             ephemeral_home = codex_ctx.__enter__()
         except (FileNotFoundError, OSError, AdapterError) as exc:
             raise _LaneSetupError(str(exc)) from exc
+        sync_error: str | None = None
         try:
             with tempfile.TemporaryDirectory(prefix="sf-out-") as out_tmp:
                 last_md = Path(out_tmp) / "last.md"
@@ -443,18 +522,34 @@ def _execute_single_attempt(
                     timeout=request.timeout_s,
                     check=False,
                 )
+                turn_completed, terminal_failed, failures, ndjson_msg = _parse_codex_ndjson(proc.stdout)
                 text = ""
                 if last_md.is_file():
                     text = last_md.read_text(encoding="utf-8", errors="replace").strip()
-                if not text and proc.returncode == 0:
-                    text = proc.stdout.strip()
-                if proc.returncode == 0:
-                    return 0, "ok", text, "", None
-                outcome = classify_failure(proc.returncode, proc.stdout, proc.stderr)
-                err = _scrub_tail(proc.stderr or proc.stdout or f"codex exited with code {proc.returncode}")
-                return proc.returncode, outcome, text, err, None
+                if not text and ndjson_msg:
+                    text = ndjson_msg
+                # Enforce completion invariant: require turn.completed, no turn.failed, and a deliverable.
+                if proc.returncode == 0 and turn_completed and not terminal_failed and bool(text.strip()):
+                    res_tuple = (0, "ok", text, "", "account")
+                else:
+                    failure_text = "\n".join(json.dumps(f, ensure_ascii=False) for f in failures)
+                    outcome = classify_failure(proc.returncode or 1, failure_text, proc.stderr)
+                    scope = _extract_codex_quota_scope(failures) if outcome == "quota" else "account"
+                    if proc.returncode == 0 and not turn_completed and not terminal_failed and outcome == "error":
+                        err_src = failure_text or proc.stderr or "Codex exited before its turn completed (missing turn.completed)"
+                    elif proc.returncode == 0 and not text.strip() and outcome == "error":
+                        err_src = failure_text or proc.stderr or "Codex exited with empty deliverable"
+                    else:
+                        err_src = failure_text or proc.stderr or f"codex exited with code {proc.returncode}"
+                    res_tuple = (proc.returncode or 1, outcome, text, _scrub_tail(err_src), scope)
         finally:
-            codex_ctx.__exit__(None, None, None)
+            try:
+                codex_ctx.__exit__(None, None, None)
+            except AuthSyncError as exc:
+                sync_error = _scrub_tail(str(exc))
+        if sync_error is not None and res_tuple[1] != "ok":
+            return res_tuple[0], res_tuple[1], res_tuple[2], f"{res_tuple[3]}; {sync_error}", res_tuple[4]
+        return res_tuple
 
     if provider == "claude":
         try:
@@ -486,11 +581,11 @@ def _execute_single_attempt(
         elif proc.returncode == 0 and not is_error:
             result_text = proc.stdout.strip()
         if proc.returncode == 0 and not is_error:
-            return 0, "ok", result_text, "", None
+            return 0, "ok", result_text, "", "account"
         error_source = proc.stderr or result_text or proc.stdout
         outcome = _classify_claude_envelope(proc.returncode or 1, envelope, result_text, proc.stderr, proc.stdout)
         err = _scrub_tail(error_source or f"claude exited with code {proc.returncode}")
-        return proc.returncode or 1, outcome, result_text, err, None
+        return proc.returncode or 1, outcome, result_text, err, "account"
 
     if provider == "agy":
         cmd = build_agy_command(
@@ -516,17 +611,17 @@ def _execute_single_attempt(
         try:
             if envelope is None:
                 if proc.returncode == 0:
-                    return 0, "ok", proc.stdout.strip(), "", cid
+                    return 0, "ok", proc.stdout.strip(), "", "account"
                 outcome = classify_failure(proc.returncode, proc.stdout, proc.stderr)
-                return proc.returncode, outcome, "", _scrub_tail(proc.stderr or proc.stdout), cid
+                return proc.returncode, outcome, "", _scrub_tail(proc.stderr or proc.stdout), "account"
 
             status = str(envelope.get("status") or "UNKNOWN")
             text = str(envelope.get("response") or "").strip()
             err_msg = str(envelope.get("error") or "").strip()
             if status == "SUCCESS" and proc.returncode == 0:
-                return 0, "ok", text, "", cid
+                return 0, "ok", text, "", "account"
             outcome = classify_failure(proc.returncode or 1, err_msg or proc.stdout, proc.stderr)
-            return proc.returncode or 1, outcome, text, _scrub_tail(err_msg or proc.stderr or f"agy status={status}"), cid
+            return proc.returncode or 1, outcome, text, _scrub_tail(err_msg or proc.stderr or f"agy status={status}"), "account"
         finally:
             if cid:
                 try:
@@ -603,19 +698,22 @@ def execute_thin_run(
     max_attempts = 1 + max(0, request.max_failovers)
     candidates = ranked[:max_attempts]
 
-    patch_text = ""
+    patch_raw: bytes = b""
     patch_bytes = 0
     patch_truncated = False
+    patch_scope: str | None = None
     head_before: str | None = None
     head_after: str | None = None
     worktree_used = False
     worktree_cleaned = False
     worktree_path: str | None = None
+    worktree_preserved_reason: str | None = None
     final_status = "failed"
     final_exit = 1
     final_text = ""
     final_error: str | None = None
     final_lane: ThinLane | None = None
+    result: ThinRunResult | None = None
 
     ws = WorkspaceSession(
         request.workdir,
@@ -627,21 +725,33 @@ def execute_thin_run(
         worktree_used = info.worktree_used
         if info.worktree_used and request.keep_worktree and info.worktree_root is not None:
             worktree_path = str(info.worktree_root)
+            worktree_preserved_reason = "keep_worktree"
 
-        in_place_writable = (not info.worktree_used) and (request.sandbox != "read-only") and (info.repo_root is not None)
-        initial_status = git_status_porcelain(info.exec_dir) if in_place_writable else None
+        in_place_writable = (not info.worktree_used) and (request.sandbox != "read-only")
+        initial_status = (
+            git_status_porcelain(info.exec_dir)
+            if (in_place_writable and info.repo_root is not None and head_before is not None)
+            else None
+        )
+        # Positive-evidence retry guard: only allow automatic writable in-place retries
+        # when the workspace is a clean, inspectable git repo (never dirty or non-git dirs).
+        can_retry_in_place_writable = in_place_writable and (initial_status == "")
 
         for attempt_idx, ranked_lane in enumerate(candidates):
             if attempt_idx > 0 and info.worktree_used and info.worktree_root is not None and head_before is not None:
-                # Reset ephemeral worktree so failover attempt starts cleanly from head_before.
-                reset_worktree(info.worktree_root, head_before)
+                # Verify detached worktree reset succeeds before starting the next provider.
+                if not reset_worktree(info.worktree_root, head_before):
+                    final_status = "failed"
+                    final_exit = 1
+                    final_error = "failed to reset ephemeral worktree before failover retry; aborting"
+                    break
 
             lane = ranked_lane.lane
             final_lane = lane
             a_t0 = time.monotonic()
             state_store.record_used(lane.lane_id)
             try:
-                exit_code, outcome, text, err, _ = _execute_single_attempt(
+                exit_code, outcome, text, err, cd_scope = _execute_single_attempt(
                     request=request,
                     lane=lane,
                     exec_dir=info.exec_dir,
@@ -715,7 +825,8 @@ def execute_thin_run(
                 )
             )
             if outcome == "ok":
-                state_store.clear_cooldown(lane.lane_id)
+                state_store.clear_cooldown(lane.lane_id, scope=request.model.model_id)
+                state_store.clear_cooldown(lane.lane_id, scope="account")
                 final_status = "ok"
                 final_exit = 0
                 final_text = text
@@ -728,54 +839,87 @@ def execute_thin_run(
             final_error = err or f"{request.model.provider} failed ({outcome})"
 
             if outcome == "quota":
-                state_store.record_cooldown(lane.lane_id, "quota", DEFAULT_QUOTA_COOLDOWN_S)
+                state_store.record_cooldown(lane.lane_id, "quota", DEFAULT_QUOTA_COOLDOWN_S, scope=cd_scope)
             elif outcome == "auth":
-                state_store.record_cooldown(lane.lane_id, "auth", DEFAULT_AUTH_COOLDOWN_S)
+                state_store.record_cooldown(lane.lane_id, "auth", DEFAULT_AUTH_COOLDOWN_S, scope="account")
             else:
                 # Non-retryable task/model error: stop immediately rather than burning another account.
                 break
 
             if in_place_writable:
-                # Never blindly replay a writable prompt in-place after partial edits/commits.
-                if git_head(info.exec_dir) != head_before or git_status_porcelain(info.exec_dir) != initial_status:
+                # Never replay writable in-place runs unless we have positive evidence
+                # that the repository started clean AND remains strictly untouched.
+                if not can_retry_in_place_writable:
+                    break
+                if git_head(info.exec_dir) != head_before or git_status_porcelain(info.exec_dir) != "":
                     break
 
-        # Capture bounded git patch and post-run HEAD BEFORE opt-in worktree cleanup.
+        # Capture lossless raw patch bytes and publish artifacts BEFORE worktree cleanup.
+        # Preserve the worktree whenever patch capture fails, truncates, or artifact publication fails.
         if info.repo_root is not None:
             head_after = git_head(info.exec_dir)
             if request.sandbox != "read-only" or info.worktree_used:
-                patch_text, patch_bytes, patch_truncated = capture_git_patch(
+                patch_scope = "worktree" if info.worktree_used else "in_place_tracked"
+                cap = capture_git_patch_bytes(
                     info.exec_dir,
                     base_ref=head_before,
                     include_untracked=info.worktree_used,
                     preserve_index=request.keep_worktree,
                 )
+                patch_raw = cap.data
+                patch_bytes = cap.total_bytes
+                patch_truncated = cap.truncated
+                if info.worktree_used and info.worktree_root is not None:
+                    if not cap.ok:
+                        ws.keep_worktree = True
+                        worktree_path = str(info.worktree_root)
+                        worktree_preserved_reason = f"patch_capture_failed: {cap.error or 'git diff error'}"
+                    elif cap.truncated:
+                        ws.keep_worktree = True
+                        worktree_path = str(info.worktree_root)
+                        worktree_preserved_reason = "patch_truncated"
+
+        # Publish artifacts before tearing down an ephemeral worktree; if publication fails,
+        # keep the worktree intact so zero work can be lost.
+        will_clean_worktree = bool(info.worktree_used and not ws.keep_worktree)
+        result = ThinRunResult(
+            run_id=run_id,
+            status=final_status,
+            exit_code=final_exit,
+            provider=request.model.provider,
+            model_alias=request.model.alias,
+            model_id=request.model.model_id,
+            effort=request.model.effort,
+            lane_id=final_lane.lane_id if final_lane else None,
+            account_key=final_lane.account_key if final_lane else None,
+            workdir=str(request.workdir.expanduser().resolve()),
+            sandbox=request.sandbox,
+            worktree_used=worktree_used,
+            worktree_cleaned=will_clean_worktree,
+            worktree_path=worktree_path,
+            worktree_preserved_reason=worktree_preserved_reason,
+            head_before=head_before,
+            head_after=head_after,
+            duration_s=time.monotonic() - t0,
+            result_text=final_text,
+            patch_scope=patch_scope,
+            patch_bytes=patch_bytes,
+            patch_truncated=patch_truncated,
+            error=final_error,
+            attempts=attempts,
+        )
+        try:
+            write_run_artifacts(runs_dir, result, patch_bytes=patch_raw, out_path=request.out_path)
+        except BaseException:
+            if info.worktree_used and info.worktree_root is not None:
+                ws.keep_worktree = True
+            raise
 
     worktree_cleaned = ws.worktree_cleaned
-
-    result = ThinRunResult(
-        run_id=run_id,
-        status=final_status,
-        exit_code=final_exit,
-        provider=request.model.provider,
-        model_alias=request.model.alias,
-        model_id=request.model.model_id,
-        effort=request.model.effort,
-        lane_id=final_lane.lane_id if final_lane else None,
-        account_key=final_lane.account_key if final_lane else None,
-        workdir=str(request.workdir.expanduser().resolve()),
-        sandbox=request.sandbox,
-        worktree_used=worktree_used,
-        worktree_cleaned=worktree_cleaned,
-        worktree_path=worktree_path,
-        head_before=head_before,
-        head_after=head_after,
-        duration_s=time.monotonic() - t0,
-        result_text=final_text,
-        patch_bytes=patch_bytes,
-        patch_truncated=patch_truncated,
-        error=final_error,
-        attempts=attempts,
-    )
-    write_run_artifacts(runs_dir, result, patch_text=patch_text, out_path=request.out_path)
+    assert result is not None
+    if result.worktree_cleaned != worktree_cleaned:
+        result.worktree_cleaned = worktree_cleaned
+        if info.worktree_used and not worktree_cleaned and info.worktree_root is not None:
+            result.worktree_path = str(info.worktree_root)
+        write_run_artifacts(runs_dir, result, patch_bytes=patch_raw)
     return result
