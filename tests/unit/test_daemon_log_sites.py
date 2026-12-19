@@ -914,7 +914,7 @@ TRACEBACK_PRINTERS = frozenset({"traceback.print_exc", "traceback.print_exceptio
 #: offline pass (`python -m subfleet.compact_store`) runs only while the daemon is stopped.
 TERMINAL_MODULES = frozenset({"subfleet/cli.py", "subfleet/compat.py", "subfleet/hooks.py", "subfleet/importer.py",
                               "subfleet/prune_decisions.py", "subfleet/gate/cli.py", "subfleet/sessions/cli.py",
-                              "subfleet/compact_store.py"})
+                              "subfleet/compact_store.py", "subfleet/thin/cli.py"})
 #: The writer: what it writes to stderr itself is the formatter's output or fixed words.
 WRITER = "subfleet/daemon_log.py"
 #: Entry points that run only in a process of their own (#221 review r6, P2-1): the

@@ -78,6 +78,7 @@ class ThinLane:
     enabled: bool = True
     desktop: bool = False
     label: str | None = None
+    identity: str | None = None
 
     @property
     def email(self) -> str | None:
@@ -161,6 +162,7 @@ class ThinRunResult:
     head_before: str | None
     head_after: str | None
     duration_s: float
+    worktree_path: str | None = None
     result_text: str = ""
     result_path: str | None = None
     patch_path: str | None = None
@@ -185,6 +187,7 @@ class ThinRunResult:
             "sandbox": self.sandbox,
             "worktree_used": self.worktree_used,
             "worktree_cleaned": self.worktree_cleaned,
+            "worktree_path": self.worktree_path,
             "head_before": self.head_before,
             "head_after": self.head_after,
             "duration_s": round(self.duration_s, 3),
@@ -247,13 +250,18 @@ def resolve_model_spec(
                 effort=effort if effort is not None else default_effort,
             )
 
-        try:
-            short = policy_resolve_model(policy, raw)
-        except PolicyError:
-            short = None
+        short: str | None = None
+        for candidate in (raw, lowered):
+            try:
+                short = policy_resolve_model(policy, candidate, note=False)
+                break
+            except PolicyError:
+                continue
 
         if short is not None:
             entry = policy["models"][short]
+            if entry.get("resume_only"):
+                raise ValueError(f"model {raw!r} is resume-only and cannot be used for fresh thin runs")
             return ModelSpec(
                 alias=short,
                 provider=str(entry["provider"]),
@@ -276,6 +284,10 @@ def resolve_model_spec(
         )
 
     effective_task = task or "research"
+    chains = policy.get("chains") or {}
+    if effective_task not in chains:
+        known_tasks = ", ".join(sorted(chains)) if isinstance(chains, Mapping) else ""
+        raise ValueError(f"unknown task {effective_task!r}; expected one of: {known_tasks}")
     tiers = list(policy.get("tiers") or ("trivial", "easy", "standard", "hard"))
     if tier is not None:
         if tier not in tiers:

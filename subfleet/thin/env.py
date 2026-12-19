@@ -19,8 +19,10 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -164,20 +166,62 @@ def resolve_lane_credential(lane: ThinLane, *, runner: Any = None) -> dict[str, 
     """Resolve a lane's subscription credential without persisting secrets to disk."""
     if lane.provider == "agy":
         return {}
+    ref = (
+        (lane.home or lane.credential_ref)
+        if lane.credential_kind == "home"
+        else (lane.credential_ref or lane.home or "")
+    )
     cred = Credential(
         provider=lane.provider,
         kind=lane.credential_kind,
-        ref=lane.home or lane.credential_ref,
+        ref=ref,
     )
     return resolve_credential(cred, runner=runner)
 
 
-def _read_auth_json(path: Path) -> dict[str, Any] | None:
+def _read_regular_bytes(path: Path, *, limit: int = 1 << 20) -> bytes | None:
+    """Read a regular file without following symlinks or blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        raw = path.read_text(encoding="utf-8")
-        data = json.loads(raw)
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(limit + 1)
+        if len(data) > limit:
+            return None
+        return data
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _parse_auth_bytes(raw: bytes | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
         return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _parse_refresh_epoch(stamp: Any) -> float | None:
+    if not isinstance(stamp, str) or not stamp.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
         return None
 
 
@@ -188,29 +232,78 @@ def _has_tokens(data: Mapping[str, Any]) -> bool:
     return bool(data.get("access_token"))
 
 
-def _should_sync_auth(source_data: Mapping[str, Any] | None, ephemeral_data: Mapping[str, Any] | None) -> bool:
-    """Return True only when the ephemeral auth.json is valid and newer/refreshed."""
+def _should_sync_auth(
+    source_data: Mapping[str, Any] | None,
+    ephemeral_data: Mapping[str, Any] | None,
+    *,
+    initial_data: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True only when the ephemeral auth.json is valid and strictly newer."""
     if not ephemeral_data or not _has_tokens(ephemeral_data):
         return False
     if source_data is None:
         return True
-    src_refresh = str(source_data.get("last_refresh") or "")
-    eph_refresh = str(ephemeral_data.get("last_refresh") or "")
-    if eph_refresh and src_refresh:
-        return eph_refresh > src_refresh
-    if eph_refresh and not src_refresh:
+    if ephemeral_data == source_data:
+        return False
+
+    src_ts = _parse_refresh_epoch(source_data.get("last_refresh"))
+    eph_ts = _parse_refresh_epoch(ephemeral_data.get("last_refresh"))
+    if eph_ts is not None and src_ts is not None:
+        return eph_ts > src_ts
+    if eph_ts is not None and src_ts is None:
         return True
+    if eph_ts is None and src_ts is not None:
+        # Never overwrite a timestamped token with an untimestamped/unparseable one.
+        return False
+    # Neither carries a valid last_refresh: compare-and-swap against initial snapshot
+    # so concurrent refreshes without timestamps cannot regress a newer peer write.
+    if initial_data is not None:
+        return source_data == initial_data and ephemeral_data != initial_data
     return ephemeral_data != source_data
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _atomic_write_private_bytes(target: Path, data: bytes, *, prefix: str) -> None:
+    """Write `data` atomically to `target` with mode 0600, full flush, fsync, and dir fsync."""
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=prefix)
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        _fsync_dir(target.parent)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 class ThinCodexHome:
     """Ephemeral per-run `CODEX_HOME` that keeps `~/.subfleet/lanes/codex-N` at ~0 growth.
 
-    Copies only `auth.json` (mode `0600`) and optionally symlinks read-only
-    `config.toml` into a temporary directory. On exit, atomically syncs back
-    `auth.json` ONLY if Codex refreshed the OAuth token, then deletes the
-    temporary directory (discarding `thread_history_1.sqlite`, `state_5.sqlite`,
-    `sessions/`, `shell_snapshots/`, `log/`, etc.).
+    Copies only `auth.json` (mode `0600`) and optionally copies `config.toml`
+    into a temporary directory (never symlinking so the child cannot mutate the
+    persistent lane config). On exit, atomically syncs back `auth.json` ONLY if
+    Codex refreshed the OAuth token, then deletes the temporary directory
+    (discarding `thread_history_1.sqlite`, `state_5.sqlite`, `sessions/`,
+    `shell_snapshots/`, `log/`, etc.).
     """
 
     def __init__(self, source_home: Path) -> None:
@@ -222,28 +315,24 @@ class ThinCodexHome:
 
     def __enter__(self) -> Path:
         source_auth = self.source_home / "auth.json"
-        if not source_auth.is_file():
-            raise FileNotFoundError(f"Codex lane auth.json not found: {source_auth}")
+        data = _read_regular_bytes(source_auth)
+        if data is None:
+            raise FileNotFoundError(f"Codex lane auth.json not found or not a regular file: {source_auth}")
 
         self._tmpdir = tempfile.TemporaryDirectory(prefix="sf-codex-home-")
         tmp_path = Path(self._tmpdir.name)
         os.chmod(tmp_path, 0o700)
 
         dst_auth = tmp_path / "auth.json"
-        data = source_auth.read_bytes()
-        fd = os.open(dst_auth, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, data)
-        finally:
-            os.close(fd)
+        _atomic_write_private_bytes(dst_auth, data, prefix=".auth.seed.")
+        self._initial_auth = _parse_auth_bytes(data)
 
-        self._initial_auth = _read_auth_json(dst_auth)
-
-        # Symlink config.toml read-only if present (keeps user's codex settings without copying state).
+        # Copy config.toml if present (isolates persistent lane config from child writes).
         source_cfg = self.source_home / "config.toml"
-        if source_cfg.is_file():
+        cfg_bytes = _read_regular_bytes(source_cfg)
+        if cfg_bytes is not None:
             try:
-                os.symlink(source_cfg, tmp_path / "config.toml")
+                _atomic_write_private_bytes(tmp_path / "config.toml", cfg_bytes, prefix=".cfg.seed.")
             except OSError:
                 pass
 
@@ -261,31 +350,31 @@ class ThinCodexHome:
             self.path = None
 
     def _maybe_sync_refreshed_auth(self, ephemeral_auth: Path) -> None:
-        if not ephemeral_auth.is_file():
-            return
-        ephemeral_data = _read_auth_json(ephemeral_auth)
-        if not _should_sync_auth(self._initial_auth, ephemeral_data):
+        # Read once as a regular file (rejects symlinks/FIFOs in child-writable CODEX_HOME).
+        raw = _read_regular_bytes(ephemeral_auth)
+        ephemeral_data = _parse_auth_bytes(raw)
+        if raw is None or not _should_sync_auth(
+            self._initial_auth, ephemeral_data, initial_data=self._initial_auth
+        ):
             return
 
         source_auth = self.source_home / "auth.json"
         lock_path = self.source_home / "auth.lock"
-        raw = ephemeral_auth.read_bytes()
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        lock_fd = os.open(lock_path, lock_flags, 0o600)
         try:
+            os.fchmod(lock_fd, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             # Re-check against the live source file under lock so concurrent refreshes don't regress.
-            current_source = _read_auth_json(source_auth)
-            if not _should_sync_auth(current_source, ephemeral_data):
+            current_source = _parse_auth_bytes(_read_regular_bytes(source_auth))
+            if not _should_sync_auth(
+                current_source, ephemeral_data, initial_data=self._initial_auth
+            ):
                 return
-            tmp_target = self.source_home / f".auth.json.thin.{os.getpid()}.tmp"
-            out_fd = os.open(tmp_target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.write(out_fd, raw)
-                os.fsync(out_fd)
-            finally:
-                os.close(out_fd)
-            os.replace(tmp_target, source_auth)
+            _atomic_write_private_bytes(source_auth, raw, prefix=".auth.json.thin.")
             self.auth_synced = True
         finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            os.close(lock_fd)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)

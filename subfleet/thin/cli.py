@@ -18,14 +18,17 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from .artifacts import list_saved_runs, new_run_id
+from ..policy import PolicyError
+from .artifacts import _atomic_write_text, list_saved_runs, new_run_id, write_run_artifacts
 from .models import (
     ThinRunRequest,
+    ThinRunResult,
     load_effective_policy,
     resolve_default_sandbox,
     resolve_model_spec,
 )
 from .router import (
+    DEFAULT_PROBE_CACHE_TTL_S,
     ThinStateStore,
     default_subfleet_home,
     default_thin_cache_dir,
@@ -75,6 +78,29 @@ def _cmd_run(args: argparse.Namespace) -> int:
     sandbox = resolve_default_sandbox(sandbox=args.sandbox, write=args.write, task=args.task)
     workdir = Path(args.workdir).expanduser().resolve()
 
+    if args.dry_run:
+        prompt = _read_prompt(args) if (args.prompt_file or args.prompt is not None or not sys.stdin.isatty()) else "<prompt>"
+        request = ThinRunRequest(
+            prompt=prompt,
+            workdir=workdir,
+            model=model,
+            sandbox=sandbox,
+            worktree=bool(args.worktree),
+            keep_worktree=bool(args.keep_worktree),
+            out_path=Path(args.out).expanduser() if args.out else None,
+            lane_pin=args.lane or args.account,
+            exclusions=tuple(args.exclude or ()),
+            allow_desktop=bool(args.allow_desktop),
+            timeout_s=int(args.timeout),
+            max_failovers=int(args.max_failovers),
+            run_id=args.run_id,
+            artifacts_dir=Path(args.artifacts_dir).expanduser() if args.artifacts_dir else None,
+            extra_dirs=tuple(Path(d).expanduser().resolve() for d in (args.add_dir or ())),
+        )
+        plan = plan_thin_run(request, subfleet_home=sf_home, cache_dir=cache_dir)
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        return 0
+
     if args.detach:
         return _spawn_detached(args, cache_dir=cache_dir)
 
@@ -105,25 +131,46 @@ def _cmd_run(args: argparse.Namespace) -> int:
         extra_dirs=tuple(Path(d).expanduser().resolve() for d in (args.add_dir or ())),
     )
 
-    if args.dry_run:
-        plan = plan_thin_run(request, subfleet_home=sf_home, cache_dir=cache_dir)
-        print(json.dumps(plan, indent=2, sort_keys=True))
-        return 0
-
-    result = execute_thin_run(
-        request,
-        subfleet_home=sf_home,
-        cache_dir=cache_dir,
-        policy=policy,
-    )
+    try:
+        result = execute_thin_run(
+            request,
+            subfleet_home=sf_home,
+            cache_dir=cache_dir,
+            policy=policy,
+        )
+    except Exception as exc:
+        if args.run_id:
+            runs_dir = request.artifacts_dir if request.artifacts_dir is not None else (cache_dir / "runs")
+            err_result = ThinRunResult(
+                run_id=args.run_id,
+                status="failed",
+                exit_code=2,
+                provider=model.provider,
+                model_alias=model.alias,
+                model_id=model.model_id,
+                effort=model.effort,
+                lane_id=None,
+                account_key=None,
+                workdir=str(workdir),
+                sandbox=sandbox,
+                worktree_used=False,
+                worktree_cleaned=False,
+                head_before=None,
+                head_after=None,
+                duration_s=0.0,
+                error=str(exc),
+            )
+            write_run_artifacts(runs_dir, err_result, out_path=request.out_path)
+        raise
 
     if args.json:
         print(json.dumps(result.receipt_dict(), sort_keys=True))
     else:
+        wt_note = f" worktree_path={result.worktree_path}" if result.worktree_path else ""
         meta = (
             f"[sf run={result.run_id} provider={result.provider} model={result.model_id} "
             f"lane={result.lane_id or 'none'} status={result.status} "
-            f"duration={result.duration_s:.1f}s worktree={result.worktree_used}]"
+            f"duration={result.duration_s:.1f}s worktree={result.worktree_used}{wt_note}]"
         )
         print(meta, file=sys.stderr)
         if result.error and result.status != "ok":
@@ -135,6 +182,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _spawn_detached(args: argparse.Namespace, *, cache_dir: Path) -> int:
+    workdir = Path(args.workdir).expanduser().resolve()
+    if not workdir.is_dir():
+        raise FileNotFoundError(f"workdir does not exist: {workdir}")
+
     run_id = args.run_id or new_run_id()
     runs_dir = Path(args.artifacts_dir).expanduser() if args.artifacts_dir else (cache_dir / "runs")
     run_dir = runs_dir / run_id
@@ -144,7 +195,7 @@ def _spawn_detached(args: argparse.Namespace, *, cache_dir: Path) -> int:
     if not prompt.strip():
         raise ValueError("prompt must not be empty")
     prompt_file = run_dir / ".prompt.tmp"
-    prompt_file.write_text(prompt, encoding="utf-8")
+    _atomic_write_text(prompt_file, prompt, mode=0o600)
 
     child_argv: list[str] = [
         sys.executable,
@@ -212,6 +263,11 @@ def _spawn_detached(args: argparse.Namespace, *, cache_dir: Path) -> int:
             start_new_session=True,
         )
 
+    _atomic_write_text(
+        run_dir / "detached.json",
+        json.dumps({"run_id": run_id, "pid": proc.pid, "started_at": time.time()}, sort_keys=True) + "\n",
+    )
+
     payload = {
         "run_id": run_id,
         "status": "running",
@@ -254,7 +310,12 @@ def _cmd_lanes(args: argparse.Namespace) -> int:
 
         hr = None
         cached = readings.get(ln.lane_id)
-        if isinstance(cached, dict) and isinstance(cached.get("headroom"), (int, float)):
+        if (
+            isinstance(cached, dict)
+            and isinstance(cached.get("observed_at"), (int, float))
+            and (now - float(cached["observed_at"])) <= DEFAULT_PROBE_CACHE_TTL_S
+            and isinstance(cached.get("headroom"), (int, float))
+        ):
             hr = float(cached["headroom"])
         elif ln.lane_id in offline_hr:
             hr = offline_hr[ln.lane_id]
@@ -319,13 +380,61 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _detached_pid(run_dir: Path) -> int | None:
+    meta_path = run_dir / "detached.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        pid = meta.get("pid") if isinstance(meta, dict) else None
+        return int(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None
+    except (OSError, ValueError):
+        return None
+
+
 def _cmd_wait(args: argparse.Namespace) -> int:
     cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir else default_thin_cache_dir()
     runs_dir = Path(args.artifacts_dir).expanduser() if args.artifacts_dir else (cache_dir / "runs")
-    receipt_path = runs_dir / args.run_id / "receipt.json"
+    run_dir = runs_dir / args.run_id
+    receipt_path = run_dir / "receipt.json"
     deadline = time.monotonic() + float(args.timeout)
 
     while not receipt_path.is_file():
+        pid = _detached_pid(run_dir)
+        if pid is not None and not _pid_alive(pid):
+            # Re-check receipt once in case the child exited right after replacing receipt.json.
+            if receipt_path.is_file():
+                break
+            stderr_path = run_dir / "detached.stderr"
+            stderr_tail = ""
+            if stderr_path.is_file():
+                try:
+                    stderr_tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-2000:]
+                except OSError:
+                    pass
+            msg = {
+                "run_id": args.run_id,
+                "status": "failed",
+                "exit_code": 1,
+                "error": stderr_tail or f"detached process {pid} exited without writing receipt.json",
+            }
+            if args.json:
+                print(json.dumps(msg, sort_keys=True))
+            else:
+                print(f"sf wait: {msg['error']}", file=sys.stderr)
+            return 1
         if time.monotonic() >= deadline:
             msg = {"run_id": args.run_id, "status": "timeout", "error": f"receipt not ready after {args.timeout}s"}
             if args.json:
@@ -420,7 +529,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+    except (ValueError, KeyError, FileNotFoundError, RuntimeError, PolicyError) as exc:
         if getattr(args, "json", False):
             print(json.dumps({"status": "error", "error": str(exc)}, sort_keys=True))
         else:

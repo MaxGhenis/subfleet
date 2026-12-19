@@ -194,7 +194,10 @@ def test_thin_codex_home_prevents_sqlite_bloat_and_syncs_refreshed_auth(tmp_path
         assert eph != lane_home
         assert (eph / "auth.json").is_file()
         assert stat.S_IMODE((eph / "auth.json").stat().st_mode) == 0o600
-        assert (eph / "config.toml").is_symlink()
+        assert (eph / "config.toml").is_file()
+        assert not (eph / "config.toml").is_symlink()
+        # Mutating ephemeral config.toml must NEVER alter the persistent lane config.toml.
+        (eph / "config.toml").write_text('model = "mutated"\n', encoding="utf-8")
         # Simulate multi-MB Codex state/history bloat written during a run.
         (eph / "thread_history_1.sqlite").write_bytes(b"X" * 256_000)
         (eph / "state_5.sqlite").write_bytes(b"Y" * 64_000)
@@ -203,10 +206,11 @@ def test_thin_codex_home_prevents_sqlite_bloat_and_syncs_refreshed_auth(tmp_path
         eph_path = eph
 
     assert not eph_path.exists()
-    # Source lane home must have ZERO bloat files added!
+    # Source lane home must have ZERO bloat files added and config.toml untouched!
     assert not (lane_home / "thread_history_1.sqlite").exists()
     assert not (lane_home / "state_5.sqlite").exists()
     assert not (lane_home / "sessions").exists()
+    assert (lane_home / "config.toml").read_text(encoding="utf-8") == 'model = "gpt-6.3-astra"\n'
     assert json.loads((lane_home / "auth.json").read_text())["tokens"]["access_token"] == "tok-v1"
 
     # Case 2: Codex refreshes OAuth token with newer last_refresh -> atomically synced back.
@@ -384,6 +388,7 @@ def test_offline_scoped_closures_only_affect_matching_model(tmp_path: Path, monk
         def __init__(self, root: Path | str) -> None:
             self.root = Path(root)
 
+        @property
         def store_path(self) -> Path:
             return fake_db
 
@@ -593,6 +598,22 @@ def test_command_builders_and_failure_classifier():
     assert classify_failure(1, "", "HTTP 429 too many requests") == "quota"
     assert classify_failure(1, "", "Incorrect API key provided") == "auth"
     assert classify_failure(1, "", "SyntaxError in user code") == "error"
+    assert classify_failure(1, "You've hit your limit · resets 6:40pm (America/New_York)", "") == "quota"
+    assert classify_failure(1, "You've hit your weekly limit · resets Dec 22 at 3am", "") == "quota"
+    assert classify_failure(1, "Your AI credits balance is too low to continue.", "") == "quota"
+    # Non-limit transient phrase and snake_case code identifiers must NOT trigger quota cooldowns.
+    assert classify_failure(1, "Temporary slowdown (not your usage limit)", "") == "error"
+    assert classify_failure(1, "AssertionError in test_rate_limit_event", "") == "error"
+    assert classify_failure(1, "Selected model is at capacity", "") == "error"
+    assert "--dangerously-skip-permissions" in a_cmd
+    assert any(arg == "--print=hi" for arg in a_cmd)
+    # Claude command carries CLAUDE_CODE_RETRY_WATCHDOG=0 and CLAUDE_CODE_EFFORT_LEVEL in --settings.
+    assert cl_cmd.count("--settings") == 1
+    cl_settings = json.loads(cl_cmd[cl_cmd.index("--settings") + 1])
+    assert cl_settings["env"]["CLAUDE_CODE_RETRY_WATCHDOG"] == "0"
+    assert cl_settings["env"]["CLAUDE_CODE_EFFORT_LEVEL"] == "high"
+    # Codex command carries shell_environment_policy.experimental_use_profile=false (D-ENV3).
+    assert "shell_environment_policy.experimental_use_profile=false" in c_cmd
 
 
 # ---------------------------------------------------------------------------
@@ -701,3 +722,365 @@ def test_thin_package_respects_launch_env_subfleet_name_invariant():
                 if pattern.fullmatch(node.value) and node.value not in known:
                     unknown.setdefault(node.value, set()).add(py_file.name)
     assert unknown == {}
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for review findings (P0-P3 hardening)
+# ---------------------------------------------------------------------------
+
+
+def test_thin_codex_home_fractional_iso_and_symlink_rejection(tmp_path: Path):
+    lane_home = _make_codex_lane_home(
+        tmp_path, "codex-frac", access_token="tok-v1", last_refresh="2026-12-19T06:00:00Z"
+    )
+
+    # Fractional second 500ms AFTER whole-second timestamp MUST sync (lexicographic '.' < 'Z' failed previously).
+    ctx_frac = ThinCodexHome(lane_home)
+    with ctx_frac as eph:
+        (eph / "auth.json").write_text(
+            json.dumps({
+                "last_refresh": "2026-12-19T06:00:00.500000Z",
+                "tokens": {"access_token": "tok-frac-newer", "refresh_token": "ref-new"},
+            }),
+            encoding="utf-8",
+        )
+    assert ctx_frac.auth_synced is True
+    assert json.loads((lane_home / "auth.json").read_text())["tokens"]["access_token"] == "tok-frac-newer"
+
+    # Whole-second timestamp 500ms BEFORE fractional timestamp must NOT regress source auth.json.
+    ctx_older = ThinCodexHome(lane_home)
+    with ctx_older as eph:
+        (eph / "auth.json").write_text(
+            json.dumps({
+                "last_refresh": "2026-12-19T06:00:00Z",
+                "tokens": {"access_token": "tok-older", "refresh_token": "ref-old"},
+            }),
+            encoding="utf-8",
+        )
+    assert ctx_older.auth_synced is False
+    assert json.loads((lane_home / "auth.json").read_text())["tokens"]["access_token"] == "tok-frac-newer"
+
+    # Symlinked ephemeral auth.json planted by a hostile child must NEVER be synced back.
+    target = tmp_path / "external.json"
+    target.write_text(
+        json.dumps({
+            "last_refresh": "2099-01-01T00:00:00Z",
+            "tokens": {"access_token": "tok-symlink-attack", "refresh_token": "ref-evil"},
+        }),
+        encoding="utf-8",
+    )
+    ctx_sym = ThinCodexHome(lane_home)
+    with ctx_sym as eph:
+        (eph / "auth.json").unlink()
+        os.symlink(target, eph / "auth.json")
+    assert ctx_sym.auth_synced is False
+    assert json.loads((lane_home / "auth.json").read_text())["tokens"]["access_token"] == "tok-frac-newer"
+
+
+def test_real_offline_sqlite_reads_headroom_closures_and_auth_dead(tmp_path: Path):
+    import sqlite3
+    from subfleet.thin.router import read_offline_quota
+
+    sf_home = tmp_path / "sf-home"
+    sf_home.mkdir()
+    db = sf_home / "state.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE lanes (lane_id TEXT PRIMARY KEY, enabled INTEGER, probe_status TEXT);
+        CREATE TABLE readings (
+            reading_id INTEGER PRIMARY KEY,
+            lane_id TEXT,
+            scope TEXT,
+            window TEXT,
+            utilization REAL,
+            label TEXT,
+            observed_at TEXT
+        );
+        CREATE TABLE closures (
+            closure_id INTEGER PRIMARY KEY,
+            lane_id TEXT,
+            scope TEXT,
+            reason TEXT,
+            kind TEXT,
+            until_at TEXT,
+            released_at TEXT
+        );
+        INSERT INTO lanes VALUES ('codex-1', 1, 'ok');
+        INSERT INTO lanes VALUES ('codex-2', 0, 'ok');
+        INSERT INTO lanes VALUES ('claude-dead', 1, 'auth-dead');
+        INSERT INTO readings VALUES (1, 'codex-1', 'account', 'seven_day', 0.40, 'provider', '2026-12-19T12:00:00Z');
+        INSERT INTO closures VALUES (1, 'codex-3', 'account', 'operator-hold', 'hold', NULL, NULL);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    hr, cl = read_offline_quota(sf_home, model_id="gpt-6.3-astra", now=1_797_681_700.0)
+    assert hr["codex-1"] == 0.6
+    assert cl["codex-2"][1] == "disabled"
+    assert cl["claude-dead"][1] == "auth-dead"
+    assert cl["codex-3"][1] == "operator-hold"
+
+
+def test_claude_weekly_limit_json_envelope_fails_over_and_spawn_error_does_not_cooldown(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    lanes = [
+        ThinLane("claude-1", "claude", "claude:a@example.com", "claude-quota-a@example.com", "keychain-token"),
+        ThinLane("claude-2", "claude", "claude:b@example.com", "claude-quota-b@example.com", "keychain-token"),
+    ]
+
+    def fake_cred(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="oauth-tok\n", stderr="")
+
+    calls = 0
+
+    def fake_proc(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            envelope = {
+                "type": "result",
+                "is_error": True,
+                "api_error_status": 429,
+                "api_error": "usage_limit_reached",
+                "api_error_type": "rate_limit_error",
+                "result": "You've hit your weekly limit · resets Dec 22 at 3am (America/New_York)",
+            }
+            return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps(envelope) + "\n", stderr="")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"type": "result", "is_error": False, "result": "Recovered on claude-2"}) + "\n",
+            stderr="",
+        )
+
+    cache_dir = tmp_path / "cache"
+    req = ThinRunRequest(
+        prompt="Audit PR",
+        workdir=repo,
+        model=ModelSpec("opus", "claude", "claude-opus-5-5", "high"),
+        sandbox="read-only",
+    )
+    res = execute_thin_run(
+        req,
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=cache_dir,
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=fake_proc,
+        credential_runner=fake_cred,
+    )
+    assert res.status == "ok"
+    assert res.lane_id == "claude-2"
+    assert len(res.attempts) == 2
+    assert res.attempts[0].outcome == "quota"
+    assert "claude-1" in ThinStateStore(cache_dir).load()["cooldowns"]
+
+    # Spawn FileNotFoundError (missing binary) must fail immediately WITHOUT cooling down healthy lanes!
+    cache_spawn = tmp_path / "cache-spawn"
+
+    def missing_bin(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("No such file or directory: 'claude'")
+
+    res_missing = execute_thin_run(
+        req,
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=cache_spawn,
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=missing_bin,
+        credential_runner=fake_cred,
+    )
+    assert res_missing.status == "failed"
+    assert res_missing.exit_code == 127
+    assert len(res_missing.attempts) == 1
+    assert res_missing.attempts[0].outcome == "spawn_error"
+    assert ThinStateStore(cache_spawn).load()["cooldowns"] == {}
+
+
+def test_worktree_failover_resets_dirty_attempt_and_keep_worktree_preserves_index_and_path(tmp_path: Path):
+    repo = tmp_path / "repo"
+    head = _init_git_repo(repo)
+    subdir = repo / "sub"
+    subdir.mkdir()
+    (subdir / "a.txt").write_text("sub\n", encoding="utf-8")
+    _git(repo, "add", "sub/a.txt")
+    _git(repo, "commit", "-q", "-m", "add subdir")
+
+    lanes_root = tmp_path / "lanes"
+    h1 = _make_codex_lane_home(lanes_root, "codex-1")
+    h2 = _make_codex_lane_home(lanes_root, "codex-2")
+    lanes = [
+        ThinLane("codex-1", "codex", "codex:1@example.com", str(h1), "home", home=str(h1)),
+        ThinLane("codex-2", "codex", "codex:2@example.com", str(h2), "home", home=str(h2)),
+    ]
+    attempt_num = 0
+
+    def fake_codex(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal attempt_num
+        attempt_num += 1
+        cwd = Path(kwargs["cwd"])
+        wt_root = cwd.parent
+        if attempt_num == 1:
+            (wt_root / "dirty_from_attempt1.txt").write_text("stale\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 429 rate limit")
+        # Attempt 2 must see a cleanly reset worktree without attempt 1's untracked garbage!
+        assert not (wt_root / "dirty_from_attempt1.txt").exists()
+        # Create a root-level untracked file while exec_dir is nested subdir!
+        (wt_root / "root_created.txt").write_text("from root\n", encoding="utf-8")
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text("Clean failover ok\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    req = ThinRunRequest(
+        prompt="Edit",
+        workdir=subdir,
+        model=ModelSpec("astra", "codex", "gpt-6.3-astra", "ultra"),
+        sandbox="workspace-write",
+        worktree=True,
+        keep_worktree=True,
+    )
+    res = execute_thin_run(
+        req,
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache",
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=fake_codex,
+    )
+    assert res.status == "ok"
+    assert res.worktree_path is not None
+    kept = Path(res.worktree_path)
+    assert kept.is_dir()
+    assert res.patch_path is not None
+    patch = Path(res.patch_path).read_text(encoding="utf-8")
+    assert "root_created.txt" in patch
+    # Kept worktree's git index must NOT have intent-to-add staged entry from capture_git_patch!
+    status = _git(kept, "status", "--porcelain").stdout
+    assert "?? root_created.txt" in status
+    # Clean up kept worktree manually at end of test.
+    _git(repo, "worktree", "remove", "--force", str(kept))
+
+
+def test_cli_dry_run_beats_detach_and_wait_fails_fast_on_dead_child_and_unknown_task(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    sf_home = tmp_path / "sf-home"
+    sf_home.mkdir()
+    cache_dir = tmp_path / "cache"
+
+    # 1. -d --dry-run must NOT spawn a detached process.
+    rc = sf_main([
+        "--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir),
+        "run", "-m", "neon", "-C", str(repo), "-d", "--dry-run", "Say hi",
+    ])
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["dry_run"] is True
+    assert not (cache_dir / "runs").exists()
+
+    # 2. Unknown --task returns exit 2 cleanly (no KeyError traceback).
+    rc = sf_main([
+        "--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir),
+        "run", "--task", "totally-unknown-task", "-C", str(repo), "--json", "Hi",
+    ])
+    assert rc == 2
+    err = json.loads(capsys.readouterr().out)
+    assert err["status"] == "error"
+
+    # 3. sf wait fails fast when detached PID is dead and receipt.json was never written.
+    run_dir = cache_dir / "runs" / "sf-dead-child"
+    run_dir.mkdir(parents=True)
+    (run_dir / "detached.json").write_text(json.dumps({"run_id": "sf-dead-child", "pid": 999999}), encoding="utf-8")
+    (run_dir / "detached.stderr").write_text("boom: startup failed\n", encoding="utf-8")
+    rc = sf_main([
+        "--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir),
+        "wait", "sf-dead-child", "--timeout", "60", "--json",
+    ])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "failed"
+    assert "boom: startup failed" in out["error"]
+
+
+def test_load_lanes_supports_dict_wrapper_nested_credential_and_filters_v1(tmp_path: Path):
+    sf_home = tmp_path / "sf-home"
+    sf_home.mkdir()
+    (sf_home / "lanes.json").write_text(
+        json.dumps({
+            "lanes": [
+                {
+                    "lane_id": "claude-v1",
+                    "provider": "claude",
+                    "owner": "v1",
+                    "account_key": "claude:old@example.com",
+                    "credential_kind": "keychain-token",
+                    "credential_ref": "claude-quota-old@example.com",
+                },
+                {
+                    "lane_id": "claude-v2",
+                    "provider": "claude",
+                    "owner": "v2",
+                    "account_key": "claude:new@example.com",
+                    "identity": "new@example.com",
+                    "credential": {"kind": "keychain-token", "ref": "claude-quota-new@example.com"},
+                },
+            ]
+        }),
+        encoding="utf-8",
+    )
+    loaded = load_lanes(sf_home, include_agy=False)
+    assert [ln.lane_id for ln in loaded] == ["claude-v2"]
+    assert loaded[0].credential_ref == "claude-quota-new@example.com"
+    assert loaded[0].identity == "new@example.com"
+
+
+def test_probe_lane_live_uses_claude_probe_status_not_llm_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from subfleet.adapters.claude import ClaudeAdapter
+    from subfleet.contracts import Reading, ReadingLabel
+    from subfleet.thin.router import probe_lane_live
+
+    called = {"probe_status": 0, "probe": 0}
+
+    def fake_probe_status(self: Any, lane: Any, cred_env: Any) -> dict[str, Any]:
+        called["probe_status"] += 1
+        assert lane.label == "a@example.com"
+        return {
+            "status": "ok",
+            "limit_reached": True,
+            "readings": (
+                Reading(
+                    lane_id=lane.lane_id,
+                    scope="account",
+                    window="seven_day",
+                    utilization=1.0,
+                    resets_at=None,
+                    label=ReadingLabel.PROVIDER,
+                    source="oauth-usage",
+                    observed_at="2026-12-19T12:00:00Z",
+                ),
+            ),
+        }
+
+    def forbidden_probe(self: Any, *args: Any, **kwargs: Any) -> Any:
+        called["probe"] += 1
+        raise AssertionError("probe_lane_live must call probe_status, not heavyweight LLM probe()")
+
+    monkeypatch.setattr(ClaudeAdapter, "probe_status", fake_probe_status)
+    monkeypatch.setattr(ClaudeAdapter, "probe", forbidden_probe)
+
+    lane = ThinLane("claude-2", "claude", "claude:a@example.com", "claude-quota-a@example.com", "keychain-token")
+    store = ThinStateStore(tmp_path / "cache")
+    res = probe_lane_live(
+        lane,
+        state_store=store,
+        credential_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="tok\n", stderr=""),
+    )
+    assert called == {"probe_status": 1, "probe": 0}
+    assert res["status"] == "limited"
+    assert res["headroom"] == 0.0
+    assert "claude-2" in store.load()["cooldowns"]

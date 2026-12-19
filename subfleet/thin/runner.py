@@ -13,12 +13,18 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Callable
 
+from ..adapters.base import AdapterError
+from ..adapters.claude import lane_settings_args
+from ..launch_env import codex_shell_args
 from ..policy import codex_ca_bundle
+from ..sessions.handoff import scrub_secrets
 from .artifacts import (
     WorkspaceSession,
     capture_git_patch,
     git_head,
+    git_status_porcelain,
     new_run_id,
+    reset_worktree,
     write_run_artifacts,
 )
 from .env import ThinCodexHome, build_thin_env, resolve_lane_credential
@@ -65,23 +71,34 @@ AGY_READ_ONLY_SETTINGS: dict[str, Any] = {
     },
 }
 
+_NON_LIMIT_RE = re.compile(r"\(?not your usage limit\)?", re.I)
+
 _QUOTA_RE = re.compile(
-    r"hit your usage limit|usage limit reached|usage_limit_reached|quota exceeded|"
-    r"rate[ _-]?limit(?:ed)?|too many requests|\b429\b|"
+    r"hit your (?:(?:usage|weekly|daily|5-hour|five[- ]hour|session|plan) )?limit|"
+    r"reached your (?:(?:usage|weekly|daily|5-hour|five[- ]hour|session|plan) )?limit|"
+    r"usage limit reached|usage_limit_reached|quota exceeded|"
+    r"\b(?:5-hour|five[- ]hour|weekly|session|subscription|monthly spend) limit\b|"
+    r"out of (?:usage credits|extra usage)|"
+    r"\brate_limit_error\b|(?<![a-z0-9_])rate[- ]limit(?:ed|s|ing)?(?![a-z0-9_])|"
+    r"too many requests|\b429\b|"
     r"(?:insufficient|not enough|out of|exhausted|no remaining)[ _-]credits|"
-    r"credits?.{0,35}(?:exhausted|depleted|insufficient)|"
-    r"model(?:[ _](?:is|was))?(?:[ _]currently)?[ _]at[ _]capacity",
+    r"credits?.{0,35}(?:exhausted|depleted|insufficient|too low)",
     re.I,
 )
 
 _AUTH_RE = re.compile(
     r"incorrect api key provided|\binvalid_api_key\b|authentication_error|"
+    r"\boauth_org_not_allowed\b|organization has disabled|"
     r"refresh[ _-]token.{0,60}revoked|"
     r"(?:organi[sz]ation|organization_id).{0,60}(?:blocked|disabled|deactivated)|"
     r"\b401\b.{0,80}(?:unauthorized|invalid|expired|auth)|"
     r"oauth.{0,40}(?:expired|invalid|revoked)",
     re.I,
 )
+
+
+class _LaneSetupError(RuntimeError):
+    """Per-lane credential or home setup failure (eligible for cooldown & failover)."""
 
 
 def find_provider_binary(provider: str) -> str:
@@ -110,6 +127,7 @@ def build_codex_command(
     exec_dir: Path,
     last_message_path: Path,
     extra_dirs: Sequence[Path] = (),
+    network_access: bool = False,
 ) -> list[str]:
     cmd: list[str] = [
         codex_bin,
@@ -128,12 +146,13 @@ def build_codex_command(
         'approval_policy="never"',
         "-c",
         'history.persistence="none"',
-        "-c",
-        "features.shell_snapshot=false",
-        "-c",
-        "features.shell_snapshot_v2=false",
+        *codex_shell_args(),
         "-c",
         "features.memories=false",
+    ]
+    if sandbox == "workspace-write" and network_access:
+        cmd += ["-c", "sandbox_workspace_write.network_access=true"]
+    cmd += [
         "-C",
         str(exec_dir),
     ]
@@ -186,6 +205,7 @@ def build_claude_command(
             "--mcp-config",
             EMPTY_MCP_CONFIG,
         ]
+    cmd += lane_settings_args(effort=model.effort)
     for extra in extra_dirs:
         cmd += ["--add-dir", str(extra)]
     return cmd
@@ -202,8 +222,7 @@ def build_agy_command(
 ) -> list[str]:
     cmd: list[str] = [
         agy_bin,
-        "-p",
-        prompt,
+        f"--print={prompt}",
         "--model",
         model.model_id,
         "--output-format",
@@ -217,10 +236,20 @@ def build_agy_command(
         cmd += ["--add-dir", str(extra)]
     if sandbox == "read-only":
         cmd += ["--settings", json.dumps(AGY_READ_ONLY_SETTINGS, separators=(",", ":"))]
+    else:
+        cmd += ["--dangerously-skip-permissions"]
     return cmd
 
 
 def _parse_last_json_object(stdout: str) -> dict[str, Any] | None:
+    stripped_all = stdout.strip()
+    if stripped_all.startswith("{") and stripped_all.endswith("}"):
+        try:
+            parsed = json.loads(stripped_all)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
     for line in reversed(stdout.splitlines()):
         stripped = line.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
@@ -238,16 +267,59 @@ def classify_failure(exit_code: int, stdout: str, stderr: str) -> str:
     combined = f"{stderr}\n{stdout}"
     if _AUTH_RE.search(combined):
         return "auth"
-    if _QUOTA_RE.search(combined):
+    scrubbed_non_limit = _NON_LIMIT_RE.sub("", combined)
+    if _QUOTA_RE.search(scrubbed_non_limit):
         return "quota"
     return "error" if exit_code != 0 else "ok"
 
 
-def _bounded_tail(text: str, limit: int = 4096) -> str:
-    stripped = text.strip()
+def _classify_claude_envelope(
+    exit_code: int,
+    envelope: Mapping[str, Any] | None,
+    result_text: str,
+    stderr: str,
+    raw_stdout: str,
+) -> str:
+    """Classify a failed Claude JSON result using structured fields first, avoiding raw JSON key false positives."""
+    if envelope is not None:
+        api_status = envelope.get("api_error_status")
+        api_error = str(envelope.get("api_error") or "").lower()
+        api_error_type = str(envelope.get("api_error_type") or "").lower()
+        top_error = str(envelope.get("error") or "").lower()
+        errors_list = envelope.get("errors")
+        errors_text = " ".join(str(item) for item in errors_list) if isinstance(errors_list, list) else ""
+        if (
+            api_status == 401
+            or api_error_type == "authentication_error"
+            or top_error == "oauth_org_not_allowed"
+        ):
+            return "auth"
+        if (
+            api_status == 429
+            or api_error == "usage_limit_reached"
+            or api_error_type == "rate_limit_error"
+            or top_error == "rate_limit"
+        ):
+            return "quota"
+        return classify_failure(exit_code, f"{result_text}\n{errors_text}", stderr)
+    return classify_failure(exit_code, raw_stdout, stderr)
+
+
+def _scrub_tail(text: str, limit: int = 4096) -> str:
+    scrubbed, _ = scrub_secrets(text)
+    stripped = scrubbed.strip()
     if len(stripped) <= limit:
         return stripped
     return "..." + stripped[-limit:]
+
+
+def _codex_network_access(policy: Mapping[str, Any] | None) -> bool:
+    if not isinstance(policy, Mapping):
+        return False
+    network = policy.get("network")
+    if isinstance(network, Mapping):
+        return bool(network.get("codex_workspace_write", False))
+    return False
 
 
 def plan_thin_run(
@@ -275,6 +347,7 @@ def plan_thin_run(
     provider = request.model.provider
     binary = find_provider_binary(provider)
     if provider == "codex":
+        eff_policy = load_effective_policy(sf_home)
         argv = build_codex_command(
             codex_bin=binary,
             model=request.model,
@@ -282,6 +355,7 @@ def plan_thin_run(
             exec_dir=request.workdir,
             last_message_path=Path("<temp>/last.md"),
             extra_dirs=request.extra_dirs,
+            network_access=_codex_network_access(eff_policy),
         )
     elif provider == "claude":
         argv = build_claude_command(
@@ -324,6 +398,7 @@ def _execute_single_attempt(
     lane: ThinLane,
     exec_dir: Path,
     ca_bundle: str | None,
+    codex_network_access: bool = False,
     proc_runner: Callable[..., subprocess.CompletedProcess[str]],
     credential_runner: Any = None,
 ) -> tuple[int, str, str, str, str | None]:
@@ -332,45 +407,60 @@ def _execute_single_attempt(
     binary = find_provider_binary(provider)
 
     if provider == "codex":
-        lane_home = Path(lane.home or lane.credential_ref)
-        with ThinCodexHome(lane_home) as ephemeral_home, tempfile.TemporaryDirectory(prefix="sf-out-") as out_tmp:
-            last_md = Path(out_tmp) / "last.md"
-            cmd = build_codex_command(
-                codex_bin=binary,
-                model=request.model,
-                sandbox=request.sandbox,
-                exec_dir=exec_dir,
-                last_message_path=last_md,
-                extra_dirs=request.extra_dirs,
-            )
-            env = build_thin_env(
-                "codex",
-                {"CODEX_HOME": str(ephemeral_home)},
-                ca_bundle=ca_bundle,
-            )
-            proc = proc_runner(
-                cmd,
-                input=request.prompt,
-                cwd=str(exec_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=request.timeout_s,
-                check=False,
-            )
-            text = ""
-            if last_md.is_file():
-                text = last_md.read_text(encoding="utf-8", errors="replace").strip()
-            if not text and proc.returncode == 0:
-                text = proc.stdout.strip()
-            if proc.returncode == 0:
-                return 0, "ok", text, "", None
-            outcome = classify_failure(proc.returncode, proc.stdout, proc.stderr)
-            err = _bounded_tail(proc.stderr or proc.stdout or f"codex exited with code {proc.returncode}")
-            return proc.returncode, outcome, text, err, None
+        raw_home = (lane.home or lane.credential_ref or "").strip()
+        if not raw_home:
+            raise _LaneSetupError(f"Codex lane {lane.lane_id} has no home configured")
+        lane_home = Path(raw_home)
+        codex_ctx = ThinCodexHome(lane_home)
+        try:
+            ephemeral_home = codex_ctx.__enter__()
+        except (FileNotFoundError, OSError, AdapterError) as exc:
+            raise _LaneSetupError(str(exc)) from exc
+        try:
+            with tempfile.TemporaryDirectory(prefix="sf-out-") as out_tmp:
+                last_md = Path(out_tmp) / "last.md"
+                cmd = build_codex_command(
+                    codex_bin=binary,
+                    model=request.model,
+                    sandbox=request.sandbox,
+                    exec_dir=exec_dir,
+                    last_message_path=last_md,
+                    extra_dirs=request.extra_dirs,
+                    network_access=codex_network_access,
+                )
+                env = build_thin_env(
+                    "codex",
+                    {"CODEX_HOME": str(ephemeral_home)},
+                    ca_bundle=ca_bundle,
+                )
+                proc = proc_runner(
+                    cmd,
+                    input=request.prompt,
+                    cwd=str(exec_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=request.timeout_s,
+                    check=False,
+                )
+                text = ""
+                if last_md.is_file():
+                    text = last_md.read_text(encoding="utf-8", errors="replace").strip()
+                if not text and proc.returncode == 0:
+                    text = proc.stdout.strip()
+                if proc.returncode == 0:
+                    return 0, "ok", text, "", None
+                outcome = classify_failure(proc.returncode, proc.stdout, proc.stderr)
+                err = _scrub_tail(proc.stderr or proc.stdout or f"codex exited with code {proc.returncode}")
+                return proc.returncode, outcome, text, err, None
+        finally:
+            codex_ctx.__exit__(None, None, None)
 
     if provider == "claude":
-        cred_env = resolve_lane_credential(lane, runner=credential_runner)
+        try:
+            cred_env = resolve_lane_credential(lane, runner=credential_runner)
+        except Exception as exc:
+            raise _LaneSetupError(str(exc)) from exc
         cmd = build_claude_command(
             claude_bin=binary,
             model=request.model,
@@ -398,8 +488,8 @@ def _execute_single_attempt(
         if proc.returncode == 0 and not is_error:
             return 0, "ok", result_text, "", None
         error_source = proc.stderr or result_text or proc.stdout
-        outcome = classify_failure(proc.returncode or 1, result_text or proc.stdout, proc.stderr)
-        err = _bounded_tail(error_source or f"claude exited with code {proc.returncode}")
+        outcome = _classify_claude_envelope(proc.returncode or 1, envelope, result_text, proc.stderr, proc.stdout)
+        err = _scrub_tail(error_source or f"claude exited with code {proc.returncode}")
         return proc.returncode or 1, outcome, result_text, err, None
 
     if provider == "agy":
@@ -428,7 +518,7 @@ def _execute_single_attempt(
                 if proc.returncode == 0:
                     return 0, "ok", proc.stdout.strip(), "", cid
                 outcome = classify_failure(proc.returncode, proc.stdout, proc.stderr)
-                return proc.returncode, outcome, "", _bounded_tail(proc.stderr or proc.stdout), cid
+                return proc.returncode, outcome, "", _scrub_tail(proc.stderr or proc.stdout), cid
 
             status = str(envelope.get("status") or "UNKNOWN")
             text = str(envelope.get("response") or "").strip()
@@ -436,12 +526,13 @@ def _execute_single_attempt(
             if status == "SUCCESS" and proc.returncode == 0:
                 return 0, "ok", text, "", cid
             outcome = classify_failure(proc.returncode or 1, err_msg or proc.stdout, proc.stderr)
-            return proc.returncode or 1, outcome, text, _bounded_tail(err_msg or proc.stderr or f"agy status={status}"), cid
+            return proc.returncode or 1, outcome, text, _scrub_tail(err_msg or proc.stderr or f"agy status={status}"), cid
         finally:
             if cid:
                 try:
                     proc_runner(
                         [binary, "conversations", "clean", "-y", cid],
+                        env=env,
                         capture_output=True,
                         text=True,
                         timeout=30,
@@ -472,6 +563,7 @@ def execute_thin_run(
     state_store = ThinStateStore(c_dir)
     eff_policy = dict(policy) if policy is not None else load_effective_policy(sf_home)
     ca_bundle = codex_ca_bundle(eff_policy)
+    codex_net = _codex_network_access(eff_policy)
 
     all_lanes = list(lanes) if lanes is not None else load_lanes(sf_home)
     ranked = rank_lanes(
@@ -518,6 +610,7 @@ def execute_thin_run(
     head_after: str | None = None
     worktree_used = False
     worktree_cleaned = False
+    worktree_path: str | None = None
     final_status = "failed"
     final_exit = 1
     final_text = ""
@@ -532,8 +625,17 @@ def execute_thin_run(
     with ws as info:
         head_before = info.head_before
         worktree_used = info.worktree_used
+        if info.worktree_used and request.keep_worktree and info.worktree_root is not None:
+            worktree_path = str(info.worktree_root)
 
-        for ranked_lane in candidates:
+        in_place_writable = (not info.worktree_used) and (request.sandbox != "read-only") and (info.repo_root is not None)
+        initial_status = git_status_porcelain(info.exec_dir) if in_place_writable else None
+
+        for attempt_idx, ranked_lane in enumerate(candidates):
+            if attempt_idx > 0 and info.worktree_used and info.worktree_root is not None and head_before is not None:
+                # Reset ephemeral worktree so failover attempt starts cleanly from head_before.
+                reset_worktree(info.worktree_root, head_before)
+
             lane = ranked_lane.lane
             final_lane = lane
             a_t0 = time.monotonic()
@@ -544,6 +646,7 @@ def execute_thin_run(
                     lane=lane,
                     exec_dir=info.exec_dir,
                     ca_bundle=ca_bundle,
+                    codex_network_access=codex_net,
                     proc_runner=proc_runner,
                     credential_runner=credential_runner,
                 )
@@ -563,8 +666,9 @@ def execute_thin_run(
                 final_exit = 124
                 final_error = f"timed out after {request.timeout_s}s"
                 break
-            except Exception as exc:
+            except _LaneSetupError as exc:
                 dur = time.monotonic() - a_t0
+                scrubbed_exc = _scrub_tail(str(exc))
                 attempts.append(
                     AttemptRecord(
                         lane_id=lane.lane_id,
@@ -572,14 +676,32 @@ def execute_thin_run(
                         exit_code=1,
                         outcome="auth",
                         duration_s=dur,
-                        error=str(exc),
+                        error=scrubbed_exc,
                     )
                 )
                 state_store.record_cooldown(lane.lane_id, "auth-error", DEFAULT_AUTH_COOLDOWN_S)
                 final_status = "failed"
                 final_exit = 1
-                final_error = str(exc)
+                final_error = scrubbed_exc
                 continue
+            except OSError as exc:
+                # Local binary spawn failure (e.g. missing CLI on PATH): fail immediately without cooling lanes.
+                dur = time.monotonic() - a_t0
+                scrubbed_exc = _scrub_tail(str(exc))
+                attempts.append(
+                    AttemptRecord(
+                        lane_id=lane.lane_id,
+                        account_key=lane.account_key,
+                        exit_code=127 if isinstance(exc, FileNotFoundError) else 1,
+                        outcome="spawn_error",
+                        duration_s=dur,
+                        error=scrubbed_exc,
+                    )
+                )
+                final_status = "failed"
+                final_exit = 127 if isinstance(exc, FileNotFoundError) else 1
+                final_error = scrubbed_exc
+                break
 
             dur = time.monotonic() - a_t0
             attempts.append(
@@ -607,12 +729,16 @@ def execute_thin_run(
 
             if outcome == "quota":
                 state_store.record_cooldown(lane.lane_id, "quota", DEFAULT_QUOTA_COOLDOWN_S)
-                continue
-            if outcome == "auth":
+            elif outcome == "auth":
                 state_store.record_cooldown(lane.lane_id, "auth", DEFAULT_AUTH_COOLDOWN_S)
-                continue
-            # Non-retryable task/model error: stop immediately rather than burning another account.
-            break
+            else:
+                # Non-retryable task/model error: stop immediately rather than burning another account.
+                break
+
+            if in_place_writable:
+                # Never blindly replay a writable prompt in-place after partial edits/commits.
+                if git_head(info.exec_dir) != head_before or git_status_porcelain(info.exec_dir) != initial_status:
+                    break
 
         # Capture bounded git patch and post-run HEAD BEFORE opt-in worktree cleanup.
         if info.repo_root is not None:
@@ -622,6 +748,7 @@ def execute_thin_run(
                     info.exec_dir,
                     base_ref=head_before,
                     include_untracked=info.worktree_used,
+                    preserve_index=request.keep_worktree,
                 )
 
     worktree_cleaned = ws.worktree_cleaned
@@ -640,6 +767,7 @@ def execute_thin_run(
         sandbox=request.sandbox,
         worktree_used=worktree_used,
         worktree_cleaned=worktree_cleaned,
+        worktree_path=worktree_path,
         head_before=head_before,
         head_after=head_after,
         duration_s=time.monotonic() - t0,

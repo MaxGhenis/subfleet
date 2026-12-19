@@ -23,10 +23,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from ..contracts import GIT_LOCATION_ENV, GIT_PATHSPEC_ENV
 from .models import ThinRunResult
 
 DEFAULT_MAX_PATCH_BYTES = 64 * 1024  # 64 KB cap keeps receipt bundles <100 KB
 DEFAULT_MAX_SAVED_RUNS = 200         # Auto-prune oldest thin receipts (<20 MB cap forever)
+_SCRUBBED_GIT_ENV: frozenset[str] = frozenset({
+    *GIT_LOCATION_ENV,
+    *GIT_PATHSPEC_ENV,
+    "GIT_INDEX_FILE",
+})
 
 
 def new_run_id() -> str:
@@ -34,11 +40,26 @@ def new_run_id() -> str:
     return f"sf-{stamp}-{secrets.token_hex(3)}"
 
 
-def _git(cwd: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def _git_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_GIT_ENV}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _git(
+    cwd: Path,
+    *args: str,
+    timeout: int = 30,
+    env_extra: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(cwd), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_git_env(env_extra),
         timeout=timeout,
         check=False,
     )
@@ -58,61 +79,108 @@ def git_head(path: Path) -> str | None:
     return proc.stdout.strip()
 
 
+def git_status_porcelain(path: Path) -> str | None:
+    """Return `git status --porcelain=v1` output, or None if not a git repo."""
+    top = git_top_level(path)
+    if top is None:
+        return None
+    proc = _git(top, "status", "--porcelain=v1", "--untracked-files=normal")
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def reset_worktree(wt_root: Path, head_ref: str) -> bool:
+    """Reset an ephemeral opt-in worktree cleanly back to `head_ref` before a failover retry."""
+    reset = _git(wt_root, "reset", "--hard", head_ref)
+    clean = _git(wt_root, "clean", "-fdx")
+    return reset.returncode == 0 and clean.returncode == 0
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    tmp_path = Path(tmp_name)
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def capture_git_patch(
     cwd: Path,
     *,
     base_ref: str | None = None,
     include_untracked: bool = False,
+    preserve_index: bool = False,
     max_bytes: int = DEFAULT_MAX_PATCH_BYTES,
 ) -> tuple[str, int, bool]:
     """Capture a bounded unified git diff (`text`, `total_bytes`, `truncated`)."""
-    if git_top_level(cwd) is None:
+    top = git_top_level(cwd)
+    if top is None:
         return "", 0, False
 
-    if include_untracked:
-        # Safe inside an ephemeral worktree: mark non-ignored untracked files
-        # intent-to-add so `git diff` includes newly created files before cleanup.
-        ls_proc = _git(cwd, "ls-files", "--others", "--exclude-standard")
-        if ls_proc.returncode == 0 and ls_proc.stdout.strip():
-            untracked = [ln for ln in ls_proc.stdout.splitlines() if ln.strip()]
+    temp_index_dir: tempfile.TemporaryDirectory[str] | None = None
+    env_extra: dict[str, str] | None = None
+    try:
+        if include_untracked:
+            ls_proc = _git(top, "ls-files", "-z", "--others", "--exclude-standard")
+            untracked = [p for p in ls_proc.stdout.split("\0") if p] if ls_proc.returncode == 0 else []
             if untracked:
-                _git(cwd, "add", "-N", "--", *untracked)
+                if preserve_index:
+                    # Copy the git index to a temp file so `git add -N` does not dirty a kept worktree's index.
+                    idx_proc = _git(top, "rev-parse", "--git-path", "index")
+                    idx_rel = idx_proc.stdout.strip() if idx_proc.returncode == 0 else ""
+                    idx_src = (top / idx_rel) if idx_rel and not Path(idx_rel).is_absolute() else Path(idx_rel)
+                    temp_index_dir = tempfile.TemporaryDirectory(prefix="sf-idx-")
+                    tmp_idx = Path(temp_index_dir.name) / "index"
+                    if idx_rel and idx_src.is_file():
+                        shutil.copy2(idx_src, tmp_idx)
+                    env_extra = {"GIT_INDEX_FILE": str(tmp_idx)}
+                # Chunk `git add -N` to avoid ARG_MAX on large untracked sets.
+                for i in range(0, len(untracked), 200):
+                    _git(top, "add", "-N", "--", *untracked[i : i + 200], env_extra=env_extra)
 
-    diff_args = ["diff", "--binary"]
-    if base_ref:
-        diff_args.append(base_ref)
-    else:
-        diff_args.append("HEAD")
-
-    proc = _git(cwd, *diff_args)
-    if proc.returncode != 0:
-        # Unborn HEAD fallback: diff working tree against index.
-        proc = _git(cwd, "diff", "--binary")
+        diff_args = ["diff", "--binary", base_ref or "HEAD"]
+        proc = _git(top, *diff_args, env_extra=env_extra)
         if proc.returncode != 0:
-            return "", 0, False
+            # Unborn HEAD fallback: diff working tree against index.
+            proc = _git(top, "diff", "--binary", env_extra=env_extra)
+            if proc.returncode != 0:
+                return "", 0, False
 
-    patch_text = proc.stdout
-    raw_bytes = patch_text.encode("utf-8", errors="replace")
-    total_bytes = len(raw_bytes)
-    if total_bytes <= max_bytes:
-        return patch_text, total_bytes, False
+        patch_text = proc.stdout
+        raw_bytes = patch_text.encode("utf-8", errors="replace")
+        total_bytes = len(raw_bytes)
+        if total_bytes <= max_bytes:
+            return patch_text, total_bytes, False
 
-    # Include full --stat summary before the truncated body so callers see every touched file.
-    stat_args = ["diff", "--stat"]
-    if base_ref:
-        stat_args.append(base_ref)
-    else:
-        stat_args.append("HEAD")
-    stat_proc = _git(cwd, *stat_args)
-    stat_header = stat_proc.stdout.strip()
-    banner = (
-        f"# Patch truncated to {max_bytes} bytes (full diff was {total_bytes} bytes)\n"
-        + (f"# Diff stat:\n# " + "\n# ".join(stat_header.splitlines()) + "\n\n" if stat_header else "\n")
-    )
-    banner_bytes = banner.encode("utf-8")
-    budget = max(0, max_bytes - len(banner_bytes))
-    truncated_body = raw_bytes[:budget].decode("utf-8", errors="ignore")
-    return banner + truncated_body, total_bytes, True
+        # Include --stat summary before the truncated body while strictly enforcing max_bytes.
+        stat_proc = _git(top, "diff", "--stat", base_ref or "HEAD", env_extra=env_extra)
+        stat_header = stat_proc.stdout.strip()
+        banner = (
+            f"# Patch truncated to {max_bytes} bytes (full diff was {total_bytes} bytes)\n"
+            + (f"# Diff stat:\n# " + "\n# ".join(stat_header.splitlines()) + "\n\n" if stat_header else "\n")
+        )
+        banner_bytes = banner.encode("utf-8", errors="replace")
+        if len(banner_bytes) >= max_bytes:
+            return banner_bytes[:max_bytes].decode("utf-8", errors="ignore"), total_bytes, True
+        budget = max_bytes - len(banner_bytes)
+        truncated_body = raw_bytes[:budget].decode("utf-8", errors="ignore")
+        return banner + truncated_body, total_bytes, True
+    finally:
+        if temp_index_dir is not None:
+            temp_index_dir.cleanup()
 
 
 @dataclass
@@ -167,7 +235,10 @@ class WorkspaceSession:
         if repo_root is None or head_before is None:
             raise ValueError(f"--worktree requires a git repository with a commit: {self.original_workdir}")
 
-        rel_subdir = self.original_workdir.relative_to(repo_root)
+        try:
+            rel_subdir = self.original_workdir.relative_to(repo_root)
+        except ValueError:
+            rel_subdir = Path(".")
         parent = (
             Path(self.worktree_base)
             if self.worktree_base is not None
@@ -257,9 +328,9 @@ def write_run_artifacts(
 
     receipt_file = run_dir / "receipt.json"
     result.receipt_path = str(receipt_file)
-    receipt_file.write_text(
+    _atomic_write_text(
+        receipt_file,
         json.dumps(result.receipt_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
     )
 
     prune_old_runs(runs_dir, max_keep=max_saved_runs)
@@ -267,12 +338,16 @@ def write_run_artifacts(
 
 
 def prune_old_runs(runs_dir: Path, *, max_keep: int = DEFAULT_MAX_SAVED_RUNS) -> int:
-    """Keep at most `max_keep` thin run receipt directories; returns count removed."""
+    """Keep at most `max_keep` completed thin run receipt directories; never prunes live detached runs."""
     root = Path(runs_dir)
     if not root.is_dir() or max_keep < 0:
         return 0
     entries = sorted(
-        (p for p in root.iterdir() if p.is_dir() and p.name.startswith("sf-")),
+        (
+            p
+            for p in root.iterdir()
+            if p.is_dir() and p.name.startswith("sf-") and (p / "receipt.json").is_file()
+        ),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )

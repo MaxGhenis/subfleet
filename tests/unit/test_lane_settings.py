@@ -347,6 +347,7 @@ BUILDERS = {
     ("adapters/claude.py", "reconstruct_v1_argv"): set(),          # the v1 parity reference, not a launch
     ("conversations/claude_turn.py", "argv"): {"turn"},
     ("claude_cards.py", "heal_turn"): {"heal"},
+    ("thin/runner.py", "build_claude_command"): set(),             # thin runner; verified in test_thin_subfleet.py
 }
 
 
