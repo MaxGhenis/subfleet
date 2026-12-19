@@ -792,16 +792,45 @@ def test_padded_loose_object_is_still_held_as_git(synthetic):
     held(a, "git")
 
 
-@pytest.mark.parametrize("corrupt", ["bad_checksum", "missing_checksum", "mid_flip_level0", "mid_flip_level6"])
+@pytest.mark.parametrize("corrupt", [
+    "bad_checksum",
+    "missing_checksum",
+    "small_post_header_error",
+    "text_level6_post_header_error",
+    "padded_text_level6_error",
+])
 def test_corrupt_loose_object_is_still_held_as_git(synthetic, corrupt):
     if corrupt in ("bad_checksum", "missing_checksum"):
         raw = zlib.compress(b"blob 5\0hello")
         data = raw[:-1] + bytes([raw[-1] ^ 1]) if corrupt == "bad_checksum" else raw[:-4]
+    elif corrupt == "small_post_header_error":
+        # Flipping byte 10 raises zlib.error in the same slice after "blob 5\0" decodes.
+        raw = zlib.compress(b"blob 5\0hello")
+        data = raw[:10] + bytes([raw[10] ^ 0xFF]) + raw[11:]
+    elif corrupt == "text_level6_post_header_error":
+        # Compressible text body so level 6 uses Huffman blocks and a flip raises zlib.error.
+        text = ("line of realistic source code and prose\n" * 400).encode()
+        raw = zlib.compress(f"blob {len(text)}\0".encode() + text, 6)
+        data = raw[:60] + bytes([raw[60] ^ 0xFF]) + raw[61:]
     else:
-        body = b"blob 6400\0" + b"".join(hashlib.sha256(str(i).encode()).digest() for i in range(200))
-        raw = zlib.compress(body, 0 if corrupt == "mid_flip_level0" else 6)
-        mid = len(raw) // 2
-        data = raw[:mid] + bytes([raw[mid] ^ 1]) + raw[mid + 1:]
+        # >4096 bytes of empty stored blocks before a level-6 loose Git object with a mid-stream flip.
+        text = ("line of realistic source code and prose\n" * 400).encode()
+        body = f"blob {len(text)}\0".encode() + text
+        raw_comp = zlib.compress(body, 6)
+        padded = b"\x78\x01" + (b"\x00\x00\x00\xff\xff" * 1000) + raw_comp[2:]
+        flip = 2 + 5000 + 60
+        data = padded[:flip] + bytes([padded[flip] ^ 0xFF]) + padded[flip + 1:]
+    a = synthetic(1, bundle=False)
+    stored(a, "neutral", data)
+    held(a, "git")
+
+
+@pytest.mark.parametrize("data", [
+    zlib.compress(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00" + b"payload" * 40),
+    zlib.compress(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00" + b"payload" * 40)[:-2],
+    zlib.compress(b"# v2 git bundle\n0000000000000000000000000000000000000000 HEAD\n\n")[:-3],
+])
+def test_compressed_pack_or_bundle_is_held_as_git(synthetic, data):
     a = synthetic(1, bundle=False)
     stored(a, "neutral", data)
     held(a, "git")
@@ -809,10 +838,9 @@ def test_corrupt_loose_object_is_still_held_as_git(synthetic, corrupt):
 
 @pytest.mark.parametrize("data", [
     zlib.compress(b"plain non-git compressed payload"),
-    zlib.compress(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00"),
-    zlib.compress(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00")[:-1] + bytes([zlib.compress(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00")[-1] ^ 1]),
-    zlib.compress(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00")[:-4],
-    zlib.compress(b"plain non-git compressed payload") + b"trailing",
+    zlib.compress(b"plain non-git compressed payload")[:-2],  # truncated checksum
+    zlib.compress(b"plain non-git compressed payload")[:-1] + b"\xfftrailing",  # bad checksum + trailing
+    zlib.compress(b"a longer non-git compressed stream " * 20)[:30],  # truncated mid-body
     zlib.compress(b"\0" * (2 << 20)),  # large stream capped at 64 KiB output -> opaque
 ])
 def test_non_git_zlib_stream_is_held_as_opaque(synthetic, data):

@@ -603,45 +603,33 @@ class _Scan:
         inflater = zlib.decompressobj(-15)
         head = bytearray()
         produced = 0
-        adler = 1
         view = memoryview(data)[2:]
-        pos = 0
-        next_tick = 0
-        n = len(view)
-        try:
-            while pos < n and not inflater.eof:
-                if pos >= next_tick:
-                    self.tick()
-                    next_tick += 65536
-                step = 64 if pos < 4096 and len(head) < 64 else 65536
-                chunk: bytes | memoryview = view[pos:pos + step]
-                pos += len(chunk)
-                while chunk and not inflater.eof:
+        for pos in range(0, len(view), 65536):
+            self.tick()
+            chunk: bytes | memoryview = view[pos:pos + 65536]
+            while chunk and not inflater.eof:
+                snap = inflater.copy()
+                try:
                     out = inflater.decompress(chunk, 65536 - produced)
-                    if out:
-                        if len(head) < 64:
-                            head.extend(out[:64 - len(head)])
-                        produced += len(out)
-                        adler = zlib.adler32(out, adler)
-                        if _LOOSE_GIT_HEADER.match(head):
-                            return "git"
-                        if produced >= 65536:
-                            return "opaque"
-                    chunk = inflater.unconsumed_tail
-            if inflater.eof:
-                if _LOOSE_GIT_HEADER.match(head):
-                    return "git"
-                tail_len = len(inflater.unused_data) + (n - pos)
-                if tail_len >= 4:
-                    need = max(0, 4 - len(inflater.unused_data))
-                    tail = bytes(inflater.unused_data) + bytes(view[pos:pos + need])
-                    if int.from_bytes(tail[:4], "big") == (adler & 0xFFFFFFFF):
+                except zlib.error:
+                    produced, eof = _recover_before_error(snap, chunk, head, produced)
+                    if _is_git_prefix(head):
+                        return "git"
+                    return "opaque" if eof or produced >= 8 else None
+                if out:
+                    if len(head) < 64:
+                        head.extend(out[:64 - len(head)])
+                    produced += len(out)
+                    if _is_git_prefix(head):
+                        return "git"
+                    if produced >= 65536:
                         return "opaque"
-                if tail_len in (0, 4):
-                    return "opaque"
-        except zlib.error:
-            return None
-        return None
+                chunk = inflater.unconsumed_tail
+            if inflater.eof:
+                return "git" if _is_git_prefix(head) else "opaque"
+        if _is_git_prefix(head):
+            return "git"
+        return "opaque" if produced >= 8 else None
 
 
 _ZIP_SUFFIXES = (".zip", ".jar", ".whl", ".egg", ".apk", ".war", ".xlsx", ".docx", ".pptx", ".npz", ".epub")
@@ -654,6 +642,45 @@ _OPAQUE_MAGIC = (b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07", b"BZh", b"\xfd7zXZ\0", 
 
 
 _LOOSE_GIT_HEADER = re.compile(rb"(?:blob|tree|commit|tag) [0-9]+\0")
+
+
+def _is_git_prefix(head: bytes | bytearray) -> bool:
+    return bool(
+        _LOOSE_GIT_HEADER.match(head)
+        or head.startswith((b"PACK", b"# v2 git bundle", b"# v3 git bundle"))
+    )
+
+
+def _recover_before_error(
+    snap: Any, chunk: bytes | memoryview, head: bytearray, produced: int,
+) -> tuple[int, bool]:
+    # Replay a failing chunk with shrinking slices so we recover every byte
+    # decoded before the exact failing byte without O(len(chunk)) Python calls.
+    pos = 0
+    for step in (1024, 64, 1):
+        while pos < len(chunk) and not snap.eof and produced < 65536:
+            piece = chunk[pos:pos + step]
+            saved = snap.copy()
+            saved_head = len(head)
+            saved_prod = produced
+            try:
+                cur: bytes | memoryview = piece
+                while cur and not snap.eof and produced < 65536:
+                    out = snap.decompress(cur, 65536 - produced)
+                    if out:
+                        if len(head) < 64:
+                            head.extend(out[:64 - len(head)])
+                        produced += len(out)
+                        if _is_git_prefix(head):
+                            return produced, True
+                    cur = snap.unconsumed_tail
+                pos += len(piece)
+            except zlib.error:
+                snap = saved
+                del head[saved_head:]
+                produced = saved_prod
+                break
+    return produced, snap.eof
 
 
 def _tar_header(data: bytes) -> bool:
