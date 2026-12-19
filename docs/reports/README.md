@@ -13,6 +13,14 @@ in these reports point there. The tag names release/217 commit
 `1a3c05d3a16cd47025fabbe180482d807bf7dd13`, which stays in release/217's
 history, so the files can be read from that commit even if the tag moves.
 
+On 2026-12-19, 22 more evidence files (376 KB) that reached this folder after
+that tag left it too: the store-compaction measurements, mutants and
+`2026-11-07-store-compact-data/`, the `2026-11-11-fable52-data/` folder, and the
+worker-failure handler data, mutants and validation from 2026-11-12. They are at
+the tag `review-data-2026-12-19`, which names integrate/release-217-1216 commit
+`47fe1c42fbbd81f282a1e5f3eb1f601c9ead5f26`; read them the same way, with that
+tag's name.
+
 To read a folder's evidence, extract it outside the checkout:
 
     git fetch origin tag review-data-2026-12-14
