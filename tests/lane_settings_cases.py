@@ -48,8 +48,10 @@ PLACEHOLDER = "<scratch>"
 #: gate round's job (`gate.round.prepare` -> `build_launch`); turn
 #: `conversations.launch.claude_launch` -> `claude_turn.argv`; enroll, probe-turn and
 #: probe-outcome `ClaudeAdapter._turn_argv` through `enroll`, `probe` /
-#: `probe_with_model` and `probe_outcome`; heal `claude_cards.heal_turn` (C-23.47).
-PATHS = ("job", "resume", "probe", "timer", "gate", "turn", "enroll", "probe-turn", "probe-outcome", "heal")
+#: `probe_with_model` and `probe_outcome`; heal `claude_cards.heal_turn` (C-23.47);
+#: thin `thin.runner.build_claude_command` (thin Subfleet `sf` runner).
+PATHS = ("job", "resume", "probe", "timer", "gate", "turn", "enroll", "probe-turn", "probe-outcome", "heal", "thin")
+RECORDED_PATHS = ("job", "resume", "probe", "timer", "gate", "turn", "enroll", "probe-turn", "probe-outcome", "heal")
 
 SANDBOXES = ("read-only", "workspace-write")
 TASKS = ("build", "review", None)
@@ -88,12 +90,14 @@ def cases() -> list[dict]:
         out.append(dict(path="probe-turn", model=model))
     out.append(dict(path="probe-outcome"))
     out.append(dict(path="heal"))
+    for sandbox, effort in itertools.product(SANDBOXES, EFFORTS):
+        out.append(dict(path="thin", sandbox=sandbox, effort=effort))
     return out
 
 
 def read_only(case: dict) -> bool:
     """Whether the case's launch is read-only: it carries the adapter's read-only flags."""
-    if case["path"] in ("job", "resume"):
+    if case["path"] in ("job", "resume", "thin"):
         return case["sandbox"] == "read-only"
     if case["path"] == "turn":
         return case["permission"] == "read-only"
@@ -291,6 +295,11 @@ def build(case: dict, scratch: Path) -> list[str]:
                                                                  MODEL))
     elif path == "heal":
         argv = heal_argv(scratch)
+    elif path == "thin":
+        from subfleet.thin.models import ModelSpec
+        from subfleet.thin.runner import build_claude_command
+        spec = ModelSpec(alias="opus", provider="claude", model_id=MODEL, effort=case["effort"])
+        argv = build_claude_command(claude_bin="claude", model=spec, sandbox=case["sandbox"])
     else:
         raise ValueError(f"unknown launch path {path!r}")
     return normalize(argv, scratch)
@@ -375,8 +384,11 @@ def main(argv: list[str]) -> int:
     if not Path(subfleet.__file__).resolve().is_relative_to(checkout):
         print(f"subfleet resolved to {subfleet.__file__}, not under {checkout}", file=sys.stderr)
         return 2
+    has_thin = (checkout / "subfleet" / "thin").is_dir()
     built = {}
     for number, case in enumerate(cases()):
+        if case["path"] == "thin" and not has_thin:
+            continue
         built[case_id(case)] = build(case, scratch / f"case-{number:03d}")
     json.dump({"cases": built}, sys.stdout, indent=1, sort_keys=True)
     sys.stdout.write("\n")

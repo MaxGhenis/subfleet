@@ -12,6 +12,7 @@ dependencies = []
 # before `cli.main` sees a v2 argv (C-17.1, plan.md amendment 1). Obsolete private
 # v1 workers are retired; no command delegates back to v1.
 subfleet = "subfleet.compat:dispatch"
+sf = "subfleet.thin.cli:main"
 subfleet-gate = "subfleet.gate.cli:main"
 # The entry `python -m subfleet.daemon` runs, so a test process's refusal is one
 # line and exit 7 from either (C-20.6); `daemon start` launches this script.
