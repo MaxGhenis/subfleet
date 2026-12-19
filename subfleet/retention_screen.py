@@ -5,6 +5,7 @@ checkout, live job lookup or execution of archived commands is involved.
 """
 from __future__ import annotations
 
+import codecs
 import hashlib
 import io
 import json
@@ -594,10 +595,30 @@ class _Scan:
             raise Hold("opaque") from None
 
 
+    def _is_plain_text(self, data: bytes) -> bool:
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        view = memoryview(data)
+        for pos in range(0, len(view), 65536):
+            self.tick()
+            chunk = view[pos:pos + 65536]
+            try:
+                text = decoder.decode(chunk, final=pos + 65536 >= len(view))
+            except UnicodeDecodeError:
+                return False
+            if _NON_TEXT_CHARS.search(text):
+                return False
+        return True
+
     def _zlib_kind(self, data: bytes) -> str | None:
         if not (len(data) >= 8 and data[0] & 15 == 8 and data[0] >> 4 <= 7
-                and int.from_bytes(data[:2], "big") % 31 == 0 and not data[1] & 32):
+                and int.from_bytes(data[:2], "big") % 31 == 0):
             return None
+        if data[1] & 32:
+            # Preset-dictionary (FDICT=1) zlib streams cannot be inflated
+            # without their dictionary, so hold as opaque unless the entire
+            # file is plain UTF-8 text without control bytes (e.g. hex SHAs
+            # starting with "80...").
+            return None if self._is_plain_text(data) else "opaque"
         # Raw-inflate past the 2-byte zlib header so a flipped or missing
         # trailing Adler-32 checksum cannot hide a loose Git object or payload.
         inflater = zlib.decompressobj(-15)
@@ -642,6 +663,7 @@ _OPAQUE_MAGIC = (b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07", b"BZh", b"\xfd7zXZ\0", 
 
 
 _LOOSE_GIT_HEADER = re.compile(rb"(?:blob|tree|commit|tag) [0-9]+\0")
+_NON_TEXT_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 def _is_git_prefix(head: bytes | bytearray) -> bool:

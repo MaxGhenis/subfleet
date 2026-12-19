@@ -855,8 +855,33 @@ def test_non_git_zlib_stream_is_held_as_opaque(synthetic, data):
     held(a, "opaque")
 
 
+def _zdict_compress(payload: bytes, zdict: bytes, *, level: int = 6, wbits: int = 15) -> bytes:
+    comp = zlib.compressobj(level=level, wbits=wbits, zdict=zdict)
+    out = comp.compress(payload) + comp.flush()
+    assert out[1] & 32
+    return out
+
+
+@pytest.mark.parametrize("data", [
+    _zdict_compress(b"blob 5\0hello", b"blob 5\0hello"),  # exact dict match (0x78bb, FDICT=1)
+    _zdict_compress(b"blob 5\0hello", b"blob 5\0"),  # partial dict match
+    _zdict_compress(b"blob 5\0hello", b"blob 5\0hello", level=1, wbits=11),  # b"80..." header (FDICT=1)
+    _zdict_compress(b"plain payload with preset dictionary", b"preset dictionary")[:-4],  # truncated checksum
+    _zdict_compress(b"blob 5\0hello", b"blob 5\0hello")[:8],  # 8-byte truncated FDICT=1 stream
+    _zdict_compress(b"", b"dict"),  # smallest complete FDICT=1 stream (12 bytes)
+    b"80a1b2c3d4e5f6789012345678901234567890ab\x00",  # FDICT=1 header + NUL byte stays held
+    b"80" + b"a" * 70000 + b"\x00",  # control byte past first 64 KiB chunk stays held
+    b"80a1b2c3\xc3",  # truncated trailing UTF-8 sequence stays held
+])
+def test_preset_dictionary_zlib_stream_is_held_as_opaque(synthetic, data):
+    a = synthetic(1, bundle=False)
+    stored(a, "neutral", data)
+    held(a, "opaque")
+
+
 @pytest.mark.parametrize("data", [
     b"80a1b2c3d4e5f6789012345678901234567890ab\n",  # 0x3830 % 31 == 0 (FDICT=1)
+    b"80" + b"a" * 65533 + "é".encode("utf-8") + b"\n",  # FDICT=1 plain UTF-8 crossing 64 KiB boundary
     b"80",
     b"HKEY_LOCAL_MACHINE\\Software\\Example\\Setting\n",  # 0x484b % 31 == 0 (FDICT=0)
     b"x^ plain text starting with a valid FDICT=0 zlib header\n",  # 0x785e % 31 == 0 (FDICT=0)
