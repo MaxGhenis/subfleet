@@ -357,6 +357,7 @@ def _spawn_detached(
                 detached=True,
                 pid=proc.pid,
                 started_at=started_wall,
+                receipt_path=run_dir / "receipt.json",
             )
         except OSError:
             pass

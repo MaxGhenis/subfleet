@@ -18,6 +18,7 @@ import math
 import os
 import shutil
 import socket
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
@@ -617,17 +618,31 @@ def _active_thin_cooldown(
     return best_until, best_reason
 
 
+def _lstat_exists_or_fail_closed(path: Path) -> tuple[bool, str | None]:
+    """Return `(exists, fail_closed_error)` using `os.lstat` so EPERM/EACCES never fail open."""
+    try:
+        os.lstat(path)
+        return True, None
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return False, None
+        return False, f"cannot stat {path} ({exc})"
+
+
 def is_subfleetd_active(subfleet_home: Path) -> tuple[bool, str | None]:
     """Fail-closed check for whether `subfleetd` is running (or non-provably-dead) at `subfleet_home`.
 
     Checks `daemon.lock` first (avoiding spurious connections to a running daemon)
-    and falls back to probing `daemon.sock` if no live lock is present. If
-    `daemon.lock` exists and holder liveness cannot be proven dead (`alive is None`
-    or probe error), fails closed and treats `subfleetd` as active.
+    and falls back to probing `daemon.sock` if no live lock is present. Any
+    non-absent `stat()` error (`EPERM`/`EACCES`), unverifiable `daemon.lock`,
+    or non-refused `daemon.sock` error fails closed and treats `subfleetd` as active.
     """
     root = Path(subfleet_home).expanduser()
     lock = root / LOCK_NAME
-    if os.path.lexists(lock):
+    lock_exists, lock_stat_err = _lstat_exists_or_fail_closed(lock)
+    if lock_stat_err is not None:
+        return True, f"daemon.lock check failed closed: {lock_stat_err}"
+    if lock_exists:
         try:
             pid, alive, reason, state = Client(root, timeout=1.0).holder_report()
         except Exception as exc:
@@ -640,7 +655,10 @@ def is_subfleetd_active(subfleet_home: Path) -> tuple[bool, str | None]:
         # alive is False -> provably dead stale lock; still check daemon.sock below.
 
     sock = root / SOCKET_NAME
-    if os.path.lexists(sock):
+    sock_exists, sock_stat_err = _lstat_exists_or_fail_closed(sock)
+    if sock_stat_err is not None:
+        return True, f"daemon.sock check failed closed: {sock_stat_err}"
+    if sock_exists:
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             conn.settimeout(0.2)
@@ -663,14 +681,25 @@ def is_subfleetd_active(subfleet_home: Path) -> tuple[bool, str | None]:
 
 
 def _inspect_active_daemon_lanes(subfleet_home: Path) -> tuple[set[str], str | None]:
-    """Read `(active_lane_ids, error_reason)` from `state.sqlite3`, failing closed on DB errors."""
+    """Read `(active_lane_ids, error_reason)` from `state.sqlite3`, failing closed on stat/DB errors."""
     from ..offline import LIVE_ATTEMPT_STATES, Offline
 
-    reader = Offline(Path(subfleet_home).expanduser())
-    raw_store_path = reader.store_path
-    store_path = raw_store_path() if callable(raw_store_path) else raw_store_path
-    if not Path(store_path).is_file():
-        return set(), None
+    try:
+        reader = Offline(Path(subfleet_home).expanduser())
+        raw_store_path = reader.store_path
+        store_path = Path(raw_store_path() if callable(raw_store_path) else raw_store_path)
+    except Exception as exc:
+        return set(), f"offline store path resolution failed for {subfleet_home} ({exc})"
+
+    try:
+        st = os.stat(store_path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return set(), None
+        return set(), f"state.sqlite3 cannot be stated at {store_path} ({exc})"
+    if not stat.S_ISREG(st.st_mode):
+        return set(), f"state.sqlite3 at {store_path} is not a regular file"
+
     active: set[str] = set()
     if hasattr(reader, "reading") and callable(reader.reading):
         try:

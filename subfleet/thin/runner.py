@@ -867,6 +867,7 @@ def execute_thin_run(
     result: ThinRunResult | None = None
 
     started_wall = time.time()
+    expected_receipt = runs_dir / run_id / "receipt.json"
     register_active_run(
         c_dir,
         run_id=run_id,
@@ -878,6 +879,7 @@ def execute_thin_run(
         lane_id=None,
         detached=detached,
         started_at=started_wall,
+        receipt_path=expected_receipt,
     )
     try:
         ws = WorkspaceSession(
@@ -932,6 +934,7 @@ def execute_thin_run(
                         lane_id=_lane.lane_id,
                         detached=detached,
                         started_at=started_wall,
+                        receipt_path=expected_receipt,
                     )
 
                 try:
@@ -1164,7 +1167,7 @@ def execute_thin_run(
                     runs_dir,
                     result,
                     patch_bytes=patch_raw,
-                    out_path=(request.out_path if executed_attempts > 0 else None),
+                    out_path=(request.out_path if result.status == "ok" else None),
                     preserve_full_result=preserve_full_result,
                 )
             except BaseException:

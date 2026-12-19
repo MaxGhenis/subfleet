@@ -164,6 +164,7 @@ def register_active_run(
     detached: bool = False,
     pid: int | None = None,
     started_at: float | None = None,
+    receipt_path: Path | str | None = None,
 ) -> Path:
     """Atomically record a live `sf` run under `<cache_dir>/active/<run_id>.json` (no secrets)."""
     active_dir = Path(cache_dir) / ACTIVE_RUNS_DIRNAME
@@ -180,6 +181,7 @@ def register_active_run(
         "workdir": workdir,
         "detached": bool(detached),
         "started_at": round(now, 3),
+        "receipt_path": str(receipt_path) if receipt_path is not None else str(Path(cache_dir) / "runs" / run_id / "receipt.json"),
     }
     _atomic_write_text(marker, json.dumps(payload, sort_keys=True) + "\n", mode=0o600)
     return marker
@@ -217,7 +219,13 @@ def list_active_runs(cache_dir: Path, *, prune_stale: bool = True) -> list[dict[
         raw_pid = data.get("pid")
         pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else -1
         run_id = str(data.get("run_id") or "")
-        receipt_done = bool(run_id) and (Path(cache_dir) / "runs" / run_id / "receipt.json").is_file()
+        recorded_receipt = data.get("receipt_path")
+        receipt_file = (
+            Path(recorded_receipt)
+            if isinstance(recorded_receipt, str) and recorded_receipt
+            else (Path(cache_dir) / "runs" / run_id / "receipt.json")
+        )
+        receipt_done = bool(run_id) and receipt_file.is_file()
         if receipt_done or not pid_alive(pid):
             if prune_stale:
                 try:

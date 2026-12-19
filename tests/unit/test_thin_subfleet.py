@@ -2474,3 +2474,94 @@ def test_carbon_r4_fail_closed_and_concurrency_regression_guards(
     assert res_wt.status == "failed"
     assert reset_calls == []
     assert [a.outcome for a in res_wt.attempts] == ["quota", "lane_busy"]
+
+
+def test_carbon_r5_stat_eperm_fail_closed_failed_out_preservation_and_custom_artifacts_reap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import errno
+    from subfleet.thin.gates import list_active_runs, register_active_run
+    from subfleet.thin.router import _inspect_active_daemon_lanes, codex_lane_daemon_block_reason, is_subfleetd_active
+
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    codex_model = ModelSpec("astra", "codex", "gpt-6.3-astra", "low")
+
+    # 1. os.lstat EPERM on daemon.lock / daemon.sock fails closed in is_subfleetd_active
+    #    (never silently returning False on Python 3.13+ Path.exists/os.path.lexists).
+    sf_perm = tmp_path / "sf-perm"
+    sf_perm.mkdir()
+    orig_lstat = os.lstat
+
+    def eperm_lock(p: Any, *a: Any, **kw: Any) -> Any:
+        if Path(p).name == "daemon.lock":
+            raise PermissionError(errno.EPERM, "Seatbelt lstat blocked")
+        return orig_lstat(p, *a, **kw)
+
+    monkeypatch.setattr(os, "lstat", eperm_lock)
+    active_l, why_l = is_subfleetd_active(sf_perm)
+    assert active_l is True and "failed closed" in (why_l or "")
+    monkeypatch.undo()
+
+    def eperm_sock(p: Any, *a: Any, **kw: Any) -> Any:
+        if Path(p).name == "daemon.sock":
+            raise PermissionError(errno.EPERM, "Seatbelt sock lstat blocked")
+        return orig_lstat(p, *a, **kw)
+
+    monkeypatch.setattr(os, "lstat", eperm_sock)
+    active_s, why_s = is_subfleetd_active(sf_perm)
+    assert active_s is True and "failed closed" in (why_s or "")
+    monkeypatch.undo()
+
+    # 2. os.stat EPERM on state.sqlite3 fails closed in _inspect_active_daemon_lanes & codex_lane_daemon_block_reason.
+    orig_stat = os.stat
+
+    def eperm_db(p: Any, *a: Any, **kw: Any) -> Any:
+        if Path(p).name == "state.sqlite3":
+            raise PermissionError(errno.EPERM, "Seatbelt stat blocked")
+        return orig_stat(p, *a, **kw)
+
+    monkeypatch.setattr(os, "stat", eperm_db)
+    lanes_set, db_err = _inspect_active_daemon_lanes(sf_perm)
+    assert lanes_set == set() and db_err is not None and "cannot be stated" in db_err
+    lane_p = ThinLane("codex-p", "codex", "codex:p", str(tmp_path / "hp"), "home")
+    assert codex_lane_daemon_block_reason(lane_p, sf_perm) is not None
+    monkeypatch.undo()
+
+    # 3. Failed run AFTER executing >=1 attempt must NEVER clobber an existing --out file!
+    h_fail = _make_codex_lane_home(tmp_path / "lanes-fail-out", "codex-f")
+    l_fail = ThinLane("codex-f", "codex", "codex:f", str(h_fail), "home", home=str(h_fail))
+    out_existing = tmp_path / "prior-good-output.md"
+    out_existing.write_text("PRIOR GOOD CONTENT\n", encoding="utf-8")
+    res_fail = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=codex_model, out_path=out_existing),
+        subfleet_home=tmp_path / "sf-empty-f",
+        cache_dir=tmp_path / "cache-fail-out",
+        lanes=[l_fail],
+        policy=policy,
+        proc_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 429 usage limit reached"),
+    )
+    assert res_fail.status == "failed" and len(res_fail.attempts) == 1
+    assert out_existing.read_text(encoding="utf-8") == "PRIOR GOOD CONTENT\n"
+
+    # 4. Custom --artifacts-dir active marker is reaped via recorded receipt_path even when PID is alive!
+    custom_cache = tmp_path / "cache-custom-art"
+    custom_runs = tmp_path / "external-artifacts"
+    custom_receipt = custom_runs / "sf-custom-1" / "receipt.json"
+    custom_receipt.parent.mkdir(parents=True)
+    custom_receipt.write_text('{"status":"ok"}\n', encoding="utf-8")
+    marker = register_active_run(
+        custom_cache,
+        run_id="sf-custom-1",
+        provider="agy",
+        model_alias="neon",
+        model_id="gemini-4-neon-high",
+        sandbox="read-only",
+        workdir=str(repo),
+        pid=os.getpid(),
+        receipt_path=custom_receipt,
+    )
+    assert marker.is_file()
+    assert list_active_runs(custom_cache) == []
+    assert not marker.exists()
