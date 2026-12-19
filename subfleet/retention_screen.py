@@ -525,9 +525,11 @@ class _Scan:
         name = path.lower()
         if data.startswith((b"PACK", b"# v2 git bundle", b"# v3 git bundle")):
             raise Hold("git")
-        if _loose_git_object(data):
-            # A loose Git object may have been moved away from objects/xx/.
-            raise Hold("git")
+        zlib_hold = self._zlib_kind(data)
+        if zlib_hold:
+            # A loose Git object may have been moved away from objects/xx/,
+            # and any other valid zlib stream is an opaque container.
+            raise Hold(zlib_hold)
         if name.endswith(_OPAQUE_SUFFIXES) or data.startswith(_OPAQUE_MAGIC):
             raise Hold("opaque")
         try:
@@ -592,6 +594,36 @@ class _Scan:
             raise Hold("opaque") from None
 
 
+    def _zlib_kind(self, data: bytes) -> str | None:
+        if not (len(data) >= 8 and data[0] & 15 == 8 and data[0] >> 4 <= 7
+                and int.from_bytes(data[:2], "big") % 31 == 0 and not data[1] & 32):
+            return None
+        inflater = zlib.decompressobj()
+        head = bytearray()
+        produced = 0
+        view = memoryview(data)
+        try:
+            for pos in range(0, len(view), 65536):
+                self.tick()
+                chunk: bytes | memoryview = view[pos:pos + 65536]
+                while chunk and not inflater.eof:
+                    out = inflater.decompress(chunk, 65536 - produced)
+                    if out:
+                        if len(head) < 64:
+                            head.extend(out[:64 - len(head)])
+                        produced += len(out)
+                        if _LOOSE_GIT_HEADER.match(head):
+                            return "git"
+                        if produced >= 65536:
+                            return "opaque"
+                    chunk = inflater.unconsumed_tail
+                if inflater.eof:
+                    return "git" if _LOOSE_GIT_HEADER.match(head) else "opaque"
+        except zlib.error:
+            return None
+        return None
+
+
 _ZIP_SUFFIXES = (".zip", ".jar", ".whl", ".egg", ".apk", ".war", ".xlsx", ".docx", ".pptx", ".npz", ".epub")
 _OPAQUE_SUFFIXES = (".7z", ".rar", ".xz", ".bz", ".bz2", ".zst", ".zstd", ".lz", ".lzma", ".lz4", ".z",
                     ".txz", ".tbz", ".tbz2", ".tzst", ".cpio", ".ar", ".a", ".deb", ".rpm", ".iso", ".dmg",
@@ -602,17 +634,6 @@ _OPAQUE_MAGIC = (b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07", b"BZh", b"\xfd7zXZ\0", 
 
 
 _LOOSE_GIT_HEADER = re.compile(rb"(?:blob|tree|commit|tag) [0-9]+\0")
-
-
-def _loose_git_object(data: bytes) -> bool:
-    if not (len(data) >= 2 and data[0] & 15 == 8 and data[0] >> 4 <= 7
-            and int.from_bytes(data[:2], "big") % 31 == 0 and not data[1] & 32):
-        return False
-    try:
-        head = zlib.decompressobj().decompress(data[:4096], 64)
-    except zlib.error:
-        return False
-    return bool(_LOOSE_GIT_HEADER.match(head))
 
 
 def _tar_header(data: bytes) -> bool:
