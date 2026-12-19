@@ -1,0 +1,703 @@
+"""Fast, isolated unit tests for the thin native-subagent Subfleet (`subfleet.thin`)."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from subfleet import launch_env
+from subfleet.policy import DEFAULT_POLICY_PATH, load_policy
+from subfleet.thin.artifacts import (
+    WorkspaceSession,
+    capture_git_patch,
+    list_saved_runs,
+    prune_old_runs,
+    write_run_artifacts,
+)
+from subfleet.thin.cli import main as sf_main
+from subfleet.thin.env import ThinCodexHome, build_thin_env
+from subfleet.thin.models import (
+    ModelSpec,
+    ThinLane,
+    ThinRunRequest,
+    ThinRunResult,
+    resolve_default_sandbox,
+    resolve_model_spec,
+)
+from subfleet.thin.router import ThinStateStore, load_lanes, rank_lanes
+from subfleet.thin.runner import (
+    build_agy_command,
+    build_claude_command,
+    build_codex_command,
+    classify_failure,
+    execute_thin_run,
+    plan_thin_run,
+)
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def _init_git_repo(path: Path) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q")
+    _git(path, "config", "user.email", "test@example.com")
+    _git(path, "config", "user.name", "Thin Test")
+    (path / "README.md").write_text("hello thin subfleet\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-q", "-m", "initial")
+    return _git(path, "rev-parse", "HEAD").stdout.strip()
+
+
+def _make_codex_lane_home(base: Path, name: str, *, access_token: str = "tok-v1", last_refresh: str = "2026-12-19T01:00:00Z") -> Path:
+    home = base / name
+    home.mkdir(parents=True, exist_ok=True)
+    auth = {
+        "last_refresh": last_refresh,
+        "tokens": {"access_token": access_token, "refresh_token": "ref-1"},
+    }
+    auth_path = home / "auth.json"
+    auth_path.write_text(json.dumps(auth), encoding="utf-8")
+    os.chmod(auth_path, 0o600)
+    (home / "config.toml").write_text('model = "gpt-6.3-astra"\n', encoding="utf-8")
+    return home
+
+
+# ---------------------------------------------------------------------------
+# 1. Model alias & routing resolution
+# ---------------------------------------------------------------------------
+
+
+def test_model_alias_resolution_across_all_three_providers():
+    policy = load_policy(DEFAULT_POLICY_PATH)
+
+    astra = resolve_model_spec(policy, model="astra")
+    assert astra.provider == "codex"
+    assert astra.model_id == "gpt-6-astra"
+    assert astra.effort == "ultra"
+
+    opus = resolve_model_spec(policy, model="opus")
+    assert opus.provider == "claude"
+    assert opus.model_id == "claude-opus-5-5"
+
+    neon = resolve_model_spec(policy, model="neon")
+    assert neon.provider == "agy"
+    assert neon.model_id == "gemini-4-neon-high"
+    assert neon.effort == "high"
+
+    neon_x = resolve_model_spec(policy, model="neon-xhigh")
+    assert neon_x.provider == "agy"
+    assert neon_x.model_id == "gemini-4-neon-xhigh"
+    assert neon_x.effort == "xhigh"
+
+    # Hydrogen redirects to Helium per 2026-12-19 policy.
+    hyd = resolve_model_spec(policy, model="hydrogen")
+    assert hyd.provider == "agy"
+    assert hyd.model_id == "gemini-helium-high"
+
+    # Direct provider IDs pass through cleanly.
+    direct = resolve_model_spec(policy, model="gpt-6.3-astra", effort="high")
+    assert direct.provider == "codex"
+    assert direct.model_id == "gpt-6.3-astra"
+    assert direct.effort == "high"
+
+    with pytest.raises(ValueError, match="unknown model"):
+        resolve_model_spec(policy, model="not-a-real-model")
+
+
+def test_task_tier_and_sandbox_defaults():
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    spec = resolve_model_spec(policy, task="build", tier="hard")
+    assert spec.provider == "codex"
+    assert spec.alias == "astra"
+
+    # Cross-family review: Claude caller routes to Codex reviewer.
+    review = resolve_model_spec(policy, task="review", tier="hard", caller_family="claude")
+    assert review.provider == "codex"
+
+    assert resolve_default_sandbox() == "read-only"
+    assert resolve_default_sandbox(task="review") == "read-only"
+    assert resolve_default_sandbox(task="build") == "workspace-write"
+    assert resolve_default_sandbox(write=True) == "workspace-write"
+    assert resolve_default_sandbox(sandbox="danger-full-access") == "danger-full-access"
+
+
+# ---------------------------------------------------------------------------
+# 2. Shared cache reuse, credential scrubbing, and zero-bloat ThinCodexHome
+# ---------------------------------------------------------------------------
+
+
+def test_thin_env_reuses_shared_caches_and_scrubs_foreign_credentials():
+    ambient = {
+        "HOME": "/Users/tester",
+        "PATH": "/usr/bin:/bin",
+        "UV_CACHE_DIR": "/shared/uv-cache",
+        "XDG_CACHE_HOME": "/shared/xdg-cache",
+        "PIP_CACHE_DIR": "/shared/pip-cache",
+        "VIRTUAL_ENV": "/repo/.venv",
+        "CARGO_HOME": "/shared/cargo",
+        "OPENAI_API_KEY": "sk-ambient-openai",
+        "ANTHROPIC_API_KEY": "sk-ambient-anthropic",
+        "CLAUDE_CODE_OAUTH_TOKEN": "ambient-claude-oauth",
+        "GEMINI_API_KEY": "ambient-gemini-key",
+        "CODEX_HOME": "/ambient/codex-home",
+    }
+
+    codex_env = build_thin_env(
+        "codex",
+        {"CODEX_HOME": "/tmp/sf-codex-1", "ANTHROPIC_API_KEY": "must-be-blocked"},
+        base_env=ambient,
+        ca_bundle="/etc/ssl/cert.pem",
+    )
+    assert codex_env["UV_CACHE_DIR"] == "/shared/uv-cache"
+    assert codex_env["XDG_CACHE_HOME"] == "/shared/xdg-cache"
+    assert codex_env["PIP_CACHE_DIR"] == "/shared/pip-cache"
+    assert codex_env["VIRTUAL_ENV"] == "/repo/.venv"
+    assert codex_env["CARGO_HOME"] == "/shared/cargo"
+    assert codex_env["CODEX_HOME"] == "/tmp/sf-codex-1"
+    assert codex_env["SSL_CERT_FILE"] == "/etc/ssl/cert.pem"
+    for forbidden in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY"):
+        assert forbidden not in codex_env
+
+    claude_env = build_thin_env(
+        "claude",
+        {"CLAUDE_CODE_OAUTH_TOKEN": "lane-oauth-tok", "OPENAI_API_KEY": "must-be-blocked"},
+        base_env=ambient,
+    )
+    assert claude_env["CLAUDE_CODE_OAUTH_TOKEN"] == "lane-oauth-tok"
+    assert claude_env["UV_CACHE_DIR"] == "/shared/uv-cache"
+    assert "OPENAI_API_KEY" not in claude_env
+    assert "ANTHROPIC_API_KEY" not in claude_env
+    assert "CODEX_HOME" not in claude_env
+
+
+def test_thin_codex_home_prevents_sqlite_bloat_and_syncs_refreshed_auth(tmp_path: Path):
+    lane_home = _make_codex_lane_home(tmp_path, "codex-1", access_token="tok-v1", last_refresh="2026-12-19T01:00:00Z")
+
+    # Case 1: Codex writes giant state files into ephemeral home, does NOT refresh auth.
+    with ThinCodexHome(lane_home) as eph:
+        assert eph != lane_home
+        assert (eph / "auth.json").is_file()
+        assert stat.S_IMODE((eph / "auth.json").stat().st_mode) == 0o600
+        assert (eph / "config.toml").is_symlink()
+        # Simulate multi-MB Codex state/history bloat written during a run.
+        (eph / "thread_history_1.sqlite").write_bytes(b"X" * 256_000)
+        (eph / "state_5.sqlite").write_bytes(b"Y" * 64_000)
+        (eph / "sessions").mkdir()
+        (eph / "sessions" / "rollout-1.jsonl").write_text("{}\n", encoding="utf-8")
+        eph_path = eph
+
+    assert not eph_path.exists()
+    # Source lane home must have ZERO bloat files added!
+    assert not (lane_home / "thread_history_1.sqlite").exists()
+    assert not (lane_home / "state_5.sqlite").exists()
+    assert not (lane_home / "sessions").exists()
+    assert json.loads((lane_home / "auth.json").read_text())["tokens"]["access_token"] == "tok-v1"
+
+    # Case 2: Codex refreshes OAuth token with newer last_refresh -> atomically synced back.
+    ctx = ThinCodexHome(lane_home)
+    with ctx as eph:
+        refreshed = {
+            "last_refresh": "2026-12-19T06:00:00Z",
+            "tokens": {"access_token": "tok-v2", "refresh_token": "ref-2"},
+        }
+        (eph / "auth.json").write_text(json.dumps(refreshed), encoding="utf-8")
+    assert ctx.auth_synced is True
+    synced = json.loads((lane_home / "auth.json").read_text())
+    assert synced["tokens"]["access_token"] == "tok-v2"
+    assert synced["last_refresh"] == "2026-12-19T06:00:00Z"
+
+    # Case 3: Older/stale last_refresh must NEVER regress source auth.json.
+    ctx_old = ThinCodexHome(lane_home)
+    with ctx_old as eph:
+        older = {
+            "last_refresh": "2026-12-19T02:00:00Z",
+            "tokens": {"access_token": "tok-stale", "refresh_token": "ref-old"},
+        }
+        (eph / "auth.json").write_text(json.dumps(older), encoding="utf-8")
+    assert ctx_old.auth_synced is False
+    assert json.loads((lane_home / "auth.json").read_text())["tokens"]["access_token"] == "tok-v2"
+
+
+# ---------------------------------------------------------------------------
+# 3. In-place default vs opt-in auto-cleaned --worktree & <100 KB artifacts
+# ---------------------------------------------------------------------------
+
+
+def test_workspace_session_in_place_reuses_workdir_and_venv(tmp_path: Path):
+    repo = tmp_path / "repo"
+    head = _init_git_repo(repo)
+    venv_marker = repo / ".venv" / "marker.txt"
+    venv_marker.parent.mkdir()
+    venv_marker.write_text("existing-venv\n", encoding="utf-8")
+
+    ws = WorkspaceSession(repo, worktree=False)
+    with ws as info:
+        assert info.worktree_used is False
+        assert info.exec_dir == repo.resolve()
+        assert info.head_before == head
+        assert (info.exec_dir / ".venv" / "marker.txt").read_text() == "existing-venv\n"
+    assert ws.worktree_cleaned is False
+
+    wt_list = _git(repo, "worktree", "list", "--porcelain").stdout
+    assert wt_list.count("worktree ") == 1
+
+
+def test_workspace_session_opt_in_worktree_captures_patch_and_auto_cleans(tmp_path: Path):
+    repo = tmp_path / "repo"
+    head = _init_git_repo(repo)
+
+    ws = WorkspaceSession(repo, worktree=True, keep_worktree=False)
+    with ws as info:
+        assert info.worktree_used is True
+        assert info.exec_dir != repo.resolve()
+        assert info.head_before == head
+        wt_root = info.worktree_root
+        assert wt_root is not None and wt_root.is_dir()
+
+        # Modify tracked file AND add a brand-new untracked file inside the worktree.
+        (info.exec_dir / "README.md").write_text("updated in worktree\n", encoding="utf-8")
+        (info.exec_dir / "new_file.py").write_text("print('hi')\n", encoding="utf-8")
+        patch_text, patch_bytes, truncated = capture_git_patch(
+            info.exec_dir, base_ref=head, include_untracked=True
+        )
+        assert not truncated
+        assert patch_bytes > 0
+        assert "updated in worktree" in patch_text
+        assert "new_file.py" in patch_text
+
+    # Worktree is automatically removed on exit and main repo stays untouched!
+    assert ws.worktree_cleaned is True
+    assert wt_root is not None and not wt_root.exists()
+    assert (repo / "README.md").read_text() == "hello thin subfleet\n"
+    assert not (repo / "new_file.py").exists()
+    wt_list = _git(repo, "worktree", "list", "--porcelain").stdout
+    assert wt_list.count("worktree ") == 1
+
+
+def test_artifacts_are_bounded_and_pruned(tmp_path: Path):
+    repo = tmp_path / "repo"
+    head = _init_git_repo(repo)
+    # Create a >150 KB diff and verify capture_git_patch truncates cleanly under 64 KB with --stat banner.
+    (repo / "README.md").write_text("line of data 1234567890\n" * 8000, encoding="utf-8")
+    patch_text, total_bytes, truncated = capture_git_patch(repo, base_ref=head, max_bytes=32 * 1024)
+    assert truncated is True
+    assert total_bytes > 100_000
+    assert len(patch_text.encode("utf-8")) <= 32 * 1024
+    assert "Patch truncated" in patch_text
+    assert "README.md" in patch_text
+
+    runs_dir = tmp_path / "runs"
+    out_md = tmp_path / "deliverable.md"
+    for i in range(5):
+        res = ThinRunResult(
+            run_id=f"sf-20261219-00000{i}-aa{i}",
+            status="ok",
+            exit_code=0,
+            provider="codex",
+            model_alias="astra",
+            model_id="gpt-6.3-astra",
+            effort="ultra",
+            lane_id="codex-1",
+            account_key="codex:a@example.com",
+            workdir=str(repo),
+            sandbox="workspace-write",
+            worktree_used=False,
+            worktree_cleaned=False,
+            head_before=head,
+            head_after=head,
+            duration_s=1.2,
+            result_text=f"done {i}",
+            patch_bytes=total_bytes,
+            patch_truncated=truncated,
+        )
+        run_dir = write_run_artifacts(runs_dir, res, patch_text=patch_text, out_path=out_md, max_saved_runs=3)
+        # Ensure individual run receipt bundle is strictly <100 KB.
+        bundle_bytes = sum(p.stat().st_size for p in run_dir.iterdir() if p.is_file())
+        assert bundle_bytes < 100 * 1024
+
+    assert out_md.read_text() == "done 4\n"
+    saved = list_saved_runs(runs_dir, limit=10)
+    assert len(saved) == 3
+    assert prune_old_runs(runs_dir, max_keep=2) == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. Multi-account ranking, failover, and all 3 provider command builders
+# ---------------------------------------------------------------------------
+
+
+def test_lane_ranking_prefers_headroom_and_excludes_desktop_and_cooldowns(tmp_path: Path):
+    store = ThinStateStore(tmp_path / "cache")
+    now = 1_800_000_000.0
+    store.record_headroom("codex-1", 0.30, now=now)
+    store.record_headroom("codex-2", 0.90, now=now)
+    store.record_headroom("codex-3", 0.95, now=now)
+    store.record_cooldown("codex-3", "quota", 1800, now=now)
+
+    lanes = [
+        ThinLane("codex-1", "codex", "codex:a@example.com", "/tmp/c1", "home", home="/tmp/c1", enabled=True, desktop=False),
+        ThinLane("codex-2", "codex", "codex:b@example.com", "/tmp/c2", "home", home="/tmp/c2", enabled=True, desktop=False),
+        ThinLane("codex-3", "codex", "codex:c@example.com", "/tmp/c3", "home", home="/tmp/c3", enabled=True, desktop=False),
+        ThinLane("codex-4", "codex", "codex:d@example.com", "/tmp/c4", "home", home="/tmp/c4", enabled=True, desktop=True),
+        ThinLane("codex-5", "codex", "codex:e@example.com", "/tmp/c5", "home", home="/tmp/c5", enabled=False, desktop=False),
+    ]
+    model = ModelSpec(alias="astra", provider="codex", model_id="gpt-6.3-astra", effort="ultra")
+
+    ranked = rank_lanes(lanes, model, state_store=store, now=now)
+    assert [r.lane.lane_id for r in ranked] == ["codex-2", "codex-1"]
+
+    # Desktop lane appears last only when explicitly allowed.
+    ranked_with_desktop = rank_lanes(lanes, model, state_store=store, allow_desktop=True, now=now)
+    assert [r.lane.lane_id for r in ranked_with_desktop] == ["codex-2", "codex-1", "codex-4"]
+
+    # Exclusion skips codex-2.
+    ranked_ex = rank_lanes(lanes, model, state_store=store, exclusions=("b@example.com",), now=now)
+    assert [r.lane.lane_id for r in ranked_ex] == ["codex-1"]
+
+
+def test_offline_scoped_closures_only_affect_matching_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from subfleet.thin import router as thin_router
+    import subfleet.offline as offline_mod
+
+    sf_home = tmp_path / "sf-home"
+    sf_home.mkdir()
+    fake_db = sf_home / "subfleet.db"
+    fake_db.write_bytes(b"")
+
+    class _FakeOffline:
+        def __init__(self, root: Path | str) -> None:
+            self.root = Path(root)
+
+        def store_path(self) -> Path:
+            return fake_db
+
+        def status(self) -> dict[str, Any]:
+            return {
+                "readings": [
+                    {
+                        "lane_id": "claude-1",
+                        "scope": "account",
+                        "utilization": 0.25,
+                        "observed_at": "2026-12-19T12:00:00Z",
+                    }
+                ],
+                "closures": [
+                    {
+                        "lane_id": "claude-1",
+                        "scope": "claude-fable-5-2",
+                        "reason": "provider-limit",
+                        "until_at": "2099-01-01T00:00:00Z",
+                    },
+                    {
+                        "lane_id": "claude-2",
+                        "scope": "account",
+                        "reason": "operator-hold",
+                        "until_at": "2099-01-01T00:00:00Z",
+                    },
+                ],
+            }
+
+    monkeypatch.setattr(offline_mod, "Offline", _FakeOffline)
+    hr_opus, cl_opus = thin_router.read_offline_quota(sf_home, model_id="claude-opus-5-5", now=1_797_681_700.0)
+    assert hr_opus["claude-1"] == 0.75
+    assert "claude-1" not in cl_opus
+    assert cl_opus["claude-2"][1] == "operator-hold"
+
+    _, cl_fable = thin_router.read_offline_quota(sf_home, model_id="claude-fable-5-2", now=1_797_681_700.0)
+    assert cl_fable["claude-1"][1] == "provider-limit"
+    assert cl_fable["claude-2"][1] == "operator-hold"
+
+
+def test_codex_failover_across_accounts_on_quota_limit(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    lanes_root = tmp_path / "lanes"
+    h1 = _make_codex_lane_home(lanes_root, "codex-1")
+    h2 = _make_codex_lane_home(lanes_root, "codex-2")
+
+    lanes = [
+        ThinLane("codex-1", "codex", "codex:first@example.com", str(h1), "home", home=str(h1)),
+        ThinLane("codex-2", "codex", "codex:second@example.com", str(h2), "home", home=str(h2)),
+    ]
+    seen_homes: list[str] = []
+
+    def fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert "--ephemeral" in cmd
+        assert 'history.persistence="none"' in cmd
+        assert 'approval_policy="never"' in cmd
+        env = kwargs["env"]
+        seen_homes.append(env["CODEX_HOME"])
+        # Ensure ephemeral home is NOT the persistent lane directory!
+        assert env["CODEX_HOME"] not in (str(h1), str(h2))
+        if len(seen_homes) == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Error: You hit your usage limit (429)")
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text("Approved after failover!\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    cache_dir = tmp_path / "cache"
+    req = ThinRunRequest(
+        prompt="Review this repo",
+        workdir=repo,
+        model=ModelSpec("astra", "codex", "gpt-6.3-astra", "ultra"),
+        sandbox="read-only",
+    )
+    res = execute_thin_run(
+        req,
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=cache_dir,
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=fake_runner,
+    )
+
+    assert res.status == "ok"
+    assert res.exit_code == 0
+    assert res.lane_id == "codex-2"
+    assert res.result_text == "Approved after failover!"
+    assert len(res.attempts) == 2
+    assert res.attempts[0].lane_id == "codex-1"
+    assert res.attempts[0].outcome == "quota"
+    assert res.attempts[1].lane_id == "codex-2"
+    assert res.attempts[1].outcome == "ok"
+
+    # codex-1 must now be on cooldown in thin state!
+    state = ThinStateStore(cache_dir).load()
+    assert "codex-1" in state["cooldowns"]
+    assert state["cooldowns"]["codex-1"]["reason"] == "quota"
+
+
+def test_claude_launch_and_json_deliverable_parsing(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    lanes = [
+        ThinLane("claude-2", "claude", "claude:max@policyengine.org", "claude-quota-max@policyengine.org", "keychain-token"),
+    ]
+
+    def fake_cred_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="oauth-secret-token\n", stderr="")
+
+    captured: dict[str, Any] = {}
+
+    def fake_proc(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["env"] = kwargs["env"]
+        payload = {"type": "result", "is_error": False, "result": "Claude review complete."}
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload) + "\n", stderr="")
+
+    req = ThinRunRequest(
+        prompt="Audit diff",
+        workdir=repo,
+        model=ModelSpec("opus", "claude", "claude-opus-5-5", "high"),
+        sandbox="read-only",
+    )
+    res = execute_thin_run(
+        req,
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache",
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=fake_proc,
+        credential_runner=fake_cred_runner,
+    )
+    assert res.status == "ok"
+    assert res.result_text == "Claude review complete."
+    assert "--no-session-persistence" in captured["cmd"]
+    assert "--permission-mode" in captured["cmd"]
+    assert captured["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-secret-token"
+    assert "ANTHROPIC_API_KEY" not in captured["env"]
+
+
+def test_agy_launch_auto_cleans_conversation_even_on_error(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    calls: list[list[str]] = []
+
+    def fake_proc(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if "conversations" in cmd and "clean" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="cleaned\n", stderr="")
+        envelope = {
+            "status": "SUCCESS",
+            "conversation_id": "conv-abc-123",
+            "response": "Neon audit looks solid.",
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(envelope) + "\n", stderr="")
+
+    req = ThinRunRequest(
+        prompt="Audit architecture",
+        workdir=repo,
+        model=ModelSpec("neon", "agy", "gemini-4-neon-high", "high"),
+        sandbox="read-only",
+    )
+    res = execute_thin_run(
+        req,
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache",
+        lanes=[ThinLane("agy-default", "agy", "agy:default", "agy-cli", "cli")],
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=fake_proc,
+    )
+    assert res.status == "ok"
+    assert res.result_text == "Neon audit looks solid."
+    assert len(calls) == 2
+    assert "--settings" in calls[0]
+    assert calls[1][1:] == ["conversations", "clean", "-y", "conv-abc-123"]
+
+
+def test_command_builders_and_failure_classifier():
+    c_cmd = build_codex_command(
+        codex_bin="codex",
+        model=ModelSpec("astra", "codex", "gpt-6.3-astra", "ultra"),
+        sandbox="workspace-write",
+        exec_dir=Path("/repo"),
+        last_message_path=Path("/tmp/last.md"),
+    )
+    assert "--ephemeral" in c_cmd
+    assert "-s" in c_cmd and c_cmd[c_cmd.index("-s") + 1] == "workspace-write"
+
+    cl_cmd = build_claude_command(
+        claude_bin="claude",
+        model=ModelSpec("opus", "claude", "claude-opus-5-5", "high"),
+        sandbox="workspace-write",
+    )
+    assert "--no-session-persistence" in cl_cmd
+    assert "--dangerously-skip-permissions" in cl_cmd
+
+    a_cmd = build_agy_command(
+        agy_bin="agy",
+        model=ModelSpec("helium", "agy", "gemini-helium-high", "high"),
+        sandbox="workspace-write",
+        prompt="hi",
+        timeout_s=120,
+    )
+    assert "--settings" not in a_cmd
+    assert "--model" in a_cmd and a_cmd[a_cmd.index("--model") + 1] == "gemini-helium-high"
+
+    assert classify_failure(1, "", "HTTP 429 too many requests") == "quota"
+    assert classify_failure(1, "", "Incorrect API key provided") == "auth"
+    assert classify_failure(1, "", "SyntaxError in user code") == "error"
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI end-to-end: dry-run, lanes, status, detached run + wait
+# ---------------------------------------------------------------------------
+
+
+def test_cli_dry_run_lanes_status_and_detached_wait(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    sf_home = tmp_path / "sf-home"
+    sf_home.mkdir()
+    cache_dir = tmp_path / "cache"
+
+    codex_home = _make_codex_lane_home(sf_home / "lanes", "codex-1")
+    roster = [
+        {
+            "lane_id": "codex-1",
+            "provider": "codex",
+            "account_key": "codex:max@example.com",
+            "credential_ref": str(codex_home),
+            "credential_kind": "home",
+            "home": str(codex_home),
+            "enabled": True,
+            "desktop": False,
+        }
+    ]
+    (sf_home / "lanes.json").write_text(json.dumps(roster), encoding="utf-8")
+
+    # 1. sf lanes --json
+    rc = sf_main(["--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir), "lanes", "--json"])
+    assert rc == 0
+    lanes_out = json.loads(capsys.readouterr().out)
+    lane_ids = {r["lane_id"] for r in lanes_out["lanes"]}
+    assert {"codex-1", "agy-default"} <= lane_ids
+
+    # 2. sf run --dry-run
+    rc = sf_main([
+        "--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir),
+        "run", "-m", "astra", "-C", str(repo), "--dry-run", "Say hi",
+    ])
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["dry_run"] is True
+    assert plan["provider"] == "codex"
+    assert plan["lane"] == "codex-1"
+    assert plan["worktree"] is False
+
+    # 3. sf run -d + sf wait using a tiny fake codex binary
+    fake_codex = tmp_path / "fake-codex"
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "out = args[args.index('-o') + 1]\n"
+        "Path(out).write_text('Detached hello!\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_codex, 0o755)
+    monkeypatch.setenv("SF_CODEX_BIN", str(fake_codex))
+
+    rc = sf_main([
+        "--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir),
+        "run", "-m", "astra", "-C", str(repo), "-d", "--json", "Run detached",
+    ])
+    assert rc == 0
+    started = json.loads(capsys.readouterr().out)
+    run_id = started["run_id"]
+
+    rc = sf_main([
+        "--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir),
+        "wait", run_id, "--timeout", "15", "--json",
+    ])
+    assert rc == 0
+    waited = json.loads(capsys.readouterr().out)
+    assert waited["status"] == "ok"
+    assert waited["lane_id"] == "codex-1"
+    assert Path(waited["result_path"]).read_text().strip() == "Detached hello!"
+
+    # 4. sf status --json
+    rc = sf_main(["--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir), "status", "--json"])
+    assert rc == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["cache_bytes"] < 100 * 1024
+    assert any(r["run_id"] == run_id for r in status_out["recent_runs"])
+
+
+def test_thin_package_respects_launch_env_subfleet_name_invariant():
+    """Ensure subfleet/thin never spells an unregistered SUBFLEET_* variable name."""
+    known = (
+        launch_env.ALLOWED_NAMES
+        | launch_env.TEST_SESSION_NAMES
+        | launch_env.LAUNCH_NAMES
+        | launch_env.RETIRED_NAMES
+        | launch_env.LOCAL_TOOL_NAMES
+        | launch_env.HARNESS_NAMES
+    )
+    pattern = re.compile(r"SUBFLEET_[A-Z0-9_]*[A-Z0-9]", re.ASCII)
+    thin_dir = Path(launch_env.__file__).resolve().parent / "thin"
+    unknown: dict[str, set[str]] = {}
+    for py_file in sorted(thin_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if pattern.fullmatch(node.value) and node.value not in known:
+                    unknown.setdefault(node.value, set()).add(py_file.name)
+    assert unknown == {}
