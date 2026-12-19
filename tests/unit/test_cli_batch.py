@@ -172,6 +172,26 @@ def three_jobs(tmp_path, defaults, jobs):
     return path
 
 
+def test_disk_flag_and_batch_override(tmp_path, batch_client):
+    path = three_jobs(tmp_path, {"model": "mock-model"}, [{}, {"disk_gb": 2}, {"disk_gb": 0.125}])
+    assert cli.main(["run", "--disk-gb", "1.25", "--batch", str(path), "-d"]) == Exit.OK
+    assert [call.args[1]["disk_gb"] for call in batch_client.call_settled.call_args_list] == [1.25, 2, 0.125]
+
+
+@pytest.mark.parametrize("bad", [None, True, "1", 0, -1, float("nan"), float("inf")])
+def test_bad_batch_disk_peak_is_not_sent(tmp_path, batch_client, bad):
+    path = three_jobs(tmp_path, {"model": "mock-model"}, [{}, {"disk_gb": bad}, {}])
+    assert cli.main(["run", "--batch", str(path), "-d"]) == Exit.INVALID_INPUT
+    assert not batch_client.mock_calls
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "nan", "inf"])
+def test_bad_disk_flag_is_not_sent(batch_client, capsys, bad):
+    assert cli.main(["run", "-m", "astra", "--disk-gb", bad, "-d", "read"]) == Exit.INVALID_INPUT
+    assert "--disk-gb" in capsys.readouterr().err
+    assert not batch_client.mock_calls
+
+
 @pytest.fixture(params=[
     ({"model": "mock-model"}, [{}, {"model": ""}, {}], "jobs[2]: unknown pinned model ''"),
     ({"model": ""}, [{"model": "override"}, {}, {}], "defaults: unknown pinned model ''"),

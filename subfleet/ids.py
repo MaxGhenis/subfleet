@@ -109,6 +109,7 @@ def payload_digest(prompt: bytes | Mapping[str, Any], *, workdir: str | Path | N
                    push_remote: str | None = None, needs_shell: bool = False,
                    provider_qos: str | None = None,
                    waiting_session: str | None = None,
+                   disk_gb: float | None = None,
                    review_subject: str | None = None, review_round: int | None = None,
                    allow_same_family: bool = False) -> str:
     """Hash the exact C-6.2 payload, excluding caller identity and display name.
@@ -151,6 +152,8 @@ def payload_digest(prompt: bytes | Mapping[str, Any], *, workdir: str | Path | N
             payload["provider_qos"] = provider_qos
         if waiting_session is not None:
             payload["waiting_session"] = waiting_session
+        if disk_gb is not None:
+            payload["disk_gb"] = float(disk_gb)
         if push_branch is not None:
             payload.update(push_branch=push_branch, push_remote=push_remote)
         if review_subject is not None:
