@@ -160,7 +160,7 @@ class ThinRunResult:
     """Structured outcome of a thin run (strictly <=4 KB when serialized as receipt.json)."""
 
     run_id: str
-    status: str  # "ok" | "failed" | "timeout" | "no_lane"
+    status: str  # "ok" | "failed" | "timeout" | "no_lane" | "refused" | "busy" | "write_stop" | "paused"
     exit_code: int
     provider: str
     model_alias: str

@@ -1832,3 +1832,444 @@ def test_carbon_r2_regression_guards(tmp_path: Path, monkeypatch: pytest.MonkeyP
     sym.symlink_to(account_home / ".cache" / "subfleet-thin")
     with pytest.raises(PersonalPathRefused):
         resolve_thin_cache_dir(str(sym))
+
+
+# ---------------------------------------------------------------------------
+# 10. PR #477 safety: Codex single-use refresh token protection (daemon refusal
+#     + full-run login lease) and host WRITE_STOP / sf pause / active-run gates
+# ---------------------------------------------------------------------------
+
+
+def _make_codex_runner(reply: str = "OK\n"):
+    def runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_text(reply, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"type":"turn.completed"}\n', stderr="")
+
+    return runner
+
+
+def test_codex_refuses_daemon_owned_lanes_fail_closed_across_lock_socket_db_and_cross_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import shutil
+    import socket
+    import sqlite3
+    import tempfile
+    import subfleet.thin.router as thin_router
+    from subfleet.client import Client
+    from subfleet.thin.env import CODEX_LOGIN_LEASE_NAME
+    from subfleet.thin.router import codex_lane_daemon_block_reason, is_subfleetd_active, rank_lanes_detailed
+
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    model = ModelSpec("astra", "codex", "gpt-6.3-astra", "low")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    sf_home = tmp_path / "sf-live"
+    sf_home.mkdir()
+    lane_home = _make_codex_lane_home(sf_home / "lanes", "codex-2")
+    lane = ThinLane("codex-2", "codex", "codex:2", str(lane_home), "home", home=str(lane_home))
+
+    # 1. Live daemon.lock (alive=True) refuses even under explicit --lane pin;
+    #    never reads auth.json, never creates .sf-codex-login.lock, never spawns codex.
+    (sf_home / "daemon.lock").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    monkeypatch.setattr(Client, "holder_report", lambda self, **kw: (os.getpid(), True, "running", "S"))
+    active, why = is_subfleetd_active(sf_home)
+    assert active is True and "holds" in (why or "")
+
+    ranked, refusals = rank_lanes_detailed([lane], model, subfleet_home=sf_home, lane_pin="codex-2")
+    assert ranked == []
+    assert "codex-2" in refusals and "single-use refresh token" in refusals["codex-2"]
+
+    spawned: list[list[str]] = []
+    res = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=model, sandbox="read-only", lane_pin="codex-2"),
+        subfleet_home=sf_home,
+        cache_dir=tmp_path / "cache-1",
+        lanes=[lane],
+        policy=policy,
+        proc_runner=lambda cmd, **kw: (spawned.append(cmd), _make_codex_runner()(cmd, **kw))[1],
+    )
+    assert res.status == "refused"
+    assert res.exit_code == 2
+    assert "single-use refresh token" in (res.error or "")
+    assert spawned == []
+    assert not (lane_home / CODEX_LOGIN_LEASE_NAME).exists()
+
+    # Cross-home bypass attempt: --subfleet-home points at an empty dir while lane.home
+    # (or a symlink to it) sits under sf_home/lanes/ where subfleetd is live -> STILL refused!
+    empty_sf = tmp_path / "sf-decoy"
+    empty_sf.mkdir()
+    sym_home = tmp_path / "sym-codex-2"
+    sym_home.symlink_to(lane_home)
+    sym_lane = ThinLane("codex-2", "codex", "codex:2", str(sym_home), "home", home=str(sym_home))
+    assert codex_lane_daemon_block_reason(sym_lane, empty_sf) is not None
+
+    # Non-Codex providers (agy, claude) are NOT blocked by Codex daemon refusal.
+    agy_lane = ThinLane("agy-default", "agy", "agy:default", "agy-cli", "cli")
+    claude_lane = ThinLane("claude-1", "claude", "claude:1", "tok", "keychain-token")
+    assert codex_lane_daemon_block_reason(agy_lane, sf_home) is None
+    assert codex_lane_daemon_block_reason(claude_lane, sf_home) is None
+
+    # 2. Unverifiable daemon.lock (alive=None) fails closed!
+    monkeypatch.setattr(Client, "holder_report", lambda self, **kw: (None, None, "corrupt lock", None))
+    active_u, why_u = is_subfleetd_active(sf_home)
+    assert active_u is True and "unverifiable" in (why_u or "")
+    assert codex_lane_daemon_block_reason(lane, sf_home) is not None
+
+    # 3. Provably dead stale daemon.lock (alive=False) with no live socket -> allowed!
+    monkeypatch.setattr(Client, "holder_report", lambda self, **kw: (999999, False, "gone", None))
+    active_dead, _ = is_subfleetd_active(sf_home)
+    assert active_dead is False
+    assert codex_lane_daemon_block_reason(lane, sf_home) is None
+
+    # 4. Active listening daemon.sock (even without daemon.lock!) fails closed!
+    (sf_home / "daemon.lock").unlink()
+    sock_root = Path(tempfile.mkdtemp(prefix="sf-sock-"))
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock_path = sock_root / "daemon.sock"
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        active_s, why_s = is_subfleetd_active(sock_root)
+        assert active_s is True and "socket" in (why_s or "")
+        sock_lane = ThinLane("codex-2", "codex", "codex:2", str(lane_home), "home", home=str(lane_home))
+        assert codex_lane_daemon_block_reason(sock_lane, sock_root) is not None
+    finally:
+        srv.close()
+        shutil.rmtree(sock_root, ignore_errors=True)
+
+    # 5. Active attempt or lane slot lease in state.sqlite3 (even without daemon.lock)
+    #    refuses that Codex lane while leaving unrelated Codex lanes usable!
+    conn = sqlite3.connect(sf_home / "state.sqlite3")
+    conn.executescript(
+        """
+        CREATE TABLE attempts (attempt_id TEXT PRIMARY KEY, lane_id TEXT, state TEXT);
+        CREATE TABLE leases (lease_key TEXT PRIMARY KEY, holder TEXT);
+        INSERT INTO attempts VALUES ('a1', 'codex-2', 'running');
+        INSERT INTO leases VALUES ('lane:codex-3:slot:0', 'probe:1');
+        """
+    )
+    conn.commit()
+    conn.close()
+    lane_3 = ThinLane("codex-3", "codex", "codex:3", str(tmp_path / "l3"), "home", home=str(tmp_path / "l3"))
+    lane_4 = ThinLane("codex-4", "codex", "codex:4", str(tmp_path / "l4"), "home", home=str(tmp_path / "l4"))
+    assert codex_lane_daemon_block_reason(lane, sf_home) is not None
+    assert codex_lane_daemon_block_reason(lane_3, sf_home) is not None
+    assert codex_lane_daemon_block_reason(lane_4, sf_home) is None
+
+    # 6. TOCTOU defense: if subfleetd becomes active AFTER rank_lanes_detailed and BEFORE
+    #    _execute_single_attempt, the pre-launch re-check still refuses fail-closed!
+    sf_toctou = tmp_path / "sf-toctou"
+    sf_toctou.mkdir()
+    h_toctou = _make_codex_lane_home(sf_toctou / "lanes", "codex-9")
+    lane_toctou = ThinLane("codex-9", "codex", "codex:9", str(h_toctou), "home", home=str(h_toctou))
+    calls = {"n": 0}
+    orig_check = thin_router.codex_lane_daemon_block_reason
+
+    def flip_active(ln: ThinLane, root: Path | None, **kw: Any) -> str | None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None  # rank_lanes_detailed sees daemon down
+        return "refusing Codex lane codex-9: subfleetd started mid-launch"
+
+    monkeypatch.setattr(thin_router, "codex_lane_daemon_block_reason", flip_active)
+    import subfleet.thin.runner as thin_runner
+
+    monkeypatch.setattr(thin_runner, "codex_lane_daemon_block_reason", flip_active)
+    spawned_t: list[list[str]] = []
+    res_t = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=model, sandbox="read-only"),
+        subfleet_home=sf_toctou,
+        cache_dir=tmp_path / "cache-toctou",
+        lanes=[lane_toctou],
+        policy=policy,
+        proc_runner=lambda cmd, **kw: (spawned_t.append(cmd), _make_codex_runner()(cmd, **kw))[1],
+    )
+    assert res_t.status == "refused"
+    assert res_t.exit_code == 2
+    assert spawned_t == []
+    assert res_t.attempts and res_t.attempts[0].outcome == "daemon_owned"
+    assert not (h_toctou / CODEX_LOGIN_LEASE_NAME).exists()
+    monkeypatch.setattr(thin_router, "codex_lane_daemon_block_reason", orig_check)
+
+
+def test_thin_codex_home_login_lease_serializes_single_use_refresh_tokens_and_fails_over(tmp_path: Path):
+    import threading
+    import time
+    from subfleet.thin.env import CodexLoginLeaseBusyError, is_codex_login_leased
+
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    model = ModelSpec("astra", "codex", "gpt-6.3-astra", "low")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    h1 = _make_codex_lane_home(tmp_path / "lanes", "codex-1", access_token="acc-1", last_refresh="2026-12-19T01:00:00Z")
+    h2 = _make_codex_lane_home(tmp_path / "lanes", "codex-2", access_token="acc-2", last_refresh="2026-12-19T01:00:00Z")
+    lane1 = ThinLane("codex-1", "codex", "codex:1", str(h1), "home", home=str(h1))
+    lane2 = ThinLane("codex-2", "codex", "codex:2", str(h2), "home", home=str(h2))
+    sf_home = tmp_path / "sf-standalone"
+    sf_home.mkdir()
+
+    # Non-mutating check before any lease exists must not create lock files.
+    assert is_codex_login_leased(h1) is False
+    assert not (h1 / ".sf-codex-login.lock").exists()
+
+    # While Holder 1 holds codex-1's exclusive login lease:
+    # - Holder 2 non-blocking immediately gets CodexLoginLeaseBusyError.
+    # - Auto-routed execute_thin_run skips codex-1 (zero auth cooldown!) and runs on codex-2.
+    # - Pinned execute_thin_run(--lane codex-1) returns status="busy" with zero auth cooldown.
+    with ThinCodexHome(h1):
+        assert is_codex_login_leased(h1) is True
+        with pytest.raises(CodexLoginLeaseBusyError):
+            with ThinCodexHome(h1):
+                pass
+
+        cache_auto = tmp_path / "cache-auto"
+        res_auto = execute_thin_run(
+            ThinRunRequest(prompt="Hi", workdir=repo, model=model, sandbox="read-only", max_failovers=0),
+            subfleet_home=sf_home,
+            cache_dir=cache_auto,
+            lanes=[lane1, lane2],
+            policy=policy,
+            proc_runner=_make_codex_runner("FROM_CODEX_2\n"),
+        )
+        assert res_auto.status == "ok"
+        assert res_auto.lane_id == "codex-2"
+        # codex-1 must NOT have been penalized with an auth/quota cooldown.
+        assert ThinStateStore(cache_auto).load().get("cooldowns", {}) == {}
+
+        cache_pin = tmp_path / "cache-pin"
+        res_pin = execute_thin_run(
+            ThinRunRequest(prompt="Hi", workdir=repo, model=model, sandbox="read-only", lane_pin="codex-1"),
+            subfleet_home=sf_home,
+            cache_dir=cache_pin,
+            lanes=[lane1, lane2],
+            policy=policy,
+            proc_runner=_make_codex_runner("SHOULD_NOT_RUN\n"),
+        )
+        assert res_pin.status == "busy"
+        assert res_pin.exit_code == 2
+        assert res_pin.attempts and res_pin.attempts[0].outcome == "lane_busy"
+        assert ThinStateStore(cache_pin).load().get("cooldowns", {}) == {}
+
+    assert is_codex_login_leased(h1) is False
+
+    # Concurrent serialization proof: Holder 1 rotates single-use refresh token ref-1 -> ref-2
+    # while Holder 2 waits on the login lease. Holder 2 MUST observe ref-2 (never stale ref-1).
+    holder1_entered = threading.Event()
+    holder2_seen_refresh: list[str] = []
+    errors: list[BaseException] = []
+
+    def holder1() -> None:
+        try:
+            with ThinCodexHome(h1) as eph:
+                holder1_entered.set()
+                time.sleep(0.15)
+                rotated = {
+                    "last_refresh": "2026-12-19T05:00:00Z",
+                    "tokens": {"access_token": "acc-rotated", "refresh_token": "ref-2-single-use"},
+                }
+                (eph / "auth.json").write_text(json.dumps(rotated), encoding="utf-8")
+        except BaseException as exc:
+            errors.append(exc)
+
+    def holder2() -> None:
+        try:
+            assert holder1_entered.wait(timeout=5.0)
+            with ThinCodexHome(h1, lease_wait_s=5.0) as eph:
+                seeded = json.loads((eph / "auth.json").read_text(encoding="utf-8"))
+                holder2_seen_refresh.append(seeded["tokens"]["refresh_token"])
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=holder1)
+    t2 = threading.Thread(target=holder2)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert errors == []
+    assert holder2_seen_refresh == ["ref-2-single-use"]
+
+    # Lease must also be released cleanly if __enter__ fails (missing auth.json).
+    broken_home = tmp_path / "lanes" / "codex-broken"
+    broken_home.mkdir(parents=True)
+    with pytest.raises(FileNotFoundError):
+        with ThinCodexHome(broken_home):
+            pass
+    assert is_codex_login_leased(broken_home) is False
+
+
+def test_host_write_stop_central_pause_resume_and_active_run_visibility(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    from subfleet.thin.gates import list_active_runs, register_active_run
+
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    model = ModelSpec("neon", "agy", "gemini-4-neon-high", "high")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    sf_home = tmp_path / "sf-home"
+    sf_home.mkdir()
+    cache_dir = tmp_path / "cache"
+    ws_file = tmp_path / "WRITE_STOP"
+    monkeypatch.setenv("SF_WRITE_STOP_PATH", str(ws_file))
+
+    # 1. WRITE_STOP active -> refuses foreground run AND detached sf run -d with exit_code=3,
+    #    creating zero worktrees and leaving user --out untouched!
+    ws_file.write_text("34.8 GB free (< 35.0 GB stop)\n", encoding="utf-8")
+    out_file = tmp_path / "deliverable.md"
+    out_file.write_text("KEEP_ME\n", encoding="utf-8")
+    spawned: list[list[str]] = []
+    res_ws = execute_thin_run(
+        ThinRunRequest(
+            prompt="Hi", workdir=repo, model=model, sandbox="read-only", worktree=True, out_path=out_file
+        ),
+        subfleet_home=sf_home,
+        cache_dir=cache_dir,
+        policy=policy,
+        proc_runner=lambda cmd, **kw: (spawned.append(cmd), subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr=""))[1],
+    )
+    assert res_ws.status == "write_stop"
+    assert res_ws.exit_code == 3
+    assert "WRITE_STOP" in (res_ws.error or "")
+    assert spawned == []
+    assert out_file.read_text(encoding="utf-8") == "KEEP_ME\n"
+
+    # Detached launch must also refuse immediately under WRITE_STOP without spawning a child.
+    rc_det_ws = sf_main(
+        [
+            "--subfleet-home",
+            str(sf_home),
+            "--cache-dir",
+            str(cache_dir),
+            "run",
+            "Hi",
+            "-m",
+            "neon",
+            "-C",
+            str(repo),
+            "-d",
+            "--json",
+        ]
+    )
+    assert rc_det_ws == 3
+    det_payload = json.loads(capsys.readouterr().out)
+    assert det_payload["status"] == "write_stop"
+    ws_file.unlink()
+
+    # 2. Central `sf pause` / `sf status` / `sf resume` flow!
+    rc_pause = sf_main(
+        ["--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir), "pause", "--reason", "fleet-ops hold", "--json"]
+    )
+    assert rc_pause == 0
+    pause_out = json.loads(capsys.readouterr().out)
+    assert pause_out["paused"] is True and pause_out["reason"] == "fleet-ops hold"
+
+    res_paused = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=model, sandbox="read-only"),
+        subfleet_home=sf_home,
+        cache_dir=cache_dir,
+        policy=policy,
+        proc_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr=""),
+    )
+    assert res_paused.status == "paused"
+    assert res_paused.exit_code == 3
+    assert "fleet-ops hold" in (res_paused.error or "")
+
+    rc_resume = sf_main(["--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir), "resume", "--json"])
+    assert rc_resume == 0
+    assert json.loads(capsys.readouterr().out)["was_paused"] is True
+
+    # 3. Live active-run visibility during execution + automatic cleanup + stale-PID reaping.
+    observed_active: list[list[dict[str, Any]]] = []
+
+    def observing_agy_runner(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        observed_active.append(list_active_runs(cache_dir))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"status": "SUCCESS", "response": "VISIBLE OK"}),
+            stderr="",
+        )
+
+    res_ok = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=model, sandbox="read-only"),
+        subfleet_home=sf_home,
+        cache_dir=cache_dir,
+        policy=policy,
+        proc_runner=observing_agy_runner,
+    )
+    assert res_ok.status == "ok"
+    assert len(observed_active) == 1 and len(observed_active[0]) == 1
+    live_entry = observed_active[0][0]
+    assert live_entry["run_id"] == res_ok.run_id
+    assert live_entry["lane_id"] == "agy-default"
+    assert live_entry["pid"] == os.getpid()
+    assert "account_key" not in live_entry
+    # Cleaned up automatically on exit!
+    assert list_active_runs(cache_dir) == []
+
+    # Stale active marker with a dead PID is reaped cleanly by `sf status --json`.
+    stale_marker = register_active_run(
+        cache_dir,
+        run_id="sf-stale-dead",
+        provider="agy",
+        model_alias="neon",
+        model_id="gemini-4-neon-high",
+        sandbox="read-only",
+        workdir=str(repo),
+        lane_id="agy-default",
+        pid=999_999_999,
+    )
+    assert stale_marker.is_file()
+    rc_st = sf_main(["--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir), "status", "--json"])
+    assert rc_st == 0
+    st_data = json.loads(capsys.readouterr().out)
+    assert st_data["active_runs"] == []
+    assert st_data["gates"]["paused"] is False
+    assert st_data["gates"]["write_stop_active"] is False
+    assert not stale_marker.exists()
+
+
+def test_sf_lanes_reports_daemon_owned_and_leased_codex_states(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    from subfleet.client import Client
+
+    sf_home = tmp_path / "sf-lanes-view"
+    sf_home.mkdir()
+    h1 = _make_codex_lane_home(sf_home / "lanes", "codex-1")
+    h2 = _make_codex_lane_home(sf_home / "lanes", "codex-2")
+    (sf_home / "lanes.json").write_text(
+        json.dumps(
+            {
+                "lanes": [
+                    {"lane_id": "codex-1", "provider": "codex", "account_key": "codex:1", "home": str(h1), "owner": "v2"},
+                    {"lane_id": "codex-2", "provider": "codex", "account_key": "codex:2", "home": str(h2), "owner": "v2"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / "cache-lanes"
+
+    # Case A: subfleetd active -> sf lanes marks Codex lanes daemon_owned=True.
+    (sf_home / "daemon.lock").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    monkeypatch.setattr(Client, "holder_report", lambda self, **kw: (os.getpid(), True, "running", "S"))
+    rc = sf_main(["--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir), "lanes", "--provider", "codex", "--json"])
+    assert rc == 0
+    rows = json.loads(capsys.readouterr().out)["lanes"]
+    assert all(r["daemon_owned"] is True for r in rows)
+
+    # Case B: subfleetd stopped + codex-1 login leased -> sf lanes shows codex-1 leased, codex-2 ready.
+    (sf_home / "daemon.lock").unlink()
+    with ThinCodexHome(h1):
+        rc2 = sf_main(["--subfleet-home", str(sf_home), "--cache-dir", str(cache_dir), "lanes", "--provider", "codex", "--json"])
+        assert rc2 == 0
+        rows2 = {r["lane_id"]: r for r in json.loads(capsys.readouterr().out)["lanes"]}
+        assert rows2["codex-1"]["daemon_owned"] is False
+        assert rows2["codex-1"]["login_leased"] is True
+        assert rows2["codex-2"]["login_leased"] is False

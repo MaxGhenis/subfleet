@@ -3,7 +3,9 @@
 Commands:
 - `sf run`    — execute a prompt in-place (default) or in an auto-cleaned `--worktree`
 - `sf lanes`  — inspect multi-account Claude, Codex, and Antigravity lanes
-- `sf status` — show recent thin runs, lane availability, and cache footprint
+- `sf status` — show active & recent thin runs, host gates, lane availability, and cache footprint
+- `sf pause`  — pause new thin runs centrally across sessions
+- `sf resume` — resume thin runs after `sf pause`
 - `sf wait`   — wait for a `--detach`ed thin run receipt without any daemon
 """
 
@@ -20,6 +22,15 @@ from typing import Any, Sequence
 
 from ..policy import PolicyError
 from .artifacts import _atomic_write_text, list_saved_runs, reserve_run_dir, write_run_artifacts
+from .env import is_codex_login_leased
+from .gates import (
+    check_launch_gates,
+    clear_thin_pause,
+    gate_status,
+    list_active_runs,
+    pid_alive,
+    set_thin_pause,
+)
 from .models import (
     ThinRunRequest,
     ThinRunResult,
@@ -32,6 +43,7 @@ from .router import (
     ThinStateStore,
     _active_thin_cooldown,
     _cached_headroom_for_model,
+    codex_lane_daemon_block_reason,
     load_lanes,
     probe_lane_live,
     read_offline_quota,
@@ -107,7 +119,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 0
 
     if args.detach:
-        return _spawn_detached(args, cache_dir=cache_dir, artifacts_dir=artifacts_dir)
+        return _spawn_detached(args, cache_dir=cache_dir, policy=policy, artifacts_dir=artifacts_dir)
 
     prompt = _read_prompt(args)
     if getattr(args, "cleanup_prompt", False) and args.prompt_file:
@@ -142,7 +154,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
 
     # Detached child without --out must preserve full deliverables >32 KB in deliverable.md.
-    preserve_full = bool(getattr(args, "cleanup_prompt", False) and request.out_path is None)
+    is_detached_child = bool(getattr(args, "cleanup_prompt", False))
+    preserve_full = bool(is_detached_child and request.out_path is None)
 
     try:
         result = execute_thin_run(
@@ -151,6 +164,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             cache_dir=cache_dir,
             policy=policy,
             preserve_full_result=preserve_full,
+            detached=is_detached_child,
         )
     except Exception as exc:
         if args.run_id:
@@ -199,7 +213,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return result.exit_code
 
 
-def _spawn_detached(args: argparse.Namespace, *, cache_dir: Path, artifacts_dir: Path | None = None) -> int:
+def _spawn_detached(
+    args: argparse.Namespace,
+    *,
+    cache_dir: Path,
+    policy: dict[str, Any] | None = None,
+    artifacts_dir: Path | None = None,
+) -> int:
+    gate_kind, gate_msg = check_launch_gates(cache_dir, policy=policy)
+    if gate_kind is not None:
+        if args.json:
+            print(json.dumps({"status": gate_kind, "exit_code": 3, "error": gate_msg}, sort_keys=True))
+        else:
+            print(f"sf error: {gate_msg}", file=sys.stderr)
+        return 3
+
     workdir = Path(args.workdir).expanduser().resolve()
     if not workdir.is_dir():
         raise FileNotFoundError(f"workdir does not exist: {workdir}")
@@ -337,6 +365,8 @@ def _cmd_lanes(args: argparse.Namespace) -> int:
     offline_hr, offline_cl = read_offline_quota(sf_home)
     now = time.time()
 
+    daemon_cache: dict[Path, tuple[bool, str | None]] = {}
+    active_lanes_cache: dict[Path, set[str]] = {}
     rows: list[dict[str, Any]] = []
     for ln in lanes:
         cooled_until, cd_reason = _active_thin_cooldown(
@@ -344,6 +374,19 @@ def _cmd_lanes(args: argparse.Namespace) -> int:
         )
         if ln.lane_id in offline_cl and (cooled_until is None or offline_cl[ln.lane_id][0] > cooled_until):
             cooled_until, cd_reason = offline_cl[ln.lane_id]
+
+        daemon_block = codex_lane_daemon_block_reason(
+            ln,
+            sf_home,
+            _daemon_cache=daemon_cache,
+            _active_lanes_cache=active_lanes_cache,
+        )
+        raw_home = (
+            ln.home
+            or (ln.credential_ref if ln.credential_kind == "home" else "")
+            or ""
+        ).strip()
+        leased = bool(ln.provider == "codex" and raw_home and is_codex_login_leased(Path(raw_home)))
 
         hr = _cached_headroom_for_model(
             readings.get(ln.lane_id),
@@ -364,26 +407,43 @@ def _cmd_lanes(args: argparse.Namespace) -> int:
                 "headroom": hr,
                 "cooldown": cd_reason,
                 "cooldown_remaining_s": int(cooled_until - now) if cooled_until else 0,
+                "daemon_owned": daemon_block is not None,
+                "daemon_block_reason": daemon_block,
+                "login_leased": leased,
             }
         )
 
     if args.json:
         print(json.dumps({"lanes": rows}, sort_keys=True))
     else:
-        print(f"{'LANE':<14} {'PROVIDER':<8} {'STATE':<10} {'HEADROOM':<10} {'ACCOUNT'}")
+        print(f"{'LANE':<14} {'PROVIDER':<8} {'STATE':<14} {'HEADROOM':<10} {'ACCOUNT'}")
         for r in rows:
-            st = "disabled" if not r["enabled"] else (f"cool:{r['cooldown']}" if r["cooldown"] else ("desktop" if r["desktop"] else "ready"))
+            if not r["enabled"]:
+                st = "disabled"
+            elif r["daemon_owned"]:
+                st = "daemon-owned"
+            elif r["login_leased"]:
+                st = "leased"
+            elif r["cooldown"]:
+                st = f"cool:{r['cooldown']}"
+            elif r["desktop"]:
+                st = "desktop"
+            else:
+                st = "ready"
             hr_str = f"{int(round(r['headroom'] * 100))}%" if r["headroom"] is not None else "-"
-            print(f"{r['lane_id']:<14} {r['provider']:<8} {st:<10} {hr_str:<10} {r['account_key']}")
+            print(f"{r['lane_id']:<14} {r['provider']:<8} {st:<14} {hr_str:<10} {r['account_key']}")
     return 0
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
     sf_home = resolve_subfleet_home(args.subfleet_home)
     cache_dir = resolve_thin_cache_dir(args.cache_dir)
+    policy = load_effective_policy(sf_home)
     runs_dir = cache_dir / "runs"
     lanes = load_lanes(sf_home)
     runs = list_saved_runs(runs_dir, limit=args.last)
+    active = list_active_runs(cache_dir, prune_stale=True)
+    gates = gate_status(cache_dir, policy=policy)
     cache_bytes = _dir_size_bytes(cache_dir)
 
     by_provider: dict[str, int] = {}
@@ -395,6 +455,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "cache_dir": str(cache_dir),
         "cache_bytes": cache_bytes,
         "enabled_lanes": by_provider,
+        "gates": gates,
+        "active_runs": active,
         "recent_runs": runs,
     }
     if args.json:
@@ -402,8 +464,20 @@ def _cmd_status(args: argparse.Namespace) -> int:
     else:
         kb = cache_bytes / 1024.0
         lanes_summary = ", ".join(f"{k}={v}" for k, v in sorted(by_provider.items()))
-        print(f"sf thin status · lanes({lanes_summary}) · cache={kb:.1f} KB ({cache_dir})")
-        if not runs:
+        gate_flags: list[str] = []
+        if gates["write_stop_active"]:
+            gate_flags.append("WRITE_STOP")
+        if gates["paused"]:
+            gate_flags.append("PAUSED")
+        gate_note = f" · gates={'+'.join(gate_flags)}" if gate_flags else ""
+        print(f"sf thin status · lanes({lanes_summary}) · active={len(active)}{gate_note} · cache={kb:.1f} KB ({cache_dir})")
+        for ar in active:
+            print(
+                f"  ACTIVE {ar.get('run_id', '?'):<24} pid={ar.get('pid', '?'):<7} "
+                f"{ar.get('provider', '?')}:{ar.get('model_alias', '?'):<14} "
+                f"{ar.get('lane_id') or '-':<12} {ar.get('elapsed_s', 0)}s"
+            )
+        if not runs and not active:
             print("  no saved thin runs yet")
         for r in runs:
             print(
@@ -414,16 +488,37 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_pause(args: argparse.Namespace) -> int:
+    cache_dir = resolve_thin_cache_dir(args.cache_dir)
+    marker = set_thin_pause(cache_dir, reason=args.reason)
+    active = list_active_runs(cache_dir, prune_stale=True)
+    payload = {
+        "paused": True,
+        "pause_path": str(marker),
+        "reason": (args.reason or "").strip() or None,
+        "active_runs": active,
+    }
+    if args.json:
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        reason_note = f" ({payload['reason']})" if payload["reason"] else ""
+        print(f"sf paused new thin runs at {marker}{reason_note} (active_runs={len(active)})")
+    return 0
+
+
+def _cmd_resume(args: argparse.Namespace) -> int:
+    cache_dir = resolve_thin_cache_dir(args.cache_dir)
+    removed = clear_thin_pause(cache_dir)
+    payload = {"paused": False, "was_paused": removed}
+    if args.json:
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        print("sf resumed thin runs" if removed else "sf thin runs were not paused")
+    return 0
+
+
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+    return pid_alive(pid)
 
 
 def _detached_pid(run_dir: Path) -> int | None:
@@ -547,6 +642,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--last", type=int, default=15, help="Number of recent runs to show")
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=_cmd_status)
+
+    # sf pause
+    p_pause = sub.add_parser("pause", help="Centrally pause new thin runs across all sessions")
+    p_pause.add_argument("--reason", default=None, help="Optional reason recorded in the pause marker")
+    p_pause.add_argument("--json", action="store_true")
+    p_pause.set_defaults(func=_cmd_pause)
+
+    # sf resume
+    p_resume = sub.add_parser("resume", help="Resume thin runs after `sf pause`")
+    p_resume.add_argument("--json", action="store_true")
+    p_resume.set_defaults(func=_cmd_resume)
 
     # sf wait
     p_wait = sub.add_parser("wait", help="Wait for a detached thin run receipt")

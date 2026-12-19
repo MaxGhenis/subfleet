@@ -51,6 +51,7 @@ RECORDING = REPO / "tests" / "fixtures" / "lane_settings" / "argv-676906f85.json
 BASE_COMMIT = "676906f854f5"
 RECORDED = json.loads(RECORDING.read_text(encoding="utf-8"))["cases"]
 CASES = lsc.cases()
+RECORDED_CASES = [case for case in CASES if case["path"] in lsc.RECORDED_PATHS]
 READ_ONLY_CASES = [case for case in CASES if lsc.read_only(case)]
 WATCHDOG, OFF = lsc.WATCHDOG, lsc.OFF
 USER_ON = {"env": {WATCHDOG: "1"}}
@@ -99,8 +100,8 @@ def _settings(argv) -> dict:
 
 
 def test_the_grid_is_the_recording():
-    """The recording covers exactly the cases this module builds."""
-    assert sorted(map(lsc.case_id, CASES)) == sorted(RECORDED)
+    """The recording covers exactly the pre-thin cases; every path is present in CASES."""
+    assert sorted(map(lsc.case_id, RECORDED_CASES)) == sorted(RECORDED)
     assert {case["path"] for case in CASES} == set(lsc.PATHS)
 
 
@@ -130,7 +131,7 @@ def test_i2_every_other_setting_is_what_the_launch_had_before(case, built):
     assert settings == lsc.expected_settings(case)
 
 
-@pytest.mark.parametrize("case", CASES, ids=lsc.case_id)
+@pytest.mark.parametrize("case", RECORDED_CASES, ids=lsc.case_id)
 def test_differential_the_override_is_the_only_change_from_676906f85(case, built):
     """The new argv, the override taken back out of its one `--settings`, is the argv
     676906f85's builders made for the same inputs, flag for flag."""
@@ -214,6 +215,7 @@ INPUTS = st.one_of(
           resume=(False, True), tmp=(False, True)),
     _case("enroll"), _case("probe-turn", model=(lsc.HAIKU, lsc.MODEL, "claude-sonnet-5")),
     _case("probe-outcome"), _case("heal"),
+    _case("thin", sandbox=lsc.SANDBOXES, effort=EFFORTS_ALL),
 )
 
 
@@ -347,7 +349,7 @@ BUILDERS = {
     ("adapters/claude.py", "reconstruct_v1_argv"): set(),          # the v1 parity reference, not a launch
     ("conversations/claude_turn.py", "argv"): {"turn"},
     ("claude_cards.py", "heal_turn"): {"heal"},
-    ("thin/runner.py", "build_claude_command"): set(),             # thin runner; verified in test_thin_subfleet.py
+    ("thin/runner.py", "build_claude_command"): {"thin"},
 }
 
 

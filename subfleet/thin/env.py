@@ -8,19 +8,21 @@ Key design guarantees:
 2. Foreign/ambient API keys and OAuth tokens are always scrubbed before
    injecting ONLY the chosen lane's subscription credential.
 3. `ThinCodexHome` isolates Codex's `CODEX_HOME` into a per-run temp directory
-   seeded with only `auth.json` (mode 0600) and a read-only `config.toml` link.
-   All SQLite history/state (`thread_history_1.sqlite`, `state_5.sqlite`,
-   `sessions/`, `shell_snapshots/`) lands in temp and is deleted on exit; only
-   a genuinely refreshed `auth.json` is atomically synced back under `auth.lock`.
+   seeded with only `auth.json` (mode 0600) and a copied `config.toml`, while
+   holding an exclusive per-lane login lease (`.sf-codex-login.lock`) across the
+   entire read -> execute -> atomic refresh write-back lifecycle so two thin
+   runs can never share or burn a single-use Codex refresh token.
 """
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
 import stat
 import tempfile
+import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,9 +34,15 @@ from ..home_paths import PYTEST_MARKER, under_pytest
 from ..launch_env import SESSION_PROBE_NAMES, session_name
 from .models import ThinLane
 
+CODEX_LOGIN_LEASE_NAME = ".sf-codex-login.lock"
+
 
 class AuthSyncError(RuntimeError):
     """Raised when syncing a refreshed Codex auth.json back to persistent storage fails."""
+
+
+class CodexLoginLeaseBusyError(RuntimeError):
+    """Raised when another active sf run already holds this Codex lane's login lease."""
 
 #: Environment variables preserved for native-subagent parity (shared caches, toolchains, locale).
 SHARED_ENV_NAMES: frozenset[str] = frozenset({
@@ -314,59 +322,165 @@ def _atomic_write_private_bytes(target: Path, data: bytes, *, prefix: str) -> No
         raise
 
 
+def is_codex_login_leased(source_home: Path) -> bool:
+    """Return True if another active `sf` process currently holds this Codex lane's login lease.
+
+    Never creates or modifies files in `source_home`.
+    """
+    lease_path = Path(source_home).expanduser() / CODEX_LOGIN_LEASE_NAME
+    if not os.path.lexists(lease_path):
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lease_path, flags)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return True
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+
 class ThinCodexHome:
     """Ephemeral per-run `CODEX_HOME` that keeps `~/.subfleet/lanes/codex-N` at ~0 growth.
 
-    Copies only `auth.json` (mode `0600`) and optionally copies `config.toml`
-    into a temporary directory (never symlinking so the child cannot mutate the
-    persistent lane config). On exit, atomically syncs back `auth.json` ONLY if
-    Codex refreshed the OAuth token, then deletes the temporary directory
-    (discarding `thread_history_1.sqlite`, `state_5.sqlite`, `sessions/`,
-    `shell_snapshots/`, `log/`, etc.).
+    Holds an exclusive per-lane login lease (`.sf-codex-login.lock`) across the
+    entire read -> execute -> atomic refresh write-back lifecycle so two thin
+    runs can never share or burn a single-use Codex refresh token. Copies only
+    `auth.json` (mode `0600`) and optionally `config.toml` into a temporary
+    directory (never symlinking so the child cannot mutate persistent lane
+    config). On exit, atomically syncs back `auth.json` ONLY if Codex refreshed
+    the OAuth token, deletes the temporary directory (discarding
+    `thread_history_1.sqlite`, `state_5.sqlite`, `sessions/`,
+    `shell_snapshots/`, `log/`, etc.), and then releases the login lease.
     """
 
-    def __init__(self, source_home: Path) -> None:
+    def __init__(self, source_home: Path, *, lease_wait_s: float = 0.0) -> None:
         self.source_home = Path(source_home).expanduser().resolve()
+        self.lease_wait_s = max(0.0, float(lease_wait_s))
+        self._lease_fd: int | None = None
         self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
         self.path: Path | None = None
         self._initial_auth: dict[str, Any] | None = None
         self.auth_synced: bool = False
 
-    def __enter__(self) -> Path:
-        source_auth = self.source_home / "auth.json"
-        data = _read_regular_bytes(source_auth)
-        if data is None:
-            raise FileNotFoundError(f"Codex lane auth.json not found or not a regular file: {source_auth}")
-
-        self._tmpdir = tempfile.TemporaryDirectory(prefix="sf-codex-home-")
-        tmp_path = Path(self._tmpdir.name)
-        os.chmod(tmp_path, 0o700)
-
-        dst_auth = tmp_path / "auth.json"
-        _atomic_write_private_bytes(dst_auth, data, prefix=".auth.seed.")
-        self._initial_auth = _parse_auth_bytes(data)
-
-        # Copy config.toml if present (isolates persistent lane config from child writes).
-        source_cfg = self.source_home / "config.toml"
-        cfg_bytes = _read_regular_bytes(source_cfg)
-        if cfg_bytes is not None:
+    def _acquire_login_lease(self) -> int:
+        lease_path = self.source_home / CODEX_LOGIN_LEASE_NAME
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lease_path, flags, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"Codex login lease path is not a regular file: {lease_path}")
+            os.fchmod(fd, 0o600)
+            deadline = (time.monotonic() + self.lease_wait_s) if self.lease_wait_s > 0 else None
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    is_busy = isinstance(exc, BlockingIOError) or exc.errno in (
+                        errno.EAGAIN,
+                        errno.EWOULDBLOCK,
+                        errno.EACCES,
+                    )
+                    if not is_busy:
+                        raise
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining > 0:
+                            time.sleep(min(0.05, remaining))
+                            continue
+                    raise CodexLoginLeaseBusyError(
+                        f"Codex lane login lease for {self.source_home} is held by another active sf run"
+                    ) from None
             try:
-                _atomic_write_private_bytes(tmp_path / "config.toml", cfg_bytes, prefix=".cfg.seed.")
+                meta = json.dumps(
+                    {"pid": os.getpid(), "acquired_at": datetime.now(timezone.utc).isoformat()},
+                    sort_keys=True,
+                ).encode("utf-8") + b"\n"
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, meta)
             except OSError:
                 pass
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
 
-        self.path = tmp_path
-        return tmp_path
+    def _release_login_lease(self) -> None:
+        fd = self._lease_fd
+        if fd is None:
+            return
+        self._lease_fd = None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    def __enter__(self) -> Path:
+        self._lease_fd = self._acquire_login_lease()
+        try:
+            source_auth = self.source_home / "auth.json"
+            data = _read_regular_bytes(source_auth)
+            if data is None:
+                raise FileNotFoundError(
+                    f"Codex lane auth.json not found or not a regular file: {source_auth}"
+                )
+
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="sf-codex-home-")
+            tmp_path = Path(self._tmpdir.name)
+            os.chmod(tmp_path, 0o700)
+
+            dst_auth = tmp_path / "auth.json"
+            _atomic_write_private_bytes(dst_auth, data, prefix=".auth.seed.")
+            self._initial_auth = _parse_auth_bytes(data)
+
+            # Copy config.toml if present (isolates persistent lane config from child writes).
+            source_cfg = self.source_home / "config.toml"
+            cfg_bytes = _read_regular_bytes(source_cfg)
+            if cfg_bytes is not None:
+                try:
+                    _atomic_write_private_bytes(tmp_path / "config.toml", cfg_bytes, prefix=".cfg.seed.")
+                except OSError:
+                    pass
+
+            self.path = tmp_path
+            return tmp_path
+        except BaseException:
+            if self._tmpdir is not None:
+                self._tmpdir.cleanup()
+                self._tmpdir = None
+            self.path = None
+            self._release_login_lease()
+            raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         try:
             if self.path is not None:
                 self._maybe_sync_refreshed_auth(self.path / "auth.json")
         finally:
-            if self._tmpdir is not None:
-                self._tmpdir.cleanup()
-                self._tmpdir = None
-            self.path = None
+            try:
+                if self._tmpdir is not None:
+                    self._tmpdir.cleanup()
+                    self._tmpdir = None
+                self.path = None
+            finally:
+                self._release_login_lease()
 
     def _maybe_sync_refreshed_auth(self, ephemeral_auth: Path) -> None:
         # Read once as a regular file (rejects symlinks/FIFOs in child-writable CODEX_HOME).

@@ -30,7 +30,19 @@ from .artifacts import (
     stage_run_files,
     write_run_artifacts,
 )
-from .env import AuthSyncError, ThinCodexHome, build_thin_env, resolve_lane_credential
+from .env import (
+    AuthSyncError,
+    CodexLoginLeaseBusyError,
+    ThinCodexHome,
+    build_thin_env,
+    resolve_lane_credential,
+)
+from .gates import (
+    check_launch_gates,
+    gate_status,
+    register_active_run,
+    unregister_active_run,
+)
 from .models import (
     AttemptRecord,
     ModelSpec,
@@ -43,10 +55,12 @@ from .router import (
     DEFAULT_AUTH_COOLDOWN_S,
     DEFAULT_QUOTA_COOLDOWN_S,
     ThinStateStore,
+    codex_lane_daemon_block_reason,
     default_subfleet_home,
     default_thin_cache_dir,
     load_lanes,
     rank_lanes,
+    rank_lanes_detailed,
 )
 
 EMPTY_MCP_CONFIG = '{"mcpServers":{}}'
@@ -106,6 +120,10 @@ _MODEL_CAPACITY_RE = re.compile(
 
 class _LaneSetupError(RuntimeError):
     """Per-lane credential or home setup failure (eligible for cooldown & failover)."""
+
+
+class _CodexDaemonOwnedError(RuntimeError):
+    """Codex lane is owned/opened by an active subfleetd daemon (fail-closed refusal)."""
 
 
 def find_provider_binary(provider: str) -> str:
@@ -443,13 +461,15 @@ def plan_thin_run(
     subfleet_home: Path | None = None,
     cache_dir: Path | None = None,
     lanes: Sequence[ThinLane] | None = None,
+    write_stop_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build a side-effect-free dry-run plan describing the exact launch."""
     sf_home = default_subfleet_home() if subfleet_home is None else Path(subfleet_home)
     c_dir = default_thin_cache_dir() if cache_dir is None else Path(cache_dir)
     state_store = ThinStateStore(c_dir)
+    eff_policy = load_effective_policy(sf_home)
     all_lanes = list(lanes) if lanes is not None else load_lanes(sf_home)
-    ranked = rank_lanes(
+    ranked, daemon_refusals = rank_lanes_detailed(
         all_lanes,
         request.model,
         state_store=state_store,
@@ -464,7 +484,6 @@ def plan_thin_run(
     resolved_workdir = request.workdir.expanduser().resolve()
     planned_exec_dir = Path("<temp-worktree>") if request.worktree else resolved_workdir
     if provider == "codex":
-        eff_policy = load_effective_policy(sf_home)
         argv = build_codex_command(
             codex_bin=binary,
             model=request.model,
@@ -506,6 +525,8 @@ def plan_thin_run(
         "account_key": chosen.lane.account_key if chosen else None,
         "headroom": chosen.headroom if chosen else None,
         "candidate_lanes": [r.lane.lane_id for r in ranked[:6]],
+        "daemon_refusals": daemon_refusals,
+        "gates": gate_status(c_dir, policy=eff_policy, write_stop_path=write_stop_path),
         "argv": argv,
     }
 
@@ -517,6 +538,7 @@ def _execute_single_attempt(
     exec_dir: Path,
     ca_bundle: str | None,
     codex_network_access: bool = False,
+    subfleet_home: Path | None = None,
     proc_runner: Callable[..., subprocess.CompletedProcess[str]],
     credential_runner: Any = None,
 ) -> tuple[int, str, str, str, str, str | None]:
@@ -525,6 +547,11 @@ def _execute_single_attempt(
     binary = find_provider_binary(provider)
 
     if provider == "codex":
+        # Re-verify fail-closed daemon ownership immediately before opening auth.json
+        # (closes any TOCTOU window if subfleetd started after lane ranking).
+        daemon_block = codex_lane_daemon_block_reason(lane, subfleet_home)
+        if daemon_block is not None:
+            raise _CodexDaemonOwnedError(daemon_block)
         raw_home = (lane.home or lane.credential_ref or "").strip()
         if not raw_home:
             raise _LaneSetupError(f"Codex lane {lane.lane_id} has no home configured")
@@ -532,6 +559,8 @@ def _execute_single_attempt(
         codex_ctx = ThinCodexHome(lane_home)
         try:
             ephemeral_home = codex_ctx.__enter__()
+        except CodexLoginLeaseBusyError:
+            raise
         except (FileNotFoundError, OSError, AdapterError) as exc:
             raise _LaneSetupError(str(exc)) from exc
         sync_error: str | None = None
@@ -713,6 +742,8 @@ def execute_thin_run(
     proc_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     credential_runner: Any = None,
     preserve_full_result: bool = False,
+    write_stop_path: Path | str | None = None,
+    detached: bool = False,
 ) -> ThinRunResult:
     """Execute a thin subagent run with automatic multi-account failover and <100 KB artifacts."""
     t0 = time.monotonic()
@@ -724,9 +755,35 @@ def execute_thin_run(
     eff_policy = dict(policy) if policy is not None else load_effective_policy(sf_home)
     ca_bundle = codex_ca_bundle(eff_policy)
     codex_net = _codex_network_access(eff_policy)
+    resolved_workdir = str(request.workdir.expanduser().resolve())
+
+    # Enforce host WRITE_STOP and central `sf pause` gates before ranking lanes or creating worktrees.
+    gate_kind, gate_msg = check_launch_gates(c_dir, policy=eff_policy, write_stop_path=write_stop_path)
+    if gate_kind is not None:
+        result = ThinRunResult(
+            run_id=run_id,
+            status=gate_kind,
+            exit_code=3,
+            provider=request.model.provider,
+            model_alias=request.model.alias,
+            model_id=request.model.model_id,
+            effort=request.model.effort,
+            lane_id=None,
+            account_key=None,
+            workdir=resolved_workdir,
+            sandbox=request.sandbox,
+            worktree_used=False,
+            worktree_cleaned=False,
+            head_before=None,
+            head_after=None,
+            duration_s=time.monotonic() - t0,
+            error=gate_msg,
+        )
+        write_run_artifacts(runs_dir, result, out_path=None)
+        return result
 
     all_lanes = list(lanes) if lanes is not None else load_lanes(sf_home)
-    ranked = rank_lanes(
+    ranked, daemon_refusals = rank_lanes_detailed(
         all_lanes,
         request.model,
         state_store=state_store,
@@ -737,9 +794,16 @@ def execute_thin_run(
     )
 
     if not ranked:
+        refusal_detail: str | None = None
+        if daemon_refusals:
+            if request.lane_pin and request.lane_pin in daemon_refusals:
+                refusal_detail = daemon_refusals[request.lane_pin]
+            else:
+                first_lane = sorted(daemon_refusals)[0]
+                refusal_detail = daemon_refusals[first_lane]
         result = ThinRunResult(
             run_id=run_id,
-            status="no_lane",
+            status="refused" if refusal_detail is not None else "no_lane",
             exit_code=2,
             provider=request.model.provider,
             model_alias=request.model.alias,
@@ -747,21 +811,22 @@ def execute_thin_run(
             effort=request.model.effort,
             lane_id=None,
             account_key=None,
-            workdir=str(request.workdir.expanduser().resolve()),
+            workdir=resolved_workdir,
             sandbox=request.sandbox,
             worktree_used=False,
             worktree_cleaned=False,
             head_before=None,
             head_after=None,
             duration_s=time.monotonic() - t0,
-            error=f"no eligible {request.model.provider} lane available",
+            error=refusal_detail or f"no eligible {request.model.provider} lane available",
         )
-        write_run_artifacts(runs_dir, result, out_path=request.out_path)
+        write_run_artifacts(runs_dir, result, out_path=None if refusal_detail else request.out_path)
         return result
 
     attempts: list[AttemptRecord] = []
     max_attempts = 1 + max(0, request.max_failovers)
-    candidates = ranked[:max_attempts]
+    candidates = ranked
+    executed_attempts = 0
 
     patch_raw: bytes = b""
     patch_bytes = 0
@@ -781,238 +846,318 @@ def execute_thin_run(
     final_lane: ThinLane | None = None
     result: ThinRunResult | None = None
 
-    ws = WorkspaceSession(
-        request.workdir,
-        worktree=request.worktree,
-        keep_worktree=request.keep_worktree,
+    started_wall = time.time()
+    register_active_run(
+        c_dir,
+        run_id=run_id,
+        provider=request.model.provider,
+        model_alias=request.model.alias,
+        model_id=request.model.model_id,
+        sandbox=request.sandbox,
+        workdir=resolved_workdir,
+        lane_id=None,
+        detached=detached,
+        started_at=started_wall,
     )
-    with ws as info:
-        head_before = info.head_before
-        worktree_used = info.worktree_used
-        if info.worktree_used and request.keep_worktree and info.worktree_root is not None:
-            worktree_path = str(info.worktree_root)
-            worktree_preserved_reason = "keep_worktree"
-
-        in_place_writable = (not info.worktree_used) and (request.sandbox != "read-only")
-        initial_status = (
-            git_status_porcelain(info.exec_dir)
-            if (in_place_writable and info.repo_root is not None and head_before is not None)
-            else None
+    try:
+        ws = WorkspaceSession(
+            request.workdir,
+            worktree=request.worktree,
+            keep_worktree=request.keep_worktree,
         )
-        can_retry_in_place_writable = in_place_writable and (initial_status == "")
+        with ws as info:
+            head_before = info.head_before
+            worktree_used = info.worktree_used
+            if info.worktree_used and request.keep_worktree and info.worktree_root is not None:
+                worktree_path = str(info.worktree_root)
+                worktree_preserved_reason = "keep_worktree"
 
-        for attempt_idx, ranked_lane in enumerate(candidates):
-            if attempt_idx > 0 and info.worktree_used:
-                if info.worktree_root is None or head_before is None or not reset_worktree(info.worktree_root, head_before):
+            in_place_writable = (not info.worktree_used) and (request.sandbox != "read-only")
+            initial_status = (
+                git_status_porcelain(info.exec_dir)
+                if (in_place_writable and info.repo_root is not None and head_before is not None)
+                else None
+            )
+            can_retry_in_place_writable = in_place_writable and (initial_status == "")
+
+            for ranked_lane in candidates:
+                if executed_attempts >= max_attempts:
+                    break
+                if executed_attempts > 0 and info.worktree_used:
+                    if info.worktree_root is None or head_before is None or not reset_worktree(info.worktree_root, head_before):
+                        final_status = "failed"
+                        final_exit = 1
+                        final_error = "failed to reset ephemeral worktree before failover retry; aborting"
+                        break
+
+                lane = ranked_lane.lane
+                a_t0 = time.monotonic()
+                register_active_run(
+                    c_dir,
+                    run_id=run_id,
+                    provider=request.model.provider,
+                    model_alias=request.model.alias,
+                    model_id=request.model.model_id,
+                    sandbox=request.sandbox,
+                    workdir=resolved_workdir,
+                    lane_id=lane.lane_id,
+                    detached=detached,
+                    started_at=started_wall,
+                )
+                try:
+                    exit_code, outcome, text, err, cd_scope, auth_sync_err = _execute_single_attempt(
+                        request=request,
+                        lane=lane,
+                        exec_dir=info.exec_dir,
+                        ca_bundle=ca_bundle,
+                        codex_network_access=codex_net,
+                        subfleet_home=sf_home,
+                        proc_runner=proc_runner,
+                        credential_runner=credential_runner,
+                    )
+                except _CodexDaemonOwnedError as exc:
+                    dur = time.monotonic() - a_t0
+                    scrubbed_exc = _scrub_tail(str(exc))
+                    attempts.append(
+                        AttemptRecord(
+                            lane_id=lane.lane_id,
+                            account_key=lane.account_key,
+                            exit_code=2,
+                            outcome="daemon_owned",
+                            duration_s=dur,
+                            error=scrubbed_exc,
+                        )
+                    )
+                    if executed_attempts == 0:
+                        final_lane = lane
+                        final_status = "refused"
+                        final_exit = 2
+                        final_error = scrubbed_exc
+                    continue
+                except CodexLoginLeaseBusyError as exc:
+                    # Another active sf process holds this Codex lane's login lease; try next lane without cooling.
+                    dur = time.monotonic() - a_t0
+                    scrubbed_exc = _scrub_tail(str(exc))
+                    attempts.append(
+                        AttemptRecord(
+                            lane_id=lane.lane_id,
+                            account_key=lane.account_key,
+                            exit_code=2,
+                            outcome="lane_busy",
+                            duration_s=dur,
+                            error=scrubbed_exc,
+                        )
+                    )
+                    if executed_attempts == 0:
+                        final_lane = lane
+                        final_status = "busy"
+                        final_exit = 2
+                        final_error = scrubbed_exc
+                    continue
+                except subprocess.TimeoutExpired:
+                    executed_attempts += 1
+                    final_lane = lane
+                    state_store.record_used(lane.lane_id)
+                    dur = time.monotonic() - a_t0
+                    attempts.append(
+                        AttemptRecord(
+                            lane_id=lane.lane_id,
+                            account_key=lane.account_key,
+                            exit_code=124,
+                            outcome="timeout",
+                            duration_s=dur,
+                            error=f"timed out after {request.timeout_s}s",
+                        )
+                    )
+                    final_status = "timeout"
+                    final_exit = 124
+                    final_error = f"timed out after {request.timeout_s}s"
+                    break
+                except _LaneSetupError as exc:
+                    executed_attempts += 1
+                    final_lane = lane
+                    state_store.record_used(lane.lane_id)
+                    dur = time.monotonic() - a_t0
+                    scrubbed_exc = _scrub_tail(str(exc))
+                    attempts.append(
+                        AttemptRecord(
+                            lane_id=lane.lane_id,
+                            account_key=lane.account_key,
+                            exit_code=1,
+                            outcome="auth",
+                            duration_s=dur,
+                            error=scrubbed_exc,
+                        )
+                    )
+                    state_store.record_cooldown(lane.lane_id, "auth-error", DEFAULT_AUTH_COOLDOWN_S)
                     final_status = "failed"
                     final_exit = 1
-                    final_error = "failed to reset ephemeral worktree before failover retry; aborting"
-                    break
-
-            lane = ranked_lane.lane
-            final_lane = lane
-            a_t0 = time.monotonic()
-            state_store.record_used(lane.lane_id)
-            try:
-                exit_code, outcome, text, err, cd_scope, auth_sync_err = _execute_single_attempt(
-                    request=request,
-                    lane=lane,
-                    exec_dir=info.exec_dir,
-                    ca_bundle=ca_bundle,
-                    codex_network_access=codex_net,
-                    proc_runner=proc_runner,
-                    credential_runner=credential_runner,
-                )
-            except subprocess.TimeoutExpired:
-                dur = time.monotonic() - a_t0
-                attempts.append(
-                    AttemptRecord(
-                        lane_id=lane.lane_id,
-                        account_key=lane.account_key,
-                        exit_code=124,
-                        outcome="timeout",
-                        duration_s=dur,
-                        error=f"timed out after {request.timeout_s}s",
-                    )
-                )
-                final_status = "timeout"
-                final_exit = 124
-                final_error = f"timed out after {request.timeout_s}s"
-                break
-            except _LaneSetupError as exc:
-                dur = time.monotonic() - a_t0
-                scrubbed_exc = _scrub_tail(str(exc))
-                attempts.append(
-                    AttemptRecord(
-                        lane_id=lane.lane_id,
-                        account_key=lane.account_key,
-                        exit_code=1,
-                        outcome="auth",
-                        duration_s=dur,
-                        error=scrubbed_exc,
-                    )
-                )
-                state_store.record_cooldown(lane.lane_id, "auth-error", DEFAULT_AUTH_COOLDOWN_S)
-                final_status = "failed"
-                final_exit = 1
-                final_error = scrubbed_exc
-                continue
-            except OSError as exc:
-                # Local binary spawn failure (e.g. missing CLI on PATH): fail immediately without cooling lanes.
-                dur = time.monotonic() - a_t0
-                scrubbed_exc = _scrub_tail(str(exc))
-                attempts.append(
-                    AttemptRecord(
-                        lane_id=lane.lane_id,
-                        account_key=lane.account_key,
-                        exit_code=127 if isinstance(exc, FileNotFoundError) else 1,
-                        outcome="spawn_error",
-                        duration_s=dur,
-                        error=scrubbed_exc,
-                    )
-                )
-                final_status = "failed"
-                final_exit = 127 if isinstance(exc, FileNotFoundError) else 1
-                final_error = scrubbed_exc
-                break
-
-            if auth_sync_err is not None:
-                last_auth_sync_error = auth_sync_err
-
-            dur = time.monotonic() - a_t0
-            attempts.append(
-                AttemptRecord(
-                    lane_id=lane.lane_id,
-                    account_key=lane.account_key,
-                    exit_code=exit_code,
-                    outcome=outcome,
-                    duration_s=dur,
-                    error=err or None,
-                )
-            )
-            if outcome == "ok":
-                state_store.clear_cooldown(lane.lane_id, scope=request.model.model_id)
-                state_store.clear_cooldown(lane.lane_id, scope="account")
-                final_status = "ok"
-                final_exit = 0
-                final_text = text
-                final_error = None
-                break
-
-            final_status = "failed"
-            final_exit = exit_code or 1
-            final_text = text
-            final_error = err or f"{request.model.provider} failed ({outcome})"
-
-            if outcome == "quota":
-                state_store.record_cooldown(lane.lane_id, "quota", DEFAULT_QUOTA_COOLDOWN_S, scope=cd_scope)
-            elif outcome == "auth":
-                state_store.record_cooldown(lane.lane_id, "auth", DEFAULT_AUTH_COOLDOWN_S, scope="account")
-            else:
-                # Non-retryable task/model error: stop immediately rather than burning another account.
-                break
-
-            if in_place_writable:
-                # Never replay writable in-place runs unless we have positive evidence
-                # that the repository started clean AND remains strictly untouched.
-                if not can_retry_in_place_writable:
-                    break
-                if git_head(info.exec_dir) != head_before or git_status_porcelain(info.exec_dir) != "":
-                    break
-
-        # Capture lossless raw patch bytes BEFORE worktree cleanup; catch git timeouts/OSError
-        # so an interrupted capture preserves the worktree instead of destroying edits on exit.
-        if info.repo_root is not None:
-            try:
-                head_after = git_head(info.exec_dir)
-            except (subprocess.SubprocessError, OSError):
-                head_after = None
-            if request.sandbox != "read-only" or info.worktree_used:
-                patch_scope = "worktree" if info.worktree_used else "in_place_tracked"
-                try:
-                    cap = capture_git_patch_bytes(
-                        info.exec_dir,
-                        base_ref=head_before,
-                        include_untracked=info.worktree_used,
-                        preserve_index=request.keep_worktree,
-                    )
-                except (subprocess.SubprocessError, OSError) as exc:
-                    cap = PatchCapture(data=b"", total_bytes=0, truncated=False, ok=False, error=str(exc))
-                patch_raw = cap.data
-                patch_bytes = cap.total_bytes
-                patch_truncated = cap.truncated
-                if info.worktree_used and info.worktree_root is not None:
-                    if not cap.ok:
-                        ws.keep_worktree = True
-                        worktree_path = str(info.worktree_root)
-                        worktree_preserved_reason = _scrub_tail(
-                            f"patch_capture_failed: {cap.error or 'git diff error'}", limit=160
+                    final_error = scrubbed_exc
+                    continue
+                except OSError as exc:
+                    # Local binary spawn failure (e.g. missing CLI on PATH): fail immediately without cooling lanes.
+                    executed_attempts += 1
+                    final_lane = lane
+                    dur = time.monotonic() - a_t0
+                    scrubbed_exc = _scrub_tail(str(exc))
+                    attempts.append(
+                        AttemptRecord(
+                            lane_id=lane.lane_id,
+                            account_key=lane.account_key,
+                            exit_code=127 if isinstance(exc, FileNotFoundError) else 1,
+                            outcome="spawn_error",
+                            duration_s=dur,
+                            error=scrubbed_exc,
                         )
-                    elif cap.truncated:
-                        ws.keep_worktree = True
-                        worktree_path = str(info.worktree_root)
-                        worktree_preserved_reason = "patch_truncated"
+                    )
+                    final_status = "failed"
+                    final_exit = 127 if isinstance(exc, FileNotFoundError) else 1
+                    final_error = scrubbed_exc
+                    break
 
-        # Stage result.md, deliverable.md/--out, and changes.patch BEFORE tearing down any worktree;
-        # if staging fails, preserve the worktree so zero work can be lost.
-        result = ThinRunResult(
-            run_id=run_id,
-            status=final_status,
-            exit_code=final_exit,
-            provider=request.model.provider,
-            model_alias=request.model.alias,
-            model_id=request.model.model_id,
-            effort=request.model.effort,
-            lane_id=final_lane.lane_id if final_lane else None,
-            account_key=final_lane.account_key if final_lane else None,
-            workdir=str(request.workdir.expanduser().resolve()),
-            sandbox=request.sandbox,
-            worktree_used=worktree_used,
-            worktree_cleaned=False,
-            worktree_path=worktree_path,
-            worktree_preserved_reason=worktree_preserved_reason,
-            auth_sync_error=last_auth_sync_error,
-            head_before=head_before,
-            head_after=head_after,
-            duration_s=time.monotonic() - t0,
-            result_text=final_text,
-            patch_scope=patch_scope,
-            patch_bytes=patch_bytes,
-            patch_truncated=patch_truncated,
-            error=final_error,
-            attempts=attempts,
-        )
-        try:
-            _, out_error = stage_run_files(
-                runs_dir,
-                result,
-                patch_bytes=patch_raw,
-                out_path=request.out_path,
-                preserve_full_result=preserve_full_result,
+                executed_attempts += 1
+                final_lane = lane
+
+                state_store.record_used(lane.lane_id)
+                if auth_sync_err is not None:
+                    last_auth_sync_error = auth_sync_err
+
+                dur = time.monotonic() - a_t0
+                attempts.append(
+                    AttemptRecord(
+                        lane_id=lane.lane_id,
+                        account_key=lane.account_key,
+                        exit_code=exit_code,
+                        outcome=outcome,
+                        duration_s=dur,
+                        error=err or None,
+                    )
+                )
+                if outcome == "ok":
+                    state_store.clear_cooldown(lane.lane_id, scope=request.model.model_id)
+                    state_store.clear_cooldown(lane.lane_id, scope="account")
+                    final_status = "ok"
+                    final_exit = 0
+                    final_text = text
+                    final_error = None
+                    break
+
+                final_status = "failed"
+                final_exit = exit_code or 1
+                final_text = text
+                final_error = err or f"{request.model.provider} failed ({outcome})"
+
+                if outcome == "quota":
+                    state_store.record_cooldown(lane.lane_id, "quota", DEFAULT_QUOTA_COOLDOWN_S, scope=cd_scope)
+                elif outcome == "auth":
+                    state_store.record_cooldown(lane.lane_id, "auth", DEFAULT_AUTH_COOLDOWN_S, scope="account")
+                else:
+                    # Non-retryable task/model error: stop immediately rather than burning another account.
+                    break
+
+                if in_place_writable:
+                    # Never replay writable in-place runs unless we have positive evidence
+                    # that the repository started clean AND remains strictly untouched.
+                    if not can_retry_in_place_writable:
+                        break
+                    if git_head(info.exec_dir) != head_before or git_status_porcelain(info.exec_dir) != "":
+                        break
+
+            # Capture lossless raw patch bytes BEFORE worktree cleanup; catch git timeouts/OSError
+            # so an interrupted capture preserves the worktree instead of destroying edits on exit.
+            if info.repo_root is not None:
+                try:
+                    head_after = git_head(info.exec_dir)
+                except (subprocess.SubprocessError, OSError):
+                    head_after = None
+                if request.sandbox != "read-only" or info.worktree_used:
+                    patch_scope = "worktree" if info.worktree_used else "in_place_tracked"
+                    try:
+                        cap = capture_git_patch_bytes(
+                            info.exec_dir,
+                            base_ref=head_before,
+                            include_untracked=info.worktree_used,
+                            preserve_index=request.keep_worktree,
+                        )
+                    except (subprocess.SubprocessError, OSError) as exc:
+                        cap = PatchCapture(data=b"", total_bytes=0, truncated=False, ok=False, error=str(exc))
+                    patch_raw = cap.data
+                    patch_bytes = cap.total_bytes
+                    patch_truncated = cap.truncated
+                    if info.worktree_used and info.worktree_root is not None:
+                        if not cap.ok:
+                            ws.keep_worktree = True
+                            worktree_path = str(info.worktree_root)
+                            worktree_preserved_reason = _scrub_tail(
+                                f"patch_capture_failed: {cap.error or 'git diff error'}", limit=160
+                            )
+                        elif cap.truncated:
+                            ws.keep_worktree = True
+                            worktree_path = str(info.worktree_root)
+                            worktree_preserved_reason = "patch_truncated"
+
+            # Stage result.md, deliverable.md/--out, and changes.patch BEFORE tearing down any worktree;
+            # if staging fails, preserve the worktree so zero work can be lost.
+            result = ThinRunResult(
+                run_id=run_id,
+                status=final_status,
+                exit_code=final_exit,
+                provider=request.model.provider,
+                model_alias=request.model.alias,
+                model_id=request.model.model_id,
+                effort=request.model.effort,
+                lane_id=final_lane.lane_id if final_lane else None,
+                account_key=final_lane.account_key if final_lane else None,
+                workdir=resolved_workdir,
+                sandbox=request.sandbox,
+                worktree_used=worktree_used,
+                worktree_cleaned=False,
+                worktree_path=worktree_path,
+                worktree_preserved_reason=worktree_preserved_reason,
+                auth_sync_error=last_auth_sync_error,
+                head_before=head_before,
+                head_after=head_after,
+                duration_s=time.monotonic() - t0,
+                result_text=final_text,
+                patch_scope=patch_scope,
+                patch_bytes=patch_bytes,
+                patch_truncated=patch_truncated,
+                error=final_error,
+                attempts=attempts,
             )
-        except BaseException:
-            if info.worktree_used and info.worktree_root is not None:
-                ws.keep_worktree = True
-            raise
+            try:
+                _, out_error = stage_run_files(
+                    runs_dir,
+                    result,
+                    patch_bytes=patch_raw,
+                    out_path=request.out_path,
+                    preserve_full_result=preserve_full_result,
+                )
+            except BaseException:
+                if info.worktree_used and info.worktree_root is not None:
+                    ws.keep_worktree = True
+                raise
 
-        if out_error is not None:
-            result.error = f"{result.error}; {out_error}" if result.error else out_error
-            if result.status == "ok":
-                result.status = "failed"
-                result.exit_code = 1
-            if info.worktree_used and info.worktree_root is not None:
-                ws.keep_worktree = True
-                result.worktree_path = str(info.worktree_root)
-                if not result.worktree_preserved_reason:
-                    result.worktree_preserved_reason = "out_write_failed"
+            if out_error is not None:
+                result.error = f"{result.error}; {out_error}" if result.error else out_error
+                if result.status == "ok":
+                    result.status = "failed"
+                    result.exit_code = 1
+                if info.worktree_used and info.worktree_root is not None:
+                    ws.keep_worktree = True
+                    result.worktree_path = str(info.worktree_root)
+                    if not result.worktree_preserved_reason:
+                        result.worktree_preserved_reason = "out_write_failed"
 
-    # Worktree cleanup has now completed (or been intentionally skipped for recovery).
-    # Publish the single immutable terminal receipt.json ONCE.
-    assert result is not None
-    result.worktree_cleaned = ws.worktree_cleaned
-    if result.worktree_used and not ws.worktree_cleaned and ws.info is not None and ws.info.worktree_root is not None:
-        result.worktree_path = str(ws.info.worktree_root)
-        if not result.worktree_preserved_reason:
-            result.worktree_preserved_reason = "worktree_cleanup_incomplete"
-    publish_run_receipt(runs_dir, result)
-    return result
+        # Worktree cleanup has now completed (or been intentionally skipped for recovery).
+        # Publish the single immutable terminal receipt.json ONCE.
+        assert result is not None
+        result.worktree_cleaned = ws.worktree_cleaned
+        if result.worktree_used and not ws.worktree_cleaned and ws.info is not None and ws.info.worktree_root is not None:
+            result.worktree_path = str(ws.info.worktree_root)
+            if not result.worktree_preserved_reason:
+                result.worktree_preserved_reason = "worktree_cleanup_incomplete"
+        publish_run_receipt(runs_dir, result)
+        return result
+    finally:
+        unregister_active_run(c_dir, run_id)
