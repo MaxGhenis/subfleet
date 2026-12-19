@@ -406,6 +406,8 @@ DISK_DEFAULTS: dict[str, Any] = {
     "floor_gb": 40,
     "resume_margin_gb": 5,
     "placement_reserve_gb": 1.5,
+    "read_only_reserve_gb": 0.1,
+    "max_stated_gb": 50,
     "reserve_ttl_s": 600,
     "path": None,
     "lower_path": None,
@@ -447,6 +449,11 @@ ADMISSION_DEFAULTS: dict[str, Any] = {
 #: C-6.17: bounds on disk sizes in policy, so whole-byte arithmetic stays exact.
 DISK_MAX_GB = 1_000_000          # a petabyte
 DISK_MIN_RESERVE_GB = 0.001      # a megabyte
+
+
+def valid_disk_gb(value: Any, maximum: float = DISK_MAX_GB) -> bool:
+    """Stated peaks can be smaller than the minimum for policy defaults."""
+    return type(value) in (int, float) and 0 < value <= maximum
 
 
 def disk_settings(policy: Mapping[str, Any]) -> dict[str, Any]:
@@ -793,10 +800,10 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     disk = {**DISK_DEFAULTS, **disk}
     if not isinstance(disk["enabled"], bool):
         fail("admission.disk.enabled", "must be a boolean")
-    for key in ("floor_gb", "resume_margin_gb", "placement_reserve_gb", "reserve_ttl_s",
-                "min_floor_gb", "max_lower_h"):
+    reserves = ("placement_reserve_gb", "read_only_reserve_gb", "max_stated_gb")
+    for key in ("floor_gb", "resume_margin_gb", *reserves, "reserve_ttl_s", "min_floor_gb", "max_lower_h"):
         item = disk[key]
-        positive = key in ("placement_reserve_gb", "reserve_ttl_s", "max_lower_h")
+        positive = key in reserves or key in ("reserve_ttl_s", "max_lower_h")
         # Check integer sizes before isfinite's implicit float conversion,
         # which can overflow even though Python integers are finite.
         if isinstance(item, int) and key.endswith("_gb") and item > DISK_MAX_GB:
@@ -810,7 +817,7 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         # overflows nothing useful (review of #161, P3s).
         if key.endswith("_gb") and item > DISK_MAX_GB:
             fail(f"admission.disk.{key}", f"must be at most {DISK_MAX_GB:g} GB")
-        if key == "placement_reserve_gb" and item < DISK_MIN_RESERVE_GB:
+        if key in reserves and item < DISK_MIN_RESERVE_GB:
             fail(f"admission.disk.{key}", f"must be at least {DISK_MIN_RESERVE_GB:g} GB (1 MB), or pacing is off in effect")
     if disk["path"] is not None and not _name(disk["path"]):
         fail("admission.disk.path", "must be a nonempty path string, or null for the state root's volume")

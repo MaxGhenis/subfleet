@@ -150,6 +150,37 @@ def test_statvfs_uses_available_blocks_and_fragment_size(monkeypatch, tmp_path):
     assert free_bytes(tmp_path) == 123 * 4096
 
 
+@pytest.mark.parametrize("sandbox,peak,amount", [
+    ("read-only", None, 100_000_000), ("workspace-write", None, 1_500_000_000),
+    ("read-only", 2.25, 2_250_000_000), ("workspace-write", 0.0005, 500_000),
+    ("read-only", 1e-12, 1),
+])
+def test_job_booking_at_exact_floor(tmp_path, sandbox, peak, amount):
+    job = {"sandbox": sandbox, "disk_gb": peak}
+    short = DiskAdmission(tmp_path, read_free=lambda path: 40 * GB + amount - 1)
+    short.begin_pass(POLICY, [], stamp(0))
+    assert short.hold("priority", job)["placement_reserve_gb"] == amount / GB
+    gate = DiskAdmission(tmp_path, read_free=lambda path: 40 * GB + amount)
+    gate.begin_pass(POLICY, [], stamp(0))
+    assert gate.hold("priority", job) is None
+    assert gate.evidence(job) == {"bytes": amount, "ttl_s": 600}
+    gate.reserve("a", stamp(0), job)
+    assert gate.reserved_bytes == amount
+    assert gate.hold("background", job)["placement_reserve_gb"] == amount / GB
+
+
+def test_reader_fits_while_writer_would_latch(tmp_path):
+    gate = DiskAdmission(tmp_path, read_free=lambda path: 41 * GB)
+    cfg = {"admission": {"disk": {"enabled": True, "read_only_reserve_gb": 0.25, "placement_reserve_gb": 2}}}
+    gate.begin_pass(cfg, [], stamp(0))
+    reader = {"sandbox": "read-only"}
+    assert gate.hold("session", reader) is None
+    assert gate.hold("session", {"sandbox": "workspace-write"})["placement_reserve_gb"] == 2
+    # The real refusal still latches even for the smaller candidate.
+    assert gate.hold("session", reader)["placement_reserve_gb"] == 0.25
+    assert gate.snapshot["placement_reserve_gb"] == 2
+
+
 def test_hysteresis_refuses_between_floor_and_resume(tmp_path):
     free = 39
     gate = DiskAdmission(tmp_path, read_free=lambda path: free * GB)

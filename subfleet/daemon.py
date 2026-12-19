@@ -79,7 +79,7 @@ from .lockwatch import LockWatch
 from .waits import WaitHub
 from .policy import (RETENTION_DEFAULTS, PolicyError, admission_settings, cap as policy_cap, check_lane_credentials,
                      continuation_model, disk_settings, flatten_chain, fresh_models, load_policy,
-                     model_by_id, policy_hash, ramp_settings, resolve_model, startup_notes, turn_cap)
+                     model_by_id, policy_hash, ramp_settings, resolve_model, startup_notes, turn_cap, valid_disk_gb)
 from .retention import RetentionState, maintenance
 from .retention_notices import expire_outcomes
 from . import retention_delete
@@ -2530,7 +2530,7 @@ class Daemon:
         values.update(full_access=bool(job.get("full_access")))
         # C-12.9: every attempt of the job, its first and each retry, starts the
         # servers its row names, from the copy submit kept beside it.
-        servers = tuple(json.loads(job.get("mcp_servers") or "[]"))
+        servers = scheduler.job_mcp_servers(job)
         values.update(mcp_servers=servers, mcp_config=(
             str(self.root / "jobs" / job["job_id"] / claude_mcp.JOB_CONFIG_NAME) if servers else None))
         values.update(overrides)
@@ -3512,6 +3512,8 @@ class Daemon:
         if args.caller_session_kind is not None and (type(args.caller_session_kind) is not str or
                                                      args.caller_session_kind not in ("claude", "codex")):
             raise protocol.ProtocolError("caller_session_kind must be claude, codex or null", reason="invalid-args")
+        if args.disk_gb is not None and not valid_disk_gb(args.disk_gb, disk_settings(self.policy)["max_stated_gb"]):
+            raise protocol.request_error("invalid-disk-gb")
         if args.waiting_session is not None:
             import re
             if (args.kind != "dispatch" or not isinstance(args.waiting_session, str)
@@ -3827,6 +3829,7 @@ class Daemon:
                     unmeasured_reserve_reason=reason, mcp_servers=mcp_servers,
                     push_branch=args.push_branch, push_remote=push_remote, needs_shell=needs_shell,
                     provider_qos=args.provider_qos, waiting_session=args.waiting_session,
+                    disk_gb=args.disk_gb,
                     review_subject=args.review_subject, review_round=args.review_round,
                     allow_same_family=args.allow_same_family)
                 if turn is not None:
@@ -4094,6 +4097,10 @@ class Daemon:
                               (template.encode() if preamble else b"") + note + prompt)
                 manifest["prepared_prompt_path"] = str(prepared_path)
             self._publish("manifest", jobdir / "manifest.json", json_bytes(manifest))
+            # Keep the public job shape in the manifest. Only the SQL row
+            # packs the two immutable submit options together (store.job_flags).
+            if (peak := values.pop("disk_gb")) is not None:
+                values["mcp_servers"] = json.dumps({"mcp_servers": mcp_servers, "disk_gb": peak})
             authorization = ({"unmeasured_reserve_authorization": {
                 "lane_id": pinned_lane, "model_id": self.policy["models"][model]["id"],
                 "reason": reason}} if reason is not None else None)
@@ -4316,7 +4323,7 @@ class Daemon:
         # parent's old cancellation request (C-7.3).
         # C-12.9: a resume starts exactly the MCP servers its source did (none
         # unless it named some); it cannot add, drop or swap one.
-        recorded = tuple(json.loads(source.get("mcp_servers") or "[]"))
+        recorded = scheduler.job_mcp_servers(source)
         try:
             asked = claude_mcp.validate_names(args.mcp_servers or ())
         except ValueError as exc:
@@ -5361,8 +5368,8 @@ class Daemon:
                            (utcnow(), "admission.disk_latch", json.dumps({"holding": self._disk.holding})))
             self._disk_saved_hold = self._disk.holding
 
-    def _disk_hold(self, klass: str) -> dict | None:
-        hold = self._disk.hold(klass)
+    def _disk_hold(self, klass: str, job: dict | None = None) -> dict | None:
+        hold = self._disk.hold(klass, job)
         self._save_disk_latch()
         return hold
 
@@ -5458,6 +5465,11 @@ class Daemon:
                     "hold": hold, "recheck": recheck, "decision_source": source,
                     "decided_at": row["evaluated_at"] if source == "recorded" else None,
                     "qos": self._why_qos(job, last, bumped=bool(bump))}
+        if job.get("disk_gb") is not None:
+            standing["disk_gb"] = job["disk_gb"]
+        if hold and job["kind"] != "turn" and self._disk.snapshot["enabled"]:
+            standing["placement_reserve_gb"] = (hold["placement_reserve_gb"] if hold["reason"] == "disk"
+                                                else self._disk.booking_bytes(job) / disk.GB)
         queue = render.why_queue(standing)
         queue.extend(self._moved_on(self.store.query(
             "SELECT seq,lane_id,outcome_class,outcome_detail,evidence_json FROM attempts "
@@ -5480,6 +5492,8 @@ class Daemon:
             attempt_explanation = f"Last attempt a{last['seq']}: {last['outcome_detail']} (last event: {event_type})"
             lines.append(attempt_explanation)
         disk_reading = self._disk_status() if job["kind"] != "turn" and self._disk.snapshot["enabled"] else None
+        if disk_reading is not None and "placement_reserve_gb" in standing:
+            disk_reading["placement_reserve_gb"] = standing["placement_reserve_gb"]
         if disk_reading is not None and (hold or {}).get("reason") != "disk":
             lines.append(render.disk_line(disk_reading))
         return {"decision": decision, "decision_source": source, "job": standing, "queue": queue,
@@ -9166,9 +9180,9 @@ class Daemon:
         if kind == "detached":
             self._push_preparation_offered = False
             workspace_skips.update(self._reap_push_workspaces(holds))
-            self._disk.begin_pass(self.policy, self._disk_rows() if disk_settings(self.policy)["enabled"] else (), utcnow())
+            disk_rows = self._disk_rows() if disk_settings(self.policy)["enabled"] else ()
+            self._disk.begin_pass(self.policy, disk_rows, utcnow(), defer_recheck=True)
             self._save_disk_floor()
-            self._save_disk_latch()
             ramp_config = self._begin_ramp_pass()
             self._recover_probes()
             self._probe_line = probe_line
@@ -9204,7 +9218,7 @@ class Daemon:
                 table.pop(job_id, None)
         if kind == "detached":
             self._pin_stale.intersection_update(pending)
-        queued = [job for job in queued if self._in_pass(job, kind)]
+        queued = [job_flags(job) for job in queued if self._in_pass(job, kind)]
         # C-6.10: a lease that was held at the last pass and is not now is capacity
         # that came free (an attempt ended, a job let go of its worktree or its
         # output path), so backed-off capacity waits are looked at on this pass
@@ -9585,7 +9599,7 @@ class Daemon:
                 # detached jobs of the classes its guard names. Never a turn or
                 # priority job. A due workspace retry is held too, before its git
                 # (review of PR #72).
-                busy = self._disk_hold(klass) or scheduler.machine_hold(self.policy, reading, guard_class)
+                busy = self._disk_hold(klass, job) or scheduler.machine_hold(self.policy, reading, guard_class)
                 if not busy and job["kind"] != "turn" and ramp_config["enabled"]:
                     # Once full, ordinary placements stop for this whole pass.
                     # Otherwise an expiry between two jobs could let the later
@@ -10708,7 +10722,7 @@ class Daemon:
                         if reserved_at is None:
                             reserved_at = utcnow()
                         if job["kind"] != "turn" and self._disk.settings["enabled"]:
-                            evidence["disk_reservation"] = self._disk.evidence()
+                            evidence["disk_reservation"] = self._disk.evidence(job)
                         # C-12.4: capability and publish denial are the launch's, recorded
                         # when it is built (`_record_launch`); a reservation that never
                         # launches claims neither (#221 review r1b, P3-2).
@@ -10826,7 +10840,7 @@ class Daemon:
             if status != "placed":
                 continue
             if job["kind"] != "turn":
-                self._disk.reserve(aid, reserved_at)
+                self._disk.reserve(aid, reserved_at, job)
             if job["kind"] != "turn" and ramp_config["enabled"]:
                 # Only after the reservation transaction commits: failed lease
                 # and route checks consume no start, successes pace this pass.
@@ -10847,6 +10861,9 @@ class Daemon:
                 with self._busy_lock:
                     self._busy.discard(aid)
             self._notify()
+        if kind == "detached":
+            self._disk.finish_pass()
+            self._save_disk_latch()
 
     @staticmethod
     def _probes_holding(decision) -> frozenset[tuple[str, str]]:

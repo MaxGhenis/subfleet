@@ -81,7 +81,7 @@ from .protocol import ProtocolError
 from .refusals import refusal
 from .credentials import refused_rows, startup_lanes
 from .launch_env import build_environment, refused_reference
-from .policy import LANE_REFERENCE_FIX, PolicyError, check_lane_credentials, load_policy, startup_notes
+from .policy import LANE_REFERENCE_FIX, PolicyError, check_lane_credentials, load_policy, startup_notes, valid_disk_gb
 from .status_json import lane_verdict, timestamp
 from .store import notice_fingerprint
 from .home_paths import home_path
@@ -1041,6 +1041,9 @@ def _prompt_path(args: argparse.Namespace, request_id: str,
 
 def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
     """Client-side admission checks that never need a daemon (C-6.1, C-6.5)."""
+    peak = getattr(args, "disk_gb", None)
+    if peak is not None and not valid_disk_gb(peak):
+        return None, fail(Exit.INVALID_INPUT, "run: --disk-gb must be a positive finite number within the disk limit")
     review_fields = getattr(args, "subject", None) is not None or getattr(args, "round", None) is not None
     if review_fields and args.task != "review":
         return None, fail(Exit.INVALID_INPUT, "run: --subject and --round require --task review")
@@ -1169,6 +1172,7 @@ def _prepare_submit(args: argparse.Namespace,
         needs_shell=getattr(args, "needs_shell", None),
         provider_qos=getattr(args, "qos", None),
         waiting_session=getattr(args, "for_session", None),
+        disk_gb=getattr(args, "disk_gb", None),
         task=args.task,
         tier=args.tier,
         pinned_model=args.m,
@@ -1405,6 +1409,7 @@ BATCH_KEYS: dict[str, tuple[str, str]] = {
     "needs_shell": ("needs_shell", "bool"),
     "qos": ("qos", "str"),
     "for_session": ("for_session", "str"),
+    "disk_gb": ("disk_gb", "number"),
 }
 BATCH_CHOICES = {"task": TASK_CHOICES, "tier": TIER_CHOICES,
                  "sandbox": SANDBOX_CHOICES, "qos": protocol.PROVIDER_QOS_REQUESTS}
@@ -1428,6 +1433,9 @@ def _batch_values(where: str, table: Any, base: Path) -> dict[str, Any]:
         if kind == "bool":
             if not isinstance(value, bool):
                 raise BatchError(f"{where}: {key} must be true or false")
+        elif kind == "number":
+            if not valid_disk_gb(value):
+                raise BatchError(f"{where}: {key} must be a positive finite number within the disk limit")
         elif kind == "list":
             if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
                 raise BatchError(f"{where}: {key} must be a list of strings")
@@ -4343,6 +4351,10 @@ def build_parser() -> argparse.ArgumentParser:
                             "admission.priority_callers (C-6.16) or the job has a live bump (C-6.25). When "
                             "admission.normal_qos is set, priority and other eligible callers share its "
                             "limit. See `why` for the decision")
+    p_run.add_argument("--disk-gb", type=float, metavar="N",
+                       help="For writers, state peak disk growth in decimal GB (batch field disk_gb). "
+                            "Read-only jobs default to a small booking (0.1 GB). "
+                            "N must be positive and within the policy cap (default 50 GB).")
     p_run.add_argument("--for-session", metavar="ID",
                        help="count this job as session work while the named Claude Code session "
                             "(UUID) is live, without changing caller identity (C-6.28)")

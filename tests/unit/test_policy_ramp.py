@@ -24,7 +24,8 @@ def test_shipped_policy_preserves_raw_hash_and_disabled_ramp_defaults():
     # C-6.27 adds the stall notice interval; #432 turns the mirror's Ultracode default off.
     # #461 adds probe_reading_age_s.
     # Loading ramp defaults still changes no bytes.
-    before = "aa8363a14b1dc685e42075c3d6e9898c72e071d4840bd2b0edcc4fb5ab2dc1ca"
+    # C-6.17 adds read_only_reserve_gb and max_stated_gb.
+    before = "e030fd61990387b1f01c3f6cf92e072d98ddfc260f0060ccd79e270fd434694c"
     assert "ramp" not in json.loads(DEFAULT_POLICY_PATH.read_bytes())["admission"]
     assert policy_hash(DEFAULT_POLICY_PATH) == before
     loaded = load_policy(DEFAULT_POLICY_PATH)
