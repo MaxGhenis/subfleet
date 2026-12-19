@@ -72,6 +72,7 @@ import ctypes
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -1199,6 +1200,48 @@ def target(root: Path, to: Path, *, allow_unencrypted: bool) -> tuple[Target | N
 
 # --- offload ----------------------------------------------------------------------------------
 
+class InvalidOnly(ValueError):
+    def __init__(self, reason: str, line: int = 1):
+        super().__init__(f"--only line {line}: {reason}")
+
+
+def _allowlist(spec: str) -> tuple[set[str], str]:
+    """Hash and parse the same bounded snapshot. Never echo a rejected line."""
+    path, sep, expected = spec.rpartition("@")
+    if not sep or not re.fullmatch("[0-9a-fA-F]{64}", expected):
+        raise InvalidOnly("expected FILE@SHA256 with a 64-hex digest")
+    if not os.path.isabs(path) or "\0" in path:
+        raise InvalidOnly("expected an absolute file path")
+    try:
+        with open(path, "rb", opener=lambda p, flags: os.open(p, rfs.O_FILE)) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise InvalidOnly("expected a regular file")
+            if info.st_size > 16 << 20:
+                raise InvalidOnly("file exceeds 16 MiB")
+            raw = stream.read(info.st_size + 1)
+            if len(raw) != info.st_size:
+                raise InvalidOnly("file size changed while reading")
+    except OSError as exc:
+        raise InvalidOnly(f"cannot open or read file ({exc.strerror})") from None
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != expected.lower():
+        raise InvalidOnly("SHA256 mismatch")
+
+    names = set()
+    for number, line in enumerate(io.BytesIO(raw), 1):
+        try:
+            name = line.removesuffix(b"\n").removesuffix(b"\r").decode("utf-8")
+        except UnicodeDecodeError:
+            raise InvalidOnly("invalid UTF-8", number) from None
+        if not name.strip() or name.startswith("#"):
+            continue
+        if not valid_name(name):
+            raise InvalidOnly("invalid archive name", number)
+        names.add(name)
+    return names, digest
+
+
 def _offload_skip(root: Path, name: str, where: Target | None, keep_internal: bool) -> tuple[str | None, dict | None]:
     """Why offload leaves this archive alone now (None: it goes), and its stub."""
     folder = retention_folder(root, name)
@@ -1229,7 +1272,7 @@ def _offload_skip(root: Path, name: str, where: Target | None, keep_internal: bo
     return None, stub
 
 
-def sweep_stale_locks(root: Path) -> None:
+def sweep_stale_locks(root: Path, *, only: set[str] | None = None) -> None:
     """Remove lock files a killed run left (the kernel released their locks)."""
     base = root / "archive"
     try:
@@ -1238,6 +1281,8 @@ def sweep_stale_locks(root: Path) -> None:
         return
     for name in names:
         archive = name[len(".lock."):]
+        if only is not None and archive not in only:
+            continue
         if not valid_name(archive):
             continue
         try:
@@ -1272,34 +1317,55 @@ class _BatchItem:
                    bundle_sha256, rows_sha256)
 
 
-def _held(report: dict, name: str, rule: str, reason: str | None = None) -> None:
+def _count_hold(report: dict, rule: str, show_holds: bool) -> bool:
+    """Count once and share the per-rule display limit across both screens."""
     entry = report["screen"][rule]
     entry["count"] += 1
-    if entry["count"] <= 100:
-        report["skipped"].append({"archive": name, "rule": rule, "reason": reason or entry["reason"]})
-    else:
+    if not show_holds:
+        return False
+    if entry["count"] > 100:
         report["screen_omitted"] += 1
+        return False
+    return True
+
+
+def _held(report: dict, name: str, rule: str, reason: str | None = None, *, show_holds: bool = False) -> None:
+    if _count_hold(report, rule, show_holds):
+        report["skipped"].append({"archive": name, "rule": rule, "reason": reason or report["screen"][rule]["reason"]})
 
 
 def _offload_candidates(root: Path, where: Target, keep_internal: bool, policy: screen.Policy,
-                        report: dict) -> list[tuple[int, str, str | None, int | None]]:
+                        report: dict, only: set[str], show_holds: bool) -> list[tuple[int, str, str | None, int | None]]:
     """Sort by summary size without retaining stubs and their per-file modes."""
     base = root / "archive"
     try:
-        names = sorted(n for n in os.listdir(base) if not n.startswith("."))
+        entries = os.listdir(base)
     except FileNotFoundError:
-        names = []
+        entries = []
+    names = []
+    for name in entries:
+        if name not in only:
+            if not name.startswith("."):  # Exclude locks, the log and other private entries.
+                report["not_listed"] += 1
+            continue
+        names.append(name)
+    report["listed_missing"] = len(only) - len(names)
     sized: list[tuple[int, str, str | None, int | None]] = []
-    for name in names:
-        if not valid_name(name) or not os.path.isdir(base / name) or os.path.islink(base / name):
+    for name in sorted(names):
+        if not valid_name(name):
+            continue
+        try:
+            if not stat.S_ISDIR(os.lstat(base / name).st_mode):
+                continue
+        except OSError:
             continue
         if policy.names.search(name):
-            _held(report, "[withheld]", "name")
+            _held(report, "[withheld]", "name", show_holds=show_holds)
             continue
         try:
             reason, stub = _offload_skip(root, name, where, keep_internal)
         except Exception:
-            _held(report, name, "unreadable")
+            _held(report, name, "unreadable", show_holds=show_holds)
             continue
         if reason is None:
             try:
@@ -1312,9 +1378,9 @@ def _offload_candidates(root: Path, where: Target, keep_internal: bool, policy: 
                 reason = "summary.json unreadable"
         if reason is not None:
             if reason.startswith(("summary.json unreadable", "offload.json unreadable")):
-                _held(report, name, "unreadable", reason)
+                _held(report, name, "unreadable", reason, show_holds=show_holds)
             elif policy.names.search(reason):
-                _held(report, name, "name")
+                _held(report, name, "name", show_holds=show_holds)
             else:
                 report["skipped"].append({"archive": name, "reason": reason})
             continue
@@ -1354,12 +1420,14 @@ def _select(root: Path, name: str, where: Target, policy: screen.Policy) -> _Bat
     return _BatchItem.from_plan(found, where.volume.block_size, *digests)
 
 
-def offload(root: Path, to: Path, *, cleared: Path | None = None,
+def offload(root: Path, to: Path, *, only: str, show_holds: bool = False, cleared: Path | None = None,
             limit: int | None = None, min_bytes: int = 0, max_files: int | None = None,
             keep_internal: bool = False, dry_run: bool = False, allow_unencrypted: bool = False) -> dict[str, Any]:
     """Move settled archives' stored files and bundles to `to`, largest first."""
+    names, digest = _allowlist(only)
     report: dict[str, Any] = {"dry_run": dry_run, "keep_internal": keep_internal, "target": None, "refused": [],
                               "batch": [], "batch_archives": 0, "batch_files": 0, "batch_bytes": 0,
+                              "only": {"sha256": digest, "names": len(names)}, "not_listed": 0, "listed_missing": 0,
                               "skipped": [], "results": [], "not_examined": 0}
     report["screen_omitted"] = 0
     report["screen"] = {rule: {"reason": reason, "count": 0} for rule, reason in screen.REASONS.items()}
@@ -1386,7 +1454,8 @@ def offload(root: Path, to: Path, *, cleared: Path | None = None,
     if not clearance_current() or where is None:
         return report
     batch: list[_BatchItem] = []
-    for size, name, resume, count in _offload_candidates(root, where, keep_internal, policy, report):
+    candidates = _offload_candidates(root, where, keep_internal, policy, report, names, show_holds)
+    for size, name, resume, count in candidates:
         if limit is not None and len(batch) >= limit:
             report["not_examined"] += 1
             continue
@@ -1406,18 +1475,18 @@ def offload(root: Path, to: Path, *, cleared: Path | None = None,
             if resume and not dry_run and hold.rule in ("integrity", "checksum"):
                 # Damage to a previously selected copy remains a failure,
                 # even when caught earlier by screening on a retry.
-                report["screen"][hold.rule]["count"] += 1
-                report["results"].append({"archive": name, "outcome": "failed",
+                visible = _count_hold(report, hold.rule, show_holds)
+                report["results"].append({"archive": name if visible else "[withheld]", "outcome": "failed",
                                           "rule": hold.rule, "error": str(hold)})
             else:
-                _held(report, name, hold.rule)
+                _held(report, name, hold.rule, show_holds=show_holds)
             continue
         except Exception as exc:
             # Parser errors can contain the excluded path or record itself.
             reason = "manifest.json unreadable"
             if str(exc) == _MANIFEST_MISMATCH:
                 reason += f": {_MANIFEST_MISMATCH}"
-            _held(report, name, "unreadable", reason)
+            _held(report, name, "unreadable", reason, show_holds=show_holds)
             continue
         if item is None:
             report["skipped"].append({"archive": name, "reason": "no stored files and no bundle: nothing to move"})
@@ -1435,21 +1504,21 @@ def offload(root: Path, to: Path, *, cleared: Path | None = None,
     if not clearance_current() or refused or dry_run:
         return report
     # A crash after the final stub write leaves a lock but no work to select.
-    sweep_stale_locks(root)
-    for item in batch:
+    sweep_stale_locks(root, only=names)
+    for item, displayed in zip(batch, report["batch"], strict=True):
         if not clearance_current():
             return report
         result = _offload_locked(root, item, where, keep_internal, max_files, policy)
         if "rule" in result:
-            entry = report["screen"][result["rule"]]
-            entry["count"] += 1
+            # A recheck can hold an archive that was named during planning.
+            if not _count_hold(report, result["rule"], show_holds):
+                displayed["archive"] = result["archive"] = "[withheld]"
+                if show_holds and result["outcome"] == "skipped":
+                    continue
             if result["rule"] == "changed":
-                report["refused"] = [entry["reason"]]
+                report["refused"] = [report["screen"][result["rule"]]["reason"]]
                 report["results"].append(result)
                 return report
-            if result["outcome"] == "skipped" and entry["count"] > 100:
-                report["screen_omitted"] += 1
-                continue
         report["results"].append(result)
     clearance_current()
     return report
