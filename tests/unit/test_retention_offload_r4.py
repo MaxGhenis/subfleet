@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import builtins
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -23,6 +25,7 @@ from subfleet import retention_cli
 from subfleet import retention_fs as rfs
 from subfleet import retention_offload as rof
 from subfleet import retention_volume as rvol
+from subfleet.contracts import Exit
 
 
 NAME = "nonexistent-offload-job"
@@ -57,8 +60,17 @@ class Archive:
     def rows(self, **fields) -> dict:
         return {"schema": rarch.SCHEMA, "job_id": self.name, "rows": {"jobs": [{"job_id": self.name, **fields}]}}
 
+    def only(self, *others: Archive) -> str:
+        path = self.root.parent / "only@names"
+        data = "".join(a.name + "\n" for a in (self, *others)).encode()
+        path.write_bytes(data)
+        return f"{path}@{hashlib.sha256(data).hexdigest()}"
+
+    def report(self, *others: Archive, **kwargs) -> dict:
+        return rof.offload(self.root, self.target, only=self.only(*others), cleared=self.cleared, **kwargs)
+
     def offload(self, **kwargs) -> dict:
-        report = rof.offload(self.root, self.target, cleared=self.cleared, **kwargs)
+        report = self.report(**kwargs)
         assert not report["refused"], report
         return (report["results"] or report["skipped"])[0]
 
@@ -152,6 +164,184 @@ def synthetic(tmp_path, monkeypatch):
         return archive
 
     return make
+
+
+def _watch_paths(patch, *forbidden):
+    """Catch absolute paths and bare components opened relative to a directory fd."""
+    forbidden = set(forbidden)
+    seen = []
+
+    def spy(owner, attribute):
+        original = getattr(owner, attribute)
+
+        def record(*args, **kwargs):
+            path = args[0] if args else kwargs.get("path", kwargs.get("file"))
+            if isinstance(path, (str, bytes, os.PathLike)):
+                if not forbidden.isdisjoint(Path(os.fsdecode(path)).parts):
+                    seen.append((attribute, path))
+            return original(*args, **kwargs)
+
+        patch.setattr(owner, attribute, record)
+
+    for attr in ("open", "stat", "lstat", "listdir", "scandir"):
+        spy(os, attr)
+    spy(builtins, "open")
+    spy(io, "open")
+    spy(os.path, "isdir")
+    spy(os.path, "islink")
+    return seen
+
+
+def _run_cli(a, patch, *flags):
+    from subfleet import cli
+    patch.setenv("SUBFLEET_HOME", str(a.root))
+    return cli.main(["retention", "offload", "--to", str(a.target), "--cleared", str(a.cleared), *flags])
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_only_never_touches_unlisted(synthetic, monkeypatch, capsys, dry, as_json, empty):
+    a = synthetic(1, bundle=False)
+    hidden = synthetic(1, bundle=False, beside=a)
+    lock = hidden.internal.parent / f".lock.{hidden.name}"
+    lock.touch()
+    path = a.root / "names@approved"
+    data = b"# synthetic\r\n\n"
+    if not empty:
+        (a.internal.parent / "alias").symlink_to(hidden.internal, target_is_directory=True)
+        data += f"{a.name}\r\n{a.name}\nalias\nmissing-one\nmissing-two\n".encode()
+    path.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    flags = ["--only", f"{path}@{digest.upper()}", "--show-holds"]
+    if dry:
+        flags.append("--dry-run")
+    if as_json:
+        flags.append("--json")
+
+    def guard(function):
+        def check(*args, **kwargs):
+            assert hidden.name not in args
+            return function(*args, **kwargs)
+        return check
+
+    with monkeypatch.context() as patch:
+        seen = _watch_paths(patch, hidden.name, lock.name)
+        patch.setattr(rof, "valid_name", guard(rof.valid_name))
+        patch.setattr(rof.screen._Matcher, "search", guard(rof.screen._Matcher.search))
+        code = _run_cli(a, patch, *flags)
+    output = capsys.readouterr()
+    assert not seen and lock.exists()
+    assert code == Exit.OK and hidden.name not in output.out + output.err
+    count, unlisted, missing = (0, 2, 0) if empty else (4, 1, 2)
+    if as_json:
+        report = json.loads(output.out)
+        assert report["only"] == {"sha256": digest, "names": count}
+        assert (report["not_listed"], report["listed_missing"]) == (unlisted, missing)
+        assert not report["skipped"] and not any(r["count"] for r in report["screen"].values())
+        assert [row["archive"] for row in report["batch"]] == ([] if empty else [a.name])
+    else:
+        assert f"only {count} names, not_listed {unlisted}, listed_missing {missing}" in output.out
+    assert a.external.exists() == (not dry and not empty)
+    log = a.internal.parent / rof.LOG
+    assert not log.exists() or hidden.name not in log.read_text()
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize(("case", "reason"), [
+    ("absent", "--only is required"), ("wrong", "SHA256 mismatch"), ("short", "64-hex"),
+    ("nonhex", "64-hex"), ("link", "cannot open"), ("relative", "absolute"),
+    ("large", "16 MiB"), ("fifo", "regular file"), ("missing", "cannot open"),
+    ("bad", "invalid archive name"), ("encoding", "invalid UTF-8"), ("changed", "size changed"),
+])
+def test_only_refuses_before_access(synthetic, monkeypatch, capsys, dry, case, reason):
+    a = synthetic(1, bundle=False)
+    path = a.root / "allow"
+    data = f"# comment\n\n{a.name}\n".encode()
+    if case == "bad":
+        data += b"never-echo/invalid\n"
+    if case == "encoding":
+        data += b"never-echo\xff\n"
+    if case == "large":
+        data = b"#" + b"x" * (16 << 20)
+    digest = hashlib.sha256(data).hexdigest()
+    if case == "fifo":
+        os.mkfifo(path)
+    elif case not in ("missing", "absent"):
+        path.write_bytes(data)
+    if case == "changed":
+        initial, fstat = path.stat(), os.fstat
+
+        def truncate(fd):
+            info = fstat(fd)
+            if os.path.samestat(info, initial):
+                os.truncate(path, 0)
+            return info
+
+        monkeypatch.setattr(os, "fstat", truncate)
+    if case == "link":
+        link = a.root / "link"
+        link.symlink_to(path)
+        path = link
+    if case == "relative":
+        monkeypatch.chdir(a.root)
+        path = Path(path.name)
+    digest = {"wrong": "0" * 64, "short": digest[:-1], "nonhex": "g" * 64}.get(case, digest)
+    flags = [] if case == "absent" else ["--only", f"{path}@{digest}"]
+    if dry:
+        flags.append("--dry-run")
+    with monkeypatch.context() as patch:
+        seen = _watch_paths(patch, "archive", a.name, f".lock.{a.name}")
+        patch.setattr(rof, "target", lambda *a, **kw: pytest.fail("checked target"))
+        code = _run_cli(a, patch, "--json", *flags)
+    output = capsys.readouterr()
+    assert not seen and code == Exit.INVALID_INPUT
+    assert "never-echo" not in output.out + output.err
+    refusal = json.loads(output.out)
+    assert refusal["only"] is None and reason in refusal["message"]
+    if case == "absent":
+        assert refusal["message"] == "retention offload: --only is required"
+    else:
+        line = 4 if case in ("bad", "encoding") else 1
+        assert f"line {line}" in refusal["message"]
+
+
+def test_only_at_size_limit_preserves_exact_names(tmp_path):
+    data = b" padded \n#".ljust(16 << 20, b"x")
+    path = tmp_path / "list"
+    path.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    assert rof._allowlist(f"{path}@{digest}") == ({" padded "}, digest)
+
+
+@pytest.mark.parametrize("show", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_only_hold_visibility(synthetic, monkeypatch, capsys, caplog, show, as_json):
+    caplog.set_level("DEBUG")
+    a = synthetic(1, bundle=False)
+    early, late = [synthetic(1, bundle=False, beside=a) for _ in range(2)]
+    (early.internal / "summary.json").write_bytes(b"{")
+    (late.internal / "rows.json").write_text(json.dumps(late.rows(prompt="FRS")))
+    flags = ["--only", a.only(early, late)]
+    if show:
+        flags.append("--show-holds")
+    if as_json:
+        flags.append("--json")
+    assert _run_cli(a, monkeypatch, *flags) == Exit.OK
+    output = capsys.readouterr()
+    log = (a.internal.parent / rof.LOG).read_text()
+    assert json.loads(log)["archive"] == a.name
+    for held in (early, late):
+        assert (held.name in output.out) == show
+        assert held.name not in output.err + log + caplog.text
+    if as_json:
+        report = json.loads(output.out)
+        assert report["screen"]["unreadable"]["count"] == report["screen"]["records"]["count"] == 1
+        assert report["screen_omitted"] == 0
+        assert [row["archive"] for row in report["skipped"]] == ([early.name, late.name] if show else [])
+        assert report["results"][0]["archive"] == a.name
+    else:
+        assert "screen unreadable (1)" in output.out and "screen records (1)" in output.out
 
 
 def _kill_offload_at(archive: Archive, step: str, occurrence: int = 1) -> None:
@@ -739,9 +929,9 @@ def test_macos_requires_target_folder_flush_even_on_dry_run(synthetic, monkeypat
     if error is None:
         monkeypatch.delattr(fcntl, "F_FULLFSYNC")
     monkeypatch.setattr(fcntl, "fcntl", refuse)
-    monkeypatch.setattr(rof, "sweep_stale_locks", lambda root: pytest.fail("lock sweep before refusal"))
+    monkeypatch.setattr(rof, "sweep_stale_locks", lambda *a, **kw: pytest.fail("lock sweep before refusal"))
     for dry in (True, False):
-        report = rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=dry)
+        report = archive.report(dry_run=dry)
         assert not report["results"]
         assert any("F_FULLFSYNC" in reason and str(archive.target) in reason for reason in report["refused"])
         assert not list(archive.target.iterdir())
@@ -1045,7 +1235,7 @@ def test_max_files_skips_before_planning_and_limits_the_eligible_archives(synthe
     parser = argparse.ArgumentParser()
     retention_cli.add_verbs(parser.add_subparsers())
     args = parser.parse_args(["retention", "offload", "--to", str(large.target), "--dry-run",
-                              "--cleared", str(large.cleared),
+                              "--cleared", str(large.cleared), "--only", large.only(boundary, smaller, tiny),
                               "--min-bytes", str(minimum), "--max-files", "3"])
     assert retention_cli._offload(large.root, args, as_json=True) == 0
     report = json.loads(capsys.readouterr().out)
@@ -1058,7 +1248,7 @@ def test_max_files_skips_before_planning_and_limits_the_eligible_archives(synthe
     assert f"2 archives, 5 files, {total} B" in capsys.readouterr().out
     assert not list(large.target.iterdir())
     assert not list(large.internal.parent.glob("*/offload.json"))
-    limited = rof.offload(large.root, large.target, cleared=large.cleared, min_bytes=minimum, max_files=3, limit=1)
+    limited = large.report(boundary, smaller, tiny, min_bytes=minimum, max_files=3, limit=1)
     assert limited["batch"] == report["batch"][:1] and limited["not_examined"] == 2
     assert [r["outcome"] for r in limited["results"]] == ["offloaded"]
     _verify_payloads(boundary, boundary.external)
@@ -1074,16 +1264,16 @@ def test_max_files_requires_a_valid_summary_count_only_when_requested(synthetic,
     else:
         summary["stored_files"] = count
     path.write_text(json.dumps(summary))
-    report = rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=True, max_files=1)
+    report = archive.report(dry_run=True, max_files=1)
     assert not report["batch"]
     reason = report["skipped"][0]["reason"]
     assert "stored_files" in reason and "--max-files" in reason
-    assert rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=True)["batch_files"] == 1
+    assert archive.report(dry_run=True)["batch_files"] == 1
 
 
 def test_zero_max_files_includes_a_bundle_without_stored_files(synthetic):
     archive = synthetic(0)
-    report = rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=True, max_files=0)
+    report = archive.report(dry_run=True, max_files=0)
     assert (report["batch_archives"], report["batch_files"], report["batch_bytes"]) == (1, 0, len(PAYLOAD))
 
 
@@ -1121,7 +1311,7 @@ def test_volume_uses_the_same_allocation_unit_as_its_free_space(tmp_path, monkey
 
 def test_space_check_uses_only_selected_manifests_plus_headroom(synthetic, monkeypatch):
     archive = synthetic(1)
-    synthetic(2, beside=archive)
+    other = synthetic(2, beside=archive)
     size = sum(map(len, archive.payloads.values()))
     allocated = 4 * archive.volume.block_size  # One file and the bundle, each with its record.
     need = allocated + allocated // 10
@@ -1132,7 +1322,7 @@ def test_space_check_uses_only_selected_manifests_plus_headroom(synthetic, monke
             return replace(archive.volume, free=free) if path == archive.target else volume_of(path)
 
         monkeypatch.setattr(rvol, "volume_of", volume)
-        report = rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=True, max_files=1)
+        report = archive.report(other, dry_run=True, max_files=1)
         assert report["batch_bytes"] == size
         assert bool(report["refused"]) == (free < need)
 
@@ -1149,26 +1339,25 @@ def test_space_counts_each_target_allocation_and_record(synthetic, monkeypatch, 
 
     monkeypatch.setattr(rvol, "volume_of", volume)
     free = need - 1
-    report = rof.offload(archive.root, archive.target, cleared=archive.cleared)
+    report = archive.report()
     assert report["batch_bytes"] == size * count
     assert any(str(need) in reason and "plus 10%" in reason for reason in report["refused"])
     assert not report["results"] and not list(archive.target.iterdir())
     assert not (archive.internal / rof.STUB).exists()
     free = need
-    assert not rof.offload(archive.root, archive.target, cleared=archive.cleared, dry_run=True)["refused"]
+    assert not archive.report(dry_run=True)["refused"]
 
 
 def test_negative_max_files_is_invalid(synthetic, capsys):
     archive = synthetic()
-    args = argparse.Namespace(to=archive.target, dry_run=True, limit=None, max_files=-1)
+    args = argparse.Namespace(to=archive.target, only=archive.only(), dry_run=True, limit=None, max_files=-1)
     assert retention_cli._offload(archive.root, args, as_json=False) == 2
     assert "--max-files" in capsys.readouterr().err
 
 
 def test_unlimited_batch_keeps_one_live_plan(synthetic, monkeypatch):
     archive = synthetic(1, bundle=False)
-    for _ in range(39):
-        synthetic(1, bundle=False, beside=archive)
+    others = [synthetic(1, bundle=False, beside=archive) for _ in range(39)]
     plan = rof.plan
     live = weakref.WeakValueDictionary()
     calls = peak = 0
@@ -1183,7 +1372,7 @@ def test_unlimited_batch_keeps_one_live_plan(synthetic, monkeypatch):
 
     monkeypatch.setattr(rof, "plan", track)
     monkeypatch.setattr(rfs, "fullsync", lambda fd: None)
-    report = rof.offload(archive.root, archive.target, cleared=archive.cleared)
+    report = archive.report(*others)
     assert report["batch_archives"] == len(report["results"]) == 40
     assert all(r["outcome"] == "offloaded" for r in report["results"])
     assert calls == 80 and peak == 1

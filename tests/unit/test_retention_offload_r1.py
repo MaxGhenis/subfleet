@@ -202,7 +202,7 @@ def test_offload_rechecks_archive_directory_after_planning(archives, env, monkey
         return held
 
     monkeypatch.setattr(rof.ArchiveLock, "__enter__", replaced)
-    report = offload(env)
+    report = offload(env, show_holds=True)
 
     assert outcomes(report) == {name: "failed"}
     assert tree_state(elsewhere) == saved["before"]
@@ -291,7 +291,7 @@ def test_repair_refuses_to_switch_to_incomplete_internal_copy(archives, env, mon
     (outside / "files" / store).write_bytes(b"damaged external file")
     before = tree_state(outside)
 
-    report = offload(env)
+    report = offload(env, show_holds=True)
 
     assert outcomes(report) == {name: "failed"}
     assert tree_state(outside) == before
