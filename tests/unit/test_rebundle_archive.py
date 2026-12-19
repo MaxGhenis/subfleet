@@ -691,15 +691,24 @@ def test_canary_refuses_excluded_and_held_jobs(case, monkeypatch, listed, held):
 
 def test_floor_default_and_option(case, monkeypatch, capsys):
     assert rb.FLOOR == 57_000_000_000
+    assert rb.MIN_FLOOR == 35_000_000_000
     monkeypatch.setattr(rb, "FLOOR", rb.FLOOR)   # main() sets the global; restore it after this test
     root, jobs, out = inputs(case[0])
     monkeypatch.setattr(rb, "free_bytes", lambda _: 60_000_000_000)
     args = ["canary", "--root", str(root), "--jobs", str(jobs), "--out", str(out), "--dry"]
     assert rb.main([*args, "--floor-gb", "61"]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "low-space"}
-    assert rb.main([*args, "--floor-gb", "52.9"]) == 1
-    assert json.loads(capsys.readouterr().out) == {"error": "invalid-floor"}
-    assert rb.main([*args, "--floor-gb", "53"]) == 0       # the lowest floor allowed: Fleet ops' line for this test
+    for bad in ("34.9", "nan", "inf", "-inf"):
+        assert rb.main([*args, f"--floor-gb={bad}"]) == 1
+        assert json.loads(capsys.readouterr().out) == {"error": "invalid-floor"}
+    monkeypatch.setattr(rb, "free_bytes", lambda _: 38_000_000_000)
+    assert rb.main([*args, "--floor-gb", "35"]) == 0       # the lowest floor allowed: emergency stop floor
+    capsys.readouterr()
+    monkeypatch.setattr(rb, "free_bytes", lambda _: 37_900_000_000)
+    assert rb.main([*args, "--floor-gb", "38"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "low-space"}
+    monkeypatch.setattr(rb, "free_bytes", lambda _: 42_000_000_000)
+    assert rb.main([*args, "--floor-gb", "38"]) == 0       # runtime canary floor at 38.0 GB
     capsys.readouterr()
     rb.FLOOR = 57_000_000_000
     monkeypatch.setattr(rb, "free_bytes", lambda _: 56_900_000_000)
