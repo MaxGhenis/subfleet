@@ -782,19 +782,37 @@ def test_renamed_loose_object(synthetic, payload, level):
 
 
 def test_padded_loose_object_is_still_held_as_git(synthetic):
-    # 900 empty non-final stored blocks (>4096 bytes) before a valid loose Git object.
+    # 15,000 empty non-final stored blocks (>64 KiB) before a valid loose Git object.
     body = b"blob 1\0x"
     raw_final = b"\x01" + struct.pack("<HH", len(body), len(body) ^ 0xFFFF) + body
-    padded = b"\x78\x01" + (b"\x00\x00\x00\xff\xff" * 900) + raw_final + struct.pack(">I", zlib.adler32(body) & 0xFFFFFFFF)
-    assert zlib.decompress(padded) == body
+    padded = b"\x78\x01" + (b"\x00\x00\x00\xff\xff" * 15000) + raw_final + struct.pack(">I", zlib.adler32(body) & 0xFFFFFFFF)
+    assert len(padded) > 65536 and zlib.decompress(padded) == body
     a = synthetic(1, bundle=False)
     stored(a, "neutral", padded)
+    held(a, "git")
+
+
+@pytest.mark.parametrize("corrupt", ["bad_checksum", "missing_checksum", "mid_flip_level0", "mid_flip_level6"])
+def test_corrupt_loose_object_is_still_held_as_git(synthetic, corrupt):
+    if corrupt in ("bad_checksum", "missing_checksum"):
+        raw = zlib.compress(b"blob 5\0hello")
+        data = raw[:-1] + bytes([raw[-1] ^ 1]) if corrupt == "bad_checksum" else raw[:-4]
+    else:
+        body = b"blob 6400\0" + b"".join(hashlib.sha256(str(i).encode()).digest() for i in range(200))
+        raw = zlib.compress(body, 0 if corrupt == "mid_flip_level0" else 6)
+        mid = len(raw) // 2
+        data = raw[:mid] + bytes([raw[mid] ^ 1]) + raw[mid + 1:]
+    a = synthetic(1, bundle=False)
+    stored(a, "neutral", data)
     held(a, "git")
 
 
 @pytest.mark.parametrize("data", [
     zlib.compress(b"plain non-git compressed payload"),
     zlib.compress(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00"),
+    zlib.compress(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00")[:-1] + bytes([zlib.compress(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00")[-1] ^ 1]),
+    zlib.compress(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00")[:-4],
+    zlib.compress(b"plain non-git compressed payload") + b"trailing",
     zlib.compress(b"\0" * (2 << 20)),  # large stream capped at 64 KiB output -> opaque
 ])
 def test_non_git_zlib_stream_is_held_as_opaque(synthetic, data):

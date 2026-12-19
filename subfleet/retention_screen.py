@@ -598,27 +598,47 @@ class _Scan:
         if not (len(data) >= 8 and data[0] & 15 == 8 and data[0] >> 4 <= 7
                 and int.from_bytes(data[:2], "big") % 31 == 0 and not data[1] & 32):
             return None
-        inflater = zlib.decompressobj()
+        # Raw-inflate past the 2-byte zlib header so a flipped or missing
+        # trailing Adler-32 checksum cannot hide a loose Git object or payload.
+        inflater = zlib.decompressobj(-15)
         head = bytearray()
         produced = 0
-        view = memoryview(data)
+        adler = 1
+        view = memoryview(data)[2:]
+        pos = 0
+        next_tick = 0
+        n = len(view)
         try:
-            for pos in range(0, len(view), 65536):
-                self.tick()
-                chunk: bytes | memoryview = view[pos:pos + 65536]
+            while pos < n and not inflater.eof:
+                if pos >= next_tick:
+                    self.tick()
+                    next_tick += 65536
+                step = 64 if pos < 4096 and len(head) < 64 else 65536
+                chunk: bytes | memoryview = view[pos:pos + step]
+                pos += len(chunk)
                 while chunk and not inflater.eof:
                     out = inflater.decompress(chunk, 65536 - produced)
                     if out:
                         if len(head) < 64:
                             head.extend(out[:64 - len(head)])
                         produced += len(out)
+                        adler = zlib.adler32(out, adler)
                         if _LOOSE_GIT_HEADER.match(head):
                             return "git"
                         if produced >= 65536:
                             return "opaque"
                     chunk = inflater.unconsumed_tail
-                if inflater.eof:
-                    return "git" if _LOOSE_GIT_HEADER.match(head) else "opaque"
+            if inflater.eof:
+                if _LOOSE_GIT_HEADER.match(head):
+                    return "git"
+                tail_len = len(inflater.unused_data) + (n - pos)
+                if tail_len >= 4:
+                    need = max(0, 4 - len(inflater.unused_data))
+                    tail = bytes(inflater.unused_data) + bytes(view[pos:pos + need])
+                    if int.from_bytes(tail[:4], "big") == (adler & 0xFFFFFFFF):
+                        return "opaque"
+                if tail_len in (0, 4):
+                    return "opaque"
         except zlib.error:
             return None
         return None
