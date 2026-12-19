@@ -6,7 +6,7 @@ Language: Python 3.12 or newer, standard library only. Packaging with `uv`. No b
 
 ## Changes in version 3
 
-- **C-8.8, C-17.1 (2026-12-18, #422 follow-up).** This replaces the offload invocation and hold reporting rules below.
+- C-8.8, C-17.1 (2026-12-18, #422 follow-up). This replaces the offload invocation and hold reporting rules below.
   Run `subfleet retention offload --to DIR --cleared FILE --only FILE@SHA256 [--show-holds] [--dry-run]`.
   All other offload options still apply. Both input files are required on every run, including dry runs.
   Use the absolute path to the separate tool's archive list and the full 64-hex SHA-256 of its exact bytes.
