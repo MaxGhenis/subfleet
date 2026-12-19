@@ -27,7 +27,8 @@ from ..contracts import GIT_LOCATION_ENV, GIT_PATHSPEC_ENV
 from .models import ThinRunResult
 
 DEFAULT_MAX_PATCH_BYTES = 64 * 1024         # 64 KB cap keeps receipt bundles <=100 KB
-DEFAULT_MAX_RESULT_CACHE_BYTES = 32 * 1024  # 32 KB cap for cached result.md (full text still goes to --out & stdout)
+DEFAULT_MAX_RESULT_CACHE_BYTES = 32 * 1024  # 32 KB cap for cached result.md preview
+DEFAULT_MAX_DETACHED_STDERR_BYTES = 16 * 1024  # 16 KB cap for detached.stderr log
 DEFAULT_MAX_SAVED_RUNS = 200                # Auto-prune oldest thin receipts (<20 MB cap forever)
 _SCRUBBED_GIT_ENV: frozenset[str] = frozenset({
     *GIT_LOCATION_ENV,
@@ -421,20 +422,39 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> 
         raise
 
 
-def write_run_artifacts(
+def trim_detached_stderr(run_dir: Path, *, max_bytes: int = DEFAULT_MAX_DETACHED_STDERR_BYTES) -> None:
+    """Cap `detached.stderr` in place so detached failure logs cannot grow unbounded."""
+    stderr_path = run_dir / "detached.stderr"
+    try:
+        if not stderr_path.is_file():
+            return
+        size = stderr_path.stat().st_size
+        if size <= max_bytes:
+            return
+        raw = stderr_path.read_bytes()
+        tail = raw[-max_bytes:]
+        _atomic_write_bytes(stderr_path, tail)
+    except OSError:
+        pass
+
+
+def stage_run_files(
     runs_dir: Path,
     result: ThinRunResult,
     *,
     patch_text: str = "",
     patch_bytes: bytes | None = None,
     out_path: Path | None = None,
-    max_saved_runs: int = DEFAULT_MAX_SAVED_RUNS,
+    preserve_full_result: bool = False,
     max_result_cache_bytes: int = DEFAULT_MAX_RESULT_CACHE_BYTES,
-) -> Path:
-    """Write `<=100 KB` receipt bundle (`result.md` <=32 KB, `changes.patch` <=64 KB, `receipt.json` <=4 KB).
+) -> tuple[Path, str | None]:
+    """Write `result.md`, optional `deliverable.md`/`--out`, and `changes.patch` BEFORE publishing `receipt.json`.
 
-    Writes the full untruncated deliverable to `out_path` when requested. Terminal
-    `receipt.json` publication completes before best-effort maintenance pruning.
+    Returns `(run_dir, out_write_error)`. Writing `out_path` is isolated so an unwritable
+    user `--out` path never prevents recording `result.md`, `changes.patch`, and `receipt.json`.
+    When `preserve_full_result=True` (detached mode without `--out`) and the deliverable
+    exceeds `max_result_cache_bytes`, the full untruncated deliverable is stored in
+    `deliverable.md` so detached output is never lost.
     """
     run_dir = Path(runs_dir) / result.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -443,14 +463,26 @@ def write_run_artifacts(
     if result_body and not result_body.endswith("\n"):
         result_body += "\n"
 
+    out_error: str | None = None
     if out_path is not None:
-        target = Path(out_path).expanduser()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_text(target, result_body)
+        try:
+            target = Path(out_path).expanduser()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(target, result_body)
+            result.deliverable_path = str(target)
+        except OSError as exc:
+            out_error = f"failed to write --out {out_path}: {exc}"
 
+    raw_result = result_body.encode("utf-8", errors="replace")
     result_file = run_dir / "result.md"
     _atomic_write_bytes(result_file, _bounded_result_bytes(result_body, max_bytes=max_result_cache_bytes))
     result.result_path = str(result_file)
+
+    # Preserve full untruncated deliverable when detached without --out (or if --out failed).
+    if len(raw_result) > max_result_cache_bytes and (preserve_full_result or out_error is not None):
+        full_file = run_dir / "deliverable.md"
+        _atomic_write_bytes(full_file, raw_result)
+        result.deliverable_path = str(full_file)
 
     raw_patch = patch_bytes if patch_bytes is not None else patch_text.encode("utf-8", errors="replace")
     if raw_patch:
@@ -458,18 +490,60 @@ def write_run_artifacts(
         _atomic_write_bytes(patch_file, raw_patch)
         result.patch_path = str(patch_file)
 
+    trim_detached_stderr(run_dir)
+    return run_dir, out_error
+
+
+def publish_run_receipt(
+    runs_dir: Path,
+    result: ThinRunResult,
+    *,
+    max_saved_runs: int = DEFAULT_MAX_SAVED_RUNS,
+) -> Path:
+    """Atomically publish the single immutable terminal `receipt.json`, then best-effort prune."""
+    run_dir = Path(runs_dir) / result.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
     receipt_file = run_dir / "receipt.json"
     result.receipt_path = str(receipt_file)
     _atomic_write_text(
         receipt_file,
         json.dumps(result.receipt_dict(), indent=2, sort_keys=True) + "\n",
     )
-
     try:
         prune_old_runs(runs_dir, max_keep=max_saved_runs)
     except OSError:
         # Pruning is best-effort maintenance and must never invalidate a published terminal receipt.
         pass
+    return run_dir
+
+
+def write_run_artifacts(
+    runs_dir: Path,
+    result: ThinRunResult,
+    *,
+    patch_text: str = "",
+    patch_bytes: bytes | None = None,
+    out_path: Path | None = None,
+    preserve_full_result: bool = False,
+    max_saved_runs: int = DEFAULT_MAX_SAVED_RUNS,
+    max_result_cache_bytes: int = DEFAULT_MAX_RESULT_CACHE_BYTES,
+) -> Path:
+    """Stage run files and atomically publish `receipt.json`."""
+    run_dir, out_error = stage_run_files(
+        runs_dir,
+        result,
+        patch_text=patch_text,
+        patch_bytes=patch_bytes,
+        out_path=out_path,
+        preserve_full_result=preserve_full_result,
+        max_result_cache_bytes=max_result_cache_bytes,
+    )
+    if out_error is not None:
+        result.error = f"{result.error}; {out_error}" if result.error else out_error
+        if result.status == "ok":
+            result.status = "failed"
+            result.exit_code = 1
+    publish_run_receipt(runs_dir, result, max_saved_runs=max_saved_runs)
     return run_dir
 
 

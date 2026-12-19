@@ -1153,18 +1153,18 @@ def test_worktree_preserved_on_truncated_patch_or_capture_failure_or_artifact_er
     assert res_fail.worktree_path is not None and Path(res_fail.worktree_path).is_dir()
     _git(repo, "worktree", "remove", "--force", res_fail.worktree_path)
 
-    # 3. Artifact publication failure -> worktree MUST be preserved (cleanup does not destroy it).
+    # 3. Artifact staging failure -> worktree MUST be preserved (cleanup does not destroy it).
     created_wt: list[Path] = []
-    orig_write = thin_runner.write_run_artifacts
+    orig_stage = thin_runner.stage_run_files
 
-    def failing_write(*a: Any, **kw: Any) -> Path:
+    def failing_stage(*a: Any, **kw: Any) -> Any:
         raise OSError("disk full during publish")
 
     def track_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         created_wt.append(Path(kwargs["cwd"]))
         return big_diff_runner(cmd, **kwargs)
 
-    monkeypatch.setattr(thin_runner, "write_run_artifacts", failing_write)
+    monkeypatch.setattr(thin_runner, "stage_run_files", failing_stage)
     with pytest.raises(OSError, match="disk full"):
         execute_thin_run(
             req,
@@ -1174,9 +1174,27 @@ def test_worktree_preserved_on_truncated_patch_or_capture_failure_or_artifact_er
             policy=load_policy(DEFAULT_POLICY_PATH),
             proc_runner=track_runner,
         )
-    monkeypatch.setattr(thin_runner, "write_run_artifacts", orig_write)
+    monkeypatch.setattr(thin_runner, "stage_run_files", orig_stage)
     assert created_wt and created_wt[0].is_dir()
     _git(repo, "worktree", "remove", "--force", str(created_wt[0]))
+
+    # 4. Git diff TimeoutExpired -> worktree MUST be preserved with recovery path in receipt.
+    def timeout_capture(*a: Any, **kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=["git", "diff"], timeout=30)
+
+    monkeypatch.setattr(thin_runner, "capture_git_patch_bytes", timeout_capture)
+    res_to = execute_thin_run(
+        req,
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache-4",
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=big_diff_runner,
+    )
+    assert res_to.worktree_cleaned is False
+    assert res_to.worktree_path is not None and Path(res_to.worktree_path).is_dir()
+    assert "patch_capture_failed" in (res_to.worktree_preserved_reason or "")
+    _git(repo, "worktree", "remove", "--force", res_to.worktree_path)
 
 
 def test_writable_in_place_disables_retry_on_dirty_repo_and_non_git_dir(tmp_path: Path):
@@ -1333,7 +1351,9 @@ def test_codex_auth_sync_never_resurrects_deleted_or_unreadable_or_untimestamped
     assert not src_auth.exists()
 
 
-def test_agy_read_only_uses_plan_mode_and_sandbox_and_dry_run_shows_temp_worktree(tmp_path: Path):
+def test_agy_read_only_uses_plan_mode_and_dry_run_shows_temp_worktree(tmp_path: Path):
+    from subfleet.thin.runner import verify_agy_read_only_capable
+
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     ro_cmd = build_agy_command(
@@ -1344,9 +1364,42 @@ def test_agy_read_only_uses_plan_mode_and_sandbox_and_dry_run_shows_temp_worktre
         timeout_s=60,
     )
     assert "--mode" in ro_cmd and ro_cmd[ro_cmd.index("--mode") + 1] == "plan"
-    assert "--sandbox" in ro_cmd
+    assert "--sandbox" not in ro_cmd  # --sandbox breaks linked git worktree .git resolution
     assert "--settings" in ro_cmd
     assert "--dangerously-skip-permissions" not in ro_cmd
+
+    # Capability check accepts CLI supporting --mode and --settings, rejects older binaries lacking them.
+    assert verify_agy_read_only_capable(
+        "agy",
+        proc_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="--mode --settings", stderr=""),
+    ) is True
+    assert verify_agy_read_only_capable(
+        "agy-old",
+        proc_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="--print only", stderr=""),
+    ) is False
+
+    # Empty agy response with denied_actions must fail rather than reporting ok!
+    lanes = [ThinLane("agy-default", "agy", "agy:default", "agy-cli", "cli")]
+    res_empty = execute_thin_run(
+        ThinRunRequest(
+            prompt="Review",
+            workdir=repo,
+            model=ModelSpec("carbon", "agy", "gemini-4-carbon-high", "high"),
+            sandbox="read-only",
+        ),
+        subfleet_home=tmp_path / "sf-home",
+        cache_dir=tmp_path / "cache-empty",
+        lanes=lanes,
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"status": "SUCCESS", "response": "", "denied_actions": [{"action": "read_file"}]}) + "\n",
+            stderr="",
+        ),
+    )
+    assert res_empty.status == "failed"
+    assert "empty response" in (res_empty.error or "")
 
     rw_cmd = build_agy_command(
         agy_bin="agy",
@@ -1655,3 +1708,127 @@ def test_claude_builder_read_only_and_writable_watchdog_and_effort_invariants():
                 assert "--dangerously-skip-permissions" not in cmd
             else:
                 assert "--dangerously-skip-permissions" in cmd
+
+
+def test_carbon_r2_regression_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify all 8 items from Carbon r2 confirmation review."""
+    import pwd
+    import sqlite3
+    from subfleet.home_paths import PersonalPathRefused
+    from subfleet.thin import env as thin_env
+    from subfleet.thin.artifacts import DEFAULT_MAX_DETACHED_STDERR_BYTES, trim_detached_stderr, write_run_artifacts
+    from subfleet.thin.models import DEFAULT_MAX_RECEIPT_BYTES, ThinRunResult
+    from subfleet.thin.router import resolve_artifacts_dir, resolve_thin_cache_dir
+
+    # 1. Detached preserve_full_result keeps >32 KB deliverable intact in deliverable.md!
+    runs_dir = tmp_path / "runs"
+    huge_deliverable = "D" * 50_000
+    res_det = ThinRunResult(
+        run_id="sf-det-full",
+        status="ok",
+        exit_code=0,
+        provider="codex",
+        model_alias="astra",
+        model_id="gpt-6.3-astra",
+        effort="low",
+        lane_id="codex-1",
+        account_key="codex:1",
+        workdir=str(tmp_path),
+        sandbox="read-only",
+        worktree_used=False,
+        worktree_cleaned=False,
+        worktree_preserved_reason="G" * 5000,
+        head_before=None,
+        head_after=None,
+        duration_s=1.0,
+        result_text=huge_deliverable,
+    )
+    rdir = write_run_artifacts(runs_dir, res_det, preserve_full_result=True)
+    assert res_det.deliverable_path is not None
+    assert Path(res_det.deliverable_path).read_text(encoding="utf-8") == huge_deliverable + "\n"
+    assert (rdir / "receipt.json").stat().st_size <= DEFAULT_MAX_RECEIPT_BYTES
+
+    # detached.stderr trimmed to <= 16 KB
+    (rdir / "detached.stderr").write_bytes(b"X" * 40_000)
+    trim_detached_stderr(rdir)
+    assert (rdir / "detached.stderr").stat().st_size <= DEFAULT_MAX_DETACHED_STDERR_BYTES
+
+    # 2. Custom-reason kind="operator-hold" and non-allowlisted credential_latched block pins!
+    sf_home = tmp_path / "sf-home"
+    sf_home.mkdir()
+    conn = sqlite3.connect(sf_home / "state.sqlite3")
+    conn.executescript(
+        """
+        CREATE TABLE lanes (lane_id TEXT PRIMARY KEY, provider TEXT, account_key TEXT, enabled INTEGER, desktop INTEGER, identity_status TEXT);
+        CREATE TABLE readings (reading_id INTEGER PRIMARY KEY, lane_id TEXT, scope TEXT, window TEXT, utilization REAL, resets_at TEXT, label TEXT, observed_at TEXT);
+        CREATE TABLE closures (closure_id INTEGER PRIMARY KEY, lane_id TEXT, scope TEXT, kind TEXT, reason TEXT, until_at TEXT, released_at TEXT);
+        CREATE TABLE events (event_id INTEGER PRIMARY KEY, kind TEXT, lane_id TEXT, data_json TEXT);
+        INSERT INTO lanes VALUES ('codex-custom-hold', 'codex', 'codex:h', 1, 0, 'verified');
+        INSERT INTO lanes VALUES ('codex-custom-latch', 'codex', 'codex:l', 1, 0, 'verified');
+        INSERT INTO closures VALUES (1, 'codex-custom-hold', 'account', 'operator-hold', 'maintenance window', NULL, NULL);
+        INSERT INTO events VALUES (1, 'timer.verdict', 'codex-custom-latch', '{"probe_status":"custom-status","revoked_epoch":2}');
+        """
+    )
+    conn.commit()
+    conn.close()
+    lanes_blk = [
+        ThinLane("codex-custom-hold", "codex", "codex:h", "/tmp/h", "home"),
+        ThinLane("codex-custom-latch", "codex", "codex:l", "/tmp/l", "home"),
+    ]
+    model = ModelSpec("astra", "codex", "gpt-6.3-astra", "low")
+    assert rank_lanes(lanes_blk, model, subfleet_home=sf_home, lane_pin="codex-custom-hold") == []
+    assert rank_lanes(lanes_blk, model, subfleet_home=sf_home, lane_pin="codex-custom-latch") == []
+
+    # 3. AuthSyncError on successful Codex turn is surfaced in result.auth_sync_error!
+    repo = tmp_path / "repo-sync"
+    _init_git_repo(repo)
+    h_sync = _make_codex_lane_home(tmp_path / "lanes-sync", "codex-1")
+
+    def boom_sync(self: Any, *a: Any, **kw: Any) -> None:
+        raise thin_env.AuthSyncError("readonly auth.lock")
+
+    monkeypatch.setattr(thin_env.ThinCodexHome, "_maybe_sync_refreshed_auth", boom_sync)
+    res_sync = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=model, sandbox="read-only"),
+        subfleet_home=tmp_path / "empty-sf",
+        cache_dir=tmp_path / "cache-sync",
+        lanes=[ThinLane("codex-1", "codex", "codex:1", str(h_sync), "home", home=str(h_sync))],
+        policy=load_policy(DEFAULT_POLICY_PATH),
+        proc_runner=lambda cmd, **kw: (
+            Path(cmd[cmd.index("-o") + 1]).write_text("OK\n", encoding="utf-8"),
+            subprocess.CompletedProcess(cmd, 0, stdout='{"type":"turn.completed"}\n', stderr=""),
+        )[1],
+    )
+    assert res_sync.status == "ok"
+    assert "readonly auth.lock" in (res_sync.auth_sync_error or "")
+
+    # 4. Multi-window probe cache preserves 7d window when 5h window resets!
+    now_ts = 1_797_681_660.0
+    store = ThinStateStore(tmp_path / "cache-win")
+    store.record_headroom(
+        "codex-w",
+        0.2,
+        windows=[
+            {"scope": "account", "window": "five_hour", "headroom": 0.05, "resets_at": "2026-12-19T12:00:30Z"},
+            {"scope": "account", "window": "seven_day", "headroom": 0.42, "resets_at": "2026-12-25T12:00:00Z"},
+        ],
+        now=now_ts,
+    )
+    ranked_w = rank_lanes(
+        [ThinLane("codex-w", "codex", "codex:w", "/tmp/w", "home")],
+        model,
+        state_store=store,
+        now=now_ts,
+    )
+    assert ranked_w[0].headroom == 0.42
+
+    # 5. Path guards refuse --artifacts-dir, parent ~/.cache, and symlinks to ~/.cache/subfleet-thin!
+    account_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    with pytest.raises(PersonalPathRefused):
+        resolve_artifacts_dir(str(account_home / ".cache" / "subfleet-thin" / "runs"))
+    with pytest.raises(PersonalPathRefused):
+        resolve_thin_cache_dir(str(account_home / ".cache"))
+    sym = tmp_path / "link-to-cache"
+    sym.symlink_to(account_home / ".cache" / "subfleet-thin")
+    with pytest.raises(PersonalPathRefused):
+        resolve_thin_cache_dir(str(sym))

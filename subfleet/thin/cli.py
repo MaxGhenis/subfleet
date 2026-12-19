@@ -35,6 +35,7 @@ from .router import (
     load_lanes,
     probe_lane_live,
     read_offline_quota,
+    resolve_artifacts_dir,
     resolve_subfleet_home,
     resolve_thin_cache_dir,
 )
@@ -80,6 +81,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     sandbox = resolve_default_sandbox(sandbox=args.sandbox, write=args.write, task=args.task)
     workdir = Path(args.workdir).expanduser().resolve()
 
+    artifacts_dir = resolve_artifacts_dir(args.artifacts_dir)
+
     if args.dry_run:
         prompt = _read_prompt(args) if (args.prompt_file or args.prompt is not None or not sys.stdin.isatty()) else "<prompt>"
         request = ThinRunRequest(
@@ -96,7 +99,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             timeout_s=int(args.timeout),
             max_failovers=int(args.max_failovers),
             run_id=args.run_id,
-            artifacts_dir=Path(args.artifacts_dir).expanduser() if args.artifacts_dir else None,
+            artifacts_dir=artifacts_dir,
             extra_dirs=tuple(Path(d).expanduser().resolve() for d in (args.add_dir or ())),
         )
         plan = plan_thin_run(request, subfleet_home=sf_home, cache_dir=cache_dir)
@@ -104,7 +107,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 0
 
     if args.detach:
-        return _spawn_detached(args, cache_dir=cache_dir)
+        return _spawn_detached(args, cache_dir=cache_dir, artifacts_dir=artifacts_dir)
 
     prompt = _read_prompt(args)
     if getattr(args, "cleanup_prompt", False) and args.prompt_file:
@@ -114,6 +117,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             pass
     if not prompt.strip():
         raise ValueError("prompt must not be empty")
+
+    # Reject explicit synchronous --run-id collisions (detached child already reserved its run_dir).
+    runs_dir = artifacts_dir if artifacts_dir is not None else (cache_dir / "runs")
+    if args.run_id and not getattr(args, "cleanup_prompt", False):
+        reserve_run_dir(runs_dir, args.run_id)
 
     request = ThinRunRequest(
         prompt=prompt,
@@ -129,9 +137,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         timeout_s=int(args.timeout),
         max_failovers=int(args.max_failovers),
         run_id=args.run_id,
-        artifacts_dir=Path(args.artifacts_dir).expanduser() if args.artifacts_dir else None,
+        artifacts_dir=artifacts_dir,
         extra_dirs=tuple(Path(d).expanduser().resolve() for d in (args.add_dir or ())),
     )
+
+    # Detached child without --out must preserve full deliverables >32 KB in deliverable.md.
+    preserve_full = bool(getattr(args, "cleanup_prompt", False) and request.out_path is None)
 
     try:
         result = execute_thin_run(
@@ -139,10 +150,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             subfleet_home=sf_home,
             cache_dir=cache_dir,
             policy=policy,
+            preserve_full_result=preserve_full,
         )
     except Exception as exc:
         if args.run_id:
-            runs_dir = request.artifacts_dir if request.artifacts_dir is not None else (cache_dir / "runs")
             existing_receipt = runs_dir / args.run_id / "receipt.json"
             if not existing_receipt.is_file():
                 err_result = ThinRunResult(
@@ -164,7 +175,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     duration_s=0.0,
                     error=str(exc),
                 )
-                write_run_artifacts(runs_dir, err_result, out_path=request.out_path)
+                # Never re-pass a potentially failing user --out path into the fallback receipt writer.
+                write_run_artifacts(runs_dir, err_result, out_path=None)
         raise
 
     if args.json:
@@ -177,6 +189,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f"duration={result.duration_s:.1f}s worktree={result.worktree_used}{wt_note}]"
         )
         print(meta, file=sys.stderr)
+        if result.auth_sync_error:
+            print(f"sf warning: auth sync failed: {result.auth_sync_error}", file=sys.stderr)
         if result.error and result.status != "ok":
             print(f"sf error: {result.error}", file=sys.stderr)
         if result.result_text:
@@ -185,7 +199,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return result.exit_code
 
 
-def _spawn_detached(args: argparse.Namespace, *, cache_dir: Path) -> int:
+def _spawn_detached(args: argparse.Namespace, *, cache_dir: Path, artifacts_dir: Path | None = None) -> int:
     workdir = Path(args.workdir).expanduser().resolve()
     if not workdir.is_dir():
         raise FileNotFoundError(f"workdir does not exist: {workdir}")
@@ -194,7 +208,7 @@ def _spawn_detached(args: argparse.Namespace, *, cache_dir: Path) -> int:
     if not prompt.strip():
         raise ValueError("prompt must not be empty")
 
-    runs_dir = Path(args.artifacts_dir).expanduser() if args.artifacts_dir else (cache_dir / "runs")
+    runs_dir = artifacts_dir if artifacts_dir is not None else (cache_dir / "runs")
     run_id, run_dir = reserve_run_dir(runs_dir, args.run_id)
     prompt_file = run_dir / ".prompt.tmp"
     _atomic_write_text(prompt_file, prompt, mode=0o600)
@@ -426,7 +440,8 @@ def _detached_pid(run_dir: Path) -> int | None:
 
 def _cmd_wait(args: argparse.Namespace) -> int:
     cache_dir = resolve_thin_cache_dir(args.cache_dir)
-    runs_dir = Path(args.artifacts_dir).expanduser() if args.artifacts_dir else (cache_dir / "runs")
+    artifacts_dir = resolve_artifacts_dir(args.artifacts_dir)
+    runs_dir = artifacts_dir if artifacts_dir is not None else (cache_dir / "runs")
     run_dir = runs_dir / args.run_id
     receipt_path = run_dir / "receipt.json"
     deadline = time.monotonic() + float(args.timeout)
@@ -473,7 +488,7 @@ def _cmd_wait(args: argparse.Namespace) -> int:
             f"lane={data.get('lane_id')} duration={data.get('duration_s')}s]",
             file=sys.stderr,
         )
-        res_path = data.get("result_path")
+        res_path = data.get("deliverable_path") or data.get("result_path")
         if res_path and Path(res_path).is_file():
             text = Path(res_path).read_text(encoding="utf-8").strip()
             if text:

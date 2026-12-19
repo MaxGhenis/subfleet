@@ -19,12 +19,15 @@ from ..launch_env import codex_shell_args
 from ..policy import codex_ca_bundle
 from ..sessions.handoff import scrub_secrets
 from .artifacts import (
+    PatchCapture,
     WorkspaceSession,
     capture_git_patch_bytes,
     git_head,
     git_status_porcelain,
     new_run_id,
+    publish_run_receipt,
     reset_worktree,
+    stage_run_files,
     write_run_artifacts,
 )
 from .env import AuthSyncError, ThinCodexHome, build_thin_env, resolve_lane_credential
@@ -79,7 +82,7 @@ _QUOTA_RE = re.compile(
     r"usage limit reached|usage_limit_reached|quota exceeded|"
     r"\b(?:5-hour|five[- ]hour|weekly|session|subscription|monthly spend) limit\b|"
     r"out of (?:usage credits|extra usage)|"
-    r"\brate_limit_error\b|too many requests|\bhttp[/ ]?1\.[01]\s+429\b|\bstatus[:= ]+429\b|"
+    r"\brate_limit_error\b|too many requests|\bhttp[/ ]?(?:1\.[01]|2(?:\.0)?)\s+429\b|\bstatus[:= ]+429\b|"
     r"(?:insufficient|not enough|out of|exhausted|no remaining)[ _-]credits|"
     r"credits?.{0,35}(?:exhausted|depleted|insufficient|too low)",
     re.I,
@@ -216,6 +219,35 @@ def build_claude_command(
     return cmd
 
 
+_AGY_RO_CAPABILITY_CACHE: dict[str, bool] = {}
+
+
+def verify_agy_read_only_capable(
+    agy_bin: str,
+    *,
+    proc_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Verify the installed `agy` CLI supports `--mode` and `--settings` for read-only plan mode."""
+    cached = _AGY_RO_CAPABILITY_CACHE.get(agy_bin)
+    if cached is not None and proc_runner is subprocess.run:
+        return cached
+    try:
+        proc = proc_runner(
+            [agy_bin, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        help_text = f"{proc.stdout}\n{proc.stderr}"
+        capable = ("--mode" in help_text) and ("--settings" in help_text)
+    except (OSError, subprocess.SubprocessError):
+        capable = False
+    if proc_runner is subprocess.run:
+        _AGY_RO_CAPABILITY_CACHE[agy_bin] = capable
+    return capable
+
+
 def build_agy_command(
     *,
     agy_bin: str,
@@ -240,10 +272,12 @@ def build_agy_command(
     for extra in extra_dirs:
         cmd += ["--add-dir", str(extra)]
     if sandbox == "read-only":
+        # `--mode plan` + `toolPermission: request-review` prevents writes while still
+        # allowing read-only git inspection inside linked git worktrees (where `--sandbox`
+        # blocks parent `.git` resolution).
         cmd += [
             "--mode",
             "plan",
-            "--sandbox",
             "--settings",
             json.dumps(AGY_READ_ONLY_SETTINGS, separators=(",", ":")),
         ]
@@ -309,7 +343,9 @@ def _parse_codex_ndjson(stdout: str) -> tuple[bool, bool, list[dict[str, Any]], 
         if not isinstance(event, dict):
             continue
         etype = event.get("type")
-        if etype == "turn.completed":
+        if etype == "turn.started":
+            turn_completed = False
+        elif etype == "turn.completed":
             turn_completed = True
         elif etype == "turn.failed":
             terminal_failed = True
@@ -329,22 +365,26 @@ def _parse_codex_ndjson(stdout: str) -> tuple[bool, bool, list[dict[str, Any]], 
 
 
 def _extract_codex_quota_scope(failures: Sequence[Mapping[str, Any]], default_scope: str = "account") -> str:
-    """Inspect structured Codex failure events for explicit scope (account vs model)."""
+    """Inspect structured Codex failure events for explicit scope (account vs model).
+
+    Only treats a limit as model-scoped when `scope` explicitly names a model or
+    `scope == "model"` paired with `model_id`/`model` (never misclassifying an
+    account-wide limit that merely includes requested-model metadata).
+    """
     for ev in failures:
         for obj in (ev, ev.get("error") if isinstance(ev.get("error"), Mapping) else {}):
             if not isinstance(obj, Mapping):
                 continue
             scope = obj.get("scope")
-            if isinstance(scope, str) and scope and scope != "model":
-                return scope
-    for ev in failures:
-        for obj in (ev, ev.get("error") if isinstance(ev.get("error"), Mapping) else {}):
-            if not isinstance(obj, Mapping):
-                continue
-            for key in ("model_id", "model"):
-                val = obj.get(key)
-                if isinstance(val, str) and val and val not in ("model", "account"):
-                    return val
+            if isinstance(scope, str) and scope:
+                if scope == "account":
+                    return "account"
+                if scope != "model":
+                    return scope
+                for key in ("model_id", "model"):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val and val not in ("model", "account"):
+                        return val
     return default_scope
 
 
@@ -479,8 +519,8 @@ def _execute_single_attempt(
     codex_network_access: bool = False,
     proc_runner: Callable[..., subprocess.CompletedProcess[str]],
     credential_runner: Any = None,
-) -> tuple[int, str, str, str, str]:
-    """Run one attempt on `lane`. Returns `(exit_code, outcome, result_text, error_detail, cooldown_scope)`."""
+) -> tuple[int, str, str, str, str, str | None]:
+    """Run one attempt on `lane`. Returns `(exit_code, outcome, result_text, error_detail, cooldown_scope, auth_sync_error)`."""
     provider = request.model.provider
     binary = find_provider_binary(provider)
 
@@ -546,10 +586,8 @@ def _execute_single_attempt(
             try:
                 codex_ctx.__exit__(None, None, None)
             except AuthSyncError as exc:
-                sync_error = _scrub_tail(str(exc))
-        if sync_error is not None and res_tuple[1] != "ok":
-            return res_tuple[0], res_tuple[1], res_tuple[2], f"{res_tuple[3]}; {sync_error}", res_tuple[4]
-        return res_tuple
+                sync_error = _scrub_tail(str(exc), limit=512)
+        return res_tuple[0], res_tuple[1], res_tuple[2], res_tuple[3], res_tuple[4], sync_error
 
     if provider == "claude":
         try:
@@ -581,13 +619,26 @@ def _execute_single_attempt(
         elif proc.returncode == 0 and not is_error:
             result_text = proc.stdout.strip()
         if proc.returncode == 0 and not is_error:
-            return 0, "ok", result_text, "", "account"
+            return 0, "ok", result_text, "", "account", None
         error_source = proc.stderr or result_text or proc.stdout
         outcome = _classify_claude_envelope(proc.returncode or 1, envelope, result_text, proc.stderr, proc.stdout)
+        scope = "account"
+        if outcome == "quota" and isinstance(envelope, Mapping):
+            raw_scope = envelope.get("scope")
+            if isinstance(raw_scope, str) and raw_scope and raw_scope != "model":
+                scope = raw_scope
+            elif raw_scope == "model":
+                scope = request.model.model_id
         err = _scrub_tail(error_source or f"claude exited with code {proc.returncode}")
-        return proc.returncode or 1, outcome, result_text, err, "account"
+        return proc.returncode or 1, outcome, result_text, err, scope, None
 
     if provider == "agy":
+        if request.sandbox == "read-only" and proc_runner is subprocess.run:
+            if not verify_agy_read_only_capable(binary, proc_runner=proc_runner):
+                raise RuntimeError(
+                    f"installed agy binary ({binary}) does not advertise --mode and --settings; "
+                    "refusing read-only execution"
+                )
         cmd = build_agy_command(
             agy_bin=binary,
             model=request.model,
@@ -611,17 +662,30 @@ def _execute_single_attempt(
         try:
             if envelope is None:
                 if proc.returncode == 0:
-                    return 0, "ok", proc.stdout.strip(), "", "account"
+                    text_out = proc.stdout.strip()
+                    if text_out:
+                        return 0, "ok", text_out, "", "account", None
+                    return 1, "error", "", "agy exited 0 with empty response", "account", None
                 outcome = classify_failure(proc.returncode, proc.stdout, proc.stderr)
-                return proc.returncode, outcome, "", _scrub_tail(proc.stderr or proc.stdout), "account"
+                scope = request.model.model_id if outcome == "quota" else "account"
+                return proc.returncode, outcome, "", _scrub_tail(proc.stderr or proc.stdout), scope, None
 
             status = str(envelope.get("status") or "UNKNOWN")
             text = str(envelope.get("response") or "").strip()
             err_msg = str(envelope.get("error") or "").strip()
+            denied = envelope.get("denied_actions")
             if status == "SUCCESS" and proc.returncode == 0:
-                return 0, "ok", text, "", "account"
+                if text:
+                    return 0, "ok", text, "", "account", None
+                detail = (
+                    f"agy returned empty response (denied_actions={denied})"
+                    if denied
+                    else "agy returned empty response"
+                )
+                return 1, "error", "", _scrub_tail(detail), "account", None
             outcome = classify_failure(proc.returncode or 1, err_msg or proc.stdout, proc.stderr)
-            return proc.returncode or 1, outcome, text, _scrub_tail(err_msg or proc.stderr or f"agy status={status}"), "account"
+            scope = request.model.model_id if outcome == "quota" else "account"
+            return proc.returncode or 1, outcome, text, _scrub_tail(err_msg or proc.stderr or f"agy status={status}"), scope, None
         finally:
             if cid:
                 try:
@@ -648,6 +712,7 @@ def execute_thin_run(
     policy: Mapping[str, Any] | None = None,
     proc_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     credential_runner: Any = None,
+    preserve_full_result: bool = False,
 ) -> ThinRunResult:
     """Execute a thin subagent run with automatic multi-account failover and <100 KB artifacts."""
     t0 = time.monotonic()
@@ -708,6 +773,7 @@ def execute_thin_run(
     worktree_cleaned = False
     worktree_path: str | None = None
     worktree_preserved_reason: str | None = None
+    last_auth_sync_error: str | None = None
     final_status = "failed"
     final_exit = 1
     final_text = ""
@@ -733,14 +799,11 @@ def execute_thin_run(
             if (in_place_writable and info.repo_root is not None and head_before is not None)
             else None
         )
-        # Positive-evidence retry guard: only allow automatic writable in-place retries
-        # when the workspace is a clean, inspectable git repo (never dirty or non-git dirs).
         can_retry_in_place_writable = in_place_writable and (initial_status == "")
 
         for attempt_idx, ranked_lane in enumerate(candidates):
-            if attempt_idx > 0 and info.worktree_used and info.worktree_root is not None and head_before is not None:
-                # Verify detached worktree reset succeeds before starting the next provider.
-                if not reset_worktree(info.worktree_root, head_before):
+            if attempt_idx > 0 and info.worktree_used:
+                if info.worktree_root is None or head_before is None or not reset_worktree(info.worktree_root, head_before):
                     final_status = "failed"
                     final_exit = 1
                     final_error = "failed to reset ephemeral worktree before failover retry; aborting"
@@ -751,7 +814,7 @@ def execute_thin_run(
             a_t0 = time.monotonic()
             state_store.record_used(lane.lane_id)
             try:
-                exit_code, outcome, text, err, cd_scope = _execute_single_attempt(
+                exit_code, outcome, text, err, cd_scope, auth_sync_err = _execute_single_attempt(
                     request=request,
                     lane=lane,
                     exec_dir=info.exec_dir,
@@ -813,6 +876,9 @@ def execute_thin_run(
                 final_error = scrubbed_exc
                 break
 
+            if auth_sync_err is not None:
+                last_auth_sync_error = auth_sync_err
+
             dur = time.monotonic() - a_t0
             attempts.append(
                 AttemptRecord(
@@ -854,18 +920,24 @@ def execute_thin_run(
                 if git_head(info.exec_dir) != head_before or git_status_porcelain(info.exec_dir) != "":
                     break
 
-        # Capture lossless raw patch bytes and publish artifacts BEFORE worktree cleanup.
-        # Preserve the worktree whenever patch capture fails, truncates, or artifact publication fails.
+        # Capture lossless raw patch bytes BEFORE worktree cleanup; catch git timeouts/OSError
+        # so an interrupted capture preserves the worktree instead of destroying edits on exit.
         if info.repo_root is not None:
-            head_after = git_head(info.exec_dir)
+            try:
+                head_after = git_head(info.exec_dir)
+            except (subprocess.SubprocessError, OSError):
+                head_after = None
             if request.sandbox != "read-only" or info.worktree_used:
                 patch_scope = "worktree" if info.worktree_used else "in_place_tracked"
-                cap = capture_git_patch_bytes(
-                    info.exec_dir,
-                    base_ref=head_before,
-                    include_untracked=info.worktree_used,
-                    preserve_index=request.keep_worktree,
-                )
+                try:
+                    cap = capture_git_patch_bytes(
+                        info.exec_dir,
+                        base_ref=head_before,
+                        include_untracked=info.worktree_used,
+                        preserve_index=request.keep_worktree,
+                    )
+                except (subprocess.SubprocessError, OSError) as exc:
+                    cap = PatchCapture(data=b"", total_bytes=0, truncated=False, ok=False, error=str(exc))
                 patch_raw = cap.data
                 patch_bytes = cap.total_bytes
                 patch_truncated = cap.truncated
@@ -873,15 +945,16 @@ def execute_thin_run(
                     if not cap.ok:
                         ws.keep_worktree = True
                         worktree_path = str(info.worktree_root)
-                        worktree_preserved_reason = f"patch_capture_failed: {cap.error or 'git diff error'}"
+                        worktree_preserved_reason = _scrub_tail(
+                            f"patch_capture_failed: {cap.error or 'git diff error'}", limit=160
+                        )
                     elif cap.truncated:
                         ws.keep_worktree = True
                         worktree_path = str(info.worktree_root)
                         worktree_preserved_reason = "patch_truncated"
 
-        # Publish artifacts before tearing down an ephemeral worktree; if publication fails,
-        # keep the worktree intact so zero work can be lost.
-        will_clean_worktree = bool(info.worktree_used and not ws.keep_worktree)
+        # Stage result.md, deliverable.md/--out, and changes.patch BEFORE tearing down any worktree;
+        # if staging fails, preserve the worktree so zero work can be lost.
         result = ThinRunResult(
             run_id=run_id,
             status=final_status,
@@ -895,9 +968,10 @@ def execute_thin_run(
             workdir=str(request.workdir.expanduser().resolve()),
             sandbox=request.sandbox,
             worktree_used=worktree_used,
-            worktree_cleaned=will_clean_worktree,
+            worktree_cleaned=False,
             worktree_path=worktree_path,
             worktree_preserved_reason=worktree_preserved_reason,
+            auth_sync_error=last_auth_sync_error,
             head_before=head_before,
             head_after=head_after,
             duration_s=time.monotonic() - t0,
@@ -909,17 +983,36 @@ def execute_thin_run(
             attempts=attempts,
         )
         try:
-            write_run_artifacts(runs_dir, result, patch_bytes=patch_raw, out_path=request.out_path)
+            _, out_error = stage_run_files(
+                runs_dir,
+                result,
+                patch_bytes=patch_raw,
+                out_path=request.out_path,
+                preserve_full_result=preserve_full_result,
+            )
         except BaseException:
             if info.worktree_used and info.worktree_root is not None:
                 ws.keep_worktree = True
             raise
 
-    worktree_cleaned = ws.worktree_cleaned
+        if out_error is not None:
+            result.error = f"{result.error}; {out_error}" if result.error else out_error
+            if result.status == "ok":
+                result.status = "failed"
+                result.exit_code = 1
+            if info.worktree_used and info.worktree_root is not None:
+                ws.keep_worktree = True
+                result.worktree_path = str(info.worktree_root)
+                if not result.worktree_preserved_reason:
+                    result.worktree_preserved_reason = "out_write_failed"
+
+    # Worktree cleanup has now completed (or been intentionally skipped for recovery).
+    # Publish the single immutable terminal receipt.json ONCE.
     assert result is not None
-    if result.worktree_cleaned != worktree_cleaned:
-        result.worktree_cleaned = worktree_cleaned
-        if info.worktree_used and not worktree_cleaned and info.worktree_root is not None:
-            result.worktree_path = str(info.worktree_root)
-        write_run_artifacts(runs_dir, result, patch_bytes=patch_raw)
+    result.worktree_cleaned = ws.worktree_cleaned
+    if result.worktree_used and not ws.worktree_cleaned and ws.info is not None and ws.info.worktree_root is not None:
+        result.worktree_path = str(ws.info.worktree_root)
+        if not result.worktree_preserved_reason:
+            result.worktree_preserved_reason = "worktree_cleanup_incomplete"
+    publish_run_receipt(runs_dir, result)
     return result

@@ -177,8 +177,10 @@ class ThinRunResult:
     duration_s: float
     worktree_path: str | None = None
     worktree_preserved_reason: str | None = None
+    auth_sync_error: str | None = None
     result_text: str = ""
     result_path: str | None = None
+    deliverable_path: str | None = None
     patch_path: str | None = None
     patch_scope: str | None = None
     receipt_path: str | None = None
@@ -190,7 +192,7 @@ class ThinRunResult:
     def receipt_dict(self, *, max_bytes: int = DEFAULT_MAX_RECEIPT_BYTES) -> dict[str, Any]:
         import json as _json
 
-        def _build(err_lim: int, att_err_lim: int, max_attempts: int | None = None) -> dict[str, Any]:
+        def _build(err_lim: int, att_err_lim: int, reason_lim: int, max_attempts: int | None = None) -> dict[str, Any]:
             atts = self.attempts if max_attempts is None else self.attempts[-max_attempts:]
             return {
                 "run_id": self.run_id,
@@ -207,12 +209,14 @@ class ThinRunResult:
                 "worktree_used": self.worktree_used,
                 "worktree_cleaned": self.worktree_cleaned,
                 "worktree_path": self.worktree_path,
-                "worktree_preserved_reason": self.worktree_preserved_reason,
+                "worktree_preserved_reason": _clip_str(self.worktree_preserved_reason, reason_lim),
+                "auth_sync_error": _clip_str(self.auth_sync_error, reason_lim),
                 "head_before": self.head_before,
                 "head_after": self.head_after,
                 "duration_s": round(self.duration_s, 3),
                 "result_bytes": len(self.result_text.encode("utf-8", errors="replace")),
                 "result_path": self.result_path,
+                "deliverable_path": self.deliverable_path,
                 "patch_path": self.patch_path,
                 "patch_scope": self.patch_scope,
                 "receipt_path": self.receipt_path,
@@ -232,16 +236,16 @@ class ThinRunResult:
                 ],
             }
 
-        for err_lim, att_lim, max_att in (
-            (DEFAULT_MAX_ERROR_CHARS, DEFAULT_MAX_ATTEMPT_ERROR_CHARS, None),
-            (256, 120, None),
-            (128, 60, 4),
-            (64, 0, 2),
+        for err_lim, att_lim, reason_lim, max_att in (
+            (DEFAULT_MAX_ERROR_CHARS, DEFAULT_MAX_ATTEMPT_ERROR_CHARS, 160, None),
+            (256, 120, 120, None),
+            (128, 60, 80, 4),
+            (64, 0, 48, 2),
         ):
-            payload = _build(err_lim, att_lim, max_att)
+            payload = _build(err_lim, att_lim, reason_lim, max_att)
             if len(_json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")) <= max_bytes:
                 return payload
-        return _build(64, 0, 1)
+        return _build(64, 0, 32, 1)
 
 
 def load_effective_policy(subfleet_home: Path) -> dict[str, Any]:
