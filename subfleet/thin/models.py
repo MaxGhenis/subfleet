@@ -39,8 +39,8 @@ AGY_MODEL_ALIASES: dict[str, tuple[str, str | None]] = {
     "carbon-medium": ("gemini-4-carbon-medium", "medium"),
     "carbon-low": ("gemini-4-carbon-low", "low"),
     "agy-opus": ("claude-opus-5-5-high", "high"),
-    "gemini-pro": ("pro", None),
-    "gemini-flash": ("flash", None),
+    "gemini-pro": ("gemini-4-neon-high", "high"),
+    "gemini-flash": ("gemini-helium-high", "high"),
 }
 
 #: Direct model-id prefixes recognized without a policy entry.

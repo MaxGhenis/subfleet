@@ -30,7 +30,14 @@ from ..capacity import credential_latched, fresh_provider
 from ..client import LOCK_NAME, SOCKET_NAME, Client, state_root as _guarded_state_root
 from ..contracts import READING_TTL_S, Credential, Lane, LaneOwner
 from ..home_paths import PersonalPathRefused, checked_override, under_pytest
-from .env import codex_lane_home_path, is_codex_login_leased, resolve_lane_credential
+from .env import (
+    CodexLoginLeaseBusyError,
+    CodexLoginLeaseError,
+    ThinCodexHome,
+    codex_lane_home_path,
+    is_codex_login_leased,
+    resolve_lane_credential,
+)
 from .models import ModelSpec, ThinLane
 
 DEFAULT_QUOTA_COOLDOWN_S = 1800  # 30 minutes after a 429 / usage-limit hit
@@ -340,9 +347,15 @@ def _read_offline_rows(
 
     reader = Offline(subfleet_home)
     raw_store_path = reader.store_path
-    store_path = raw_store_path() if callable(raw_store_path) else raw_store_path
-    if not Path(store_path).is_file():
-        return [], [], [], {}
+    store_path = Path(raw_store_path() if callable(raw_store_path) else raw_store_path)
+    try:
+        st = os.stat(store_path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return [], [], [], {}
+        raise
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"offline store path is not a regular file: {store_path}")
 
     # Fast direct read-only SQLite query when using the real Offline class (skips full job-ledger/card scans).
     if hasattr(reader, "reading") and callable(reader.reading):
@@ -422,13 +435,15 @@ def read_offline_quota_detailed(
     `mandatory_blocks` tracks lanes that MUST NOT be selected even under explicit
     `--lane`/`-a` pins (`enabled == 0`, `operator-hold` closures by either `kind`
     or `reason`, `identity-mismatch`, `credential_latched()`, and `auth-dead`).
+    Fails closed (`mandatory_blocks["*"]`) whenever `state.sqlite3` exists (or
+    cannot be stated) and fails to read, so mandatory holds never vanish on DB errors.
     """
     ts = _now_epoch() if now is None else now
     now_dt = datetime.fromtimestamp(ts, tz=timezone.utc)
     try:
         lane_rows, reading_rows, closure_rows, verdicts = _read_offline_rows(subfleet_home)
-    except Exception:
-        return {}, {}, {}
+    except Exception as exc:
+        return {}, {}, {"*": f"offline-db-unreadable: {exc}"}
 
     # Compute worst-window remaining headroom (1.0 - max(utilization)) per lane from fresh provider readings.
     max_util: dict[str, float] = {}
@@ -891,7 +906,13 @@ def rank_lanes_detailed(
             continue
 
         # Enforce mandatory offline restrictions (disabled, operator-hold, credential-latched,
-        # identity-mismatch, auth-dead) regardless of explicit lane_pin.
+        # identity-mismatch, auth-dead, or fail-closed offline-db-unreadable "*") regardless of lane_pin.
+        if "*" in offline_mandatory:
+            daemon_refusals[lane.lane_id] = (
+                f"refusing lane {lane.lane_id}: {offline_mandatory['*']}; "
+                "failing closed because mandatory offline holds cannot be verified"
+            )
+            continue
         if lane.lane_id in offline_mandatory:
             continue
 
@@ -999,52 +1020,124 @@ def probe_lane_live(
     lane: ThinLane,
     *,
     state_store: ThinStateStore | None = None,
+    subfleet_home: Path | None = None,
     credential_runner: Any = None,
 ) -> dict[str, Any]:
-    """Run a fast stateless usage probe for one lane via the existing v2 adapters."""
+    """Run a fast stateless usage probe for one lane via the existing v2 adapters.
+
+    For Codex lanes, enforces the same single-use refresh-token protections as
+    execution: refuses daemon-owned lanes fail-closed and runs the probe while
+    holding the exclusive `.sf-codex-login.lock` lease inside an isolated
+    `ThinCodexHome` so live probes can never race concurrent refreshes.
+    """
     if lane.provider == "agy":
         found = shutil.which(os.environ.get("SF_AGY_BIN") or "agy") or str(Path.home() / ".local" / "bin" / "agy")
         ok = Path(found).is_file() and os.access(found, os.X_OK)
         return {"lane_id": lane.lane_id, "provider": "agy", "status": "ok" if ok else "missing-cli", "headroom": None}
 
-    cred_ref = (
-        (lane.home or lane.credential_ref)
-        if lane.credential_kind == "home"
-        else (lane.credential_ref or lane.home or "")
-    )
-    contract_lane = Lane(
-        lane_id=lane.lane_id,
-        provider=lane.provider,
-        account_key=lane.account_key,
-        credential=Credential(
-            provider=lane.provider,
-            kind=lane.credential_kind,
-            ref=cred_ref,
-        ),
-        home=lane.home,
-        owner=LaneOwner.V2,
-        desktop=lane.desktop,
-        enabled=lane.enabled,
-        label=lane.label or lane.email,
-        identity=lane.identity,
-    )
-
-    try:
-        cred_env = resolve_lane_credential(lane, runner=credential_runner)
-    except Exception as exc:
-        return {"lane_id": lane.lane_id, "provider": lane.provider, "status": f"cred-error: {exc}", "headroom": None}
-
     readings = ()
     status = "ok"
     limit_reached = False
     if lane.provider == "codex":
+        daemon_block = codex_lane_daemon_block_reason(lane, subfleet_home)
+        if daemon_block is not None:
+            return {
+                "lane_id": lane.lane_id,
+                "provider": "codex",
+                "status": "daemon-owned",
+                "error": daemon_block,
+                "headroom": None,
+            }
+        lane_home = codex_lane_home_path(lane)
+        if lane_home is None:
+            return {
+                "lane_id": lane.lane_id,
+                "provider": "codex",
+                "status": "no-auth",
+                "error": f"Codex lane {lane.lane_id} has no home configured",
+                "headroom": None,
+            }
         from ..adapters.codex import CodexAdapter
 
-        result = CodexAdapter().probe_status(contract_lane, cred_env)
-        status = str(result.get("status") or "unknown")
-        readings = result.get("readings") or ()
-        limit_reached = bool(result.get("limit_reached"))
+        try:
+            with ThinCodexHome(lane_home, lease_wait_s=0.05) as ephemeral_home:
+                # Re-verify fail-closed daemon ownership after acquiring the login lease.
+                daemon_block_after = codex_lane_daemon_block_reason(lane, subfleet_home)
+                if daemon_block_after is not None:
+                    return {
+                        "lane_id": lane.lane_id,
+                        "provider": "codex",
+                        "status": "daemon-owned",
+                        "error": daemon_block_after,
+                        "headroom": None,
+                    }
+                contract_lane = Lane(
+                    lane_id=lane.lane_id,
+                    provider="codex",
+                    account_key=lane.account_key,
+                    credential=Credential(provider="codex", kind="home", ref=str(ephemeral_home)),
+                    home=str(ephemeral_home),
+                    owner=LaneOwner.V2,
+                    desktop=lane.desktop,
+                    enabled=lane.enabled,
+                    label=lane.label or lane.email,
+                    identity=lane.identity,
+                )
+                result = CodexAdapter().probe_status(contract_lane, {"CODEX_HOME": str(ephemeral_home)})
+                status = str(result.get("status") or "unknown")
+                readings = result.get("readings") or ()
+                limit_reached = bool(result.get("limit_reached"))
+        except CodexLoginLeaseBusyError as exc:
+            return {
+                "lane_id": lane.lane_id,
+                "provider": "codex",
+                "status": "busy",
+                "error": str(exc),
+                "headroom": None,
+            }
+        except CodexLoginLeaseError as exc:
+            return {
+                "lane_id": lane.lane_id,
+                "provider": "codex",
+                "status": "lease-error",
+                "error": str(exc),
+                "headroom": None,
+            }
+        except FileNotFoundError as exc:
+            return {
+                "lane_id": lane.lane_id,
+                "provider": "codex",
+                "status": "no-auth",
+                "error": str(exc),
+                "headroom": None,
+            }
     elif lane.provider == "claude":
+        cred_ref = (
+            (lane.home or lane.credential_ref)
+            if lane.credential_kind == "home"
+            else (lane.credential_ref or lane.home or "")
+        )
+        contract_lane = Lane(
+            lane_id=lane.lane_id,
+            provider=lane.provider,
+            account_key=lane.account_key,
+            credential=Credential(
+                provider=lane.provider,
+                kind=lane.credential_kind,
+                ref=cred_ref,
+            ),
+            home=lane.home,
+            owner=LaneOwner.V2,
+            desktop=lane.desktop,
+            enabled=lane.enabled,
+            label=lane.label or lane.email,
+            identity=lane.identity,
+        )
+        try:
+            cred_env = resolve_lane_credential(lane, runner=credential_runner)
+        except Exception as exc:
+            return {"lane_id": lane.lane_id, "provider": lane.provider, "status": f"cred-error: {exc}", "headroom": None}
+
         from ..adapters.claude import ClaudeAdapter
 
         result = ClaudeAdapter().probe_status(contract_lane, cred_env)

@@ -2565,3 +2565,318 @@ def test_carbon_r5_stat_eperm_fail_closed_failed_out_preservation_and_custom_art
     assert marker.is_file()
     assert list_active_runs(custom_cache) == []
     assert not marker.exists()
+
+
+def test_opus_r2_token_safety_probe_lease_recovery_and_fail_closed_gates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    import errno
+    import shutil
+    import subfleet.thin.env as thin_env
+    import subfleet.thin.router as thin_router
+    import subfleet.thin.runner as thin_runner
+    from subfleet.adapters.codex import CodexAdapter
+    from subfleet.client import Client
+    from subfleet.thin.env import (
+        AuthSyncError,
+        CODEX_LOGIN_LEASE_NAME,
+        CodexLoginLeaseError,
+        _parse_refresh_epoch,
+        _should_sync_auth,
+        is_codex_login_leased,
+    )
+    from subfleet.thin.gates import check_launch_gates, gate_status, list_active_runs, register_active_run
+    from subfleet.thin.router import probe_lane_live, rank_lanes_detailed
+
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    codex_model = ModelSpec("astra", "codex", "gpt-6.3-astra", "low")
+    claude_model = ModelSpec("opus", "claude", "claude-opus-5-5", "high")
+
+    # P1-1: probe_lane_live enforces daemon refusal + ThinCodexHome login lease for Codex,
+    # and `sf lanes --probe` honors WRITE_STOP / sf pause!
+    sf_probe = tmp_path / "sf-probe"
+    sf_probe.mkdir()
+    h_probe = _make_codex_lane_home(sf_probe / "lanes", "codex-2")
+    lane_probe = ThinLane("codex-2", "codex", "codex:2", str(h_probe), "home", home=str(h_probe))
+    seen_probe_homes: list[str] = []
+
+    def fake_codex_probe(self: Any, contract_lane: Any, cred_env: Any) -> dict[str, Any]:
+        seen_probe_homes.append(cred_env.get("CODEX_HOME", ""))
+        assert is_codex_login_leased(h_probe) is True
+        return {"status": "ok", "readings": (), "limit_reached": False}
+
+    monkeypatch.setattr(CodexAdapter, "probe_status", fake_codex_probe)
+
+    # (a) Daemon active -> refused without calling CodexAdapter.probe_status or creating lock.
+    (sf_probe / "daemon.lock").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    monkeypatch.setattr(Client, "holder_report", lambda self, **kw: (os.getpid(), True, "running", "S"))
+    p_daemon = probe_lane_live(lane_probe, subfleet_home=sf_probe)
+    assert p_daemon["status"] == "daemon-owned"
+    assert seen_probe_homes == []
+    assert not (h_probe / CODEX_LOGIN_LEASE_NAME).exists()
+    (sf_probe / "daemon.lock").unlink()
+
+    # (b) Active sf run holds login lease -> probe returns busy without calling probe_status.
+    with ThinCodexHome(h_probe):
+        p_busy = probe_lane_live(lane_probe, subfleet_home=sf_probe)
+        assert p_busy["status"] == "busy"
+        assert seen_probe_homes == []
+
+    # (c) Available lane -> probe runs inside leased ephemeral ThinCodexHome (NOT persistent home!).
+    p_ok = probe_lane_live(lane_probe, subfleet_home=sf_probe)
+    assert p_ok["status"] == "ok"
+    assert len(seen_probe_homes) == 1 and Path(seen_probe_homes[0]).resolve() != h_probe.resolve()
+    assert is_codex_login_leased(h_probe) is False
+
+    # (d) `sf lanes --probe` refuses with exit code 3 under WRITE_STOP!
+    ws_probe = tmp_path / "WS_PROBE"
+    ws_probe.write_text("low disk\n", encoding="utf-8")
+    monkeypatch.setenv("SF_WRITE_STOP_PATH", str(ws_probe))
+    rc_probe_ws = sf_main(
+        ["--subfleet-home", str(sf_probe), "--cache-dir", str(tmp_path / "c-probe"), "lanes", "--probe", "--json"]
+    )
+    assert rc_probe_ws == 3
+    assert json.loads(capsys.readouterr().out)["status"] == "write_stop"
+    ws_probe.unlink()
+    monkeypatch.delenv("SF_WRITE_STOP_PATH", raising=False)
+
+    # P1-2 & P2-6: 9-digit nanosecond RFC3339 timestamp + refresh_token rotation fallback +
+    # recovery preservation when auth sync fails (both in source_home AND unwritable source_home fallback)
+    # + auth-sync-failed cooldown!
+    ts_ns = _parse_refresh_epoch("2026-12-19T06:00:00.123456789Z")
+    assert ts_ns is not None and ts_ns > (_parse_refresh_epoch("2026-12-19T06:00:00Z") or 0)
+    init_rt = {"last_refresh": "2026-12-19T01:00:00Z", "tokens": {"access_token": "a1", "refresh_token": "rt_1"}}
+    rot_unparseable = {"last_refresh": "not-a-timestamp", "tokens": {"access_token": "a2", "refresh_token": "rt_2"}}
+    assert _should_sync_auth(init_rt, rot_unparseable, initial_data=init_rt) is True
+
+    # (a) Recovery inside source_home when auth.lock is a symlink (O_NOFOLLOW ELOOP).
+    h_rec1 = _make_codex_lane_home(tmp_path / "lanes-rec1", "codex-r1")
+    (h_rec1 / "auth.lock").symlink_to(tmp_path / "decoy-lock")
+    ctx_r1 = ThinCodexHome(h_rec1)
+    with pytest.raises(AuthSyncError, match="refreshed auth preserved at"):
+        with ctx_r1 as eph:
+            (eph / "auth.json").write_text(
+                json.dumps(
+                    {
+                        "last_refresh": "2026-12-19T09:00:00.987654321Z",
+                        "tokens": {"access_token": "acc-new", "refresh_token": "rt_new_1"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+    assert ctx_r1.recovery_auth_path is not None and ctx_r1.recovery_auth_path.is_file()
+    assert ctx_r1.recovery_auth_path.parent == h_rec1.resolve()
+    assert stat.S_IMODE(ctx_r1.recovery_auth_path.stat().st_mode) == 0o600
+    assert json.loads(ctx_r1.recovery_auth_path.read_text(encoding="utf-8"))["tokens"]["refresh_token"] == "rt_new_1"
+
+    # (b) Recovery fallback in preserved ephemeral dir when BOTH auth.lock AND source_home write fail,
+    #     discarding bloat files while keeping auth.json intact at mode 0600!
+    h_rec2 = _make_codex_lane_home(tmp_path / "lanes-rec2", "codex-r2")
+    (h_rec2 / "auth.lock").symlink_to(tmp_path / "decoy-lock-2")
+    orig_atomic = thin_env._atomic_write_private_bytes
+
+    def fail_recovery_write(target: Path, data: bytes, *, prefix: str) -> None:
+        if target.parent == h_rec2.resolve():
+            raise PermissionError(errno.EROFS, "read-only lane home")
+        orig_atomic(target, data, prefix=prefix)
+
+    monkeypatch.setattr(thin_env, "_atomic_write_private_bytes", fail_recovery_write)
+    ctx_r2 = ThinCodexHome(h_rec2)
+    with pytest.raises(AuthSyncError, match="refreshed auth preserved at"):
+        with ctx_r2 as eph:
+            (eph / "thread_history_1.sqlite").write_bytes(b"BLOAT")
+            (eph / "auth.json").write_text(
+                json.dumps(
+                    {
+                        "last_refresh": "2026-12-19T09:00:00.123456789Z",
+                        "tokens": {"access_token": "acc-new2", "refresh_token": "rt_new_2"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+    monkeypatch.setattr(thin_env, "_atomic_write_private_bytes", orig_atomic)
+    assert ctx_r2.recovery_auth_path is not None and ctx_r2.recovery_auth_path.is_file()
+    assert json.loads(ctx_r2.recovery_auth_path.read_text(encoding="utf-8"))["tokens"]["refresh_token"] == "rt_new_2"
+    assert not (ctx_r2.recovery_auth_path.parent / "thread_history_1.sqlite").exists()
+    shutil.rmtree(ctx_r2.recovery_auth_path.parent, ignore_errors=True)
+
+    # (c) execute_thin_run cools the lane with "auth-sync-failed" on AuthSyncError (even when outcome == "ok").
+    cache_sync_cd = tmp_path / "cache-sync-cd"
+    res_sync_cd = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=codex_model),
+        subfleet_home=tmp_path / "sf-empty-sc",
+        cache_dir=cache_sync_cd,
+        lanes=[ThinLane("codex-r1", "codex", "codex:r1", str(h_rec1), "home", home=str(h_rec1))],
+        policy=policy,
+        proc_runner=lambda cmd, **kw: (
+            Path(kw["env"]["CODEX_HOME"]).joinpath("auth.json").write_text(
+                json.dumps(
+                    {
+                        "last_refresh": "2026-12-19T10:00:00.111222333Z",
+                        "tokens": {"access_token": "acc-3", "refresh_token": "rt_3"},
+                    }
+                ),
+                encoding="utf-8",
+            ),
+            _make_codex_runner("OK\n")(cmd, **kw),
+        )[1],
+    )
+    assert res_sync_cd.status == "ok"
+    assert "refreshed auth preserved at" in (res_sync_cd.auth_sync_error or "")
+    cd_entry = ThinStateStore(cache_sync_cd).load()["cooldowns"].get("codex-r1")
+    assert cd_entry is not None and cd_entry["reason"] == "auth-sync-failed"
+
+    # P2-3: Local CodexLoginLeaseError (e.g. symlink/EPERM on .sf-codex-login.lock) refuses immediately
+    #       with ZERO cooldowns and does NOT iterate/cool remaining Codex lanes!
+    h_le1 = _make_codex_lane_home(tmp_path / "lanes-le", "codex-le1")
+    h_le2 = _make_codex_lane_home(tmp_path / "lanes-le", "codex-le2")
+    (h_le1 / CODEX_LOGIN_LEASE_NAME).symlink_to(tmp_path / "bad-lease")
+    with pytest.raises(CodexLoginLeaseError):
+        with ThinCodexHome(h_le1):
+            pass
+    cache_le = tmp_path / "cache-le"
+    res_le = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=codex_model),
+        subfleet_home=tmp_path / "sf-empty-le",
+        cache_dir=cache_le,
+        lanes=[
+            ThinLane("codex-le1", "codex", "codex:le1", str(h_le1), "home", home=str(h_le1)),
+            ThinLane("codex-le2", "codex", "codex:le2", str(h_le2), "home", home=str(h_le2)),
+        ],
+        policy=policy,
+        proc_runner=_make_codex_runner("SHOULD_NOT_RUN\n"),
+    )
+    assert res_le.status == "refused" and res_le.exit_code == 2
+    assert len(res_le.attempts) == 1 and res_le.attempts[0].outcome == "lease_error"
+    assert ThinStateStore(cache_le).load().get("cooldowns", {}) == {}
+
+    # P2-4: Corrupt/unreadable state.sqlite3 fails closed on Claude lanes too (even under --lane pin)!
+    sf_corrupt_claude = tmp_path / "sf-corrupt-claude"
+    sf_corrupt_claude.mkdir()
+    (sf_corrupt_claude / "state.sqlite3").write_bytes(b"corrupted sqlite")
+    cl_lane = ThinLane("claude-1", "claude", "claude:1", "tok-1", "keychain-token")
+    ranked_c, refusals_c = rank_lanes_detailed([cl_lane], claude_model, subfleet_home=sf_corrupt_claude, lane_pin="claude-1")
+    assert ranked_c == [] and "claude-1" in refusals_c and "offline-db-unreadable" in refusals_c["claude-1"]
+
+    # P2-5: WRITE_STOP and PAUSED checks fail closed when os.lstat raises EPERM!
+    orig_lstat = os.lstat
+
+    def eperm_ws(p: Any, *a: Any, **kw: Any) -> Any:
+        if Path(p).name == "WRITE_STOP":
+            raise PermissionError(errno.EPERM, "Seatbelt lstat blocked")
+        return orig_lstat(p, *a, **kw)
+
+    monkeypatch.setattr(os, "lstat", eperm_ws)
+    gk, gm = check_launch_gates(tmp_path / "c-perm-ws")
+    assert gk == "write_stop" and "failed closed" in (gm or "")
+    gs = gate_status(tmp_path / "c-perm-ws")
+    assert gs["write_stop_active"] is True
+    monkeypatch.setattr(os, "lstat", orig_lstat)
+
+    def eperm_pause(p: Any, *a: Any, **kw: Any) -> Any:
+        if Path(p).name == "PAUSED":
+            raise PermissionError(errno.EPERM, "Seatbelt pause lstat blocked")
+        return orig_lstat(p, *a, **kw)
+
+    monkeypatch.setattr(os, "lstat", eperm_pause)
+    gk2, gm2 = check_launch_gates(tmp_path / "c-perm-p")
+    assert gk2 == "paused" and "failed closed" in (gm2 or "")
+    monkeypatch.setattr(os, "lstat", orig_lstat)
+
+    # P2-7: Post-lease daemon TOCTOU re-check releases .sf-codex-login.lock cleanly without spawning Codex!
+    h_post = _make_codex_lane_home(tmp_path / "lanes-post", "codex-post")
+    l_post = ThinLane("codex-post", "codex", "codex:post", str(h_post), "home", home=str(h_post))
+    post_calls = {"n": 0}
+    orig_block = thin_router.codex_lane_daemon_block_reason
+
+    def block_after_lease(ln: ThinLane, root: Path | None, **kw: Any) -> str | None:
+        post_calls["n"] += 1
+        if post_calls["n"] <= 2:
+            return None  # rank_lanes_detailed + pre-lease check see daemon down
+        assert is_codex_login_leased(h_post) is True  # lease IS held on 3rd check!
+        return "refusing Codex lane codex-post: subfleetd started after lease"
+
+    monkeypatch.setattr(thin_router, "codex_lane_daemon_block_reason", block_after_lease)
+    monkeypatch.setattr(thin_runner, "codex_lane_daemon_block_reason", block_after_lease)
+    spawned_post: list[list[str]] = []
+    res_post = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=codex_model),
+        subfleet_home=tmp_path / "sf-empty-post",
+        cache_dir=tmp_path / "cache-post",
+        lanes=[l_post],
+        policy=policy,
+        proc_runner=lambda cmd, **kw: (spawned_post.append(cmd), _make_codex_runner()(cmd, **kw))[1],
+    )
+    monkeypatch.setattr(thin_router, "codex_lane_daemon_block_reason", orig_block)
+    monkeypatch.setattr(thin_runner, "codex_lane_daemon_block_reason", orig_block)
+    assert res_post.status == "refused" and spawned_post == []
+    assert post_calls["n"] == 3
+    assert is_codex_login_leased(h_post) is False  # lease cleanly released!
+
+    # P2-8: Shared SF_CONTROL_DIR coordinates pause & active_runs across distinct --cache-dir sessions,
+    #       and build_thin_env preserves SF_WRITE_STOP_PATH & SF_CONTROL_DIR!
+    ctrl_dir = tmp_path / "shared-ctrl"
+    cache_a = tmp_path / "cache-session-a"
+    cache_b = tmp_path / "cache-session-b"
+    monkeypatch.setenv("SF_CONTROL_DIR", str(ctrl_dir))
+    assert sf_main(["--subfleet-home", str(sf_probe), "--cache-dir", str(cache_a), "pause", "--reason", "central"]) == 0
+    capsys.readouterr()
+    res_cross_pause = execute_thin_run(
+        ThinRunRequest(prompt="Hi", workdir=repo, model=ModelSpec("neon", "agy", "gemini-4-neon-high", "high")),
+        subfleet_home=sf_probe,
+        cache_dir=cache_b,
+        policy=policy,
+    )
+    assert res_cross_pause.status == "paused" and res_cross_pause.exit_code == 3
+    assert sf_main(["--subfleet-home", str(sf_probe), "--cache-dir", str(cache_a), "resume"]) == 0
+    capsys.readouterr()
+
+    register_active_run(
+        cache_b,
+        run_id="sf-cross-vis",
+        provider="agy",
+        model_alias="neon",
+        model_id="gemini-4-neon-high",
+        sandbox="read-only",
+        workdir=str(repo),
+        pid=os.getpid(),
+    )
+    assert [r["run_id"] for r in list_active_runs(cache_a)] == ["sf-cross-vis"]
+    monkeypatch.delenv("SF_CONTROL_DIR", raising=False)
+
+    env_gates = build_thin_env(
+        "agy",
+        base_env={"SF_WRITE_STOP_PATH": "/tmp/ws", "SF_CONTROL_DIR": "/tmp/ctrl"},
+    )
+    assert env_gates["SF_WRITE_STOP_PATH"] == "/tmp/ws"
+    assert env_gates["SF_CONTROL_DIR"] == "/tmp/ctrl"
+
+    # P3: Synchronous --run-id under WRITE_STOP writes ZERO run directories, and gemini-pro/flash use explicit IDs.
+    ws_sync = tmp_path / "WS_SYNC_RUNID"
+    ws_sync.write_text("stop\n", encoding="utf-8")
+    monkeypatch.setenv("SF_WRITE_STOP_PATH", str(ws_sync))
+    c_sync = tmp_path / "cache-sync-runid"
+    rc_sync = sf_main(
+        [
+            "--subfleet-home",
+            str(sf_probe),
+            "--cache-dir",
+            str(c_sync),
+            "run",
+            "Hi",
+            "-m",
+            "neon",
+            "-C",
+            str(repo),
+            "--run-id",
+            "sf-must-not-create",
+            "--json",
+        ]
+    )
+    assert rc_sync == 3
+    assert not (c_sync / "runs" / "sf-must-not-create").exists()
+    monkeypatch.delenv("SF_WRITE_STOP_PATH", raising=False)
+    assert resolve_model_spec(policy, model="gemini-pro").model_id == "gemini-4-neon-high"
+    assert resolve_model_spec(policy, model="gemini-flash").model_id == "gemini-helium-high"

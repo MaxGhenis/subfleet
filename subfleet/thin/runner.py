@@ -33,6 +33,7 @@ from .artifacts import (
 from .env import (
     AuthSyncError,
     CodexLoginLeaseBusyError,
+    CodexLoginLeaseError,
     ThinCodexHome,
     build_thin_env,
     codex_lane_home_path,
@@ -566,12 +567,17 @@ def _execute_single_attempt(
         codex_ctx = ThinCodexHome(lane_home, lease_wait_s=0.05)
         try:
             ephemeral_home = codex_ctx.__enter__()
-        except CodexLoginLeaseBusyError:
+        except (CodexLoginLeaseBusyError, CodexLoginLeaseError):
             raise
         except (FileNotFoundError, OSError, AdapterError) as exc:
             raise _LaneSetupError(str(exc)) from exc
         sync_error: str | None = None
         try:
+            # Re-verify fail-closed daemon ownership AFTER acquiring the login lease
+            # to narrow any pre-lease TOCTOU window where subfleetd started concurrently.
+            daemon_block_after = codex_lane_daemon_block_reason(lane, subfleet_home)
+            if daemon_block_after is not None:
+                raise _CodexDaemonOwnedError(daemon_block_after)
             if on_lane_acquired is not None:
                 on_lane_acquired()
             with tempfile.TemporaryDirectory(prefix="sf-out-") as out_tmp:
@@ -868,19 +874,23 @@ def execute_thin_run(
 
     started_wall = time.time()
     expected_receipt = runs_dir / run_id / "receipt.json"
-    register_active_run(
-        c_dir,
-        run_id=run_id,
-        provider=request.model.provider,
-        model_alias=request.model.alias,
-        model_id=request.model.model_id,
-        sandbox=request.sandbox,
-        workdir=resolved_workdir,
-        lane_id=None,
-        detached=detached,
-        started_at=started_wall,
-        receipt_path=expected_receipt,
-    )
+    try:
+        register_active_run(
+            c_dir,
+            run_id=run_id,
+            provider=request.model.provider,
+            model_alias=request.model.alias,
+            model_id=request.model.model_id,
+            sandbox=request.sandbox,
+            workdir=resolved_workdir,
+            lane_id=None,
+            detached=detached,
+            started_at=started_wall,
+            receipt_path=expected_receipt,
+            policy=eff_policy,
+        )
+    except OSError:
+        pass
     try:
         ws = WorkspaceSession(
             request.workdir,
@@ -923,19 +933,23 @@ def execute_thin_run(
                                 "failed to reset ephemeral worktree before failover retry; aborting"
                             )
                     state_store.record_used(_lane.lane_id)
-                    register_active_run(
-                        c_dir,
-                        run_id=run_id,
-                        provider=request.model.provider,
-                        model_alias=request.model.alias,
-                        model_id=request.model.model_id,
-                        sandbox=request.sandbox,
-                        workdir=resolved_workdir,
-                        lane_id=_lane.lane_id,
-                        detached=detached,
-                        started_at=started_wall,
-                        receipt_path=expected_receipt,
-                    )
+                    try:
+                        register_active_run(
+                            c_dir,
+                            run_id=run_id,
+                            provider=request.model.provider,
+                            model_alias=request.model.alias,
+                            model_id=request.model.model_id,
+                            sandbox=request.sandbox,
+                            workdir=resolved_workdir,
+                            lane_id=_lane.lane_id,
+                            detached=detached,
+                            started_at=started_wall,
+                            receipt_path=expected_receipt,
+                            policy=eff_policy,
+                        )
+                    except OSError:
+                        pass
 
                 try:
                     exit_code, outcome, text, err, cd_scope, auth_sync_err = _execute_single_attempt(
@@ -973,6 +987,25 @@ def execute_thin_run(
                         final_exit = 2
                         final_error = scrubbed_exc
                     continue
+                except CodexLoginLeaseError as exc:
+                    # Local lease file error (e.g. EPERM/EROFS in sandbox): refuse cleanly without cooling lanes.
+                    dur = time.monotonic() - a_t0
+                    scrubbed_exc = _scrub_tail(str(exc))
+                    attempts.append(
+                        AttemptRecord(
+                            lane_id=lane.lane_id,
+                            account_key=lane.account_key,
+                            exit_code=2,
+                            outcome="lease_error",
+                            duration_s=dur,
+                            error=scrubbed_exc,
+                        )
+                    )
+                    final_lane = lane
+                    final_status = "refused"
+                    final_exit = 2
+                    final_error = scrubbed_exc
+                    break
                 except CodexLoginLeaseBusyError as exc:
                     # Another active sf process holds this Codex lane's login lease; try next lane without cooling.
                     dur = time.monotonic() - a_t0
@@ -1058,6 +1091,10 @@ def execute_thin_run(
 
                 if auth_sync_err is not None:
                     last_auth_sync_error = auth_sync_err
+                    # Cool the lane so subsequent runs do not hit the stale/dead token until recovered.
+                    state_store.record_cooldown(
+                        lane.lane_id, "auth-sync-failed", DEFAULT_AUTH_COOLDOWN_S, scope="account"
+                    )
 
                 dur = time.monotonic() - a_t0
                 attempts.append(
@@ -1071,8 +1108,9 @@ def execute_thin_run(
                     )
                 )
                 if outcome == "ok":
-                    state_store.clear_cooldown(lane.lane_id, scope=request.model.model_id)
-                    state_store.clear_cooldown(lane.lane_id, scope="account")
+                    if auth_sync_err is None:
+                        state_store.clear_cooldown(lane.lane_id, scope=request.model.model_id)
+                        state_store.clear_cooldown(lane.lane_id, scope="account")
                     final_status = "ok"
                     final_exit = 0
                     final_text = text
@@ -1114,7 +1152,7 @@ def execute_thin_run(
                             info.exec_dir,
                             base_ref=head_before,
                             include_untracked=info.worktree_used,
-                            preserve_index=request.keep_worktree,
+                            preserve_index=(request.keep_worktree or not info.worktree_used),
                         )
                     except (subprocess.SubprocessError, OSError) as exc:
                         cap = PatchCapture(data=b"", total_bytes=0, truncated=False, ok=False, error=str(exc))
@@ -1197,4 +1235,4 @@ def execute_thin_run(
         publish_run_receipt(runs_dir, result)
         return result
     finally:
-        unregister_active_run(c_dir, run_id)
+        unregister_active_run(c_dir, run_id, policy=eff_policy)

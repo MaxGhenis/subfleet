@@ -10,8 +10,10 @@ Key design guarantees:
 3. `ThinCodexHome` isolates Codex's `CODEX_HOME` into a per-run temp directory
    seeded with only `auth.json` (mode 0600) and a copied `config.toml`, while
    holding an exclusive per-lane login lease (`.sf-codex-login.lock`) across the
-   entire read -> execute -> atomic refresh write-back lifecycle so two thin
-   runs can never share or burn a single-use Codex refresh token.
+   entire read -> execute -> atomic refresh write-back lifecycle to serialize
+   concurrent `sf` runs against each other. Separately, `router.py` refuses any
+   Codex lane owned/opened by `subfleetd` fail-closed (since `subfleetd` does
+   not take `.sf-codex-login.lock`).
 """
 
 from __future__ import annotations
@@ -20,6 +22,8 @@ import errno
 import fcntl
 import json
 import os
+import re
+import shutil
 import stat
 import tempfile
 import time
@@ -35,6 +39,7 @@ from ..launch_env import SESSION_PROBE_NAMES, session_name
 from .models import ThinLane
 
 CODEX_LOGIN_LEASE_NAME = ".sf-codex-login.lock"
+_FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
 
 
 class AuthSyncError(RuntimeError):
@@ -43,6 +48,10 @@ class AuthSyncError(RuntimeError):
 
 class CodexLoginLeaseBusyError(RuntimeError):
     """Raised when another active sf run already holds this Codex lane's login lease."""
+
+
+class CodexLoginLeaseError(RuntimeError):
+    """Raised when the local Codex login lease file cannot be opened or locked (not a credential fault)."""
 
 #: Environment variables preserved for native-subagent parity (shared caches, toolchains, locale).
 SHARED_ENV_NAMES: frozenset[str] = frozenset({
@@ -116,6 +125,9 @@ SHARED_ENV_NAMES: frozenset[str] = frozenset({
     "EDITOR",
     "VISUAL",
     "PAGER",
+    # Thin host gate overrides (preserved so nested sf calls honor WRITE_STOP and central pause)
+    "SF_WRITE_STOP_PATH",
+    "SF_CONTROL_DIR",
 })
 
 #: Credential variables always stripped from ambient environment before lane injection.
@@ -241,8 +253,9 @@ def _parse_auth_bytes(raw: bytes | None) -> dict[str, Any] | None:
 def _parse_refresh_epoch(stamp: Any) -> float | None:
     if not isinstance(stamp, str) or not stamp.strip():
         return None
+    normalized = _FRAC_SECONDS_RE.sub(r"\1", stamp.strip().replace("Z", "+00:00"))
     try:
-        dt = datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(normalized)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
@@ -257,17 +270,32 @@ def _has_tokens(data: Mapping[str, Any]) -> bool:
     return bool(data.get("access_token"))
 
 
+def _refresh_token_value(data: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(data, Mapping):
+        return None
+    tokens = data.get("tokens")
+    if isinstance(tokens, Mapping):
+        rt = tokens.get("refresh_token")
+        if isinstance(rt, str) and rt:
+            return rt
+    rt = data.get("refresh_token")
+    return rt if isinstance(rt, str) and rt else None
+
+
 def _should_sync_auth(
     source_data: Mapping[str, Any] | None,
     ephemeral_data: Mapping[str, Any] | None,
     *,
     initial_data: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Return True only when the live source is valid and ephemeral `last_refresh` strictly advanced.
+    """Return True when the live source is valid and ephemeral auth strictly advanced.
 
     Never recreates a deleted, unreadable, or malformed persistent `auth.json`
-    (preserving explicit operator logout) and never overwrites persistent auth
-    without a verified `last_refresh` progression.
+    (preserving explicit operator logout). Syncs when `last_refresh` strictly
+    advances, OR when the single-use `refresh_token` itself rotated away from
+    `initial_data` while `source_data` still matches `initial_data` unchanged
+    (ensuring a rotated single-use refresh token is never silently dropped if
+    `last_refresh` was missing or unparseable).
     """
     if not ephemeral_data or not _has_tokens(ephemeral_data):
         return False
@@ -277,16 +305,25 @@ def _should_sync_auth(
         return False
 
     eph_ts = _parse_refresh_epoch(ephemeral_data.get("last_refresh"))
-    if eph_ts is None:
-        return False
-    src_ts = _parse_refresh_epoch(source_data.get("last_refresh"))
-    if src_ts is not None:
-        return eph_ts > src_ts
-    # Source existed with valid tokens but lacked a timestamp; require initial_data match
-    # (if provided) so we only upgrade from the snapshot we seeded from.
-    if initial_data is not None:
-        return source_data == initial_data
-    return True
+    if eph_ts is not None:
+        src_ts = _parse_refresh_epoch(source_data.get("last_refresh"))
+        if src_ts is not None:
+            return eph_ts > src_ts
+        # Source existed with valid tokens but lacked a timestamp; require initial_data match
+        # (if provided) so we only upgrade from the snapshot we seeded from.
+        if initial_data is not None:
+            return source_data == initial_data
+        return True
+
+    # Fallback: if the single-use refresh token itself rotated from initial_data
+    # and the live source is still byte-identical to initial_data under our lease,
+    # never discard the new single-use refresh token.
+    if initial_data is not None and source_data == initial_data:
+        init_rt = _refresh_token_value(initial_data)
+        eph_rt = _refresh_token_value(ephemeral_data)
+        if init_rt and eph_rt and eph_rt != init_rt:
+            return True
+    return False
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -383,17 +420,24 @@ class ThinCodexHome:
         self.lease_wait_s = max(0.0, float(lease_wait_s))
         self._lease_fd: int | None = None
         self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._preserve_tmpdir: bool = False
         self.path: Path | None = None
         self._initial_auth: dict[str, Any] | None = None
         self.auth_synced: bool = False
+        self.recovery_auth_path: Path | None = None
 
     def _acquire_login_lease(self) -> int:
         lease_path = self.source_home / CODEX_LOGIN_LEASE_NAME
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(lease_path, flags, 0o600)
+        try:
+            fd = os.open(lease_path, flags, 0o600)
+        except OSError as exc:
+            raise CodexLoginLeaseError(
+                f"failed to open Codex login lease at {lease_path}: {exc}"
+            ) from exc
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise OSError(f"Codex login lease path is not a regular file: {lease_path}")
+                raise CodexLoginLeaseError(f"Codex login lease path is not a regular file: {lease_path}")
             os.fchmod(fd, 0o600)
             deadline = (time.monotonic() + self.lease_wait_s) if self.lease_wait_s > 0 else None
             while True:
@@ -407,7 +451,9 @@ class ThinCodexHome:
                         errno.EACCES,
                     )
                     if not is_busy:
-                        raise
+                        raise CodexLoginLeaseError(
+                            f"failed to lock Codex login lease at {lease_path}: {exc}"
+                        ) from exc
                     if deadline is not None:
                         remaining = deadline - time.monotonic()
                         if remaining > 0:
@@ -427,6 +473,14 @@ class ThinCodexHome:
             except OSError:
                 pass
             return fd
+        except (CodexLoginLeaseBusyError, CodexLoginLeaseError):
+            os.close(fd)
+            raise
+        except OSError as exc:
+            os.close(fd)
+            raise CodexLoginLeaseError(
+                f"failed to initialize Codex login lease at {lease_path}: {exc}"
+            ) from exc
         except BaseException:
             os.close(fd)
             raise
@@ -442,6 +496,34 @@ class ThinCodexHome:
             pass
         finally:
             os.close(fd)
+
+    def _preserve_refreshed_auth(self, raw: bytes, ephemeral_auth: Path) -> Path:
+        """Preserve a rotated single-use refresh token at mode 0600 when normal sync fails."""
+        recovery = self.source_home / f".auth.json.recovery.{os.getpid()}.{time.time_ns()}"
+        try:
+            _atomic_write_private_bytes(recovery, raw, prefix=".auth.recovery.")
+            self.recovery_auth_path = recovery
+            return recovery
+        except OSError:
+            # Source lane directory is itself unwritable; preserve only auth.json inside the
+            # ephemeral temp dir (mode 0700 / 0600) and discard all other Codex bloat files.
+            self._preserve_tmpdir = True
+            self.recovery_auth_path = ephemeral_auth
+            if self.path is not None:
+                try:
+                    for child in list(self.path.iterdir()):
+                        if child.name == "auth.json":
+                            continue
+                        if child.is_dir() and not child.is_symlink():
+                            shutil.rmtree(child, ignore_errors=True)
+                        else:
+                            try:
+                                child.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            return ephemeral_auth
 
     def __enter__(self) -> Path:
         self._lease_fd = self._acquire_login_lease()
@@ -487,7 +569,13 @@ class ThinCodexHome:
         finally:
             try:
                 if self._tmpdir is not None:
-                    self._tmpdir.cleanup()
+                    if self._preserve_tmpdir:
+                        # Detach finalizer so Python GC never deletes the preserved recovery auth.json.
+                        finalizer = getattr(self._tmpdir, "_finalizer", None)
+                        if finalizer is not None:
+                            finalizer.detach()
+                    else:
+                        self._tmpdir.cleanup()
                     self._tmpdir = None
                 self.path = None
             finally:
@@ -508,7 +596,11 @@ class ThinCodexHome:
         try:
             lock_fd = os.open(lock_path, lock_flags, 0o600)
         except OSError as exc:
-            raise AuthSyncError(f"failed to open auth.lock for {self.source_home}: {exc}") from exc
+            preserved = self._preserve_refreshed_auth(raw, ephemeral_auth)
+            raise AuthSyncError(
+                f"failed to open auth.lock for {self.source_home}: {exc} "
+                f"(refreshed auth preserved at {preserved})"
+            ) from exc
         try:
             os.fchmod(lock_fd, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -522,7 +614,11 @@ class ThinCodexHome:
             _atomic_write_private_bytes(source_auth, raw, prefix=".auth.json.thin.")
             self.auth_synced = True
         except OSError as exc:
-            raise AuthSyncError(f"failed to sync refreshed auth.json to {source_auth}: {exc}") from exc
+            preserved = self._preserve_refreshed_auth(raw, ephemeral_auth)
+            raise AuthSyncError(
+                f"failed to sync refreshed auth.json to {source_auth}: {exc} "
+                f"(refreshed auth preserved at {preserved})"
+            ) from exc
         finally:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)

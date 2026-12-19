@@ -138,9 +138,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not prompt.strip():
         raise ValueError("prompt must not be empty")
 
+    # Check host WRITE_STOP / sf pause BEFORE reserving any synchronous run_dir
+    # so gated foreground invocations perform zero disk writes even with --run-id.
+    is_detached_child = bool(getattr(args, "cleanup_prompt", False))
+    if not is_detached_child:
+        gate_kind, gate_msg = check_launch_gates(cache_dir, policy=policy)
+        if gate_kind is not None:
+            if args.json:
+                print(json.dumps({"status": gate_kind, "exit_code": 3, "error": gate_msg}, sort_keys=True))
+            else:
+                print(f"sf error: {gate_msg}", file=sys.stderr)
+            return 3
+
     # Reject explicit synchronous --run-id collisions (detached child already reserved its run_dir).
     runs_dir = artifacts_dir if artifacts_dir is not None else (cache_dir / "runs")
-    if args.run_id and not getattr(args, "cleanup_prompt", False):
+    if args.run_id and not is_detached_child:
         reserve_run_dir(runs_dir, args.run_id)
 
     request = ThinRunRequest(
@@ -162,7 +174,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
 
     # Detached child without --out must preserve full deliverables >32 KB in deliverable.md.
-    is_detached_child = bool(getattr(args, "cleanup_prompt", False))
     preserve_full = bool(is_detached_child and request.out_path is None)
 
     try:
@@ -358,6 +369,7 @@ def _spawn_detached(
                 pid=proc.pid,
                 started_at=started_wall,
                 receipt_path=run_dir / "receipt.json",
+                policy=policy,
             )
         except OSError:
             pass
@@ -378,15 +390,23 @@ def _spawn_detached(
 def _cmd_lanes(args: argparse.Namespace) -> int:
     sf_home = resolve_subfleet_home(args.subfleet_home)
     cache_dir = resolve_thin_cache_dir(args.cache_dir)
+    policy = load_effective_policy(sf_home)
     state_store = ThinStateStore(cache_dir)
     lanes = load_lanes(sf_home)
     if args.provider:
         lanes = [ln for ln in lanes if ln.provider == args.provider]
 
     if args.probe:
+        gate_kind, gate_msg = check_launch_gates(cache_dir, policy=policy)
+        if gate_kind is not None:
+            if args.json:
+                print(json.dumps({"status": gate_kind, "exit_code": 3, "error": gate_msg}, sort_keys=True))
+            else:
+                print(f"sf error: {gate_msg}", file=sys.stderr)
+            return 3
         for ln in lanes:
             if ln.enabled:
-                probe_lane_live(ln, state_store=state_store)
+                probe_lane_live(ln, state_store=state_store, subfleet_home=sf_home)
 
     state = state_store.load()
     cooldowns = state.get("cooldowns") or {}
@@ -467,7 +487,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     runs_dir = cache_dir / "runs"
     lanes = load_lanes(sf_home)
     runs = list_saved_runs(runs_dir, limit=args.last)
-    active = list_active_runs(cache_dir, prune_stale=True)
+    active = list_active_runs(cache_dir, prune_stale=True, policy=policy)
     gates = gate_status(cache_dir, policy=policy)
     cache_bytes = _dir_size_bytes(cache_dir)
 
@@ -514,9 +534,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_pause(args: argparse.Namespace) -> int:
+    sf_home = resolve_subfleet_home(args.subfleet_home)
     cache_dir = resolve_thin_cache_dir(args.cache_dir)
-    marker = set_thin_pause(cache_dir, reason=args.reason)
-    active = list_active_runs(cache_dir, prune_stale=True)
+    policy = load_effective_policy(sf_home)
+    marker = set_thin_pause(cache_dir, reason=args.reason, policy=policy)
+    active = list_active_runs(cache_dir, prune_stale=True, policy=policy)
     payload = {
         "paused": True,
         "pause_path": str(marker),
@@ -532,8 +554,10 @@ def _cmd_pause(args: argparse.Namespace) -> int:
 
 
 def _cmd_resume(args: argparse.Namespace) -> int:
+    sf_home = resolve_subfleet_home(args.subfleet_home)
     cache_dir = resolve_thin_cache_dir(args.cache_dir)
-    removed = clear_thin_pause(cache_dir)
+    policy = load_effective_policy(sf_home)
+    removed = clear_thin_pause(cache_dir, policy=policy)
     payload = {"paused": False, "was_paused": removed}
     if args.json:
         print(json.dumps(payload, sort_keys=True))
