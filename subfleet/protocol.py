@@ -88,7 +88,8 @@ REFUSAL_MESSAGES = {
     "unknown-op": f"{UNKNOWN_OP}: op must name a supported operation",
     "args-object": "args: must be an object",
     "invalid-args": "args: required fields are missing or invalid",
-    "invalid-disk-gb": "args: --disk-gb (disk_gb) must be positive and at most admission.disk.max_stated_gb",
+    "invalid-disk-gb": "args: --disk-gb (disk_gb) must be positive and at most admission.disk.max_stated_gb, "
+                       "which is 0 (off) by default",
     "refused-args": "args: request was refused",
     "bad-id": "id: must be a safe token of at most 128 ASCII letters, digits, '-' or '_'",
     "bad-notice-id": "notice_id: must be an integer",

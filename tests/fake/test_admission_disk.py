@@ -7,6 +7,7 @@ import pytest
 
 from subfleet import cli, daemon as daemon_module, protocol
 from subfleet.disk import DiskAdmission, GB, epoch
+from subfleet.policy import DEFAULT_POLICY_PATH, disk_settings, load_policy
 from tests.fake.test_state_contract import state_daemon  # noqa: F401
 from tests.fake.test_admission_latency import measure, submit_turn
 from tests.unit.test_disk_admission import stamp
@@ -28,7 +29,7 @@ def enable(daemon, monkeypatch, free=46):
         reading["paths"].append(path)
         return int(reading["gb"] * GB)
 
-    daemon.policy["admission"]["disk"]["enabled"] = True
+    daemon.policy["admission"]["disk"].update(enabled=True, max_stated_gb=50)
     monkeypatch.setattr("subfleet.disk.free_bytes", read)
     monkeypatch.setattr(daemon, "_workspace", lambda job: (job["workdir"], None, None, []))
     return reading
@@ -91,8 +92,21 @@ def test_submit_refuses_invalid_peak_even_when_disabled(state_daemon, bad):
     assert not daemon.store.list_jobs()
 
 
+def test_shipped_policy_refuses_every_stated_peak(state_daemon):
+    # 2.1.14 reads a stored peak as two server names, so none may exist by default.
+    daemon, harness = state_daemon
+    assert disk_settings(load_policy(DEFAULT_POLICY_PATH))["max_stated_gb"] == 0
+    daemon.policy["admission"]["disk"].pop("max_stated_gb", None)
+    for peak in (0.0005, 1, 50):
+        with pytest.raises(protocol.ProtocolError, match="off"):
+            submit(daemon, harness, disk_gb=peak)
+    submit(daemon, harness)
+    assert [row["mcp_servers"] for row in daemon.store.query("SELECT mcp_servers FROM jobs")] == ["[]"]
+
+
 def test_stated_peak_cap_and_replay(state_daemon):
     daemon, harness = state_daemon
+    daemon.policy["admission"]["disk"]["max_stated_gb"] = 50
     args = harness.submit_args(disk_gb=50)
     job = daemon.dispatch("submit", args)["job_id"]
     assert daemon.dispatch("submit", {**args, "disk_gb": 50.0})["job_id"] == job

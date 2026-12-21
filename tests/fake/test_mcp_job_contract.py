@@ -82,7 +82,7 @@ def observe_launch(daemon, attempt, monkeypatch, *, resume=False):
 @pytest.mark.parametrize("peak,amount", [(None, 1_500_000_000), (2.25, 2_250_000_000)])
 def test_writer_booking_keeps_mcp_servers(mcp_daemon, monkeypatch, peak, amount):
     daemon, harness, _ = mcp_daemon
-    daemon.policy["admission"]["disk"]["enabled"] = True
+    daemon.policy["admission"]["disk"].update(enabled=True, max_stated_gb=50)
     monkeypatch.setattr("subfleet.disk.free_bytes", lambda path: 46_000_000_000)
     args = submit_args(harness, mcp_servers=["selected"], disk_gb=peak)
     job = daemon.dispatch("submit", args)["job_id"]

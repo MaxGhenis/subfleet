@@ -4359,7 +4359,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--disk-gb", type=float, metavar="N",
                        help="For writers, state peak disk growth in decimal GB (batch field disk_gb). "
                             "Read-only jobs default to a small booking (0.1 GB). "
-                            "N must be positive and within the policy cap (default 50 GB).")
+                            "Refused unless the policy sets a cap, admission.disk.max_stated_gb; N must be positive"
+                            " and within it.")
     p_run.add_argument("--for-session", metavar="ID",
                        help="count this job as session work while the named Claude Code session "
                             "(UUID) is live, without changing caller identity (C-6.28)")

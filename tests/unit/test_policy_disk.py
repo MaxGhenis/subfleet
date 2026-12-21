@@ -10,6 +10,7 @@ from subfleet.policy import DEFAULT_POLICY_PATH, DISK_DEFAULTS, PolicyError, dis
                                     {"lower_path": "/rulings/lower", "raise_path": "/rulings/raise"},
                                     {"read_only_reserve_gb": 0.001, "max_stated_gb": 1_000_000},
                                     {"read_only_reserve_gb": 1_000_000, "max_stated_gb": 0.001},
+                                    {"max_stated_gb": 0}, {"max_stated_gb": 0.0},
                                     {"min_floor_gb": 0, "max_lower_h": 0.5}])
 def test_disk_defaults_and_partial_config(tmp_path, section):
     raw = json.loads(DEFAULT_POLICY_PATH.read_bytes())
@@ -28,17 +29,19 @@ def test_old_policy_keeps_writer_budget_and_gets_new_defaults(tmp_path):
     raw = json.loads(DEFAULT_POLICY_PATH.read_bytes())
     disk = raw["admission"]["disk"]
     assert disk.pop("read_only_reserve_gb") == 0.1
-    assert disk.pop("max_stated_gb") == 50
+    assert disk.pop("max_stated_gb") == 0
     disk["placement_reserve_gb"] = 3
     path = tmp_path / "policy.json"
     path.write_text(json.dumps(raw))
     loaded = load_policy(path)["admission"]["disk"]
-    assert (loaded["read_only_reserve_gb"], loaded["placement_reserve_gb"], loaded["max_stated_gb"]) == (0.1, 3, 50)
+    assert (loaded["read_only_reserve_gb"], loaded["placement_reserve_gb"], loaded["max_stated_gb"]) == (0.1, 3, 0)
 
 
 @pytest.mark.parametrize("key", ["read_only_reserve_gb", "max_stated_gb"])
-@pytest.mark.parametrize("bad", [None, True, "2", -1, 0, 0.0009, float("nan"), float("inf"), 1_000_001, 10**400])
+@pytest.mark.parametrize("bad", [None, True, False, "2", -1, 0, 0.0009, float("nan"), float("inf"), 1_000_001, 10**400])
 def test_invalid_booking_policy(tmp_path, key, bad):
+    if key == "max_stated_gb" and type(bad) is int and bad == 0:
+        pytest.skip("0 turns stated peaks off")
     raw = json.loads(DEFAULT_POLICY_PATH.read_bytes())
     raw["admission"]["disk"][key] = bad
     path = tmp_path / "policy.json"

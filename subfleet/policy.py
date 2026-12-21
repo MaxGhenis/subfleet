@@ -407,7 +407,7 @@ DISK_DEFAULTS: dict[str, Any] = {
     "resume_margin_gb": 5,
     "placement_reserve_gb": 1.5,
     "read_only_reserve_gb": 0.1,
-    "max_stated_gb": 50,
+    "max_stated_gb": 0,          # stated peaks are refused until a policy sets a cap
     "reserve_ttl_s": 600,
     "path": None,
     "lower_path": None,
@@ -803,7 +803,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     reserves = ("placement_reserve_gb", "read_only_reserve_gb", "max_stated_gb")
     for key in ("floor_gb", "resume_margin_gb", *reserves, "reserve_ttl_s", "min_floor_gb", "max_lower_h"):
         item = disk[key]
-        positive = key in reserves or key in ("reserve_ttl_s", "max_lower_h")
+        off = key == "max_stated_gb" and type(item) in (int, float) and item == 0
+        positive = not off and (key in reserves or key in ("reserve_ttl_s", "max_lower_h"))
         # Check integer sizes before isfinite's implicit float conversion,
         # which can overflow even though Python integers are finite.
         if isinstance(item, int) and key.endswith("_gb") and item > DISK_MAX_GB:
@@ -817,7 +818,7 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         # overflows nothing useful (review of #161, P3s).
         if key.endswith("_gb") and item > DISK_MAX_GB:
             fail(f"admission.disk.{key}", f"must be at most {DISK_MAX_GB:g} GB")
-        if key in reserves and item < DISK_MIN_RESERVE_GB:
+        if key in reserves and not off and item < DISK_MIN_RESERVE_GB:
             fail(f"admission.disk.{key}", f"must be at least {DISK_MIN_RESERVE_GB:g} GB (1 MB), or pacing is off in effect")
     if disk["path"] is not None and not _name(disk["path"]):
         fail("admission.disk.path", "must be a nonempty path string, or null for the state root's volume")
