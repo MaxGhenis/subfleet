@@ -5,6 +5,7 @@ checkout, live job lookup or execution of archived commands is involved.
 """
 from __future__ import annotations
 
+import codecs
 import hashlib
 import io
 import json
@@ -525,10 +526,11 @@ class _Scan:
         name = path.lower()
         if data.startswith((b"PACK", b"# v2 git bundle", b"# v3 git bundle")):
             raise Hold("git")
-        if (len(data) >= 2 and data[0] & 15 == 8 and data[0] >> 4 <= 7
-                and int.from_bytes(data[:2], "big") % 31 == 0):
-            # A loose Git object may have been moved away from objects/xx/.
-            raise Hold("git")
+        zlib_hold = self._zlib_kind(data)
+        if zlib_hold:
+            # A loose Git object may have been moved away from objects/xx/,
+            # and any other valid zlib stream is an opaque container.
+            raise Hold(zlib_hold)
         if name.endswith(_OPAQUE_SUFFIXES) or data.startswith(_OPAQUE_MAGIC):
             raise Hold("opaque")
         try:
@@ -593,6 +595,64 @@ class _Scan:
             raise Hold("opaque") from None
 
 
+    def _is_plain_text(self, data: bytes) -> bool:
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        view = memoryview(data)
+        for pos in range(0, len(view), 65536):
+            self.tick()
+            chunk = view[pos:pos + 65536]
+            try:
+                text = decoder.decode(chunk, final=pos + 65536 >= len(view))
+            except UnicodeDecodeError:
+                return False
+            if _NON_TEXT_CHARS.search(text):
+                return False
+        return True
+
+    def _zlib_kind(self, data: bytes) -> str | None:
+        if not (len(data) >= 8 and data[0] & 15 == 8 and data[0] >> 4 <= 7
+                and int.from_bytes(data[:2], "big") % 31 == 0):
+            return None
+        if data[1] & 32:
+            # Preset-dictionary (FDICT=1) zlib streams cannot be inflated
+            # without their dictionary, so hold as opaque unless the entire
+            # file is plain UTF-8 text without control bytes (e.g. hex SHAs
+            # starting with "80...").
+            return None if self._is_plain_text(data) else "opaque"
+        # Raw-inflate past the 2-byte zlib header so a flipped or missing
+        # trailing Adler-32 checksum cannot hide a loose Git object or payload.
+        inflater = zlib.decompressobj(-15)
+        head = bytearray()
+        produced = 0
+        view = memoryview(data)[2:]
+        for pos in range(0, len(view), 65536):
+            self.tick()
+            chunk: bytes | memoryview = view[pos:pos + 65536]
+            while chunk and not inflater.eof:
+                snap = inflater.copy()
+                try:
+                    out = inflater.decompress(chunk, 65536 - produced)
+                except zlib.error:
+                    produced, eof = _recover_before_error(snap, chunk, head, produced)
+                    if _is_git_prefix(head):
+                        return "git"
+                    return "opaque" if eof or produced >= 8 else None
+                if out:
+                    if len(head) < 64:
+                        head.extend(out[:64 - len(head)])
+                    produced += len(out)
+                    if _is_git_prefix(head):
+                        return "git"
+                    if produced >= 65536:
+                        return "opaque"
+                chunk = inflater.unconsumed_tail
+            if inflater.eof:
+                return "git" if _is_git_prefix(head) else "opaque"
+        if _is_git_prefix(head):
+            return "git"
+        return "opaque" if produced >= 8 else None
+
+
 _ZIP_SUFFIXES = (".zip", ".jar", ".whl", ".egg", ".apk", ".war", ".xlsx", ".docx", ".pptx", ".npz", ".epub")
 _OPAQUE_SUFFIXES = (".7z", ".rar", ".xz", ".bz", ".bz2", ".zst", ".zstd", ".lz", ".lzma", ".lz4", ".z",
                     ".txz", ".tbz", ".tbz2", ".tzst", ".cpio", ".ar", ".a", ".deb", ".rpm", ".iso", ".dmg",
@@ -600,6 +660,49 @@ _OPAQUE_SUFFIXES = (".7z", ".rar", ".xz", ".bz", ".bz2", ".zst", ".zstd", ".lz",
 _OPAQUE_MAGIC = (b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07", b"BZh", b"\xfd7zXZ\0", b"\x28\xb5\x2f\xfd",
                  b"\x04\x22\x4d\x18", b"\x1f\x9d", b"!<arch>\n", b"070701", b"070702", b"070707",
                  b"MSCF", b"xar!", b"\xed\xab\xee\xdb", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+
+
+_LOOSE_GIT_HEADER = re.compile(rb"(?:blob|tree|commit|tag) [0-9]+\0")
+_NON_TEXT_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _is_git_prefix(head: bytes | bytearray) -> bool:
+    return bool(
+        _LOOSE_GIT_HEADER.match(head)
+        or head.startswith((b"PACK", b"# v2 git bundle", b"# v3 git bundle"))
+    )
+
+
+def _recover_before_error(
+    snap: Any, chunk: bytes | memoryview, head: bytearray, produced: int,
+) -> tuple[int, bool]:
+    # Replay a failing chunk with shrinking slices so we recover every byte
+    # decoded before the exact failing byte without O(len(chunk)) Python calls.
+    pos = 0
+    for step in (1024, 64, 1):
+        while pos < len(chunk) and not snap.eof and produced < 65536:
+            piece = chunk[pos:pos + step]
+            saved = snap.copy()
+            saved_head = len(head)
+            saved_prod = produced
+            try:
+                cur: bytes | memoryview = piece
+                while cur and not snap.eof and produced < 65536:
+                    out = snap.decompress(cur, 65536 - produced)
+                    if out:
+                        if len(head) < 64:
+                            head.extend(out[:64 - len(head)])
+                        produced += len(out)
+                        if _is_git_prefix(head):
+                            return produced, True
+                    cur = snap.unconsumed_tail
+                pos += len(piece)
+            except zlib.error:
+                snap = saved
+                del head[saved_head:]
+                produced = saved_prod
+                break
+    return produced, snap.eof
 
 
 def _tar_header(data: bytes) -> bool:
