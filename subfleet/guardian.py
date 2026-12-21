@@ -62,10 +62,12 @@ ABANDONED_RC = 127
 
 
 def provider_qos(requested: str = PROVIDER_QOS) -> str | None:
-    """The QoS clamp the provider starts under, or None when it inherits the guardian's.
+    """The clamp the guardian selects, or None for inheritance.
 
-    `requested` is the daemon's choice for this launch (`--provider-qos`): `inherit` for a
-    priority caller's job that asked for it (D-QOS-BOOKED1), `utility` for everything else.
+    The daemon requests `inherit` for an eligible default request with a grant
+    or an uncapped priority request (C-5.1). Otherwise it requests `utility`.
+    The guardian records its selection before the final abandonment check
+    and provider spawn. The receipt alone cannot establish that a provider ran.
     Only `inherit` opts out, from the daemon for one launch or from the operator
     (`SUBFLEET_PROVIDER_QOS`) for every launch; neither can clamp what the other lets
     inherit. A host without taskpolicy(8) inherits too: that is not macOS, where it ships

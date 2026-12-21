@@ -329,11 +329,15 @@ def launch_qos_decision(job: Any, *, policy: Mapping[str, Any],
     return decision
 
 
-def explain_launch_qos(decision: Mapping[str, Any]) -> tuple[str, str]:
+def explain_launch_qos(decision: Mapping[str, Any], *, preview: bool = False) -> tuple[str, str]:
     """Explain a preview or a durable choice without consulting today's policy or usage."""
     qos, rule = decision["provider_qos"], decision["rule"]
+    if qos == "inherit":
+        outcome = "would grant inherit" if preview else "granted inherit"
+    else:
+        outcome = "would decline inherit" if preview else "declined inherit"
     if rule == "utility":
-        return qos, "qos utility requested; provider clamped to utility"
+        return qos, f"qos utility requested; daemon {outcome}"
     if rule == "turn":
         why = "a conversation turn is never priority (C-6.16)"
     elif rule == "bump":
@@ -345,15 +349,14 @@ def explain_launch_qos(decision: Mapping[str, Any]) -> tuple[str, str]:
     elif rule == "unlisted":
         why = "caller is not in admission.priority_callers or admission.normal_qos.callers"
     elif qos == "inherit":
-        why = "admission.normal_qos granted"
+        why = "eligible under admission.normal_qos"
     else:
         earlier = f", {decision['ahead']} ahead in admission order" if decision.get("ahead") else ""
         why = (f"no normal-priority grant free ({decision['in_use']} of {decision['max_running']} "
                f"in use{earlier})")
     if decision.get("class") == "priority":
         why = f"class priority{' (bumped)' if decision.get('bumped') else ''}; {why}"
-    outcome = "starts unclamped" if qos == "inherit" else "clamped to utility"
-    return qos, f"qos default requested; {why}; provider {outcome}"
+    return qos, f"qos default requested; {why}; daemon {outcome}"
 
 
 def recorded_launch_qos(raw: str | None) -> dict[str, Any] | None:
@@ -382,12 +385,28 @@ def recorded_launch_qos(raw: str | None) -> dict[str, Any] | None:
     return None
 
 
-def show_attempt_qos(attempt: dict[str, Any]) -> dict[str, Any]:
-    """Expose the recorded decision in online and offline `runs show` metadata."""
+def started_qos(seq: int, start: Any) -> dict[str, Any] | None:
+    """Report only the guardian's observation, independent of the daemon's decision."""
+    if isinstance(start, dict) and start.get("provider_qos") in ("utility", "inherit"):
+        return {"seq": seq, "provider_qos": start["provider_qos"]}
+    return None
+
+
+def show_qos_requested(job: dict, attempt: dict) -> bool:
+    """Keep historical decisions, and look for receipt-only default launches."""
+    return ((requested_qos(job) == "default" and attempt["state"] != "reserved")
+            or recorded_launch_qos(attempt.get("evidence_json")) is not None)
+
+
+def show_attempt_qos(attempt: dict[str, Any], started: dict | None = None) -> dict[str, Any]:
+    """Report the guardian's selection even when the daemon recorded no decision."""
     decision = recorded_launch_qos(attempt.get("evidence_json"))
     if decision:
         _, reason = explain_launch_qos(decision)
-        attempt["qos"] = {**decision, "reason": reason}
+        attempt["qos"] = {**decision, "reason": reason, "started": started}
+    elif started:
+        attempt["qos"] = {"provider_qos": None, "reason": "qos default requested; daemon recorded no decision",
+                          "started": started}
     return attempt
 
 
@@ -980,12 +999,20 @@ def prepare(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any) -> dic
     fleet_cap = turn_cap(conversation_caps, "max_active_turns") if is_turn else cap(caps, "max_active_attempts")
     if fleet_cap is not None and sum(in_flight.values()) + (0 if is_turn else view.get("reserved_probes", 0)) >= fleet_cap:
         capacity_blocks.append("fleet")
+    admission = admission_settings(policy)
+    # C-11.4 checks the other pool too. Without counts, any active row
+    # establishes that the lane is busy, regardless of the job's pool.
+    other_activity = view.get("in_flight_turns", {})
+    if admission["probe_reading_age_s"] is not None and "in_flight_turns" not in view:
+        other_activity = {row["lane_id"]: True for item in view.get("attempts", ())
+                          if (row := _row(item)).get("state") in ACTIVE_ATTEMPTS}
     return {"policy": policy, "job": job, "authorization_reason": authorization_reason, "now": now,
+            "probe_now": view.get("precise_now", now), "other_activity": other_activity,
             "lanes": lanes, "caps": caps, "floor": floor, "excluded": excluded, "pin": pin,
             "selected": selected, "chain": chain, "is_turn": is_turn, "conversation_caps": conversation_caps,
             "in_flight": in_flight, "capacity_blocks": capacity_blocks, "higher": {},
             "provider_live": provider_live(view) if provider_caps_on(policy) else {},
-            "lane_spread": admission_settings(policy)["lane_spread"], "steered": steered}
+            "lane_spread": admission["lane_spread"], "steered": steered}
 
 
 def uncontained_quarantine(attempt: Mapping[str, Any]) -> bool:
@@ -1224,11 +1251,17 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
     # the lane for another slot nor reject it for being below the floor.
     probe_age = admission["probe_reading_age_s"]
     if (probe_age is not None and not reasons and not measured_readings and lane["provider"] == "codex"
+            and not in_flight and not setup["other_activity"].get(identity)
             and not setup["pin"] and job.get("kind") not in ("revive", "turn")
             and not setup["authorization_reason"] and not detail.get("reserve", {}).get("requires_probe")
             and (job.get("sandbox") == "workspace-write" or job.get("tier") == "hard")):
+        # The latest row already displaced any earlier evidence for its window.
+        # A future row makes the entire exception unsafe until its observation.
+        probe_now = _time(setup["probe_now"])
+        if any(_time(row["observed_at"]) > probe_now for row in lane_readings):
+            return reasons, detail
         worst = max((row["utilization"] for row in lane_readings
-                     if probe_reading_until(row, now=now, probe_reading_age_s=probe_age) is not None), default=None)
+                     if probe_reading_until(row, now=probe_now, probe_reading_age_s=probe_age) is not None), default=None)
         if worst is not None and worst < 1 - setup["floor"]:
             detail["probe_reading_age_s"] = probe_age
     return reasons, detail
@@ -1315,11 +1348,13 @@ def pin_unadmittable(policy: Mapping[str, Any], view: Mapping[str, Any], job: An
 
 def unadmittable(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any,
                  memo: dict | None = None, *, permanent_only: bool = False,
+                 retry_exclusions: Mapping[str, str] | None = None,
                  far_s: float | None = None) -> list[str] | None:
     """C-11.8, C-6.9: the standing refusals that keep every lane from a job now,
     whatever capacity does, or None when some lane could take it once capacity
     comes back. With `permanent_only`, operator holds and provider limits with
     a reset are excluded, however far away: these never expire a retry's grace.
+    `retry_exclusions` names the provider reasons for lanes excluded by earlier attempts.
 
     A lane-pinned job is its pinned lane's (`pin_unadmittable`). Any other job
     must be refused for a standing reason by every lane of every model its chain
@@ -1346,7 +1381,7 @@ def unadmittable(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any,
         found: list[str] = []
         for short in setup["chain"]:
             key = (short, frozenset(setup["excluded"]), bool(job.get("allow_desktop")), setup["is_turn"],
-                   permanent_only, far)
+                   permanent_only, far, frozenset((retry_exclusions or {}).items()))
             if memo is not None and key in memo:
                 refusals = memo[key]
             else:
@@ -1359,6 +1394,8 @@ def unadmittable(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any,
                                                  in_flight=0, unavailable=view.get("unavailable_lanes") or {})
                     standing = standing_refusals(reasons, detail, lane, closures.get(lane["lane_id"], ()),
                                                  setup["now"], far)
+                    if retry_exclusions and "excluded" in standing:
+                        standing[standing.index("excluded")] = retry_exclusions.get(lane["lane_id"], "excluded")
                     if permanent_only:
                         standing = [reason for reason in standing if not reason.startswith("closed:")]
                         if any(row.get("reason") == "auth-dead"

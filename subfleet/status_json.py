@@ -15,7 +15,7 @@ from .capacity import desktop_excluded, identity_blocked
 from .contracts import hold_note_of, hold_source_shown
 from .guardian import atomic_publish
 from .quota_projection import weekly_projections
-from .store import batch_submission_rows, public_job
+from .store import batch_submission_rows, not_counted, public_job
 
 
 def instant(value: str | datetime | None = None) -> datetime:
@@ -353,11 +353,16 @@ def _select_jobs(snapshot: Mapping[str, Any]) -> tuple[list[Mapping[str, Any]], 
 
 def _latest_attempts(snapshot: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
     latest: dict[str, Mapping[str, Any]] = {}
+    exemptions: dict[str, int] = {}
     for attempt in snapshot.get("attempts", ()):
+        if attempt.get("state") == "failed" and attempt.get("evidence_json") and not_counted(attempt):
+            job_id = attempt["job_id"]
+            exemptions[job_id] = exemptions.get(job_id, 0) + 1
         held = latest.get(attempt["job_id"])
         if held is None or (attempt.get("seq") or 0) >= (held.get("seq") or 0):
             latest[attempt["job_id"]] = attempt
-    return latest
+    return {job_id: {**row, "charged_attempts": (row.get("seq") or 0) - exemptions.get(job_id, 0)}
+            for job_id, row in latest.items()}
 
 
 def _job_row(job: Mapping[str, Any], latest: Mapping[str, Mapping[str, Any]],
@@ -370,6 +375,7 @@ def _job_row(job: Mapping[str, Any], latest: Mapping[str, Mapping[str, Any]],
             "sandbox": public_job(job).get("sandbox"), "workdir": job.get("worktree") or job.get("workdir"),
             "model": attempt.get("model_requested") or job.get("pinned_model"),
             "lane_id": attempt.get("lane_id"), "attempts": attempt.get("seq") or 0,
+            "charged_attempts": attempt.get("charged_attempts", 0),
             "created_at": job.get("created_at"), "started_at": job.get("started_at"),
             "finished_at": job.get("finished_at"), "rc": job.get("rc"),
             "batch": batches.get(job["job_id"])}

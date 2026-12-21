@@ -200,6 +200,34 @@ def test_probe_age_and_reset_bound_both_horizons_after_ttl():
         assert capacity.decision_horizon(view, probe_reading_age_s=1800, ends=[T0]) == T0
 
 
+def test_probe_horizon_ignores_already_elapsed_fractional_reset():
+    identity = "codex-nonexistent"
+    row = {"lane_id": identity, "scope": "account", "window": "seven_day", "utilization": .2,
+           "observed_at": iso(T0 - timedelta(minutes=10)), "label": "provider",
+           "resets_at": (T0 + timedelta(milliseconds=100)).isoformat()}
+    view = capacity.build_view([lane(identity, "codex")], [row], now=T0 + timedelta(milliseconds=850))
+    assert capacity.decision_horizon(view, probe_reading_age_s=3600) is None
+
+
+def test_future_window_with_no_usage_blocks_only_the_probe_exception_until_observed():
+    identity = "codex-nonexistent"
+    future = T0 + timedelta(seconds=1)
+    row = {"lane_id": identity, "scope": "account", "window": "seven_day", "utilization": .2,
+           "observed_at": iso(T0 - timedelta(minutes=10)), "label": "provider", "resets_at": None}
+    other = {**row, "window": "five_hour", "observed_at": iso(future), "label": "unknown", "utilization": None}
+    view = capacity.build_view([lane(identity, "codex")], [row, other], now=T0)
+    assert capacity.lane_horizons(view) == {}
+    assert capacity.lane_horizons(view, probe_reading_age_s=3600) == {identity: future}
+    assert capacity.decision_horizon(view, probe_reading_age_s=3600) == future
+    policy = {**POLICY, "admission": {**POLICY["admission"], "probe_reading_age_s": 3600}}
+    job = {"pinned_model": "astra", "sandbox": "workspace-write"}
+    before = scheduler.evaluate(policy, view, job)
+    assert before.chosen_lane == identity and scheduler.probe_required(before, job)
+    later = capacity.build_view([lane(identity, "codex")], [row, other], now=future)
+    after = scheduler.evaluate(policy, later, job)
+    assert after.chosen_lane == identity and not scheduler.probe_required(after, job)
+
+
 def clocks(case: dict, instant: datetime) -> tuple:
     """Every clock the evaluation reads, at `instant`."""
     return (tuple(capacity.fresh_provider(row, now=instant, reading_ttl_s=TTL) for row in case["readings"]),

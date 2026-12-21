@@ -289,6 +289,26 @@ def test_probe_age_preserves_other_jobs(probe_policy, identity, model, changes, 
         assert probe_required(measured, spec)
 
 
+def test_explicit_lane_pin_overrides_an_unpinned_probe_exception(probe_policy):
+    spec = job(pinned_model="astra", sandbox="workspace-write")
+    snapshot = view([lane(PROBE_LANE)], [reading(PROBE_LANE, observed_at=TEN_MINUTES_AGO)])
+    decision = evaluate(probe_policy, snapshot, spec)
+    assert not probe_required(decision, spec)
+    assert probe_required(decision, {**spec, "pinned_lane": PROBE_LANE})
+
+
+@pytest.mark.parametrize("state,needed", [("running", True), ("succeeded", False)])
+def test_probe_age_checks_turns_in_views_without_counts(probe_policy, state, needed):
+    spec = job(pinned_model="astra", sandbox="workspace-write")
+    other = "nonexistent-turn"
+    snapshot = view([lane(PROBE_LANE)], [reading(PROBE_LANE, observed_at=TEN_MINUTES_AGO)],
+                    attempts=[attempt(PROBE_LANE, other, state)], jobs=[{"job_id": other, "kind": "turn"}])
+    del snapshot["in_flight"], snapshot["in_flight_turns"]
+    decision = evaluate(probe_policy, snapshot, spec)
+    assert decision.chosen_lane == PROBE_LANE
+    assert probe_required(decision, spec) is needed
+
+
 @pytest.mark.parametrize("changes", [
     {"observed_at": "2026-09-05T10:02:59Z"}, {"observed_at": "2026-09-05T10:33:01Z"},
     {"reset": NOW}, {"reset": "2026-09-05T10:32:59Z"}, {"scope": "nonexistent-model"},

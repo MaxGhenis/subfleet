@@ -90,7 +90,7 @@ def test_d_qos_booked1_the_provider_inherits_iff_an_honoured_request_or_the_oper
         given_qos = guardian_given(daemon_module.guardian_qos_args(qos), case["env"], tmp_path)
         assert (given_qos is None) is expected_inherit, (case, qos, reason)
         assert (qos == "inherit") is honoured, (case, qos, reason)
-        assert ("provider starts unclamped" in reason) is honoured, reason
+        assert ("daemon granted inherit" in reason) is honoured, reason
         counts["examples"] += 1
         counts["inherit" if given_qos is None else "utility"] += 1
         counts["honoured"] += honoured
@@ -105,21 +105,21 @@ def test_d_qos_booked1_the_provider_inherits_iff_an_honoured_request_or_the_oper
 
 @pytest.mark.parametrize("job, callers, expected", [
     ({"kind": "dispatch", "provider_qos": "default", "caller_session": CHOSEN}, [CHOSEN],
-     ("inherit", "qos default requested; class priority (admission.priority_callers); provider starts unclamped")),
+     ("inherit", "qos default requested; class priority (admission.priority_callers); daemon granted inherit")),
     ({"kind": "dispatch", "provider_qos": "default", "caller_session": "someone-else"}, [CHOSEN],
-     ("utility", "qos default requested; caller is not in admission.priority_callers; provider clamped to utility")),
+     ("utility", "qos default requested; caller is not in admission.priority_callers; daemon declined inherit")),
     ({"kind": "dispatch", "provider_qos": "default", "caller_session": CHOSEN}, None,
-     ("utility", "qos default requested; caller is not in admission.priority_callers; provider clamped to utility")),
+     ("utility", "qos default requested; caller is not in admission.priority_callers; daemon declined inherit")),
     ({"kind": "turn", "provider_qos": "default", "caller_session": CHOSEN}, [CHOSEN],
      ("utility", "qos default requested; a conversation turn is never priority (C-6.16); "
-                 "provider clamped to utility")),
+                 "daemon declined inherit")),
     ({"kind": "dispatch", "provider_qos": None, "caller_session": CHOSEN}, [CHOSEN],
-     ("utility", "qos utility requested; provider clamped to utility")),
+     ("utility", "qos utility requested; daemon declined inherit")),
     ({"kind": "dispatch", "provider_qos": "utility", "caller_session": CHOSEN}, [CHOSEN],
-     ("utility", "qos utility requested; provider clamped to utility")),
+     ("utility", "qos utility requested; daemon declined inherit")),
     # A row from before the column: nothing to read, which is `utility`.
     ({"kind": "dispatch", "caller_session": CHOSEN}, [CHOSEN],
-     ("utility", "qos utility requested; provider clamped to utility")),
+     ("utility", "qos utility requested; daemon declined inherit")),
 ], ids=["honoured", "not-listed", "no-list", "turn", "null", "utility", "no-column"])
 def test_d_qos_booked1_why_says_why(job, callers, expected):
     assert scheduler.launch_qos(job, policy=policy(callers)) == expected
