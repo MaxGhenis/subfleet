@@ -15,6 +15,7 @@ from .capacity import ACTIVE_ATTEMPT_STATES, build_view
 from .contracts import READING_TTL_S, attempt_dir, hold_note_of, hold_source
 from .launch_env import refused_reference
 from .quota_projection import instant, weekly_projections
+from .store import attempt_evidence, not_counted
 
 PROVIDER_LIMITS = ("provider-limit", "credits", "cooldown")
 
@@ -195,6 +196,28 @@ def closure_text(value: Any, *, home: str | None = None, readings: Iterable[Mapp
     return result
 
 
+def attempt_accounting(attempts) -> list[str]:
+    """C-4.5, C-15.1: the same accounting for show, why and the finish notice."""
+    lines = []
+    for row in attempts:
+        seq, lane_id, detail = row["seq"], row["lane_id"], row["outcome_detail"]
+        data = row["evidence_json"]
+        reason = not_counted(row)
+        if reason == "reserved-no-launch":
+            lines.append(f"attempt a{seq} never launched and was not counted against max_attempts")
+        elif reason == "limited":
+            lines.append(f"attempt a{seq} on lane {lane_id} was limited before the model answered "
+                         "and was not counted against max_attempts")
+        elif reason == "lane_fault":
+            lines.append(f"attempt a{seq}: lane {lane_id} went auth-dead ({detail or '-'}); it is disabled until "
+                         f"`subfleet lanes enroll` rebinds its credential, and the job moved on to the next lane "
+                         f"without counting the attempt")
+        elif row["outcome_class"] == "auth-dead" and (attempt_evidence(data) or {}).get("auth_dead_again"):
+            lines.append(f"attempt a{seq}: lane {lane_id} answered auth-dead too; two lanes refusing one job "
+                         f"points at the job, so {lane_id} was left enabled")
+    return lines
+
+
 def attempt_shell_text(job: Mapping[str, Any]) -> str:
     """C-12.4: capability of the recorded attempt, unknown for older records.
 
@@ -210,10 +233,7 @@ def attempt_shell_text(job: Mapping[str, Any]) -> str:
     denied = "; publish: denied" if attempt.get("publish_denied") else ""
     if capability is None or capability == "writable":
         return denied.removeprefix("; ")
-    try:
-        evidence = json.loads(attempt.get("evidence_json") or "{}")
-    except (TypeError, ValueError):
-        evidence = {}
+    evidence = attempt_evidence(attempt.get("evidence_json")) or {}
     model = evidence.get("model_short") or attempt.get("model_requested") or job.get("model") or "unknown"
     sandbox = job.get("sandbox") or attempt.get("sandbox") or "unknown"
     lane = attempt.get("lane_id") or job.get("lane_id") or "unknown"
@@ -533,6 +553,8 @@ def disk_line(reading: Mapping[str, Any]) -> str:
 _PIN_REFUSALS = {
     "unknown": "no lane named {lane} is enrolled",
     "excluded": "the job's own exclusions (-x) name {lane}",
+    "retry-limit": "a provider limit excluded {lane} from retries",
+    "retry-transient": "two transient failures excluded {lane} from retries",
     "desktop": "{lane} is the Claude desktop app's login, and Claude Code is using it or cannot be told not "
                "to be (C-10.3); only --allow-desktop lets a job run there",
     "config-dir": "{lane} has its own config directory, where the conversation's transcript is not (C-26.2)",
@@ -650,8 +672,10 @@ def pin_notice(job_id: str, stuck: Mapping[str, Any], fail_at: str | None) -> st
     Not a C-15.1 notice (the job has not ended): a service notice to the
     session that submitted it, which the session hooks surface (C-15.2)."""
     if stuck.get("all_lanes"):
+        remedy = ("make another lane available" if {"retry-limit", "retry-transient"}.intersection(stuck["reasons"])
+                  else "restore a usable lane")
         return (f"{job_id}: waiting; every candidate lane refuses its retry: {pin_refusals(stuck)}.\n"
-                f"Fix: restore a usable lane or `subfleet kill {job_id}`. "
+                f"Fix: {remedy} or `subfleet kill {job_id}`. "
                 f"Meanwhile {pin_ends(fail_at)}, and it holds no other job back (C-11.8).")
     lane = stuck.get("lane_id") or "its lane"
     return (f"{job_id}: waiting; its pinned lane {lane} can never admit it: {pin_refusals(stuck)}.\n"
@@ -664,9 +688,14 @@ def pin_notice(job_id: str, stuck: Mapping[str, Any], fail_at: str | None) -> st
 def pin_failure(stuck: Mapping[str, Any], since: str | None) -> str:
     """C-11.8: the summary of the terminal notice of a job failed for its pin (C-15.1)."""
     if stuck.get("all_lanes"):
+        remedy = "restore a usable lane and resubmit"
+        if "retry-limit" in stuck["reasons"]:
+            remedy = "resubmit on another lane or after the provider limit resets"
+        elif "retry-transient" in stuck["reasons"]:
+            remedy = "resubmit on another lane or after the transient failure clears"
         return ("no lane: every candidate lane refused its retry"
                 + (f" from {since} on" if since else "") + f": {pin_refusals(stuck)}; "
-                "fix: restore a usable lane and resubmit (C-11.8)")
+                + f"fix: {remedy} (C-11.8)")
     lane = stuck.get("lane_id") or "its lane"
     return (f"no lane: its pinned lane {lane} could never admit it"
             + (f" from {since} on" if since else "") + f": {pin_refusals(stuck)}; "

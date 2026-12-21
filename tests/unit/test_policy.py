@@ -193,9 +193,24 @@ def test_probe_deadline_loads_exactly_the_whole_seconds_from_1_to_900(value):
                 "admission.probe_deadline_s", WHOLE_SECONDS)
 
 
+def test_default_probe_age_preserves_the_shipped_decision_and_signature(policy_data):
+    from subfleet import scheduler
+
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    assert policy["admission"]["probe_reading_age_s"] is None
+    legacy = {**policy, "admission": policy_data["admission"],
+              "_policy_hash": "dfe1ddb921af62915e3523086e609db0a9fbe59ee59e6b63af3e229bec7d8577"}
+    view = {"now": "2026-12-15T12:00:00Z", "lanes": []}
+    job = {"pinned_model": "astra", "sandbox": "workspace-write"}
+    before = scheduler.evaluate(legacy, view, job)
+    current = scheduler.evaluate(policy, view, job)
+    assert current == before
+    assert scheduler.verdict_signature(current) == scheduler.verdict_signature(before)
+    assert "probe_reading_age_s" not in policy_data["admission"]
+
+
 @pytest.mark.parametrize("ttl,age", [(120, None), (120, 120), (120, 1800), (90, 90), (3600, 3600), (3601, None)])
 def test_probe_reading_age_uses_the_policys_ttl(tmp_path, policy_data, ttl, age):
-    assert policy_data["admission"]["probe_reading_age_s"] is None
     policy_data["caps"]["reading_ttl_s"] = ttl
     policy_data["admission"]["probe_reading_age_s"] = age
     assert load_policy(write_policy(tmp_path, policy_data))["admission"]["probe_reading_age_s"] == age

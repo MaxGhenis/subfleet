@@ -223,8 +223,7 @@
     "pin_hold_far_s": 604800,
     "prove_idle_s": 900,
     "prove_wait_s": 300,
-    "probe_deadline_s": 180,
-    "probe_reading_age_s": null
+    "probe_deadline_s": 180
   },
   "conversations": {
     "approval_wait_s": null,
