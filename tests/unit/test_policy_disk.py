@@ -8,6 +8,8 @@ from subfleet.policy import DEFAULT_POLICY_PATH, DISK_DEFAULTS, PolicyError, dis
 
 @pytest.mark.parametrize("section", [None, {}, {"enabled": True}, {"path": "/Volumes/work"},
                                     {"lower_path": "/rulings/lower", "raise_path": "/rulings/raise"},
+                                    {"read_only_reserve_gb": 0.001, "max_stated_gb": 1_000_000},
+                                    {"read_only_reserve_gb": 1_000_000, "max_stated_gb": 0.001},
                                     {"min_floor_gb": 0, "max_lower_h": 0.5}])
 def test_disk_defaults_and_partial_config(tmp_path, section):
     raw = json.loads(DEFAULT_POLICY_PATH.read_bytes())
@@ -20,6 +22,30 @@ def test_disk_defaults_and_partial_config(tmp_path, section):
     assert load_policy(path)["admission"]["disk"] == {**DISK_DEFAULTS, **(section or {})}
     assert disk_settings({}) == DISK_DEFAULTS
     assert DISK_DEFAULTS["enabled"] is False
+
+
+def test_old_policy_keeps_writer_budget_and_gets_new_defaults(tmp_path):
+    raw = json.loads(DEFAULT_POLICY_PATH.read_bytes())
+    disk = raw["admission"]["disk"]
+    assert disk.pop("read_only_reserve_gb") == 0.1
+    assert disk.pop("max_stated_gb") == 50
+    disk["placement_reserve_gb"] = 3
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(raw))
+    loaded = load_policy(path)["admission"]["disk"]
+    assert (loaded["read_only_reserve_gb"], loaded["placement_reserve_gb"], loaded["max_stated_gb"]) == (0.1, 3, 50)
+
+
+@pytest.mark.parametrize("key", ["read_only_reserve_gb", "max_stated_gb"])
+@pytest.mark.parametrize("bad", [None, True, "2", -1, 0, 0.0009, float("nan"), float("inf"), 1_000_001, 10**400])
+def test_invalid_booking_policy(tmp_path, key, bad):
+    raw = json.loads(DEFAULT_POLICY_PATH.read_bytes())
+    raw["admission"]["disk"][key] = bad
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(PolicyError) as caught:
+        load_policy(path)
+    assert caught.value.key == f"admission.disk.{key}"
 
 
 @pytest.mark.parametrize("key,value", [

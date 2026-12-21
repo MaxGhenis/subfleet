@@ -39,6 +39,7 @@ from typing import Any
 
 from .contracts import FULL_ACCESS, Closure, Credential, Decision, IdentityStatus, Lane, LaneOwner, Reading
 from .lockwatch import WatchedLock, thread_name
+from .policy import valid_disk_gb
 
 SHELL_REQUIREMENT_MIGRATION = 8
 LAUNCH_CAPABILITY_MIGRATION = 9
@@ -243,6 +244,16 @@ def job_flags(row: Mapping[str, Any]) -> Row:
         value.setdefault(key, None)
     # C-12.12: a job from before `full_access` asked for none.
     value.setdefault("full_access", False)
+    # C-6.17: only stated jobs use an object in this immutable JSON
+    # column. Preserve the server list API and leave legacy arrays alone.
+    raw = value.get("mcp_servers")
+    if isinstance(raw, str) and raw.startswith("{"):
+        try:
+            options = json.loads(raw)
+        except (ValueError, RecursionError):
+            return value  # Leave malformed routing data to the job's own check.
+        if valid_disk_gb(options.get("disk_gb")) and isinstance(options.get("mcp_servers"), list):
+            value.update(mcp_servers=json.dumps(options["mcp_servers"]), disk_gb=options["disk_gb"])
     return value
 
 

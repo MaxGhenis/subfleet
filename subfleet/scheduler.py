@@ -148,7 +148,9 @@ def job_mcp_servers(job: Any) -> tuple[str, ...]:
     if isinstance(value, str):
         try:
             value = json.loads(value)
-        except ValueError:
+            if isinstance(value, dict):
+                value = value["mcp_servers"]  # Raw SQL row with a stated disk peak.
+        except (ValueError, KeyError, RecursionError):
             raise RouteError("mcp_servers: the job's record is not a list of names") from None
     return tuple(value or ())
 

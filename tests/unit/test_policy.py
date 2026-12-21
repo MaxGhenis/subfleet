@@ -199,7 +199,7 @@ def test_default_probe_age_preserves_the_shipped_decision_and_signature(policy_d
     policy = load_policy(DEFAULT_POLICY_PATH)
     assert policy["admission"]["probe_reading_age_s"] is None
     legacy = {**policy, "admission": policy_data["admission"],
-              "_policy_hash": "dfe1ddb921af62915e3523086e609db0a9fbe59ee59e6b63af3e229bec7d8577"}
+              "_policy_hash": "04c972f5196e17e851d96deda183b59d802445337912adcf6c5c87b5e6afb99c"}
     view = {"now": "2026-12-15T12:00:00Z", "lanes": []}
     job = {"pinned_model": "astra", "sandbox": "workspace-write"}
     before = scheduler.evaluate(legacy, view, job)

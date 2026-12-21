@@ -772,6 +772,10 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
                  "Its outcome goes to the conversation, not to a notice or a deliverable (C-26.12)"]
     else:
         lines = [f"Job: {standing.get('job_id')} is {state}{reason}"]
+        if standing.get("disk_gb") is not None:
+            lines.append(f"Stated disk peak {standing['disk_gb']} GB")
+        if "placement_reserve_gb" in standing and (standing.get("hold") or {}).get("reason") != "disk":
+            lines.append(f"Placement would reserve {standing['placement_reserve_gb']} GB of disk")
     if bump := standing.get("bump"):
         lines.append(f"class priority (bumped {bump['bumped_at']} by {bump['caller_session']}, "
                      f"expires {bump['expires_at']})")
