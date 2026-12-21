@@ -214,6 +214,7 @@ class Env:
     root: Path
     target: Path            # DIR, on the stand-in volume
     volume: rvol.Volume
+    only: str = ""
 
     @property
     def cleared(self) -> Path:
@@ -241,6 +242,10 @@ def install(src: Path, env: Env, name: str | None = None) -> str:
     shutil.copytree(src, env.archive(name), symlinks=True)
     common = json.loads((src / "manifest.json").read_bytes())["git"]["common"]
     env.cleared.write_text(json.dumps({"repositories": [common]}))
+    path = env.root / "only"
+    with path.open("a", encoding="utf-8") as stream:
+        print(name, file=stream)
+    env.only = f"{path}@{sha(path)}"
     return name
 
 
@@ -287,8 +292,8 @@ def final_state(env: Env, name: str) -> dict:
             "locks": leftovers}
 
 
-def offload(env: Env, **kwargs) -> dict:
-    return rof.offload(env.root, env.target, cleared=env.cleared, **kwargs)
+def offload(env: Env, *, to: Path | None = None, **kwargs) -> dict:
+    return rof.offload(env.root, to or env.target, cleared=env.cleared, only=env.only, **kwargs)
 
 
 def outcomes(report: dict) -> dict[str, str]:
@@ -622,7 +627,7 @@ def test_a_damaged_external_copy_with_nothing_left_inside_fails_loudly(archives,
     victim = sorted((env.external(name) / "files").iterdir())[0]
     victim.write_bytes(b"damaged after the internal copy went")
     report = offload(env)
-    assert outcomes(report) == {name: "failed"}
+    assert outcomes(report) == {"[withheld]": "failed"}
     assert report["results"][0]["rule"] == "integrity"
     stub = rof.read_stub(env.root, name)
     assert stub["state"] == "verified" and stub["removing"]
@@ -671,14 +676,14 @@ def test_skip_reasons(archives, env):
     install(src, env, "bad-stub")
     (env.archive("bad-stub") / rof.STUB).write_text("[]")
     install(src, env, "small")
-    report = offload(env, min_bytes=10 ** 9)
+    report = offload(env, min_bytes=10 ** 9, show_holds=True)
     reasons = skips(report)
     assert reasons["done"].startswith("already offloaded to 'Backup ☃' (" + EXT_UUID)
     assert reasons["bad-summary"].startswith("summary.json unreadable")
     assert reasons["bad-stub"].startswith("offload.json unreadable")
     assert "under --min-bytes" in reasons["small"]
     assert report["results"] == []
-    reasons = skips(offload(env))
+    reasons = skips(offload(env, show_holds=True))
     assert reasons["bad-manifest"].startswith("manifest.json unreadable")
     assert "is not the one summary.json recorded" in reasons["changed-manifest"]
 
@@ -705,7 +710,7 @@ def test_an_offload_in_progress_to_another_target_is_left_for_that_target(archiv
     other = tmp_path / "vol-b"
     other.mkdir()
     volumes.mount(other, uuid="0D9C0A44-6E21-4C44-8F5B-4B1C2B0B6E11", name="Other")
-    report = rof.offload(env.root, other, cleared=env.cleared)
+    report = offload(env, to=other)
     assert "run it with that target" in skips(report)[name] and report["results"] == []
 
 
@@ -799,7 +804,7 @@ def test_the_state_roots_own_volume_and_a_missing_folder_are_refused(archives, e
     volumes.reset()                  # the target folder is now on the state root's volume
     report = offload(env)
     assert any("state root's own volume" in r for r in report["refused"])
-    report = rof.offload(env.root, env.base / "missing", cleared=env.cleared)
+    report = offload(env, to=env.base / "missing")
     assert report["refused"] == [f"{env.base / 'missing'} is not an existing folder"]
 
 
@@ -965,7 +970,7 @@ def test_cli_offload_list_check_recall(archives, env, monkeypatch, capsys):
     from subfleet import cli
     name = install(archives.build(RICH), env)
     monkeypatch.setenv("SUBFLEET_HOME", str(env.root))
-    options = ["retention", "offload", "--cleared", str(env.cleared), "--to", str(env.target)]
+    options = ["retention", "offload", "--cleared", str(env.cleared), "--only", env.only, "--to", str(env.target)]
     assert cli.main([*options, "--dry-run", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert [b["archive"] for b in report["batch"]] == [name] and report["dry_run"]

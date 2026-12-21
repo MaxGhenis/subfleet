@@ -14,6 +14,25 @@ Language: Python 3.12 or newer, standard library only. Packaging with `uv`. No b
 - C-5.1 (2026-12-18, #468 round 2). `why` and `runs show` distinguish the daemon's decision from the guardian's receipt. A preview uses the current policy and a consistent view of the job and grants.
 - C-5.1 (2026-12-18, #468 round 2). Usage and limit are available from the online daemon. Offline status omits them.
 - C-6.25 (2026-12-18, #468 round 2). A live bump gives priority eligibility under the shared limit in C-5.1.
+- C-8.8, C-17.1 (2026-12-18, #422 follow-up). This replaces the offload invocation and hold reporting rules below.
+  Run `subfleet retention offload --to DIR --cleared FILE --only FILE@SHA256 [--show-holds] [--dry-run]`.
+  All other offload options still apply. Both input files are required on every run, including dry runs.
+  Use the absolute path to the separate tool's archive list and the full 64-hex SHA-256 of its exact bytes.
+  The list must be a regular file of at most 16 MiB. Symlinks are refused. Supply one exact UTF-8 archive
+  name per line. Blank lines and lines starting with `#` are ignored. Duplicates count once. An empty list
+  selects nothing. Invalid input stops the run before the archive listing, without quoting a rejected line.
+
+  Offload compares the directory listing to the list before inspecting any archive or opening its lock.
+  JSON `only` contains `sha256` and the distinct count `names`, or is null on a list error. `not_listed` counts
+  non-hidden entries outside the list. `listed_missing` counts listed names absent from the directory.
+  Text output shows the three counts together. Unlisted names never appear, even with `--show-holds`.
+
+  By default the screen counts holds by rule without naming archives in text, JSON or the log.
+  A hold on recheck keeps the batch and result records with the name withheld. Ordinary skips remain named.
+  `--show-holds` shows up to 100 holds per rule across planning and rechecks. Further holds count toward
+  `screen_omitted`. Names that themselves match an exclusion remain withheld. Tests are in
+  `tests/unit/test_retention_offload_r4.py` and `tests/unit/test_retention_screen.py`.
+
 - C-11.4, C-6.3 (2026-12-15, #461). An optional reading age lets unpinned Codex jobs skip an admission probe. The reservation rechecks the age and reset. The measurement TTL stays the same.
 - C-4.5, C-5.8a (2026-12-15, #460 and #461). Both admission passes stop reserving at shutdown. Detached jobs can retry three unused reservations and one unanswered provider limit independently of their lane fault.
 - C-8.4 (2026-12-14, #444 and #445). Advancing deadlines continue on the catch-up clock. Holder listings share a start-time floor and a duration budget. Changed network tracking refs wake jobs deferred for unheld history.

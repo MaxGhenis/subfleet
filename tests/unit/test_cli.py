@@ -196,14 +196,18 @@ def test_legacy_option_cannot_swallow_json_or_another_flag(capsys):
     assert not compat.scan_flags(["wait", "--interval", "-1", "--json"])[2]
 
 
-def test_module_entry_uses_the_canonical_json_context(monkeypatch, capsys):
+def test_module_entry_uses_the_canonical_json_context(monkeypatch, capsys, tmp_path):
+    import hashlib
     import runpy
     import sys
     import warnings
 
     # A local check in another module calls the canonical cli.fail.
+    path = tmp_path / "only"
+    path.write_bytes(b"")
+    only = f"{path}@{hashlib.sha256(b'').hexdigest()}"
     monkeypatch.setattr(sys, "argv", ["subfleet.cli", "retention", "offload", "--dry-run",
-                                     "--to", "nonexistent-volume", "--limit", "0", "--json"])
+                                     "--only", only, "--to", "nonexistent-volume", "--limit", "0", "--json"])
     with warnings.catch_warnings(), pytest.raises(SystemExit) as done:
         warnings.filterwarnings("ignore", message=".*subfleet.cli.*found in sys.modules.*")
         runpy.run_module("subfleet.cli", run_name="__main__")

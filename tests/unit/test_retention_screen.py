@@ -22,14 +22,14 @@ from tests.unit.test_retention_offload_r4 import Archive, BUNDLE, REF, synthetic
 
 
 def dry(a: Archive) -> dict:
-    return off.offload(a.root, a.target, cleared=a.cleared, dry_run=True)
+    return a.report(dry_run=True)
 
 
 def held(a: Archive, rule: str, secret: str | None = None) -> None:
     report = dry(a)
     assert not report["batch"] and not report["refused"]
     assert report["screen"][rule]["count"] == 1
-    assert report["skipped"][0]["reason"] == report["screen"][rule]["reason"]
+    assert report["skipped"] == [] and report["screen_omitted"] == 0
     if secret:
         assert secret.lower() not in json.dumps(report).lower()
     assert not a.external.exists() and not (a.internal / off.STUB).exists()
@@ -58,7 +58,8 @@ def stored(a: Archive, path: str, data: bytes) -> None:
 def test_missing_policy_refuses_before_any_target_access(synthetic, monkeypatch, dry_run):
     a = synthetic()
     monkeypatch.setattr(off, "target", lambda *args, **kwargs: pytest.fail("target access"))
-    assert off.offload(a.root, a.target, dry_run=dry_run)["refused"] == [screen.REASONS["policy"]]
+    report = off.offload(a.root, a.target, only=a.only(), dry_run=dry_run)
+    assert report["refused"] == [screen.REASONS["policy"]]
 
 
 @pytest.mark.parametrize("raw", ['{}', 'null', '{"repositories":["nonexistent-relative"]}',
@@ -78,7 +79,8 @@ def test_whole_parts_and_extra_literal_names(synthetic, capsys):
     held(a, "name", "spiral")
     parser = argparse.ArgumentParser()
     retention_cli.add_verbs(parser.add_subparsers())
-    args = parser.parse_args(["retention", "offload", "--dry-run", "--to", str(a.target), "--cleared", str(a.cleared)])
+    args = parser.parse_args(["retention", "offload", "--dry-run", "--to", str(a.target),
+                              "--only", a.only(), "--cleared", str(a.cleared)])
     assert retention_cli._offload(a.root, args, as_json=False) == 0
     output = capsys.readouterr().out
     assert "screen name (1)" in output and "spiral" not in output
@@ -784,11 +786,13 @@ def test_recheck_under_lock_before_copy(synthetic, monkeypatch, change):
         return original(root, name, **kwargs)
 
     monkeypatch.setattr(off, "plan", replace)
-    report = off.offload(a.root, a.target, cleared=a.cleared)
+    report = a.report()
     assert report["batch_archives"] == 1
     rule = "changed" if change == "policy" else "records"
     assert report["screen"][rule]["count"] == 1
     assert report["results"][0]["outcome"] == "skipped"
+    assert a.name not in json.dumps(report)
+    assert not (a.internal.parent / off.LOG).exists()
     assert not a.external.exists() and not (a.internal / off.STUB).exists()
 
 
@@ -855,7 +859,7 @@ def test_interrupted_copy_rescreens_and_refreshes_proof(synthetic, monkeypatch):
     rows = a.internal / "rows.json"
     old = rows.read_bytes()
     rows.write_text(json.dumps(a.rows(prompt="uk-data")))
-    assert a.offload()["rule"] == "records"
+    assert a.offload(show_holds=True)["rule"] == "records"
     assert off.read_stub(a.root, a.name) == before
     assert len(list((a.internal / "files").iterdir())) == 2
     rows.write_bytes(old)
@@ -877,7 +881,7 @@ def test_repair_screens_the_complete_internal_copy_against_the_current_policy(sy
     policy = json.loads(a.cleared.read_bytes())
     a.cleared.write_text(json.dumps({**policy, "patterns": ["nonexistent-private-input"]}))
 
-    result = a.offload()
+    result = a.offload(show_holds=True)
 
     assert result["rule"] == "records" and "private-input" not in json.dumps(result)
     assert off.read_stub(a.root, a.name) == before
@@ -927,6 +931,7 @@ def test_matched_archive_name_is_redacted(synthetic):
     a.name = "nonexistent-secret-frs-job"
     original.rename(a.internal)
     held(a, "name", a.name)
+    assert a.report(dry_run=True, show_holds=True)["skipped"][0]["archive"] == "[withheld]"
 
 
 def test_missing_or_redirected_records_are_never_followed(synthetic):
@@ -1018,7 +1023,7 @@ def test_clearance_revoked_immediately_before_payload_write(synthetic, monkeypat
             a.cleared.write_text('{"repositories":[]}')
 
     monkeypatch.setattr(off, "HOOK", revoke)
-    report = off.offload(a.root, a.target, cleared=a.cleared)
+    report = a.report()
     assert data not in written
     assert report["screen"]["changed"]["count"] == 1
     assert target.read_bytes() == b"damaged"
@@ -1033,7 +1038,7 @@ def test_policy_changes_after_stub_still_stop_before_external_access(synthetic, 
             a.cleared.write_text('{"repositories":[]}')
 
     monkeypatch.setattr(off, "HOOK", change)
-    report = off.offload(a.root, a.target, cleared=a.cleared)
+    report = a.report()
     assert report["refused"] == [screen.REASONS["changed"]]
     assert report["results"][0]["rule"] == "changed"
     assert not list(a.target.iterdir())
@@ -1111,7 +1116,7 @@ def test_locked_report_and_log_redact_unchecked_details(synthetic, monkeypatch, 
             with marker.open("ab") as stream:
                 stream.write(hashlib.sha256(b"{").hexdigest().encode() + b" {\n")
 
-    report = off.offload(a.root, a.target, cleared=a.cleared)
+    report = a.report()
     result = report["results"][0]
     if source == "unlisted":
         assert result["outcome"] == "offloaded" and result["left_internal"]
@@ -1157,7 +1162,7 @@ def test_selection_policy_loss_refuses_the_run(synthetic, monkeypatch, dry_run, 
         return selected
 
     monkeypatch.setattr(off, "_select", revoke)
-    report = off.offload(a.root, a.target, cleared=a.cleared, dry_run=dry_run)
+    report = a.report(dry_run=dry_run)
     assert report["refused"] == [screen.REASONS["changed"]]
     assert not report["results"] and not a.external.exists()
 
@@ -1171,7 +1176,7 @@ def test_revocation_after_verification_stops_removal_and_later_archives(syntheti
             a.cleared.unlink(missing_ok=True)
 
     monkeypatch.setattr(off, "HOOK", revoke)
-    report = off.offload(a.root, a.target, cleared=a.cleared)
+    report = a.report(b)
     assert report["refused"] == [screen.REASONS["changed"]]
     assert len(list((a.internal / "files").iterdir())) == 2
     assert len(report["results"]) == 1 and not b.external.exists()
@@ -1179,8 +1184,7 @@ def test_revocation_after_verification_stops_removal_and_later_archives(syntheti
 
 def test_planning_and_locked_skips_share_one_display_limit(synthetic, monkeypatch):
     a = synthetic(1, bundle=False)
-    for _ in range(101):
-        synthetic(1, bundle=False, beside=a)
+    others = [synthetic(1, bundle=False, beside=a) for _ in range(101)]
 
     def exclude(name):
         rows = {"schema": manifest(a)["schema"], "job_id": name,
@@ -1189,10 +1193,14 @@ def test_planning_and_locked_skips_share_one_display_limit(synthetic, monkeypatc
 
     exclude(a.name)
     on_lock(monkeypatch, exclude)
-    report = off.offload(a.root, a.target, cleared=a.cleared)
+    report = a.report(*others, show_holds=True)
     assert report["batch_archives"] == 101 and report["screen"]["records"]["count"] == 102
     assert len(report["skipped"]) + len(report["results"]) == 100
     assert report["screen_omitted"] == 2
+    assert sum(row["archive"] != "[withheld]" for row in report["batch"]) == 99
+    counted = a.report(*others, dry_run=True)
+    assert counted["screen"]["records"]["count"] == 102
+    assert not counted["skipped"] and counted["screen_omitted"] == 0
 
 
 def test_truncated_pack_and_object_limit_are_holds(synthetic, monkeypatch):
