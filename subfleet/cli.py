@@ -2528,8 +2528,13 @@ def cmd_runs_show(args: argparse.Namespace) -> int:
                     reasons = render.rejection_reasons(rejected, evaluation)
                     rejected.update(reason=reasons[0], reasons=reasons)
     emit(job)
-    for line in render.attempt_activity(rows_of(job.get("attempts"))):
+    attempts = rows_of(job.get("attempts"))
+    for line in render.attempt_activity(attempts):
         note(line)
+    for attempt in attempts:
+        if qos := attempt.get("qos"):
+            for line in render.launch_qos_lines(qos):
+                note(line)
     review_line = _review_line(job)
     if review_line:
         note(review_line)

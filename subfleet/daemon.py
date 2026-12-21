@@ -73,7 +73,7 @@ from .credentials import (env_references, ignored_hooks, reference_repair, resol
                           withheld_references)
 from .provider_env import ProviderEnvironment
 from .launch_env import environment_report, guardian_pass_args, helper_policy
-from .guardian import ABANDON_NAME, INHERIT, PROVIDER_QOS_CHOICES, atomic_publish, stream_digest
+from .guardian import ABANDON_NAME, INHERIT, atomic_publish, stream_digest
 from .frozen_stream import InvalidFrozenStream, freeze_stream, read_freeze_receipt, restore_stream
 from .lockwatch import LockWatch
 from .waits import WaitHub
@@ -230,34 +230,21 @@ STATUS_JOBS = (
     "SELECT * FROM jobs WHERE state IN ('queued','waiting','running') OR job_id IN "
     "(SELECT job_id FROM attempts WHERE state IN ('reserved','starting','running','finalizing') "
     "UNION ALL SELECT job_id FROM attempts WHERE state='quarantined') ORDER BY +created_at,rowid")
-#: C-5.1: grants of `admission.normal_qos` in use. One is taken from its claim until its
-#: provider ends (`finished_at`), or, quarantined, until the attempt is settled: survivors
-#: may still run at the priority they were given. A finalizing attempt has `finished_at`
-#: but still counts, since its writers are being contained and may be quarantined next.
+#: C-5.1: a grant lasts until settlement. Even a running attempt may have a
+#: finished_at while _lost waits for working-directory holders to leave.
 #: The live states are spelled as in `attempts_live` and quarantine has its own branch,
 #: so that each branch uses its partial index (C-17.4).
 NORMAL_QOS_ACTIVE = (
     "SELECT attempt_id,job_id,seq,state,evidence_json FROM attempts "
     "WHERE state IN ('reserved','starting','running','finalizing') "
-    "AND (finished_at IS NULL OR state='finalizing') "
     "UNION ALL SELECT attempt_id,job_id,seq,state,evidence_json FROM attempts WHERE state='quarantined'")
-NORMAL_QOS_UNRECORDED = (
-    "state!='reserved' AND (evidence_json IS NULL OR CASE WHEN json_valid(evidence_json) THEN "
-    "json_type(evidence_json)='object' AND json_type(evidence_json,'$.launch_qos') IS NULL END)")
-NORMAL_QOS_IN_USE = (
-    f"SELECT count(*) AS n FROM ({NORMAL_QOS_ACTIVE}) "
-    f"WHERE (attempt_id IN (SELECT value FROM json_each(?)) AND {NORMAL_QOS_UNRECORDED}) "
-    "OR CASE WHEN json_valid(evidence_json) THEN "
-    "json_extract(evidence_json,'$.launch_qos.rule') IN ('admission.normal_qos','admission.priority_callers') "
-    "AND json_extract(evidence_json,'$.launch_qos.provider_qos')='inherit' END")
 #: A queued preview has no attempt yet, so every pending reservation precedes it.
 NORMAL_QOS_AHEAD = (
-    "SELECT a.attempt_id,j.job_id,j.kind,j.provider_qos,j.caller_session,j.parent_job_id "
+    "SELECT a.attempt_id,a.evidence_json,j.job_id,j.kind,j.provider_qos,j.caller_session,j.parent_job_id "
     "FROM attempts a JOIN jobs j USING(job_id) "
     "WHERE a.state IN ('reserved','starting','running','finalizing') AND a.state='reserved' "
     "AND (?1 IS NULL OR a.rowid < (SELECT rowid FROM attempts WHERE attempt_id=?1)) "
-    "AND j.provider_qos='default' AND j.kind!='turn' AND j.cancel_requested_at IS NULL "
-    "AND CASE WHEN json_valid(a.evidence_json) THEN json_extract(a.evidence_json,'$.launch_qos') END IS NULL")
+    "AND j.provider_qos='default' AND j.kind!='turn' AND j.cancel_requested_at IS NULL")
 #: D-RT1: retain containment evidence without expanding ordinary pool counts.
 PROVIDER_QUARANTINES = (
     "SELECT attempt_id,job_id,seq,lane_id,model_requested,state,reserved_at,quarantine_reason "
@@ -1076,6 +1063,8 @@ class Daemon:
     #: D-ENV2 (review r1 of #248, P3-1): the harness hooks of the lanes.json rows
     #: startup ignored, withheld from every launch (`_open_lanes`); none before it.
     _ignored_hooks: frozenset[str] = frozenset()
+    # Paired with the first read in a queued QoS preview.
+    _pending_version = 0
     #: C-8.7 (d3085): the last retention pass left retention due, so the
     #: operator's delete path is owed one step before the next pass.
     _retention_delete_owed = False
@@ -1174,6 +1163,9 @@ class Daemon:
         # `__dict__`, as cores built without `__init__` (test fixtures) lack it.
         self._starting_first_look: set[str] = set()
         self._pending_launches: set[str] = set()
+        # Only survivors can enter this set. Active rows bound their lifetime
+        # in the count, even if a concurrent reader still sees an older snapshot.
+        self._survivor_holds: set[str] = set()
         self._export_locks: dict[str, threading.Lock] = {}
         # C-5.12: attempt id -> when its processes are next inspected, and the
         # one process table those inspections share.
@@ -2920,27 +2912,58 @@ class Daemon:
                         pending.add(row["parent_job_id"])
         return family
 
-    def _inherited_starts(self) -> list[str]:
-        """Read receipts outside the writer for survivors launched without a grant policy."""
-        inherited = []
-        for row in self.store.query(f"SELECT attempt_id,job_id,seq FROM ({NORMAL_QOS_ACTIVE}) "
-                                    f"WHERE {NORMAL_QOS_UNRECORDED}"):
-            try:
-                start = self._read_json(attempt_dir(self.root, row["job_id"], row["seq"]) / "start.json")
-            except (OSError, ValueError, RecursionError):
-                continue
-            if isinstance(start, dict) and start.get("provider_qos") == INHERIT:
-                inherited.append(row["attempt_id"])
-        return inherited
+    def _qos_survivor(self, row: dict) -> bool:
+        # _launches is populated before this daemon commits starting.
+        # Its own utility launches and turns never need a provisional hold.
+        return (row["state"] in ("starting", "running", "finalizing", "quarantined")
+                and row["attempt_id"] not in self._launches
+                and not scheduler.recorded_launch_qos(row["evidence_json"]))
 
-    def _normal_qos_in_use(self, inherited: list[str] | None = None) -> int:
-        """C-5.1: how many attempts hold a `normal_qos` grant now."""
-        # Recheck liveness and the absence of a decision at the point of the claim.
+    def _observe_survivor_qos(self, aid: str, start: object) -> None:
+        # Loss of a receipt cannot undo an observed choice. A usable receipt
+        # can resolve an earlier read error without creating a daemon decision.
+        if isinstance(start, dict):
+            if start.get("provider_qos") == INHERIT:
+                self._survivor_holds.add(aid)
+            elif start.get("provider_qos") == "utility":
+                self._survivor_holds.discard(aid)
+
+    def _inherited_starts(self) -> set[str]:
+        """Read undecided survivors' receipts outside the writer."""
+        inherited = set()
+        for row in self.store.query(NORMAL_QOS_ACTIVE):
+            aid = row["attempt_id"]
+            if not self._qos_survivor(row):
+                continue
+            try:
+                # _read_json also treats a non-regular file as absent. Here
+                # only ENOENT is absence, every other read failure holds a slot.
+                start = json.loads(read_regular(attempt_dir(self.root, row["job_id"], row["seq"]) / "start.json"))
+            except FileNotFoundError:
+                start = None
+            except (OSError, ValueError, RecursionError):
+                self._survivor_holds.add(aid)
+                continue
+            self._observe_survivor_qos(aid, start)
+            # The old daemon may have opened the gate before publication.
+            if row["state"] == "starting" and scheduler.started_qos(row["seq"], start) is None:
+                inherited.add(aid)
+        return inherited | self._survivor_holds
+
+    def _normal_qos_in_use(self, inherited: set[str] | None = None) -> int:
+        """Recheck active rows and decode decisions exactly as in the reports."""
         if inherited is None:
             inherited = self._inherited_starts()
-        return self.store.one(NORMAL_QOS_IN_USE, (json.dumps(inherited),))["n"]
+        used = 0
+        for row in self.store.query(NORMAL_QOS_ACTIVE):
+            decision = scheduler.recorded_launch_qos(row["evidence_json"])
+            if decision:
+                used += decision["provider_qos"] == INHERIT
+            elif row["state"] != "reserved":
+                used += row["attempt_id"] in inherited or row["attempt_id"] in self._survivor_holds
+        return used
 
-    def _normal_qos_ahead(self, aid: str | None, others: set[str]) -> int:
+    def _normal_qos_ahead(self, aid: str | None, others: set[str], now: str | None = None) -> int:
         """Earlier eligible launches still preparing in the same snapshot as the count.
 
         Admission inserts attempts in order. A faster worker must leave room for
@@ -2950,48 +2973,54 @@ class Daemon:
         if not others:
             return 0
         earlier = self.store.query(NORMAL_QOS_AHEAD, (aid,))
-        pending = [row for row in earlier if row["attempt_id"] in others]
+        pending = [row for row in earlier if row["attempt_id"] in others
+                   and not scheduler.recorded_launch_qos(row["evidence_json"])]
         if admission_settings(self.policy)["normal_qos"]["callers"] == "*":
             return len(pending)
         family = self._caller_jobs(pending)
-        bumped = self._bumped_now(row["job_id"] for row in pending)
+        bumped = self._bumped_now((row["job_id"] for row in pending), now)
         return sum(scheduler.launch_qos_decision(row, policy=self.policy, jobs=family, normal_in_use=0,
                                                  bumped=row["job_id"] in bumped)["provider_qos"] == "inherit"
                    for row in pending)
 
-    def _bumped_now(self, job_ids: Iterable[str]) -> set[str]:
+    def _bumped_now(self, job_ids: Iterable[str], now: str | None = None) -> set[str]:
         """C-6.25: which of these jobs hold a live bump at this launch. The reservation's
         pass may be long over, so each launch reads its own."""
         return {row["holder"] for row in self.store.query(
             "SELECT holder FROM leases WHERE lease_key IN (SELECT value FROM json_each(?)) AND expires_at>?",
-            (json.dumps(["bump:" + job_id for job_id in job_ids]), utcnow()))}
+            (json.dumps(["bump:" + job_id for job_id in job_ids]), now or utcnow()))}
 
-    def _launch_qos(self, job: dict, attempt: dict | None = None, *, bumped: bool | None = None) -> tuple[str, str]:
+    def _launch_qos(self, job: dict, attempt: dict | None = None, *,
+                    pending: set[str] | None = None, preview_bump: bool | None = None,
+                    preview_time: str | None = None) -> tuple[str, str]:
         """C-5.1: preview for why, or choose and record the grant before opening the gate."""
         requested = scheduler.requested_qos(job) == "default"
         normal = admission_settings(self.policy)["normal_qos"]
-        if requested and bumped is None:
-            bumped = bool(self._bumped_now([job["job_id"]]))
         if not requested or not normal or job["kind"] == "turn":
             family = self._priority_jobs([job]) if requested else {}
-            return scheduler.launch_qos(job, policy=self.policy, jobs=family, bumped=bool(bumped))
+            bumped = preview_bump if preview_bump is not None else requested and bool(self._bumped_now([job["job_id"]]))
+            decision = scheduler.launch_qos_decision(job, policy=self.policy, jobs=family,
+                                                     normal_in_use=0, bumped=bumped)
+            return scheduler.explain_launch_qos(decision, preview=attempt is None)
 
         # Read ancestors for the grant only here, never in admission's priority pass.
         family = (self._caller_jobs([job]) if normal["callers"] and normal["callers"] != "*"
                   else self._priority_jobs([job]))
 
-        def decide(aid: str | None, inherited: list[str] | None = None) -> dict:
-            # Copy membership before the first count. A worker finishing during a
-            # preview may leave the set while still reserved in the read snapshot.
-            others = self._pending_launches - {aid}
+        def decide(aid: str | None, inherited: set[str] | None = None) -> dict:
+            # A bump can be cleared while receipts are collected. Read it
+            # alongside competing reservations under the claim's writer lock.
+            now = preview_time or utcnow()
+            bumped = preview_bump if preview_bump is not None else bool(self._bumped_now([job["job_id"]], now))
+            others = pending if pending is not None else self._pending_launches - {aid}
             in_use = self._normal_qos_in_use(inherited)
-            ahead = self._normal_qos_ahead(aid, others) if in_use < normal["max_running"] else 0
+            ahead = self._normal_qos_ahead(aid, others, now) if in_use < normal["max_running"] else 0
             return scheduler.launch_qos_decision(job, policy=self.policy, jobs=family, normal_in_use=in_use,
-                                                 ahead=ahead, bumped=bool(bumped))
+                                                 ahead=ahead, bumped=bumped)
 
         if attempt is None:
             with self.store.snapshot():
-                return scheduler.explain_launch_qos(decide(None))
+                return scheduler.explain_launch_qos(decide(None), preview=True)
 
         # Launch workers can run together. The store writer serializes the live
         # count and the claim, without holding the lock over spawn or file I/O.
@@ -3004,33 +3033,44 @@ class Daemon:
                              (json.dumps(decision), aid)).fetchone()
             if row is None:
                 raise RuntimeError(f"attempt {aid} is no longer reserved")
-            attempt["evidence_json"] = row[0]
+        attempt["evidence_json"] = row[0]
         return scheduler.explain_launch_qos(decision)
 
-    def _why_qos(self, job: dict, last: dict | None, *, bumped: bool) -> dict:
+    def _started_qos(self, job_id: str, attempt: dict) -> dict | None:
+        seq = attempt["seq"]
+        try:
+            start = self._read_json(attempt_dir(self.root, job_id, seq) / "start.json")
+        except (OSError, ValueError, RecursionError):
+            return None
+        if admission_settings(self.policy)["normal_qos"] and self._qos_survivor(attempt):
+            self._observe_survivor_qos(attempt["attempt_id"], start)
+        return scheduler.started_qos(seq, start)
+
+    def _why_qos(self, job: dict, last: dict | None, *, pending_launches: set[str], bumped: bool, now: str) -> dict:
         """For `why`: what the job requested, the rule its latest launch used, and what that
-        attempt's provider was given (`start.json`). Only a job still waiting for a launch is
+        attempt's guardian selected (`start.json`). Only a job still waiting for a launch is
         told what one would do now. With `normal_qos` set, a later state with nothing recorded
         (it launched before the setting, or ended before its launch) says so."""
         requested = scheduler.requested_qos(job)
-        given = (self._read_json(attempt_dir(self.root, job["job_id"], last["seq"]) / "start.json")
-                 or {}).get("provider_qos") if last else None
-        started = {"seq": last["seq"], "provider_qos": given} if given in PROVIDER_QOS_CHOICES else None
         pending = job["state"] in ("queued", "waiting")
-        decision = scheduler.recorded_launch_qos(last["evidence_json"]) if last and not pending else None
+        normal = admission_settings(self.policy)["normal_qos"]
+        recorded = scheduler.recorded_launch_qos(last["evidence_json"]) if last else None
+        # The filesystem may already be ahead of our database snapshot.
+        observable = last and (last["state"] != "reserved" or recorded)
+        started = self._started_qos(job["job_id"], last) if observable else None
+        decision = recorded if normal and last and not pending else None
         if decision:
             qos, reason = scheduler.explain_launch_qos(decision)
-        elif (pending or requested != "default" or job["kind"] == "turn"
-              or not admission_settings(self.policy)["normal_qos"]):
-            qos, reason = self._launch_qos(job, bumped=bumped)
+        elif pending or requested != "default" or job["kind"] == "turn" or not normal:
+            qos, reason = self._launch_qos(job, pending=pending_launches, preview_bump=bumped, preview_time=now)
         else:
-            qos, reason = started and given, (
+            qos, reason = None, (
                 "qos default requested; it never launched" if last is None
                 else "qos default requested; its launch is not decided yet" if last.get("state") == "reserved"
                 else "qos default requested; its latest attempt recorded no decision")
         return {"requested": requested, "provider_qos": qos, "reason": reason, "started": started}
 
-    def _liveness(self, jobs: list[dict]) -> scheduler.Liveness | None:
+    def _liveness(self, jobs: list[dict], *, bump_times: dict[str, str] | None = None) -> scheduler.Liveness | None:
         """C-6.9: who is waiting on these jobs now (`scheduler.priority_class`).
 
         The Claude Code sessions a validated registry row names (its pid still the
@@ -3039,7 +3079,8 @@ class Daemon:
         alone is not asked: a live pid proves a process, not the caller (review of
         the uncap plan).
         """
-        bump_times = bumps.times(self.store, utcnow(), sweep=getattr(self._admission_thread, "active", False))
+        if bump_times is None:
+            bump_times = bumps.times(self.store, utcnow(), sweep=getattr(self._admission_thread, "active", False))
         found = self._session_rows()
         if found is None:
             # Unknown, not empty: with no liveness to read every detached job is
@@ -5039,7 +5080,10 @@ class Daemon:
                                       "ORDER BY evaluated_at DESC, decision_id DESC LIMIT 1", (a.job_id,))
             with_activity = args.get("activity") is True
             query = activity.SHOW if with_activity else "SELECT * FROM attempts WHERE job_id=? ORDER BY seq"
-            attempts = [scheduler.show_attempt_qos(shell_flags(row)) for row in self.store.query(query, (a.job_id,))]
+            attempts = [shell_flags(row) for row in self.store.query(query, (a.job_id,))]
+            for attempt in attempts:
+                if scheduler.show_qos_requested(job, attempt):
+                    scheduler.show_attempt_qos(attempt, self._started_qos(a.job_id, attempt))
             if with_activity:
                 activity.annotate_show(self.root, attempts, admission_settings(self.policy)["stall_notice_s"])
             accepted = next((row for row in attempts if row["attempt_id"] == job["accepted_attempt_id"]), None)
@@ -5096,7 +5140,7 @@ class Daemon:
         if op == "why":
             a = protocol.coerce_args(protocol.WhyArgs, args)
             if a.job_id:
-                answer = self._why_job(self._job(a.job_id))
+                answer = self._why_job(a.job_id)
                 if args.get("activity") is True:
                     answer["attempts"] = activity.describe_attempts(
                         self.root, self.store.query(activity.FOR_JOB, (a.job_id,)),
@@ -5375,7 +5419,7 @@ class Daemon:
                            (utcnow(), "admission.disk_floor", json.dumps(floor_info, allow_nan=False)))
             self._disk_saved_source = source
 
-    def _why_job(self, job: dict) -> dict:
+    def _why_job(self, job: dict | str) -> dict:
         """C-6.11: `why <job>` always says where the job stands, decision or not.
 
         A job that admission has not evaluated has no decision row: it was held
@@ -5383,6 +5427,27 @@ class Daemon:
         is evaluated here instead, marked `evaluated-now`, so the answer is the
         routing it would get and the reason it has not had it.
         """
+        # BEGIN is deferred. Pair ownership with the first SQL read, then
+        # keep the copy even if a worker finishes during this snapshot.
+        job_id = job if isinstance(job, str) else job["job_id"]
+        normal = admission_settings(self.policy)["normal_qos"]
+        while True:
+            pending_launches = set()
+            if normal:
+                with self._busy_lock:
+                    version = self._pending_version
+                    pending_launches = self._pending_launches.copy()
+            with self.store.snapshot():
+                job = self._job(job_id)
+                if normal and version != self._pending_version:
+                    continue
+                last = self.store.one("SELECT attempt_id,seq,state,outcome_detail,evidence_json FROM attempts WHERE job_id=? "
+                                      "ORDER BY seq DESC LIMIT 1", (job_id,))
+                now = utcnow()
+                bump = None if job["kind"] == "turn" else next(
+                    (row for row in bumps.listing(self.store.query, now) if row["job_id"] == job_id), None)
+                qos = self._why_qos(job, last, pending_launches=pending_launches, bumped=bool(bump), now=now)
+                break
         row = self.store.one("SELECT decision_json,evaluated_at FROM decisions WHERE job_id=? ORDER BY decision_id DESC LIMIT 1", (job["job_id"],))
         decision = shown_decision(row)
         source = "recorded" if decision is not None else None
@@ -5431,21 +5496,14 @@ class Daemon:
         recheck = ({key: wait[key] for key in ("rechecks", "since", "checked_at", "label")} if wait else None)
         if recheck and recheck["label"].startswith("closed:"):
             recheck["label_text"] = render.admission_reason(recheck["label"], decision)
-        live = None if job["kind"] == "turn" else self._liveness([job])
-        bump = None
-        if live and job["job_id"] in live.bumps:
-            bump = next((row for row in bumps.listing(self.store.query, utcnow())
-                         if row["job_id"] == job["job_id"]), None)
-            if bump is None:  # Cleared or expired between the two reads.
-                live = dataclasses.replace(live, bumps={})
+        bump_times = {job_id: bump["bumped_at"]} if bump else {}
+        live = None if job["kind"] == "turn" else self._liveness([job], bump_times=bump_times)
         klass = scheduler.priority_class(job, live, policy=self.policy,
                                          jobs={} if job["kind"] == "turn" else self._priority_jobs([job]))
         aged_at, ages_at = scheduler.background_aging(
             klass, job.get("created_at"), admission_settings(self.policy)["background_age_s"],
             utcnow() if pending else None)
         waiting = job.get("waiting_session")
-        last = self.store.one("SELECT seq,state,outcome_detail,evidence_json FROM attempts WHERE job_id=? "
-                              "ORDER BY seq DESC LIMIT 1", (job["job_id"],))
         standing = {"job_id": job["job_id"], "kind": job["kind"], "state": job["state"], "tier": job["tier"],
                     "bump": bump, "class": klass, "aged_at": aged_at, "ages_at": ages_at,
                     "waiting_session": waiting,
@@ -5457,7 +5515,7 @@ class Daemon:
                     "wait_reason": job["wait_reason"], "next_check_at": job["next_check_at"],
                     "hold": hold, "recheck": recheck, "decision_source": source,
                     "decided_at": row["evaluated_at"] if source == "recorded" else None,
-                    "qos": self._why_qos(job, last, bumped=bool(bump))}
+                    "qos": qos}
         queue = render.why_queue(standing)
         queue.extend(self._moved_on(self.store.query(
             "SELECT seq,lane_id,outcome_class,outcome_detail,evidence_json FROM attempts "
@@ -10726,6 +10784,10 @@ class Daemon:
                             raise _AdmissionStopped
                         with self._busy_lock:
                             self._busy.add(aid)
+                            # Publish before COMMIT. A preview can filter an
+                            # uncommitted ID by SQL, but cannot infer a missing ID.
+                            self._pending_launches.add(aid)
+                            self._pending_version += 1
                         status = "placed"
                 except _AdmissionStopped:
                     return
@@ -10781,6 +10843,12 @@ class Daemon:
                         status = "settled"
                         break
                     continue
+                except BaseException:
+                    if status == "placed":  # reservation commit failed
+                        self._forget_pending(aid)
+                        with self._busy_lock:
+                            self._busy.discard(aid)
+                    raise
                 break
             if probed:
                 # C-6.10, C-26.9: a turn held off a lane by a detached job's admission
@@ -10842,7 +10910,9 @@ class Daemon:
                                      kind: self._leases_seen.get(kind, frozenset()) | frozenset(leases)}
             try:
                 self._boundary("reserved", job["job_id"], aid)
-                self._pending_launches.add(aid)
+            except BaseException:
+                self._forget_pending(aid)
+                raise
             finally:
                 with self._busy_lock:
                     self._busy.discard(aid)
@@ -11675,15 +11745,20 @@ class Daemon:
         self._notify()
         return True
 
+    def _forget_pending(self, aid: str) -> None:
+        with self._busy_lock:
+            self._pending_launches.discard(aid)
+            self._pending_version += 1
+
     def _launch(self, a: dict) -> None:
         # Keep our place in admission order until we decide QoS or abandon the launch.
-        try:
-            self._launch_attempt(a)
-        finally:
-            self._pending_launches.discard(a["attempt_id"])
-
-    def _launch_attempt(self, a: dict) -> None:
+        # A transient lookup failure leaves the reservation for the paced retry.
         job = self._job(a["job_id"])
+        with contextlib.ExitStack() as pending:
+            pending.callback(self._forget_pending, a["attempt_id"])
+            self._launch_attempt(a, job, pending)
+
+    def _launch_attempt(self, a: dict, job: dict, pending: contextlib.ExitStack) -> None:
         if job["cancel_requested_at"]:
             self._unlaunched(a, "cancelled-before-launch")
             return
@@ -11831,7 +11906,13 @@ class Daemon:
         # C-5.1, D-QOS-BOOKED1: decided at this launch, from the policy and the caller
         # ancestry as they are now; only an honoured request asks for `inherit`. Read
         # before the launch gate is made, so a failed read leaves no descriptor open.
-        qos, qos_reason = self._launch_qos(job, a)
+        try:
+            qos, qos_reason = self._launch_qos(job, a)
+        except (sqlite3.OperationalError, OSError):
+            # No gate yet. A read failed or the writer rolled back. Leave this
+            # reservation to the same worker's paced retry (C-5.10).
+            pending.pop_all()
+            raise
         if scheduler.requested_qos(job) == "default":
             self.log.info("attempt %s: %s", a["attempt_id"], qos_reason)
         read_fd, write_fd = procs.pipe_above_stdio()
@@ -11967,6 +12048,8 @@ class Daemon:
         if a["state"] == "finalizing":
             return self._finalize(a)
         start = self._read_json(adir / "start.json")
+        if start and (self.policy.get("admission") or {}).get("normal_qos") and self._qos_survivor(a):
+            self._observe_survivor_qos(aid, start)
         receipt = self._read_json(adir / "exit.json")
         if start and a["state"] == "starting":
             with self.store.transaction("attempt.running", job_id=a["job_id"], attempt_id=aid) as tx:

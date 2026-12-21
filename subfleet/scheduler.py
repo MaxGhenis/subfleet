@@ -329,11 +329,15 @@ def launch_qos_decision(job: Any, *, policy: Mapping[str, Any],
     return decision
 
 
-def explain_launch_qos(decision: Mapping[str, Any]) -> tuple[str, str]:
+def explain_launch_qos(decision: Mapping[str, Any], *, preview: bool = False) -> tuple[str, str]:
     """Explain a preview or a durable choice without consulting today's policy or usage."""
     qos, rule = decision["provider_qos"], decision["rule"]
+    if qos == "inherit":
+        outcome = "would grant inherit" if preview else "granted inherit"
+    else:
+        outcome = "would decline inherit" if preview else "declined inherit"
     if rule == "utility":
-        return qos, "qos utility requested; provider clamped to utility"
+        return qos, f"qos utility requested; daemon {outcome}"
     if rule == "turn":
         why = "a conversation turn is never priority (C-6.16)"
     elif rule == "bump":
@@ -345,15 +349,14 @@ def explain_launch_qos(decision: Mapping[str, Any]) -> tuple[str, str]:
     elif rule == "unlisted":
         why = "caller is not in admission.priority_callers or admission.normal_qos.callers"
     elif qos == "inherit":
-        why = "admission.normal_qos granted"
+        why = "eligible under admission.normal_qos"
     else:
         earlier = f", {decision['ahead']} ahead in admission order" if decision.get("ahead") else ""
         why = (f"no normal-priority grant free ({decision['in_use']} of {decision['max_running']} "
                f"in use{earlier})")
     if decision.get("class") == "priority":
         why = f"class priority{' (bumped)' if decision.get('bumped') else ''}; {why}"
-    outcome = "starts unclamped" if qos == "inherit" else "clamped to utility"
-    return qos, f"qos default requested; {why}; provider {outcome}"
+    return qos, f"qos default requested; {why}; daemon {outcome}"
 
 
 def recorded_launch_qos(raw: str | None) -> dict[str, Any] | None:
@@ -382,12 +385,28 @@ def recorded_launch_qos(raw: str | None) -> dict[str, Any] | None:
     return None
 
 
-def show_attempt_qos(attempt: dict[str, Any]) -> dict[str, Any]:
-    """Expose the recorded decision in online and offline `runs show` metadata."""
+def started_qos(seq: int, start: Any) -> dict[str, Any] | None:
+    """Report only the guardian's observation, independent of the daemon's decision."""
+    if isinstance(start, dict) and start.get("provider_qos") in ("utility", "inherit"):
+        return {"seq": seq, "provider_qos": start["provider_qos"]}
+    return None
+
+
+def show_qos_requested(job: dict, attempt: dict) -> bool:
+    """Keep historical decisions, and look for receipt-only default launches."""
+    return ((requested_qos(job) == "default" and attempt["state"] != "reserved")
+            or recorded_launch_qos(attempt.get("evidence_json")) is not None)
+
+
+def show_attempt_qos(attempt: dict[str, Any], started: dict | None = None) -> dict[str, Any]:
+    """Report the guardian's selection even when the daemon recorded no decision."""
     decision = recorded_launch_qos(attempt.get("evidence_json"))
     if decision:
         _, reason = explain_launch_qos(decision)
-        attempt["qos"] = {**decision, "reason": reason}
+        attempt["qos"] = {**decision, "reason": reason, "started": started}
+    elif started:
+        attempt["qos"] = {"provider_qos": None, "reason": "qos default requested; daemon recorded no decision",
+                          "started": started}
     return attempt
 
 

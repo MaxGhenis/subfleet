@@ -32,10 +32,6 @@ def release217():
 @st.composite
 def legacy_cases(draw):
     policy = draw(policies())
-    # Release/217 had no resume-only models. Give both schedulers the same
-    # fresh candidates while still exercising every model name and priority.
-    for model in policy["models"].values():
-        model.pop("resume_only", None)
     policy["tiers"] = list(draw(st.permutations(policy["tiers"])))
     if draw(st.booleans()):
         for model in policy["models"].values():
@@ -59,6 +55,7 @@ def outcome(fn, *args):
 @given(legacy_cases())
 def test_string_chains_match_release217_candidates_and_routed_choice(release217, case):
     policy, snapshot, task = case
+    assert any(entry.get("resume_only") for entry in policy["models"].values()), "current policy lost resume-only models"
     # C-11.11: release/217 had no resume-only entries. They rank above no model and
     # route no fresh job, so the new code must decide as it did without them.
     earlier = {**policy, "models": {name: entry for name, entry in policy["models"].items()

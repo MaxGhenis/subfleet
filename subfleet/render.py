@@ -720,6 +720,13 @@ def _retiring(hold: Mapping[str, Any]) -> dict[str, str]:
             "others": "; a lease it needs is also held by another job: " + ", ".join(others) if others else ""}
 
 
+def launch_qos_lines(qos: Mapping[str, Any]) -> list[str]:
+    lines = [qos["reason"]]
+    if started := qos.get("started"):
+        lines.append(f"a{started['seq']} provider QoS {started['provider_qos']} (start.json)")
+    return lines
+
+
 def why_queue(standing: Mapping[str, Any]) -> list[str]:
     """C-6.11: where a job stands in admission, in lines a person can act on.
 
@@ -752,12 +759,7 @@ def why_queue(standing: Mapping[str, Any]) -> list[str]:
             lines.append(f"session work: session {waiting} is waiting on this job")
     qos = standing.get("qos") or {}
     if qos.get("requested") == "default" and qos.get("reason"):
-        # D-QOS-BOOKED1: a `run --qos default` says whether a launch honours it, and why;
-        # the clamp every other job runs under (C-5.1) has nothing to explain.
-        lines.append(qos["reason"])
-        started = qos.get("started")
-        if started:
-            lines.append(f"a{started['seq']}'s provider started at {started['provider_qos']} (start.json)")
+        lines.extend(launch_qos_lines(qos))
     hold, recheck = standing.get("hold"), standing.get("recheck")
     if state not in ("queued", "waiting"):
         return lines
