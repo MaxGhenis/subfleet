@@ -793,7 +793,7 @@ def test_automatic_and_submitted_exclusions_remain_distinct(state_daemon, monkey
 def test_commit_and_handoff_hold_shutdown_lock(state_daemon, monkeypatch):
     daemon, harness = state_daemon
     job = due(daemon, harness, "detached")
-    seen = []
+    seen, version = [], daemon._pending_version
 
     class Pending(set):
         def add(self, aid):
@@ -806,8 +806,10 @@ def test_commit_and_handoff_hold_shutdown_lock(state_daemon, monkeypatch):
     def trace(sql):
         if sql.startswith("INSERT INTO attempts"):
             seen.append(("reserve", False))
-        if sql == "COMMIT" and seen and seen[-1][0] == "reserve":
-            seen.append(("commit", lock_held()))
+        if sql == "COMMIT" and seen and seen[-1][0] == "handoff":
+            # `why` compares versions without the worker lock, so a reader that
+            # sees the committed attempt must already see a new version.
+            seen.append(("commit", lock_held() and daemon._pending_version > version))
 
     def event_set(event):
         if event is daemon.stopping:
@@ -824,8 +826,7 @@ def test_commit_and_handoff_hold_shutdown_lock(state_daemon, monkeypatch):
     finally:
         daemon.store.connection.set_trace_callback(None)
     assert daemon.store.get_job(job)["state"] == "running"
-    assert seen == [("reserve", False), ("commit", True), ("handoff", True), ("stop", True)]
-
+    assert seen == [("reserve", False), ("handoff", True), ("commit", True), ("stop", True)]
 
 
 def test_released_verdict_and_retry_clock_follow_provider_attempt(state_daemon, monkeypatch):

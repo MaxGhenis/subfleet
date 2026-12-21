@@ -8604,24 +8604,17 @@ class Daemon:
         reservation before the writer releases its lock (C-3.7).
 
         Publish before COMMIT. A preview (`_why_job`) can filter an uncommitted
-        ID by SQL, but cannot infer a missing ID. A failed COMMIT withdraws it.
+        ID by SQL, but cannot infer a missing ID. If COMMIT fails, the
+        admission pass withdraws it.
         """
         with self._busy_lock, self.stopping.commit_lock:
             if self.stopping.is_set():
                 raise _AdmissionStopped
-            if aid is None:
-                yield
-                return
-            self._busy.add(aid)
-            self._pending_launches.add(aid)
-            self._pending_version += 1
-            try:
-                yield
-            except BaseException:
-                self._busy.discard(aid)
-                self._pending_launches.discard(aid)
+            if aid is not None:
+                self._busy.add(aid)
+                self._pending_launches.add(aid)
                 self._pending_version += 1
-                raise
+            yield
 
     def _prepare_route(self, job: dict, decision_job: dict, exclusions: tuple[str, ...]):
         # The admission worker serializes probes; a distinct durable holder and

@@ -1274,18 +1274,26 @@ def test_rollback_of_reservation_does_not_leave_a_pending_launch(service, monkey
     name = job(service, "nonexistent-rolled-back")
     transaction = service.store.transaction
 
-    @contextmanager
-    def rollback(*args, **kwargs):
-        with transaction(*args, **kwargs) as tx:
-            yield tx
-            if service._pending_launches:
-                raise sqlite3.OperationalError("synthetic commit error")
+    published = []
+
+    def rollback(*args, commit_guard=None, **kwargs):
+        @contextmanager
+        def failing(aid):
+            with commit_guard(aid):
+                if service._pending_launches:
+                    published.append((aid, service._pending_version))
+                    raise sqlite3.OperationalError("synthetic commit error")
+                yield
+
+        return transaction(*args, commit_guard=commit_guard and failing, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(service.store, "transaction", rollback)
         with pytest.raises(sqlite3.OperationalError, match="synthetic commit error"):
             service._admit()
-    assert not service._pending_launches and not service.store.list_attempts(name)
+    [(aid, version)] = published
+    assert aid and service._pending_version > version, "a preview could keep the withdrawn launch"
+    assert not service._pending_launches and not service._busy and not service.store.list_attempts(name)
     service._admit()
     [attempt] = service.store.list_attempts(name)
     assert attempt["attempt_id"] in service._pending_launches and attempt["attempt_id"] not in service._busy
