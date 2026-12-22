@@ -13,7 +13,6 @@ import os
 import re
 import select
 import stat
-import string
 import struct
 import subprocess
 import tarfile
@@ -75,11 +74,9 @@ _ENV = re.compile(r"_[a-zA-Z0-9_]+")
 _SUFFIX = r"(?:\d{1,8}(?:v\d{1,2}|q[1-4])?|\d{1,2}[a-z]|w\d{1,2}[a-z]?|v\d{1,2}|q[1-4])"
 _YEAR = r"(?:19|20)\d{2}(?:(?:19|20)?\d{2})?(?:v\d{1,2}|q[1-4])?"
 _YEARS = re.compile(_YEAR + r"(?!\d)", re.I)
+# Suffixes that no change of case or digit sets off, as in `abcw7` and `abcv2`.
+_ATTACHED = re.compile(r"(?:w\d{1,2}[a-z]?|v\d{1,2}|q[1-4])(?![^\W_])", re.I)
 _CHUNK = 32 << 10
-_ASCII_SEPARATORS = string.punctuation + string.whitespace
-# A literal is at most 128 characters. Collapsing separator runs leaves room
-# for the longest suffix and both boundaries, even across many chunks.
-_OVERLAP = 160
 _FREE_TEXT = frozenset({"prompt", "message", "text", "note", "notes"})
 _PROMPT = re.compile(r"(?:^|[^a-z0-9])prompts?(?![a-z0-9])", re.I)
 _COMMAND = re.compile(r"(?:^|[^a-z0-9])(?:command|cmd|argv|cwd|workdir|worktree|working.?directory)s?(?![a-z0-9])", re.I)
@@ -99,31 +96,38 @@ _GENERATED = re.compile(
 )
 # A log can hold text still carrying JSON escapes or terminal sequences, and
 # their letters then run into the next word. Each level of nested JSON is one
-# more decoding, so a newline eight levels down has 128 backslashes.
+# more decoding, so a newline eight levels down has 128 backslashes. Colours at
+# every one of those levels give about 50 distinct readings.
 _LEVELS = 8
-# The unnamed alternatives stay as they are: a title or link that ends in ESC
-# backslash, and `refs\heads`, a Git folder in a Windows path.
+_READINGS = 64
+_ESC = r"e|x1[bB]|033|u001[bB]"  # What follows the backslash in a written ESC.
+_BEL = r"a|007|x07|u0007"  # The same for the BEL that ends a title.
+_CSI = r"\[[0-?]*+[ -/]*+[@-\[\]-~]"
+# JSON escapes. The first two alternatives keep a backslash that is no escape:
+# the end of a title or link, and `refs\heads`, a Git folder in a Windows path.
 _ESCAPE = re.compile(
-    r"\x1b[\]PX^_][^\x07\x1b\\]*\x1b\\|\\refs\\(?:heads|notes|remotes|stash|tags)(?![^\W_])"
-    r"|\\(?:(?P<one>[\"\\/bfnrt]|x1[bB]|033|e(?=[\[\]()*+#%\\=>0-9A-Zc])|x07|007)"
+    r"\x1b(?P<title>[\]PX^_][^\x07\x1b]*+)\x1b\\|\\refs\\(?:heads|notes|remotes|stash|tags)(?![^\W_])"
+    r"|\\(?:(?P<one>[\"\\/bfnrt])"
     r"|u(?P<high>[dD][89abAB][0-9a-fA-F]{2})\\u(?P<low>[dD][c-fC-F][0-9a-fA-F]{2})"
     r"|u(?P<unit>[0-9a-fA-F]{4}))"
 )
-_SHORT = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
-          "x1b": "\x1b", "033": "\x1b", "e": "\x1b", "x07": "\a", "007": "\a"}
-# Sequences that move the cursor or clear what came before separate words. The
-# rest, such as colours and links, leave the text on both sides joined. Bash
-# prompts write the end of a title as `\a`.
+_SHORT = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+# Terminal sequences, raw or written. Those that move the cursor or clear what
+# came before separate words. The rest, such as colours and links, leave the
+# text on both sides joined. A doubled backslash is no ESC until it is decoded.
 _TERMINAL = re.compile(
-    r"\x1b(?:(?P<apart>\[(?:[0-9;:]*[@-IL-MPSTZ`adefrsu]|\??[1-3][JK]|\?(?:47|104[79])[hl])|[8cDEM])"
-    r"|\[[0-?]*[ -/]*[@-~]|[\]PX^_][^\x07\x1b]*?(?:\x07|\x1b\\|\\a)"
-    r"|[ -/]+[0-~]|[0-OQ-WYZ\\`-~])"
+    r"(?:\x1b|\\(?:(?P<pair>\\)|" + _ESC + r"))(?(pair)|(?:"
+    r"(?P<apart>\[(?:[0-9;:]*+[@-IL-MPSTZ`adefrsu]|\??[1-3][JK]|\?(?:47|104[79])[hl])|[8cDEM])"
+    r"|" + _CSI +
+    # A title or link ends at BEL or at ESC backslash. Looking for the end stops
+    # at the next sequence of this kind, so many open titles take linear time.
+    r"|[\]PX^_](?:[^\x07\x1b\\]++|\\\\|\\(?!" + _BEL + r"|(?:" + _ESC + r")[\[\\\]PX^_]))*+"
+    r"(?:\x07|\\(?:" + _BEL + r")|\x1b\\|\\(?:" + _ESC + r")\\{1,2})"
+    r"|[ -/]+[0-~]|[0-OQ-WYZ\\`-~]))"
 )
+_HAS_TERMINAL = re.compile(r"\x1b|\\(?:" + _ESC + ")")
 # Half of a surrogate pair stands for text that could not be decoded.
 _BROKEN = re.compile(r"[\ud800-\udfff]")
-_DIGIT = re.compile(r"\d")
-# What an escape leaves before a word when the text is read as written.
-_LEFTOVER = re.compile(r"(?:^| )(?:[bfnrt]|u[0-9a-f]{4}|\d{1,3}m)\Z")
 # The second check decodes nothing. It takes the words and parameters straight
 # after each backslash or ESC. A complete title or link is passed over, so the
 # backslash that ends it is not a mark, and neither is one before `refs/heads`.
@@ -132,11 +136,10 @@ _MARKS = re.compile(
     r"|[\\\x1b](?![nrt]?refs[\\/]+(?:heads|notes|remotes|stash|tags)(?![^\W_]))"
     r"([0-9A-Za-z\x80-\U0010ffff\[\](){}:;<=>?]+)"
 )
+_DOTS = {0x130: "i", 0x131: "i"}  # The capital I with a dot and the small one without.
 _LONG = 5  # A name this long is matched without looking at its boundaries.
 _DROP = 5  # The longest escape that can run into a name, as in `u000a`.
 _RANDOM_LENGTH = 16  # Shorter words are never taken for random ones.
-_RANDOM_SHARE = 0.4  # Random letters and digits measure 0.5 to 0.6.
-_RANDOM_REACH = 64  # Looking further along one word would add only time.
 
 
 def _isolated(text: str, start: int, end: int) -> bool:
@@ -180,37 +183,85 @@ def _deadline(deadline: float | None) -> None:
         _require(time.monotonic() < deadline, "limit")
 
 
-def _readings(text: str, deadline: float | None) -> Iterator[str]:
-    """Yield the text, then what a terminal shows and what a JSON reader sees
-    at each level of nesting. Each is complete, so offsets need no mapping."""
-    yield text
-    if "\\" not in text and "\x1b" not in text:
-        return
-
-    def unescape(match: re.Match[str]) -> str:
+def _pieces(text: str, deadline: float | None) -> Iterator[str]:
+    """Bound the work between two looks at the clock."""
+    for start in range(0, len(text), _CHUNK):
         _deadline(deadline)
-        one, high, low, unit = match.groups()
+        yield text[start:start + _CHUNK]
+
+
+def _show(text: str, deadline: float | None) -> str:
+    """What a terminal leaves of its control sequences, raw or written."""
+    def out(match: re.Match[str]) -> str:
+        _deadline(deadline)
+        return match[0] if match["pair"] else " " if match["apart"] else ""
+
+    return _TERMINAL.sub(out, text) if _HAS_TERMINAL.search(text) else text
+
+
+def _decode(text: str, deadline: float | None) -> str:
+    """What a JSON reader makes of one level of escapes."""
+    def out(match: re.Match[str]) -> str:
+        _deadline(deadline)
+        title, one, high, low, unit = match.groups()
+        if title:
+            return "\x1b" + _ESCAPE.sub(out, title) + "\x1b\\"
         if one:
-            return _SHORT[one.lower()]
+            return _SHORT[one]
         if high:
             return chr(0x10000 + ((int(high, 16) & 0x3FF) << 10) + (int(low, 16) & 0x3FF))
         return chr(int(unit, 16)) if unit else match[0]
 
-    def show(match: re.Match[str]) -> str:
-        _deadline(deadline)
-        return " " if match["apart"] else ""
+    return _ESCAPE.sub(out, text) if "\\" in text else text
 
-    for level in range(_LEVELS + 1):
-        if "\x1b" in text:
-            shown = _TERMINAL.sub(show, text)
-            if shown != text:
-                yield shown
-        decoded = _ESCAPE.sub(unescape, text) if "\\" in text else text
-        if decoded == text:
-            return
-        _require(level < _LEVELS, "limit")
-        text = decoded
-        yield text
+
+def _readings(text: str, deadline: float | None) -> Iterator[str]:
+    """Yield the text, then each distinct text that showing and decoding it
+    give, in any order. Each is complete, so offsets need no mapping."""
+    seen = {text}
+    level = [text]
+    for depth in range(_LEVELS + 1):
+        decoded: list[str] = []
+        for reading in level:  # This list grows while it is read.
+            yield reading
+            if "\\" not in reading and "\x1b" not in reading:
+                continue
+            for step, found in ((_show, level), (_decode, decoded)):
+                new = step(reading, deadline)
+                if new not in seen:
+                    _require(len(seen) < _READINGS and (found is level or depth < _LEVELS), "limit")
+                    seen.add(new)
+                    found.append(new)
+        level = decoded
+
+
+def _fold(text: str) -> str:
+    """Ignore case, for texts and names alike. Each character gives exactly one,
+    whatever stands around it, so offsets hold and a text can be cut anywhere."""
+    if text.isascii():
+        return text.lower()
+    text = text.translate(_DOTS)
+    folded = text.casefold()
+    if len(folded) == len(text):
+        return folded
+    return "".join(c.casefold() if len(c.casefold()) == 1 else c.lower() for c in text)
+
+
+def _words(text: str, deadline: float | None) -> tuple[str, str]:
+    """Keep one space between words, and return them as written and folded."""
+    words = "".join(_SEPARATORS.sub(" ", piece) for piece in _pieces(text, deadline))
+    while "  " in words:  # A run of separators that was cut leaves several.
+        words = words.replace("  ", " ")
+    return words, "".join(map(_fold, _pieces(words, deadline)))
+
+
+def _places(text: str, name: str, deadline: float | None) -> Iterator[int]:
+    """Each search covers the names that start in one block, wherever they end."""
+    for block in range(0, len(text), _CHUNK):
+        _deadline(deadline)
+        at = block - 1
+        while (at := text.find(name, at + 1, block + _CHUNK + len(name) - 1)) >= 0:
+            yield at
 
 
 def _break(words: str, at: int) -> bool:
@@ -226,164 +277,159 @@ def _break(words: str, at: int) -> bool:
     return right.islower() and left.isupper() and words[at - 2:at - 1].isupper()
 
 
-def _random(words: str, start: int, end: int) -> bool:
-    """Whether the word around this is an identifier, key or signature made of
-    random characters. Those change case or turn to a digit at about every
-    second character, so a short name turns up in them by chance. People's own
-    compound words, such as loadAbcDataFrom2019File, do so far less often."""
-    if " " in words[start:end]:
+def _apart(words: str, start: int, end: int, years: bool) -> bool:
+    """Whether a name is a word, or is set off on both sides within one. It may
+    have a number, version, quarter or wave attached, or just a year."""
+    if not _break(words, start):
         return False
-    left = max(words.rfind(" ", 0, start) + 1, start - _RANDOM_REACH)
-    right = words.find(" ", end)
-    right = min(len(words) if right < 0 else right, end + _RANDOM_REACH)
-    breaks = sum(_break(words, at) for at in range(left + 1, right))
-    return right - left >= _RANDOM_LENGTH and breaks >= _RANDOM_SHARE * (right - left - 1)
+    if years and words[end:end + 1].isdecimal():
+        return bool(_YEARS.match(words, end))
+    return (_break(words, end) or words[end - 1].isdecimal() and words[end].isdecimal()
+            or not years and bool(_ATTACHED.match(words, end)))
+
+
+def _random(word: str, deadline: float | None) -> bool:
+    """Whether a word is an identifier, key or signature made of random
+    characters. Those change case or turn to a digit at half of their positions
+    or more, so a short name turns up in them by chance. People's own compound
+    words, such as loadAbcDataFrom2019File, do so at two in five at most."""
+    if len(word) < _RANDOM_LENGTH:
+        return False
+    breaks = 0
+    for start in range(0, len(word), _CHUNK):
+        _deadline(deadline)
+        breaks += sum(_break(word, at) for at in range(max(1, start), min(start + _CHUNK, len(word))))
+    return breaks * 5 > (len(word) - 1) * 2
+
+
+def _inside(words: str, lower: str, names: tuple[tuple[str, bool], ...], deadline: float | None,
+            *, bare: bool = True) -> bool:
+    """The one place where a short name is decided. All it needs is the word or
+    words that hold the name, up to the space on each side. It has the complete
+    text, so they are always there, and the end of a block changes nothing."""
+    random: dict[int, bool] = {}
+    for name, strict in names:
+        left = right = 0  # The last word looked at. Each word is judged once.
+        for start in _places(lower, name, deadline):
+            end = start + len(name)
+            if not _apart(words, start, end, name == "spi" and not strict):
+                continue
+            if not bare and words[start - 1:start] in ("", " ") and words[end:end + 1] in ("", " "):
+                continue
+            if strict or _YEARS.match(words, end):
+                return True
+            if start >= right:
+                left = words.rfind(" ", 0, start) + 1
+                right = words.find(" ", end)
+                right = len(words) if right < 0 else right
+                if left not in random:
+                    random[left] = _random(words[left:right], deadline)
+            if not random[left]:
+                return True
+    return False
 
 
 @dataclass(frozen=True)
 class _Matcher:
-    """Two checks, where a hit in either is a match. The first reads escapes
-    and uses `pattern` and `parts`. The second uses `short` and `long`."""
-    pattern: re.Pattern[str] | None
-    prose: bool = False
-    # Each name, with what must follow it if the next character is a digit.
-    parts: tuple[tuple[str, re.Pattern[str] | None], ...] = ()
-    short: re.Pattern[str] | None = None
+    """Two checks, where a hit in either is a match. The first looks for every
+    name in every reading. The second looks for short names in the text as
+    written, straight after an escape."""
+    # Names under five letters or digits, and whether an operator gave them.
+    names: tuple[tuple[str, bool], ...] = ()
     long: tuple[str, ...] = ()
+    prose: bool = False
+    # In prose, the listed names that are also everyday words, and an escape
+    # written straight before one.
+    everyday: tuple[tuple[str, bool], ...] = ()
+    written: re.Pattern[str] | None = None
+    short: re.Pattern[str] | None = None
 
     def search(self, text: str, *, deadline: float | None = None, structured: bool = False) -> bool:
-        """Run both checks, the first on every reading. Text that cannot be
-        settled is a match for a caller with no deadline, which wants an
-        answer and not a hold."""
-        if self.pattern is None:
+        """Text that cannot be settled is a match for a caller with no
+        deadline, which wants an answer and not a hold."""
+        if not (self.names or self.long or self.everyday):
             return False
         try:
-            return self._plain(text, deadline) or any(
-                self._found(reading, deadline, structured) for reading in _readings(text, deadline))
+            if self._plain(text, deadline):
+                return True
+            for reading in _readings(text, deadline):
+                _require(reading.isascii() or not _BROKEN.search(reading), "unreadable")
+                words, lower = _words(reading, deadline)
+                # Offsets do not matter among the letters, so spell out `ss` too.
+                letters = lower.replace(" ", "").casefold()
+                if (any(True for name in self.long for _ in _places(letters, name, deadline))
+                        or self._found(reading, words, lower, deadline, structured)):
+                    return True
+            return False
         except Hold:
             if deadline is None:
                 return True
             raise
 
-    def _found(self, text: str, deadline: float | None, structured: bool) -> bool:
-        """Bound each regex call. Keep one separator between words even
-        across chunk edges, and inspect bare prose candidates in the original."""
-        assert self.pattern is not None
-        _require(text.isascii() or not _BROKEN.search(text), "unreadable")
-        escaped = "\\" in text or "\x1b" in text
-        tail = ""
-        for start in range(0, len(text), _CHUNK):
-            _deadline(deadline)
-            end = min(start + _CHUNK, len(text))
-            block = text[start:end]
-            if not block.strip(_ASCII_SEPARATORS):
-                # One separator is sufficient, even across a long run of
-                # punctuation. Flush a deferred match at the preceding edge.
-                if not tail or tail.endswith(" "):
-                    continue
-                words = tail + " "
-            else:
-                words = _SEPARATORS.sub(" ", tail + block)
-            # A truncated first word cannot establish a left boundary. Defer
-            # a match at the right edge until its next character is known.
-            found = self.pattern.search(words, int(len(tail) == _OVERLAP))
-            if found and (found.end() < len(words) or end == len(text)):
-                return True
-            if self._inside(words, len(tail) == _OVERLAP, end < len(text), escaped):
-                return True
-            tail = words[-_OVERLAP:]
-            # Decoded fields decide the meaning of bare tokens in JSON. Still
-            # check the complete wire text for phrases and operator patterns.
-            if self.prose and not structured:
-                for candidate in _AMBIGUOUS.finditer(text, start, end + 3):
-                    if candidate.start() >= end:
-                        break
-                    _deadline(deadline)
-                    if not _ordinary(text, candidate):
-                        return True
-        _deadline(deadline)
-        return False
-
-    def _inside(self, words: str, cut: bool, more: bool, escaped: bool) -> bool:
-        """Find a name inside a longer word, set off by a change of case or a
-        digit. `pattern` has already tried every complete word."""
-        # The one capital with a longer lower case would move the offsets.
-        lower = words.replace("\u0130", "i").lower()
-        if lower == words and not _DIGIT.search(words):
+    def _found(self, text: str, words: str, lower: str, deadline: float | None, structured: bool) -> bool:
+        if _inside(words, lower, self.names, deadline):
+            return True
+        if not self.everyday:
             return False
-        for name, digits in self.parts:
-            start = -1
-            while (start := lower.find(name, start + 1)) >= 0:
-                end = start + len(name)
-                before, after = words[max(0, start - 1):start], words[end:end + 2]
-                # The previous block settled a name at a cut left edge. The
-                # next one settles a name whose next two characters are there.
-                if cut and start < 2 or more and len(after) < 2 and after != " ":
-                    continue
-                complete = after[:1] in ("", " ")
-                if complete and before in ("", " ") or not (_break(words, start) and _break(words, end)):
-                    continue
-                if digits and after[:1].isdecimal() and not digits.match(words, end):
-                    continue
-                # Written `\nWas` is an everyday word on a new line. As without
-                # the escape, its own field or the decoded text settles it.
-                if (self.prose and escaped and complete and name in _EVERYDAY
-                        and _LEFTOVER.search(lower[max(0, start - 6):start])):
-                    continue
-                if _random(words, start, end):
-                    continue
-                return True
+        # Written `\nWas` is an everyday word on a new line. Only an escape that
+        # really stands there is taken out, and only for these names.
+        if self.written and ("\\" in text or "\x1b" in text):
+            words, lower = _words(self.written.sub(" ", text), deadline)
+        if _inside(words, lower, self.everyday, deadline, bare=False):
+            return True
+        # Decoded fields decide the meaning of bare tokens in JSON. Elsewhere the
+        # text around one decides, and it is read from the whole text too.
+        for start in range(0, 0 if structured else len(text), _CHUNK):
+            _deadline(deadline)
+            for match in _AMBIGUOUS.finditer(text, start, start + _CHUNK + 3):
+                if match.start() < start + _CHUNK and not _ordinary(text, match):
+                    return True
         return False
 
     def _plain(self, text: str, deadline: float | None) -> bool:
-        """The second check, on the text as written. It uses no decoding, so
-        a fault in the readings above cannot hide a name from both checks."""
-        letters, keep = "", max(map(len, self.long), default=1)
-        for start in range(0, len(text), _CHUNK):
-            _deadline(deadline)
-            letters = letters[-keep:] + _SEPARATORS.sub("", text[start:start + _CHUNK]).casefold()
-            if any(name in letters for name in self.long):
-                return True
+        """The second check. It uses no decoding, so a fault in the readings
+        cannot hide a short name from both checks. A long name needs no
+        boundary, so the text as written, the first reading, does that for it."""
         if self.short and ("\\" in text or "\x1b" in text):
             for mark in _MARKS.finditer(text):
                 _deadline(deadline)
-                if mark[1] and self.short.search(mark[1]):
+                if mark[1] and self.short.search(_fold(mark[1])):
                     return True
         return False
 
 
 def _matcher(extra: list[str], *, prose: bool = False, operators_only: bool = False) -> _Matcher:
-    expressions: list[str] = []
-    inside: dict[str, re.Pattern[str] | None] = {}
+    names: dict[str, bool] = {}
+    everyday: dict[str, bool] = {}
     short: list[str] = []
-    long: set[str] = set()
+    long: dict[str, None] = {}
 
-    def add(parts: list[str], suffix: str, digits: re.Pattern[str] | None = None) -> None:
-        expressions.append(" ?".join(map(re.escape, parts)) + suffix)
+    def add(name: str, *, strict: bool = False) -> None:
+        parts = [_fold(part) for part in _PARTS.findall(name)]
+        _require(parts)
         joined = "".join(parts)
-        for spelling in (joined.lower(), " ".join(parts).lower()):
-            inside.setdefault(spelling, digits)  # An operator's own name comes first.
-        if len(joined) < _LONG:
-            short.append(re.escape(joined) + suffix)
-        else:
-            long.add(joined.casefold())
+        if len(joined) >= _LONG:
+            long[joined.casefold()] = None
+            return
+        bare = prose and not strict and name in _EVERYDAY
+        for spelling in (joined, " ".join(parts)):
+            (everyday if bare else names).setdefault(spelling, strict)  # An operator's own name comes first.
+        suffix = _YEAR if name == "spi" and not strict else _SUFFIX
+        short.append(re.escape(joined) + (suffix if bare else f"(?:{suffix})?"))
 
     for name in extra:
         _require(isinstance(name, str) and 0 < len(name) <= 128)
-        parts = _PARTS.findall(name)
-        _require(parts)
-        add(parts, _SUFFIX + "?")
+        add(name, strict=True)
     if not operators_only:
         for name in _NAMES:
-            # An ampersand is itself a separator, including without spaces.
-            spellings = (name, name.replace(" and ", " & ")) if " and " in name else (name,)
-            for spelling in spellings:
-                suffix = _YEAR if name == "spi" else _SUFFIX
-                bare = prose and name in _EVERYDAY
-                add(_PARTS.findall(spelling), suffix if bare else f"(?:{suffix})?", _YEARS if name == "spi" else None)
-    pattern = re.compile(r"(?<!\S)(?:%s)(?!\S)" % "|".join(expressions), re.I) if expressions else None
+            add(name)
+            if " and " in name:  # An ampersand is itself a separator, including without spaces.
+                add(name.replace(" and ", " & "))
     after = r"(?<![^\W_])[^\W_]{0,%d}(?:%s)(?![^\W_])" % (_DROP, "|".join(short))
-    return _Matcher(pattern, prose, tuple(inside.items()), re.compile(after, re.I) if short else None, tuple(long))
+    written = (r"(?:\\(?:[bfnrt]|u[0-9a-fA-F]{4})|(?:\x1b|\\(?:" + _ESC + r"))" + _CSI + r")"
+               r"(?=(?i:" + "|".join(everyday) + r")(?![^\W_]))")
+    return _Matcher(tuple(names.items()), tuple(long), prose, tuple(everyday.items()),
+                    re.compile(written) if everyday else None, re.compile(after) if short else None)
 
 
 class Hold(Exception):
@@ -516,7 +562,7 @@ class _Scan:
         # A written `\n` also starts a line, so look at every reading.
         self.check(text, "history", prose=True)
         for level, reading in enumerate(_readings(text, self.deadline)):
-            for line in io.StringIO(reading):
+            for line in io.StringIO(reading, newline=None):
                 self.tick()
                 if reflog:
                     commit = _COMMIT.match(line, 0, 4096)
