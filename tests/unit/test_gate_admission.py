@@ -42,7 +42,7 @@ def build_core(tmp_path, monkeypatch):
     prompt = root / "prompt.md"
     prompt.write_text("Review the copied input.")
     daemon = object.__new__(Daemon)
-    daemon.stopping = threading.Event()
+    daemon.stopping = daemon_module._Stopping()             # carries commit_lock, as Daemon.__init__ sets it
     daemon.root, daemon.store = root, Store(root / "state.sqlite3")
     daemon.policy, daemon.policy_digest = load_policy(DEFAULT_POLICY_PATH), "test"
     daemon._submit_lock = threading.Lock()

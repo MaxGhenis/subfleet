@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from subfleet.adapters.claude import ClaudeAdapter, SCOPED_MODEL_IDS
+from subfleet.adapters.claude import ClaudeAdapter, ENROLL_MODEL, SCOPED_MODEL_IDS, resolve_scoped_model_ids
 from subfleet.adapters.claude_stream import parse_stream
 from subfleet.contracts import OutcomeClass
 from subfleet.policy import DEFAULT_POLICY_PATH, load_policy
@@ -87,8 +87,8 @@ def test_c9_8_another_models_sonnet_row_takes_the_loaded_sonnet_id(tmp_path):
 
 @pytest.mark.parametrize("window,scope", [
     ("seven_day_overage_included", "claude-fable-5-1"),
-    ("seven_day_opus", "claude-opus-5-5"),
-    ("seven_day_sonnet", "claude-sonnet-5"),
+    ("seven_day_opus", "claude-opus-5-6"),
+    ("seven_day_sonnet", "claude-sonnet-5-6"),
     ("seven_day", "account"), ("five_hour", "account"), ("unknown", "account"),
 ])
 def test_provider_rejection_closes_its_named_bucket(tmp_path, window, scope):
@@ -101,6 +101,29 @@ def test_provider_rejection_closes_its_named_bucket(tmp_path, window, scope):
     assert outcome.cls == OutcomeClass.LIMITED
     assert outcome.closure.scope == scope
     assert outcome.evidence["rate_limit"]["windows"]["seven_day_overage_included"]["utilization"] == 1.01
+
+
+@pytest.mark.parametrize("custom_id", [None, "claude-opus-nonexistent"], ids=["shipped", "custom"])
+def test_opus_weekly_rejection_closes_only_the_policy_opus(tmp_path, custom_id):
+    """C-9.8: an Opus limit reported on a Sonnet turn uses the loaded Opus ID."""
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    if custom_id:
+        policy["models"]["opus"]["id"] = custom_id
+    adapter = ClaudeAdapter(now=lambda: datetime.fromisoformat(NOW),
+                            projects_dir=tmp_path / "projects", profile_opener=profile_opener())
+    adapter.scoped_models = resolve_scoped_model_ids(policy)
+    event = stream("rejected", "seven_day_opus", scoped_window="seven_day_opus")
+    (tmp_path / "stream.jsonl").write_text(event)
+    (tmp_path / "stderr").write_text("")
+    launch = make_launch(tmp_path, session_id="s", model_id=policy["models"]["sonnet"]["id"])
+    outcome = adapter.classify(tmp_path, launch, exit_info(1))
+    assert outcome.cls == OutcomeClass.LIMITED
+    assert outcome.closure.scope == policy["models"]["opus"]["id"]
+    state = view([lane()], [reading("claude-1", source="oauth-usage")], [asdict(outcome.closure)])
+    opus = evaluate(policy, state, job(pinned_model="opus"))
+    assert opus.chosen_lane is None
+    assert f"closed:{outcome.closure.scope}:{outcome.closure.until_at}" in opus.evaluations[0]["rejected"][0]["reasons"]
+    assert evaluate(policy, state, job(pinned_model="sonnet")).chosen_lane == "claude-1"
 
 
 def test_same_stream_measures_spare_opus_without_spending_fable(tmp_path):
@@ -164,4 +187,5 @@ def test_scoped_model_ids_name_the_shipped_policy_models():
     checks the map the daemon uses with a loaded policy."""
     models = load_policy(DEFAULT_POLICY_PATH)["models"]
     assert SCOPED_MODEL_IDS == {name: models[name]["id"] for name in SCOPED_MODEL_IDS}
-    assert SCOPED_MODEL_IDS["opus"] == "claude-opus-5-5"
+    assert SCOPED_MODEL_IDS["opus"] == "claude-opus-5-6"
+    assert ENROLL_MODEL == models["haiku"]["id"] == "claude-haiku-5-5"

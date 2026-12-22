@@ -131,7 +131,7 @@ def test_rr_a_codex_heal_that_misses_is_never_retried_in_its_epoch(tmp_path, mon
     from subfleet.contracts import Credential, Lane, LaneOwner
     clock = Clock()
     adapter = Probe(clock)
-    policy = {"models": {"haiku": {"id": "claude-haiku-4-5-20251001"}},
+    policy = {"models": {"haiku": {"id": "claude-haiku-5-5"}},
               "timers": {"probe_interval_s": 300, "keepalive_interval_s": 18300},
               "reset_credits": {"enabled": False}, "alerts": {}, "caps": {}}
     with Store(tmp_path / "state.sqlite3") as store:

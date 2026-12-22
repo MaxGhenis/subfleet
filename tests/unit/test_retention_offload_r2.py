@@ -140,7 +140,7 @@ def test_a_resumed_copy_from_a_damaged_internal_bundle_stops_at_screening(archiv
     inside_bundle.write_bytes(bytes(data))
     internal_before = tree_state(env.archive(name))
 
-    report = offload(env)
+    report = offload(env, show_holds=True)
 
     assert outcomes(report) == {name: "failed"}
     assert report["results"][0]["rule"] == "integrity"
@@ -160,7 +160,7 @@ def test_a_copying_archive_whose_target_is_gone_is_recalled(archives, env, volum
     other = tmp_path / "vol-b"
     other.mkdir()
     volumes.mount(other, uuid=OTHER_UUID, name="Other")
-    assert "run it with that target" in skips(rof.offload(env.root, other, cleared=env.cleared))[name]
+    assert "run it with that target" in skips(offload(env, to=other))[name]
 
     report = rof.recall(env.root, name)
 
@@ -264,7 +264,7 @@ def test_a_target_below_a_folder_named_subfleet_archive_keeps_its_modes(archives
     for folder in (user, inner):
         folder.chmod(0o755)
 
-    report = rof.offload(env.root, inner, cleared=env.cleared)
+    report = offload(env, to=inner)
 
     assert outcomes(report) == {name: "offloaded"}, report
     assert {p.name: oct(stat.S_IMODE(p.stat().st_mode)) for p in (user, inner)} == \
@@ -343,7 +343,7 @@ def test_a_state_root_with_a_new_device_number_keeps_its_source(archives, env, m
     assert os.stat(env.root / "archive").st_dev != os.stat(env.target).st_dev
 
     assert rof._source(env.root) == source
-    report = rof.offload(env.root, env.target, cleared=env.cleared, limit=1)          # resumes, not skipped
+    report = offload(env, limit=1)  # resumes, not skipped
     assert outcomes(report) == {name: "offloaded"}, report
     report = rof.recall(env.root, all_on=env.target, drop_external=True)
     assert outcomes(report) == {name: "recalled", other: "recalled"}, report

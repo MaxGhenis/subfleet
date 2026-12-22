@@ -52,6 +52,10 @@ import sys
 import time
 from typing import Any
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from subfleet.scheduler import weekly_reset_band
+
 
 WINDOWS = ("seven_day", "five_hour")
 LIVE = Path.home() / ".subfleet" / "state.sqlite3"
@@ -294,7 +298,8 @@ class Replay:
             snapshots[attempt["attempt_id"]] = evaluation
         return snapshots
 
-    def run(self, name: str, *, spread: int | None = 2, urgency: bool = False, old: bool = False) -> dict[str, Any]:
+    def run(self, name: str, *, spread: int | None = 2, urgency: bool = False, old: bool = False,
+            reset_bands: bool = False) -> dict[str, Any]:
         latest: dict[tuple[str, str, str], Usage] = {}
         ranked_used: dict[tuple[str, str, str], float] = {}
         corrections: dict[tuple[str, str, str, float | None], float] = defaultdict(float)
@@ -367,8 +372,10 @@ class Replay:
                 rate = d["weekly"] / hours if hours is not None and d["weekly"] is not None else 0.0
                 return (*prefix, weekly_reserve, five_reserve, -rate,
                         d["reset"] or float("inf"), -(d["weekly"] or 0), count, lane)
-            return (*prefix, weekly_reserve, five_reserve, d["reset"] or float("inf"),
-                    -(d["weekly"] or 0), count, lane)
+            # Keep the October exact-reset variants reproducible alongside D-RESET-TIE1.
+            reset = d["reset"] if d["reset"] is not None else float("inf")
+            return (*prefix, weekly_reserve, five_reserve, weekly_reset_band(d["reset"]) if reset_bands else reset,
+                    -(d["weekly"] or 0), reset, count, lane)
 
         events: list[tuple[float, int, Any]] = [(r.observed, 0, r) for r in self.readings]
         resets = sorted({(r.reset, r.lane, r.scope, r.window) for r in self.readings
@@ -452,7 +459,8 @@ class Replay:
     def report(self, database: Path) -> dict[str, Any]:
         variants = [self.run("old", old=True), self.run("new, spread=2"),
                     self.run("urgency=headroom/hours", urgency=True), self.run("new, spread=4", spread=4),
-                    self.run("new, spread=null", spread=None)]
+                    self.run("new, spread=null", spread=None),
+                    self.run("weekly reset bands, spread=2", reset_bands=True)]
         cost = self.cost_details
         recorded = Counter(a["outcome_class"] or "unfinished" for a in self.arrivals)
         resets = variants[0]["weekly_resets"]

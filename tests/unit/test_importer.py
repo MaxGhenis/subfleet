@@ -790,7 +790,7 @@ def test_keepalive_pings_are_admission_observed_on_haiku(v1):
     pings = rows(v1["root"], "SELECT * FROM readings WHERE source='keepalive'")
     assert len(pings) == 1
     assert pings[0]["label"] == "admission-observed"
-    assert pings[0]["scope"] == "claude-haiku-4-5-20251001"
+    assert pings[0]["scope"] == "claude-haiku-5-5"
     assert pings[0]["resets_at"] is None and pings[0]["utilization"] is None
 
 
@@ -931,7 +931,7 @@ def test_expired_cooldowns_are_skipped(v1):
     """Manifest row `D/cooldowns.json`: "expired entries skipped"."""
     report = run_import(v1)
     assert report.stores["cooldowns"].reasons.get("expired") == 1
-    assert not rows(v1["root"], "SELECT * FROM closures WHERE scope='claude-sonnet-5'")
+    assert not rows(v1["root"], "SELECT * FROM closures WHERE scope='claude-sonnet-5-6'")
 
 
 def test_a_cooldown_matching_a_provider_reset_is_reported_not_guessed(v1):

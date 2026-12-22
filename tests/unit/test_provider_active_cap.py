@@ -68,8 +68,8 @@ def test_missing_cap_preserves_bytes_and_hash(tmp_path, section):
     assert loaded["_policy_hash"] == hashlib.sha256(raw).hexdigest()
     if section is None:
         assert not provider_caps_on(loaded)
-        # Shipped bytes including C-11.11's fable51_resume, C-6.27, #432, #461 and the trailing newline.
-        assert hashlib.sha256(raw).hexdigest() == "aa8363a14b1dc685e42075c3d6e9898c72e071d4840bd2b0edcc4fb5ab2dc1ca"
+        # Shipped bytes including C-11.11's resume entries, C-6.27, #432, C-6.17's disk defaults and the trailing newline.
+        assert hashlib.sha256(raw).hexdigest() == "b25915f388ad03a95e5eca10a22b837add47db45d0edbe9c918cb09663ee6448"
 
 
 @pytest.mark.parametrize("providers,on", [

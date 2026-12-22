@@ -30,7 +30,7 @@ from tests.unit.test_scoped_stream_capacity import stand_in, stream
 
 LANE = "claude-reserve"
 EMAIL = "reserve@example.test"
-MODEL = "claude-opus-5-5"
+MODEL = "claude-opus-5-6"
 REASON = "Operator accepts unknown Fable reserve for this exact Opus job."
 
 

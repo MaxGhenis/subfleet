@@ -363,3 +363,492 @@ def test_independent_allowances(state_daemon, last, monkeypatch):
         assert daemon.store.get_job(job)["state"] == "failed"
     assert {None, "reserved-no-launch", "limited", "lane_fault"} <= counted
     assert "attempt a3: lane" in notice(daemon, job)
+
+
+@pytest.mark.parametrize("source", ["memory", "restart"])
+@pytest.mark.parametrize("refusal", ["limited", "auth-dead"])
+def test_live_answer_outweighs_replaced_stream(state_daemon, monkeypatch, source, refusal):
+    from subfleet.adapters.codex import CodexAdapter
+    from tests.fake.test_state_contract import receipt_fixture
+
+    daemon, harness = state_daemon
+    job, first, directory = reserve(daemon, harness, max_attempts=1)
+    daemon.store.update_job(job, sandbox="workspace-write", full_access=1, workdir_head="nonexistent-head")
+    aid = first["attempt_id"]
+    monkeypatch.setattr(daemon, "_adapter", lambda _: CodexAdapter())
+    (directory / "stdout").write_text('{"type":"item.completed","item":{"type":"command_execution"}}\n')
+    daemon._read_answer(first, directory)
+    assert aid in daemon._attempt_answers
+    assert daemon.store.one("SELECT 1 FROM events WHERE attempt_id=? AND kind='lane.answered'", (aid,))
+    if source == "restart":
+        daemon.close()
+        monkeypatch.setattr(module, "ANSWER_SEED_ROWS", 0)  # outside the bounded pilot cache
+        daemon = Daemon(harness.root)
+        assert aid not in daemon._attempt_answers
+    else:
+        with daemon.store.transaction("fixture.memory_only") as tx:
+            tx.execute("DELETE FROM events WHERE attempt_id=? AND kind='lane.answered'", (aid,))
+    try:
+        monkeypatch.setattr(daemon, "_salvage", lambda *_: ([], "nonexistent-head", {}))
+        monkeypatch.setattr(daemon, "_adapter", lambda _: CodexAdapter() if refusal == "limited" else LaneRefuses())
+        exited = receipt_fixture(daemon, first, directory, rc=4)
+        (directory / "start.json").write_text(json.dumps({"lane_id": first["lane_id"]}))
+        (directory / "stream.jsonl").write_text('{"type":"turn.failed","error":{"message":"usage limit reached"}}\n')
+        daemon._finalize(exited)
+        assert daemon.store.get_attempt(aid)["outcome_class"] == refusal
+        assert daemon.store.get_job(job)["state"] == "failed"
+        assert evidence(daemon, first)["classification"]["model_answered"] is True
+        assert not {"not_counted", "lane_fault"} & evidence(daemon, first).keys()
+        daemon._admit()
+        assert len(daemon.store.list_attempts(job)) == 1
+    finally:
+        if source == "restart":
+            daemon.close()
+
+
+@pytest.mark.parametrize("broken", ["[]", "null", '"nonexistent"', "{"])
+def test_uncertain_ownership_is_retried(state_daemon, broken):
+    daemon, harness = state_daemon
+    _, first, _ = reserve(daemon, harness)
+    aid = first["attempt_id"]
+    daemon.store.update_attempt(aid, state="running", evidence_json=broken)
+    with pytest.raises((TypeError, ValueError, AttributeError)):
+        daemon._v1_owned(aid)
+    assert aid not in daemon._native
+    daemon.store.update_attempt(aid, evidence_json='{"imported_external":true}')
+    assert daemon._v1_owned(aid)
+    daemon.store.update_attempt(aid, evidence_json='{"imported_external":false}')
+    assert not daemon._v1_owned(aid) and aid in daemon._native
+
+
+@pytest.mark.parametrize("broken", ["{", "[]"])
+def test_malformed_history_settles_and_survives(state_daemon, broken):
+    daemon, harness = state_daemon
+    job, first, _ = reserve(daemon, harness, max_attempts=2)
+    daemon.store.update_attempt(first["attempt_id"], evidence_json=broken)
+    if broken == "{":
+        daemon._process_attempt(first["attempt_id"])
+    else:
+        daemon._unlaunched(first, "reserved-no-launch")
+    assert daemon.store.get_job(job)["state"] == "queued"
+    second = next_attempt(daemon, job)
+    daemon.store.update_attempt(second["attempt_id"], capability="none")
+    for _ in range(2):
+        daemon._process_attempt(second["attempt_id"])
+    assert daemon.store.get_job(job)["state"] == "failed"
+    assert "attempt a1" in notice(daemon, job)
+    assert daemon.store.list_attempts(job)[0]["evidence_json"] == broken
+    writer = {**daemon.store.get_job(job), "sandbox": "workspace-write"}
+    assert daemon._pin_baseline(writer, daemon.store.list_attempts(job)[:1], writer["workdir"], None, None, []) is None
+
+
+@pytest.mark.parametrize("kind", ["turn", "detached"])
+def test_stop_before_commit(state_daemon, monkeypatch, kind):
+    daemon, harness = state_daemon
+    jobs = [due(daemon, harness, kind, i) for i in range(2)]
+    before = [snapshot(daemon, job) for job in jobs]
+    transaction = daemon.store.transaction
+
+    @contextmanager
+    def precommit(name, *args, **kwargs):
+        with transaction(name, *args, **kwargs) as tx:
+            yield tx
+            if name == module.ADMISSION_EVENT:
+                assert tx.execute("SELECT 1 FROM attempts WHERE job_id=?", (jobs[0],)).fetchone()
+                daemon.stopping.set()
+
+    monkeypatch.setattr(daemon.store, "transaction", precommit)
+    daemon._admit_kind(kind)
+    assert daemon.stopping.is_set()
+    assert [snapshot(daemon, job) for job in jobs] == before
+    assert not daemon._pending_launches and not daemon._busy
+    daemon.close()
+    restarted = Daemon(harness.root)
+    try:
+        restarted._admit_kind(kind)
+        assert restarted.store.get_job(jobs[0])["state"] == "running"
+    finally:
+        restarted.close()
+
+
+def test_provider_exclusion_grace_and_remedy(state_daemon, monkeypatch):
+    daemon, harness = state_daemon
+    job, first, _ = reserve(daemon, harness, max_attempts=1)
+    finish(daemon, first, limit(first), rc=4)
+    daemon._admit()
+    row = daemon.store.get_job(job)
+    assert row["state"] == "waiting" and row["next_check_at"] > module.utcnow()
+    monkeypatch.setattr(module, "utcnow", lambda: row["next_check_at"])
+    daemon._admit()
+    assert daemon.store.get_job(job)["rc"] == 3
+    message = notice(daemon, job)
+    assert "provider limit" in message and "(-x)" not in message
+    assert "another lane" in message and "reset" in message
+
+
+def test_unused_reservations_keep_transient_pin_and_verdict(state_daemon):
+    daemon, harness = state_daemon
+    job, first, _ = reserve(daemon, harness, max_attempts=2)
+    finish(daemon, first, Transient)
+    daemon.store.update_job(job, next_check_at=None)
+    for _ in range(2):
+        unused = next_attempt(daemon, job)
+        daemon._process_attempt(unused["attempt_id"])
+    add_lane(daemon, harness, "nonexistent-alternative", measured=True)
+    retry = next_attempt(daemon, job)
+    assert (retry["lane_id"], retry["model_requested"]) == (first["lane_id"], first["model_requested"])
+    assert daemon._retry_verdicts[job] == (first["attempt_id"], True)
+
+
+def test_offline_and_status_account_for_all_allowances(state_daemon):
+    from subfleet import status_json
+    from subfleet.offline import Offline
+
+    daemon, harness = state_daemon
+    job = daemon.dispatch("submit", harness.submit_args(max_attempts=3))["job_id"]
+    for _ in range(3):
+        unused = next_attempt(daemon, job)
+        daemon._process_attempt(unused["attempt_id"])
+    limited = next_attempt(daemon, job)
+    finish(daemon, limited, limit(limited), rc=4)
+    for lane in ("nonexistent-second", "nonexistent-third", "nonexistent-fourth"):
+        add_lane(daemon, harness, lane)
+    finish(daemon, next_attempt(daemon, job), LaneRefuses)
+    for _ in range(3):
+        finish(daemon, next_attempt(daemon, job), Transient)
+        if daemon.store.get_job(job)["state"] == "waiting":
+            daemon.store.update_job(job, next_check_at=None)
+    online = daemon.dispatch("show", {"job_id": job})
+    assert len(online["attempts"]) == 8 and len(online["attempt_accounting"]) == 5
+    assert Offline(harness.root).show_job(job)["attempt_accounting"] == online["attempt_accounting"]
+    row, = status_json._jobs(daemon.timers.snapshot())["recent"]
+    assert (row["attempts"], row["charged_attempts"]) == (8, 3)
+
+
+def test_fourth_unused_reservation_rejects_stale_marker(state_daemon):
+    daemon, harness = state_daemon
+    job = due(daemon, harness, "detached")
+    for _ in range(3):
+        daemon._process_attempt(next_attempt(daemon, job)["attempt_id"])
+    fourth = next_attempt(daemon, job)
+    incoming = {**evidence(daemon, fourth), "not_counted": "reserved-no-launch"}
+    daemon.store.update_attempt(fourth["attempt_id"], evidence_json=json.dumps(incoming))
+    daemon._process_attempt(fourth["attempt_id"])
+    assert daemon.store.get_job(job)["state"] == "failed"
+    assert "not_counted" not in evidence(daemon, fourth)
+    assert len(daemon.dispatch("show", {"job_id": job})["attempt_accounting"]) == 3
+
+
+@pytest.mark.parametrize("marker", ["limited", "lane_fault"])
+def test_finalization_rejects_stale_marker(state_daemon, marker):
+    daemon, harness = state_daemon
+    job, first, _ = reserve(daemon, harness, max_attempts=1, pinned_lane="codex-1")
+    stale = {"not_counted": marker} if marker == "limited" else {marker: {"seq": 1}}
+    daemon.store.update_attempt(first["attempt_id"], evidence_json=json.dumps({**evidence(daemon, first), **stale}))
+    finish(daemon, first, limit(first) if marker == "limited" else LaneRefuses)
+    assert daemon.store.get_job(job)["state"] == "failed"
+    assert not daemon.dispatch("show", {"job_id": job})["attempt_accounting"]
+
+
+@pytest.mark.parametrize("boundary", ["entry", "routed", "probe-lock", "probe-lease", "probe-commit", "probe-start"])
+def test_stop_on_probe_path(state_daemon, monkeypatch, boundary):
+    daemon, harness = state_daemon
+    job = daemon.store.get_job(due(daemon, harness, "detached"))
+    daemon._probe_line = []
+    route, choice = daemon._route, daemon._probe_choice
+    transaction, lease = daemon.store.transaction, daemon.store.acquire_lease
+    calls = []
+
+    def evaluate(*args, **kwargs):
+        calls.append("route")
+        result = route(*args, **kwargs)
+        if boundary == "routed":
+            daemon.stopping.set()
+        return result
+
+    def select(*args, **kwargs):
+        calls.append("choice")
+        return choice(*args, **kwargs)
+
+    @contextmanager
+    def reserve_probe(name, *args, **kwargs):
+        with transaction(name, *args, **kwargs) as tx:
+            if name == "probe.reserved" and boundary == "probe-lock":
+                daemon.stopping.set()
+            yield tx
+            if name == "probe.reserved" and boundary == "probe-commit":
+                daemon.stopping.set()
+        if name == "probe.reserved" and boundary == "probe-start":
+            daemon.stopping.set()
+
+    def desktop():
+        calls.append("desktop")
+        if boundary == "probe-lease":
+            daemon.stopping.set()
+        return False
+
+    def take(*args):
+        calls.append("lease")
+        return lease(*args)
+
+    monkeypatch.setattr(daemon, "_route", evaluate)
+    monkeypatch.setattr(daemon, "_probe_choice", select)
+    monkeypatch.setattr(daemon, "_needs_probe", lambda *_: True)
+    monkeypatch.setattr(daemon, "_desktop_answer", desktop)
+    monkeypatch.setattr(daemon.store, "transaction", reserve_probe)
+    monkeypatch.setattr(daemon.store, "acquire_lease", take)
+    monkeypatch.setattr(daemon, "_execute_probe", lambda *_: pytest.fail("launched a stopped probe"))
+    if boundary == "entry":
+        daemon.stopping.set()
+    assert daemon._prepare_route(job, job, ())[0] is None
+    assert daemon.stopping.is_set()
+    steps = ["route", "choice", "desktop", "lease"]
+    assert calls == steps[:min(4, ["entry", "routed", "probe-lock", "probe-lease", "probe-commit",
+                                   "probe-start"].index(boundary))]
+    assert not daemon.store.query("SELECT 1 FROM leases WHERE holder LIKE 'probe:%'")
+    if boundary != "probe-start":
+        assert not daemon.store.query("SELECT 1 FROM events WHERE kind='probe.reserved'")
+
+
+def test_stop_during_repeat_preserves_original_holds(state_daemon, monkeypatch):
+    daemon, harness = state_daemon
+    job = due(daemon, harness, "detached")
+    passes = []
+
+    def revisit(holds, tally, *, kind):
+        passes.append(kind)
+        if len(passes) == 1:
+            tally["revisit"] = True
+        else:
+            holds[job] = {"reason": "capacity"}
+            daemon.stopping.set()
+
+    monkeypatch.setattr(daemon, "_admit_pass", revisit)
+    daemon._admit_kind("detached")
+    assert passes == ["detached", "detached"]
+    assert job not in daemon._holds
+
+
+def test_stopped_pass_does_no_preparation(state_daemon, monkeypatch):
+    daemon, _ = state_daemon
+    monkeypatch.setattr(daemon, "_reap_push_workspaces", lambda *_: pytest.fail("started a pass"))
+    daemon.stopping.set()
+    daemon._admit_pass({}, {})
+
+
+@pytest.mark.parametrize("boundary", ["unprepared", "workspace", "route-error", "lease", "deferred", "moved"])
+def test_stop_at_admission_boundaries(state_daemon, monkeypatch, boundary):
+    daemon, harness = state_daemon
+    job = due(daemon, harness, "detached")
+    if boundary in ("unprepared", "deferred"):
+        daemon.store.update_job(job, sandbox="workspace-write", in_place=0)
+    if boundary == "unprepared":
+        daemon.store.update_lane("codex-1", enabled=0)
+    before = snapshot(daemon, job)
+    route, prepare = daemon._route, daemon._prepare_route
+    workspace, slot = daemon._workspace, daemon._slot_lease
+    transaction, audit = daemon.store.transaction, daemon.store.audit_as
+    monkeypatch.setattr(daemon, "_needs_probe", lambda *_: False)
+
+    def evaluate(*args, **kwargs):
+        assert not daemon.stopping.is_set(), "route retried"
+        result = route(*args, **kwargs)
+        if boundary == "unprepared":
+            daemon.stopping.set()
+        return result
+
+    def tree(*args):
+        assert not daemon.stopping.is_set(), "workspace prepared"
+        assert boundary not in ("unprepared", "deferred")
+        result = workspace(*args)
+        if boundary == "workspace":
+            daemon.stopping.set()
+        return result
+
+    def preparing(*args):
+        assert not daemon.stopping.is_set(), "route prepared"
+        if boundary == "route-error":
+            daemon.stopping.set()
+            raise module.Unroutable(ValueError("nonexistent route"))
+        return prepare(*args)
+
+    def lease(*args):
+        result = slot(*args)
+        if boundary == "lease":
+            daemon.stopping.set()
+        return result
+
+    def record(name, *args, **kwargs):
+        assert name != module.RESERVATION_EVENT, "inserted a reservation"
+        return audit(name, *args, **kwargs)
+
+    @contextmanager
+    def rollback(name, *args, **kwargs):
+        try:
+            with transaction(name, *args, **kwargs) as tx:
+                yield tx
+        except (module._WorkspaceNeeded, module._RouteMoved):
+            daemon.stopping.set()
+            raise
+
+    if boundary == "moved":
+        monkeypatch.setattr(daemon, "_route_stands", lambda *_: ("moved", 0, None))
+    monkeypatch.setattr(daemon, "_route", evaluate)
+    monkeypatch.setattr(daemon, "_workspace", tree)
+    monkeypatch.setattr(daemon, "_prepare_route", preparing)
+    monkeypatch.setattr(daemon, "_slot_lease", lease)
+    monkeypatch.setattr(daemon, "_unroutable", lambda *_: pytest.fail("recorded a route error"))
+    monkeypatch.setattr(daemon.store, "audit_as", record)
+    monkeypatch.setattr(daemon.store, "transaction", rollback)
+    daemon._admit_kind("detached")
+    assert daemon.stopping.is_set()
+    assert snapshot(daemon, job) == before
+
+
+def test_stopped_route_error_does_not_defer(state_daemon):
+    daemon, harness = state_daemon
+    job = due(daemon, harness, "detached")
+    before = snapshot(daemon, job)
+    daemon.stopping.set()
+    daemon._unroutable(daemon.store.get_job(job), module.Unroutable(ValueError("nonexistent route")), {})
+    assert snapshot(daemon, job) == before
+    assert job not in daemon._route_deferrals
+
+
+@pytest.mark.parametrize("key,value", [
+    ("responsible_root", {}), ("model_short", None), ("model_short", ""), ("model_short", 1),
+    ("publish_denied", 0), ("has_shell", 0), ("finished_at", "nonexistent"), ("rc", 0), ("signal", 0),
+    ("killed_by", "nonexistent"), ("native_session_id", "nonexistent"), ("model_served", "nonexistent"),
+    ("outcome_class", "unknown"),
+])
+def test_each_launch_trace_charges(state_daemon, key, value):
+    daemon, harness = state_daemon
+    job, first, _ = reserve(daemon, harness, max_attempts=1)
+    change = ({"evidence_json": json.dumps({**evidence(daemon, first), key: value})}
+              if key in ("responsible_root", "model_short") else {key: value})
+    daemon.store.update_attempt(first["attempt_id"], **change)
+    daemon._unlaunched(first, "reserved-no-launch")
+    assert daemon.store.get_job(job)["state"] == "failed"
+    assert "not_counted" not in evidence(daemon, first)
+
+
+@pytest.mark.parametrize("stop", [True, False])
+def test_admission_probe_gate_serializes_shutdown(state_daemon, monkeypatch, stop):
+    daemon, harness = state_daemon
+    job = due(daemon, harness, "detached")
+    get_job = daemon.store.get_job
+
+    def current(job_id):
+        row = get_job(job_id)
+        if stop:
+            daemon.stopping.set()
+        return row
+
+    monkeypatch.setattr(daemon.store, "get_job", current)
+    reader, writer = os.pipe()
+    write = os.write
+
+    def gated(fd, data):
+        if fd == writer:
+            assert daemon.stopping.commit_lock._is_owned()
+        return write(fd, data)
+
+    monkeypatch.setattr(os, "write", gated)
+    try:
+        daemon._probe_gate({"job_id": job, "lane_id": "nonexistent-lane"}, writer)
+        assert os.read(reader, 1) == (b"0" if stop else b"1")
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
+def test_answer_event_prevents_unused_reservation_credit(state_daemon):
+    daemon, harness = state_daemon
+    job, first, _ = reserve(daemon, harness, max_attempts=1)
+    daemon.store.add_event(module.ANSWER_EVENT, job_id=job, attempt_id=first["attempt_id"], lane_id=first["lane_id"])
+    daemon._process_attempt(first["attempt_id"])
+    assert daemon.store.get_job(job)["state"] == "failed"
+
+
+def test_automatic_and_submitted_exclusions_remain_distinct(state_daemon, monkeypatch):
+    daemon, harness = state_daemon
+    add_lane(daemon, harness, "nonexistent-submitted")
+    job, first, _ = reserve(daemon, harness, exclusions=["nonexistent-submitted"], max_attempts=3)
+    finish(daemon, first, Transient)
+    daemon.store.update_job(job, next_check_at=None)
+    finish(daemon, next_attempt(daemon, job), Transient)
+    daemon._admit()
+    row = daemon.store.get_job(job)
+    opened = daemon.store.one("SELECT data_json FROM events WHERE job_id=? AND kind='job.pin_unadmittable'", (job,))
+    stuck = json.loads(opened["data_json"])
+    assert set(stuck["reasons"]) == {"excluded", "retry-transient"}
+    assert "another lane" in module.render.pin_notice(job, stuck, row["next_check_at"])
+    monkeypatch.setattr(module, "utcnow", lambda: row["next_check_at"])
+    daemon._admit()
+    words = notice(daemon, job)
+    assert "(-x)" in words and "transient failures" in words and "another lane" in words
+    assert "provider limit" not in words
+
+
+def test_commit_and_handoff_hold_shutdown_lock(state_daemon, monkeypatch):
+    daemon, harness = state_daemon
+    job = due(daemon, harness, "detached")
+    seen, version = [], daemon._pending_version
+
+    class Pending(set):
+        def add(self, aid):
+            seen.append(("handoff", lock_held() and daemon._busy_lock.locked()))
+            super().add(aid)
+
+    def lock_held():
+        return daemon.stopping.commit_lock._is_owned()
+
+    def trace(sql):
+        if sql.startswith("INSERT INTO attempts"):
+            seen.append(("reserve", False))
+        if sql == "COMMIT" and seen and seen[-1][0] == "handoff":
+            # `why` compares versions without the worker lock, so a reader that
+            # sees the committed attempt must already see a new version.
+            seen.append(("commit", lock_held() and daemon._pending_version > version))
+
+    def event_set(event):
+        if event is daemon.stopping:
+            seen.append(("stop", lock_held()))
+        real_set(event)
+
+    real_set = threading.Event.set
+    monkeypatch.setattr(threading.Event, "set", event_set)
+    monkeypatch.setattr(daemon, "_pending_launches", Pending())
+    daemon.store.connection.set_trace_callback(trace)
+    try:
+        daemon._admit()
+        daemon.stopping.set()
+    finally:
+        daemon.store.connection.set_trace_callback(None)
+    assert daemon.store.get_job(job)["state"] == "running"
+    assert seen == [("reserve", False), ("handoff", True), ("commit", True), ("stop", True)]
+
+
+def test_released_verdict_and_retry_clock_follow_provider_attempt(state_daemon, monkeypatch):
+    daemon, harness = state_daemon
+    daemon.policy["admission"]["priority_callers"] = ["fake-session"]
+    job, first, _ = reserve(daemon, harness, max_attempts=2)
+    finish(daemon, first, Transient)
+    daemon.store.update_job(job, next_check_at=None)
+    unused = next_attempt(daemon, job)
+    daemon._process_attempt(unused["attempt_id"])
+    daemon.store.update_job(job, state="waiting", wait_reason="capacity", next_check_at=after(60))
+    daemon._retry_verdicts[job] = (first["attempt_id"], False)
+    demand = module.scheduler.demand_lanes
+    pins = []
+
+    def check(roster, candidate, policy):
+        if candidate["job_id"] == job:
+            pins.append(candidate["pinned_lane"])
+        return demand(roster, candidate, policy)
+
+    monkeypatch.setattr(module.scheduler, "demand_lanes", check)
+    monkeypatch.setattr(daemon, "_route", lambda *a, **kw: pytest.fail("routed before the transient deadline"))
+    daemon._admit()
+    assert pins and pins[0] is None
+    assert daemon.store.get_job(job)["state"] == "waiting"

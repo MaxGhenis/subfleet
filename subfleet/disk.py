@@ -232,7 +232,8 @@ class DiskAdmission:
         current = self._reservations_for(attempts, now)
         return {**snapshot, "reserved_gb": sum(amount for _, amount in current.values()) / GB}
 
-    def begin_pass(self, policy: Mapping[str, Any], attempts: Iterable[Mapping[str, Any]], now: str) -> None:
+    def begin_pass(self, policy: Mapping[str, Any], attempts: Iterable[Mapping[str, Any]], now: str,
+                   *, defer_recheck: bool = False) -> None:
         previous = (self.settings["floor_gb"], self.settings["resume_margin_gb"])
         previous_source = self.floor_info["floor_source"]
         had_ruling = previous_source != "policy"
@@ -258,37 +259,56 @@ class DiskAdmission:
             if (recheck_latch or ((had_ruling or self.settings["lower_path"] or self.settings["raise_path"])
                     and (previous != (self.settings["floor_gb"], self.settings["resume_margin_gb"])
                          or previous_source != self.floor_info["floor_source"]))):
-                self.hold("background")
+                # A synthetic writer must not latch out a smaller first candidate.
+                self._recheck_latch = True
+                if not defer_recheck:
+                    self.finish_pass()
         self.snapshot = self._snapshot()
 
-    def evidence(self) -> dict[str, float]:
+    def finish_pass(self) -> None:
+        """Recheck with the legacy budget only if no candidate tested the latch."""
+        if self._recheck_latch:
+            self.hold("background")
+
+    def booking_bytes(self, job: Mapping[str, Any] | None = None) -> int:
+        """No job means an idle recheck or a legacy attempt without evidence."""
+        peak = job.get("disk_gb") if job else None
+        if peak is None:
+            reader = job and job.get("sandbox") == "read-only"
+            peak = self.settings["read_only_reserve_gb" if reader else "placement_reserve_gb"]
+        return max(1, round(peak * GB))
+
+    def evidence(self, job: Mapping[str, Any] | None = None) -> dict[str, float]:
         # D-TMP1 (C-12.10): one provisional amount per placed attempt stands
         # for the growth of its worktree and TMPDIR together until their bytes
         # are in the measured free space; a second reservation for the same
         # bytes would count them twice. It is an estimate, not a quota:
         # measured scratch can exceed it.
-        return {"bytes": self._bytes("placement_reserve_gb"),
-                "ttl_s": self.settings["reserve_ttl_s"]}
+        return {"bytes": self.booking_bytes(job), "ttl_s": self.settings["reserve_ttl_s"]}
 
-    def reserve(self, attempt_id: str, reserved_at: str) -> None:
+    def reserve(self, attempt_id: str, reserved_at: str, job: Mapping[str, Any] | None = None) -> None:
         if self.settings["enabled"]:
-            budget = self.evidence()
+            budget = self.evidence(job)
             self.reservations[attempt_id] = (epoch(reserved_at) + budget["ttl_s"], budget["bytes"])
             self.snapshot = self._snapshot()
 
-    def hold(self, klass: str) -> dict[str, Any] | None:
+    def hold(self, klass: str, job: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
         """Priority is subject to the floor; attended turns and probes are exempt."""
         if not self.settings["enabled"] or klass in ("attended", "probe"):
             return None
+        self._recheck_latch = False
+        amount = self.booking_bytes(job)
         effective = None if self.measured is None else self.measured - self.reserved_bytes
         floor = self._bytes("floor_gb")
         resume = floor + self._bytes("resume_margin_gb")
         if effective is None or (self.holding and effective < resume):
             self.holding = True
         else:
-            self.holding = effective - self._bytes("placement_reserve_gb") < floor
+            self.holding = effective - amount < floor
         self.snapshot = self._snapshot()
-        return {"reason": "disk", **self.snapshot} if self.holding else None
+        if self.holding:
+            return {"reason": "disk", **self.snapshot, "placement_reserve_gb": amount / GB}
+        return None
 
     def _snapshot(self) -> dict[str, Any]:
         return reported_evidence({"enabled": self.settings["enabled"],

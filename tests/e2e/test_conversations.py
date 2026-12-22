@@ -237,7 +237,7 @@ def test_a_claude_conversation_streams_completes_and_continues_in_the_same_sessi
     job = conv.e2e.rows("SELECT * FROM jobs WHERE request_id=?", (f"turn:{first}:0",))[0]
     assert job["kind"] == "turn" and job["state"] == "succeeded"
     models = json.loads((conv.e2e.root / "conversations" / "models.json").read_text())
-    assert "opus[1m]" in models["claude"]["claude-opus-5-5"]["values"]
+    assert "opus[1m]" in models["claude"]["claude-opus-5-6"]["values"]
 
 
 def hook_context(row: dict) -> str | None:
@@ -1038,7 +1038,7 @@ def test_a_claude_turn_on_the_wrong_model_fails_model_mismatch(conv):
     assert [(r.get("request") or {}).get("subtype") for r in conv.stdin_rows()
             if r.get("type") == "control_request"] == ["initialize", "get_settings", "interrupt"]
     final = [e for e in conv.events(cid) if e["kind"] == "turn.completed"][-1]["data"]
-    assert final["reason"] == "model-mismatch" and "claude-haiku-4-5-20251001" in final["detail"]
+    assert final["reason"] == "model-mismatch" and "claude-haiku-5-5" in final["detail"]
     assert conv.call("conversation.open", conversation_id=cid)["conversation"]["blocked_by"] is None
 
 

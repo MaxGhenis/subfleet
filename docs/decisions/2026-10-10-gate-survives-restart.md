@@ -83,7 +83,9 @@ Every step that acts is fenced by something it leaves in the store:
   `changes_requested`, `blocked`, `action_failed` and `action_queued` are
   projected and answered. `action_attempting` (another holder's merge in flight)
   reconciles on each poll and journals what it read. It makes no job, action or
-  merge.
+  merge. A completed `proceed` gate also captures its artifact again (C-23.8,
+  2026-12-21): it answers 4 if that has changed and 1 if it can't be read. The
+  record of the approval stays.
 
 So one poll never advances a gate twice. A poll sent again also gains nothing a
 caller could not already do: `gate continue` reaches the same steps through
@@ -96,10 +98,15 @@ connect that found the
 socket gone or refused (`DaemonUnavailable`), and after a recovering answer. It
 waits C-16.7's pause (`busy_pause`) before each one. Busy keeps its own rule
 (review of the descriptor hotfix, F8): `Client.call` asks again inside half of
-`POLL_TIMEOUT_S`, and busy past that exits 1. Any other answer ends the outage,
+`POLL_TIMEOUT_S`, and a poll still busy after that is asked again within the
+window (2026-12-21), since a refused connect just after a busy answer reads as
+busy even when a restart refused it. Any other answer ends the outage,
 and an answer with a code ends the loop, so no poll follows a code. A recovering
 answer does not end an outage. A daemon stuck in recovery is then bounded by the
-window instead of holding the loop for ever.
+window instead of holding the loop for ever. A poll whose budget passed before it
+was sent (`RequestTimeout`, as when the process was paused) is also asked again
+(2026-12-21). It says nothing about the daemon, so a `gate poll` whose first one
+ends that way has still reached none.
 
 **3. The window is `RESTART_WINDOW_S` (300 s) per outage.** It runs from when
 the first failed poll of the outage failed, and the code reuses `RestartWindow`,
@@ -131,7 +138,10 @@ first answer.
 `_submit` looks the round's request id up in `jobs`. The round adopts a matching
 gate-review job only when it also carries the prepared round lease.
 So a daemon that died between the job and `round-submitted` costs neither a
-second job nor a blocked round, even under an edited policy.
+second job nor a blocked round, even under an edited policy. The same look-up
+follows a submit that raised (2026-12-21), because an error can come after the
+job committed. The round ends blocked only when no job carries its request id.
+If the look-up fails too, the round stays open and the next poll looks again.
 
 **7. A poll of a `ready` gate answers 4.** It names `subfleet gate continue <id>
 --main-approve` and the required revision flags. The caller must supply the
@@ -196,7 +206,7 @@ during `gate.start` and during `gh pr merge`.
 - **D3.** At most one `gh pr merge` and one merge action per gate.
 - **D4.** Once a poll has answered a code, further polls change nothing: no
   journal entry (except `action_attempting`'s reconciliation), job, action or
-  merge, and the same answer.
+  merge, and the same answer while the artifact is unchanged.
 - **D5.** A recovering daemon's answer does nothing.
 - **D6.** With no death, the gate ends as a lossless run does. With one, it ends
   in a code a death may leave (blocked, or an unverified merge), and D1 to D4

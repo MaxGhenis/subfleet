@@ -196,7 +196,7 @@ def test_c26_8_policy_refuses_a_malformed_default(value, where, tmp_path):
 def _catalog(svc, efforts):
     path = svc.daemon.root / "conversations" / "models.json"
     path.parent.mkdir(exist_ok=True)
-    path.write_text(json.dumps({"claude": {"claude-opus-5-5": {"values": ["opus"], "efforts": efforts}}}))
+    path.write_text(json.dumps({"claude": {"claude-opus-5-6": {"values": ["opus"], "efforts": efforts}}}))
 
 
 def _turns(svc, monkeypatch):

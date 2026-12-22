@@ -21,8 +21,8 @@ Over every case `tests/lane_settings_cases.py` builds, each through its real bui
   `fastMode`, which it had before.
 
 Named efforts also pin `CLAUDE_CODE_EFFORT_LEVEL` in the same settings (D-EFFORT-ENV1).
-The differential checks the whole argv: the new one with both pins taken out is
-the one 676906f85 built (`tests/fixtures/lane_settings/argv-676906f85.json`).
+The differential checks the whole argv against 676906f85's recording after
+accounting for both pins and the current default Haiku on enrollment and probes.
 """
 
 from __future__ import annotations
@@ -130,12 +130,18 @@ def test_i2_every_other_setting_is_what_the_launch_had_before(case, built):
     assert settings == lsc.expected_settings(case)
 
 
+def _expected_argv(case):
+    """Only enrollment and the default probe take the adapter's implicit model."""
+    argv = RECORDED[lsc.case_id(case)].copy()
+    if case["path"] == "enroll" or (case["path"] == "probe-turn" and case["model"] == lsc.HAIKU):
+        argv[argv.index("--model") + 1] = "claude-haiku-5-5"
+    return argv
+
+
 @pytest.mark.parametrize("case", CASES, ids=lsc.case_id)
-def test_differential_the_override_is_the_only_change_from_676906f85(case, built):
-    """The new argv, the override taken back out of its one `--settings`, is the argv
-    676906f85's builders made for the same inputs, flag for flag."""
+def test_differential_against_676906f85_with_current_defaults(case, built):
     argv = built[lsc.case_id(case)]
-    assert lsc.without_override(argv) == RECORDED[lsc.case_id(case)]
+    assert lsc.without_override(argv) == _expected_argv(case)
 
 
 # --- I3 -------------------------------------------------------------------------
@@ -235,7 +241,7 @@ def test_property_i1_i2_i4_over_the_builders_inputs(case, tmp_path, user_on):
         assert "--safe-mode" in argv
         assert argv[argv.index("--tools") + 1] == argv[argv.index("--allowedTools") + 1]
     if lsc.case_id(case) in RECORDED:                                      # the differential, where recorded
-        assert lsc.without_override(argv) == RECORDED[lsc.case_id(case)]
+        assert lsc.without_override(argv) == _expected_argv(case)
 
 
 JSON_SCALARS = st.one_of(st.none(), st.booleans(), st.integers(-5, 5), st.text(max_size=6))

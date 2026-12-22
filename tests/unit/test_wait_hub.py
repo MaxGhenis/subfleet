@@ -23,13 +23,16 @@ Invariants pinned here:
 
 from __future__ import annotations
 
+import json
 import random
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from subfleet import procs, protocol
+from subfleet import cli, procs, protocol
+from subfleet.client import ResponseLost
 from subfleet.contracts import Credential, Lane, LaneOwner
 from subfleet.daemon import Daemon
 from subfleet.waits import WAIT_POLL_S, WaitHub
@@ -562,3 +565,149 @@ def test_every_waiter_is_woken_or_times_out(case):
             assert returned - last <= poll + recheck + SLACK_S, (case, plan, returned - last)
         if outcome == "answer":
             assert last <= returned, (case, plan)
+
+
+# --- C-15.4: a CLI wait on several jobs that runs out of time ----------------------
+
+FIRST, SECOND, THIRD = "20261222-000001-first", "20261222-000002-second", "20261222-000003-third"
+
+
+def cli_wait(core, monkeypatch, capsys, ids, *, before=lambda op: None):
+    """`wait_jobs` with a `--timeout` on a fake clock. `core` answers each request, and
+    `before` may end a job or lose the answer first."""
+    clock, ops = [0.0], []
+
+    def call(op, args, *, timeout, **kwargs):
+        ops.append(op)
+        before(op)
+        if op == "capabilities":
+            return {"capabilities": [protocol.JOBS_KIND_CAPABILITY]}
+        if op == "wait" and args["deadline_s"]:
+            clock[0] += min(timeout, args["deadline_s"])
+            if args["deadline_s"] >= timeout:
+                raise ResponseLost("no response from the daemon")
+            args = {**args, "deadline_s": 0}
+        return core.dispatch(op, args)
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setattr(cli, "_client", lambda *args, **kwargs: SimpleNamespace(call=call))
+    monkeypatch.setattr(cli, "session_id", lambda: None)
+    code = cli.wait_jobs(SimpleNamespace(json=True), ids, timeout=30.5)
+    out, err = capsys.readouterr()
+    rows = {row["job_id"]: row for row in map(json.loads, out.splitlines())}
+    return code, rows, err, ops
+
+
+def test_c15_4_a_timed_out_wait_does_not_call_a_finished_job_running(daemon, monkeypatch, capsys):
+    """The daemon's timeout answer names no job, so the wait called each one running,
+    one cancelled half an hour before included. The exit stays 124 while a job is left:
+    a caller that waits again on 124 must not take the cancelled job's 130 for the end."""
+    ids = [add_job(daemon, job) for job in (FIRST, SECOND, THIRD)]
+    end(daemon, FIRST, "cancelled")
+    end(daemon, THIRD)
+    assert daemon.wait(protocol.WaitArgs(job_ids=ids, deadline_s=0)) == {"timeout": True}
+    code, rows, err, ops = cli_wait(daemon, monkeypatch, capsys, ids)
+    assert code == 124 and ops == ["wait", "wait", "capabilities", "list", "wait"]
+    assert {job: row["state"] for job, row in rows.items()} == {
+        FIRST: "cancelled", SECOND: "running", THIRD: "succeeded"}
+    assert rows[SECOND]["timeout"] is True and "timeout" not in rows[FIRST] and "unknown" not in err
+
+
+def test_c15_4_a_look_that_finds_every_job_ended_returns_their_exit(daemon, monkeypatch, capsys):
+    ids = [add_job(daemon, job) for job in (FIRST, SECOND)]
+    code, rows, err, _ = cli_wait(daemon, monkeypatch, capsys, ids,
+                                  before=lambda op: [end(daemon, job) for job in ids if op == "list"])
+    assert code == 0 and {row["state"] for row in rows.values()} == {"succeeded"} and err == ""
+
+
+@pytest.mark.parametrize("lost", ["list", "second-wait"])
+def test_c15_4_a_look_with_no_answer_leaves_the_jobs_unknown(daemon, monkeypatch, capsys, lost):
+    ids = [add_job(daemon, job) for job in (FIRST, SECOND)]
+    end(daemon, FIRST)
+    listed = []
+
+    def before(op):
+        if op == "list":
+            listed.append(op)
+        if listed and (lost == "list" or op == "wait"):
+            raise ResponseLost("no response from the daemon")
+    code, rows, err, _ = cli_wait(daemon, monkeypatch, capsys, ids, before=before)
+    assert code == 124 and rows[FIRST]["state"] == "unknown"
+    assert rows[SECOND]["state"] == ("unknown" if lost == "list" else "running")
+    assert err.splitlines()[-1].startswith("subfleet wait: the job's state is unknown. Check with subfleet runs")
+
+
+def test_c15_4_one_named_job_needs_no_look(daemon, monkeypatch, capsys):
+    """A timeout answer about one job says that this job hasn't ended."""
+    code, rows, _, ops = cli_wait(daemon, monkeypatch, capsys, [add_job(daemon, FIRST)])
+    assert code == 124 and rows[FIRST]["state"] == "running" and ops == ["wait", "wait"]
+
+
+def test_c15_4_running_turn_beside_cancelled_job(daemon, monkeypatch, capsys):
+    ids = [add_job(daemon, job) for job in (FIRST, SECOND)]
+    end(daemon, FIRST, "cancelled")
+    with daemon.store.transaction("test.turn") as tx:
+        tx.execute("UPDATE jobs SET kind='turn' WHERE job_id=?", (SECOND,))
+    code, rows, _, _ = cli_wait(daemon, monkeypatch, capsys, ids)
+    assert code == 124
+    assert (rows[FIRST]["state"], rows[SECOND]["state"]) == ("cancelled", "running")
+
+
+@pytest.mark.parametrize("left", [0.5, 0.0])
+def test_c15_4_notice_budget(monkeypatch, capsys, left):
+    now, marks = [0.0], []
+
+    def call(op, args, *, timeout, **kwargs):
+        if op == "capabilities":
+            return {"capabilities": []}
+        if op == "list":
+            assert args == {"running": True}
+            return {"jobs": [{"job_id": SECOND}]}
+        if op == "notice.mark":
+            marks.append(timeout)
+            now[0] += timeout
+            return {}
+        if args["job_ids"] == [FIRST]:
+            now[0] += cli.WAIT_LOOK_S - left
+            return {"jobs": [{"job_id": FIRST, "state": "cancelled", "notices": [
+                {"session_id": "test", "state": "pending", "notice_id": 1}]}]}
+        now[0] += timeout
+        return {"timeout": True}
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    monkeypatch.setattr(cli, "session_id", lambda: "test")
+    monkeypatch.setattr("subfleet.hooks.launched_by_subfleet", lambda env: False)
+    assert cli.wait_jobs(SimpleNamespace(json=True), [FIRST, SECOND], timeout=5) == 124
+    assert marks == ([left] if left else [])
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["waited_s"] == 5
+
+
+def test_c15_4_lost_capabilities(monkeypatch, capsys):
+    now = [0.0]
+
+    def call(op, args, *, timeout, **kwargs):
+        if op == "capabilities":
+            now[0] += timeout
+            raise ResponseLost("no reply")
+        if op == "list":
+            assert args == {"running": True}
+            assert 0 < timeout <= 7 - now[0]
+            now[0] += 0.5
+            return {"jobs": [{"job_id": SECOND}]}
+        assert op == "wait"
+        if args["job_ids"] == [FIRST]:
+            assert 0 < timeout <= 7 - now[0]
+            now[0] += 0.5
+            return {"jobs": [{"job_id": FIRST, "state": "cancelled", "rc": 130}]}
+        now[0] += timeout
+        return {"timeout": True}
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    monkeypatch.setattr(cli, "session_id", lambda: None)
+    assert cli.wait_jobs(SimpleNamespace(json=True), [FIRST, SECOND], timeout=5) == 124
+    rows = map(json.loads, capsys.readouterr().out.splitlines())
+    assert {row["job_id"]: row["state"] for row in rows} == {FIRST: "cancelled", SECOND: "running"}
+    assert now[0] <= 7

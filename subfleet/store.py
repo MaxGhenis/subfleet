@@ -31,7 +31,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,6 +39,7 @@ from typing import Any
 
 from .contracts import FULL_ACCESS, Closure, Credential, Decision, IdentityStatus, Lane, LaneOwner, Reading
 from .lockwatch import WatchedLock, thread_name
+from .policy import valid_disk_gb
 
 SHELL_REQUIREMENT_MIGRATION = 8
 LAUNCH_CAPABILITY_MIGRATION = 9
@@ -191,6 +192,32 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
 }
 
 
+def attempt_evidence(raw: str | None) -> dict | None:
+    """An attempt's recorded object. Invalid evidence cannot establish an exemption."""
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def not_counted(row) -> str | None:
+    """C-4.5: read the recorded decision, never infer it from a provider verdict."""
+    cls = row["outcome_class"]
+    if cls not in ("auth-dead", "limited", "unknown"):
+        return None
+    evidence = attempt_evidence(row["evidence_json"]) or {}
+    fault = evidence.get("lane_fault")
+    if cls == "auth-dead" and isinstance(fault, dict) and fault:
+        return "lane_fault"
+    if cls == "limited" and evidence.get("not_counted") == "limited":
+        return "limited"
+    if (cls == "unknown" and row["outcome_detail"] == "reserved-no-launch"
+            and evidence.get("not_counted") == "reserved-no-launch"):
+        return "reserved-no-launch"
+    return None
+
+
 def shell_flags(row: Mapping[str, Any]) -> Row:
     """Boolean launch fields for domain records, never arbitrary SQL results."""
     value = dict(row)
@@ -217,6 +244,16 @@ def job_flags(row: Mapping[str, Any]) -> Row:
         value.setdefault(key, None)
     # C-12.12: a job from before `full_access` asked for none.
     value.setdefault("full_access", False)
+    # C-6.17: only stated jobs use an object in this immutable JSON
+    # column. Preserve the server list API and leave legacy arrays alone.
+    raw = value.get("mcp_servers")
+    if isinstance(raw, str) and raw.startswith("{"):
+        try:
+            options = json.loads(raw)
+        except (ValueError, RecursionError):
+            return value  # Leave malformed routing data to the job's own check.
+        if valid_disk_gb(options.get("disk_gb")) and isinstance(options.get("mcp_servers"), list):
+            value.update(mcp_servers=json.dumps(options["mcp_servers"]), disk_gb=options["disk_gb"])
     return value
 
 
@@ -647,7 +684,9 @@ class Store:
     @contextmanager
     def transaction(self, kind: str = "state.changed", *, job_id: str | None = None,
                     attempt_id: str | None = None, lane_id: str | None = None,
-                    data: Mapping[str, Any] | None = None) -> Iterator[sqlite3.Connection]:
+                    data: Mapping[str, Any] | None = None,
+                    commit_guard: Callable[[str | None], AbstractContextManager] | None = None
+                    ) -> Iterator[sqlite3.Connection]:
         """C-3.2: serialize a mutation and its audit event; nested calls use savepoints.
 
         C-3.7: never inside a `snapshot()` on the same thread (`SnapshotWriteError`);
@@ -682,7 +721,10 @@ class Store:
                         "INSERT INTO events(ts,kind,job_id,attempt_id,lane_id,data_json) VALUES (?,?,?,?,?,?)",
                         (utc_now(), audit["kind"], audit["job_id"], audit["attempt_id"], audit["lane_id"],
                          _json(audit["data"] or {})))
-                self.connection.execute("COMMIT" if depth == 0 else f"RELEASE SAVEPOINT {savepoint}")
+                # Admission synchronizes the commit and handoff with shutdown.
+                # Enter after audit insertion, while raising can still roll back.
+                with commit_guard(audit["attempt_id"]) if commit_guard else nullcontext():
+                    self.connection.execute("COMMIT" if depth == 0 else f"RELEASE SAVEPOINT {savepoint}")
                 if depth:
                     # The parent's count includes all this one counted, so also what this
                     # one's children rolled back: hand that on, or a grandchild's undone

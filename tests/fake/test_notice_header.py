@@ -80,6 +80,24 @@ def test_c15_1_c7_2_cancel_first_names_no_file_and_says_the_output_was_not_accep
     assert not out.exists()
 
 
+def test_c15_1_a_content_filter_stop_names_no_path_to_its_partial_report(state_daemon):
+    """C-9.2, C-15.1 (2026-12-22) nobody may read what a safeguard stopped, so its notice says the
+    output was kept and not accepted, and that `-o` was not written, without naming the file."""
+    daemon, harness = state_daemon
+    out = harness.root / "export.md"
+    job_id, attempt, adir = reserve(daemon, harness, max_attempts=1, out_path=str(out))
+    daemon._finalize(receipt_fixture(daemon, attempt, adir, rc=3, stdout=b"partial\n"))
+    lines = notice_lines(daemon, job_id)
+    assert lines == [
+        dashes(job_id, "failed", 3),
+        "attempt a1: content-filter, rc=3: fake provider refused the prompt; unattested",
+        f"partial output kept, not accepted; -o {out} was not written",
+        COMMANDS,
+    ]
+    assert not any("deliverable.md" in line for line in lines)
+    assert (adir / "deliverable.md").read_bytes() == b"partial\n"      # kept as evidence, as before
+
+
 def test_c15_1_a_failed_attempt_names_its_class_and_rc_under_the_jobs(state_daemon):
     """C-9.2, C-15.1 a failed job's header is the job's rc; the attempt's class is the summary's."""
     daemon, harness = state_daemon

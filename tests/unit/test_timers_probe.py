@@ -46,7 +46,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     clock = Clock()
     adapter = Probe(clock)
-    policy = {"models": {"haiku": {"id": "claude-haiku-4-5-20251001"}},
+    policy = {"models": {"haiku": {"id": "claude-haiku-5-5"}},
               "timers": {"probe_interval_s": 300, "keepalive_interval_s": 18300},
               "reset_credits": {"enabled": False}, "alerts": {}, "caps": {}}
     with Store(tmp_path / "state.sqlite3") as store:
@@ -540,7 +540,7 @@ def test_c29_6_every_status_write_carries_conversations_batches_kinds_and_scoped
     week = iso(clock() + timedelta(days=3))
     adapter.responses["claude-1"] = [{"status": "ok", "limit_reached": False, "readings": (
         Reading("claude-1", "account", "seven_day", .5, week, ReadingLabel.PROVIDER, "oauth-usage", iso(clock())),
-        Reading("claude-1", "claude-haiku-4-5-20251001", "seven_day", .9, week, ReadingLabel.PROVIDER,
+        Reading("claude-1", "claude-haiku-5-5", "seven_day", .9, week, ReadingLabel.PROVIDER,
                 "oauth-usage", iso(clock())))}] * 2
     conversations = ConversationStore(timer.root)
     try:
@@ -568,7 +568,7 @@ def test_c29_6_every_status_write_carries_conversations_batches_kinds_and_scoped
                 (cid, "queued", "t-turn")]
             account = next(row for row in payload["claude"]["accounts"] if row["lane_id"] == "claude-1")
             assert [(w["scope"], w["model"], w["used_percent"]) for w in account["windows"]] == [
-                ("account", None, 50), ("claude-haiku-4-5-20251001", "haiku", 90)]
+                ("account", None, 50), ("claude-haiku-5-5", "haiku", 90)]
             assert account["live"]["seven_day_pct"] == 50
             assert payload["claude"]["earliest_reset"] == week
     finally:

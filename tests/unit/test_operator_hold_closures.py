@@ -66,7 +66,7 @@ def _route_policy() -> dict:
 
 
 ROUTE_POLICY = _route_policy()
-TIMER_POLICY = {"models": {"haiku": {"id": "claude-haiku-4-5-20251001"}},
+TIMER_POLICY = {"models": {"haiku": {"id": "claude-haiku-5-5"}},
                 "timers": {"probe_interval_s": 300, "keepalive_interval_s": 18300},
                 "reset_credits": {"enabled": False}, "alerts": {}, "caps": {}}
 

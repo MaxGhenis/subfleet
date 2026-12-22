@@ -24,7 +24,7 @@ from subfleet.adapters.claude import (
 )
 from subfleet.adapters.base import AdapterError
 from subfleet.contracts import (
-    GUESSED_CLOSURE_S, HEADLESS_MARKER, Attestation, ClockSource, ClosureReason,
+    CONTENT_FILTER_RULE, GUESSED_CLOSURE_S, HEADLESS_MARKER, Attestation, ClockSource, ClosureReason,
     Credential, OutcomeClass, ReadingLabel, Sandbox,
 )
 from tests.conftest import (
@@ -299,6 +299,7 @@ def test_a_refusal_is_content_filter(adapter, tmp_path):
     _e, _l, outcome = _classify(adapter, tmp_path, "content-filter")
     assert outcome.cls is OutcomeClass.CONTENT_FILTER
     assert outcome.closure is None
+    assert outcome.detail.endswith(CONTENT_FILTER_RULE)     # C-15.1: the notice and `wait` carry the rule
 
 
 def test_a_spawn_failure_is_unknown_with_its_rc(adapter, tmp_path):

@@ -70,7 +70,7 @@ CUT = Outcome(OutcomeClass.UNKNOWN, "Codex exited without a verified deliverable
 SLOW = Outcome(OutcomeClass.TRANSIENT, "Temporary Codex transport or capacity failure",
                {"rc": 0, "signal": None, "stopped": "deadline",
                 "admission": "failed to refresh available models: request timed out"})
-MODELS = {"gpt-6-astra": "astra", "gpt-5.6-terra": "terra", "claude-opus-5-5": "opus"}
+MODELS = {"gpt-6-astra": "astra", "gpt-5.6-terra": "terra", "claude-opus-5-6": "opus"}
 
 
 def codex_lane(root: Path, identity: str) -> Lane:
@@ -472,7 +472,7 @@ def test_rotation_never_promotes_at_the_reservation(routing_state, monkeypatch):
     def then_close(*args):
         result = prepare(*args)
         if result[0] is not None:
-            service.store.add_closure(Closure("claude-2", "claude-opus-5-5", after(3600),
+            service.store.add_closure(Closure("claude-2", "claude-opus-5-6", after(3600),
                                               ClosureReason.PROVIDER_LIMIT, ClockSource.REPORTED, "race"))
         return result
     monkeypatch.setattr(service, "_prepare_route", then_close)
@@ -484,7 +484,7 @@ def test_rotation_never_promotes_at_the_reservation(routing_state, monkeypatch):
     service._admit()
     assert [lane for _, lane, _ in probes.vehicles] == ["claude-1", "claude-2", "claude-1"]
     assert [(row["lane_id"], row["model_requested"]) for row in service.store.list_attempts(job_id)] == [
-        ("claude-1", "claude-opus-5-5")]
+        ("claude-1", "claude-opus-5-6")]
     assert service.store.get_job(job_id)["exclusions"] == "[]"
 
 
@@ -642,7 +642,7 @@ def test_a_check_that_walks_back_to_the_jobs_own_model_is_reserved(routing_state
     service.store.put_lane(claude_lane("claude-1"))
     service.store.add_reading(Reading("claude-1", "account", "seven_day", .1, after(86400),
                                       ReadingLabel.PROVIDER, "fixture", utcnow()))
-    service.store.add_closure(Closure("claude-1", "claude-opus-5-5", after(3600), ClosureReason.PROVIDER_LIMIT,
+    service.store.add_closure(Closure("claude-1", "claude-opus-5-6", after(3600), ClosureReason.PROVIDER_LIMIT,
                                       ClockSource.REPORTED, "fixture"))
     service.policy["tiers"].append("highest")
     service.policy["chains"]["research"] = ["haiku", "sonnet", "opus", "opus", "astra"]
@@ -663,7 +663,7 @@ def test_a_check_that_walks_back_to_the_jobs_own_model_is_reserved(routing_state
     service._admit()
     assert [lane for _, lane, _ in probes.vehicles] == ["codex-1", "codex-2"]
     assert [(row["lane_id"], row["model_requested"]) for row in service.store.list_attempts(job_id)] == [
-        ("claude-1", "claude-opus-5-5")]
+        ("claude-1", "claude-opus-5-6")]
 
 
 def test_a_lane_rotation_left_out_is_never_a_standing_refusal(routing_state, monkeypatch):

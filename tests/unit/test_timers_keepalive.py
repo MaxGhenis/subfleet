@@ -15,7 +15,7 @@ from subfleet.timers import Timers, iso
 @pytest.fixture
 def rig(tmp_path):
     now = datetime(2026, 9, 5, 12, tzinfo=timezone.utc)
-    policy = {"models": {"haiku": {"id": "claude-haiku-4-5-20251001"}},
+    policy = {"models": {"haiku": {"id": "claude-haiku-5-5"}},
               "timers": {"probe_interval_s": 300, "keepalive_interval_s": 18300},
               "reset_credits": {"enabled": False}, "alerts": {}, "caps": {}}
     calls = []
@@ -44,7 +44,7 @@ def attempt(store, root, lane, started, *, state="succeeded", rc=0, session="ses
                   state="running" if state == "running" else "succeeded", workdir=str(root),
                   prompt_path="/prompt", sandbox="read-only")
     store.add_attempt(attempt_id="job/a1", job_id="job", seq=1, lane_id=lane.lane_id,
-                      model_requested="claude-haiku-4-5-20251001", state=state, started_at=iso(started),
+                      model_requested="claude-haiku-5-5", state=state, started_at=iso(started),
                       native_session_id=session, rc=rc)
 
 

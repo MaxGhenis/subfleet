@@ -63,6 +63,7 @@ from .client import (
     DaemonStopped,
     DaemonUnavailable,
     OutcomeUnknown,
+    RequestTimeout,
     ResponseLost,
     RestartWindow,
     busy_pause,
@@ -81,7 +82,7 @@ from .protocol import ProtocolError
 from .refusals import refusal
 from .credentials import refused_rows, startup_lanes
 from .launch_env import build_environment, refused_reference
-from .policy import LANE_REFERENCE_FIX, PolicyError, check_lane_credentials, load_policy, startup_notes
+from .policy import LANE_REFERENCE_FIX, PolicyError, check_lane_credentials, load_policy, startup_notes, valid_disk_gb
 from .status_json import lane_verdict, timestamp
 from .store import notice_fingerprint
 from .home_paths import home_path
@@ -118,6 +119,7 @@ PING_STDIN_WAIT_ENV = "SUBFLEET_PING_STDIN_WAIT_S"
 STDIN_MAX_BYTES = 8 * 1024 * 1024
 WAIT_TRANSPORT_SLACK_S = 15    # time to receive the reply after the server poll
 WAIT_BACKOFF_MAX_S = 5.0        # cap on the pause after an immediate long poll
+WAIT_LOOK_S = 2.0               # cap on the look at a timed-out wait's jobs, past its `--timeout`
 PLIST_LABEL = "com.subfleet.daemon"
 PLIST_PATH = "~/Library/LaunchAgents/com.subfleet.daemon.plist"
 
@@ -1041,6 +1043,9 @@ def _prompt_path(args: argparse.Namespace, request_id: str,
 
 def _validate_run(args: argparse.Namespace) -> tuple[str | None, int | None]:
     """Client-side admission checks that never need a daemon (C-6.1, C-6.5)."""
+    peak = getattr(args, "disk_gb", None)
+    if peak is not None and not valid_disk_gb(peak):
+        return None, fail(Exit.INVALID_INPUT, "run: --disk-gb must be a positive finite number within the disk limit")
     review_fields = getattr(args, "subject", None) is not None or getattr(args, "round", None) is not None
     if review_fields and args.task != "review":
         return None, fail(Exit.INVALID_INPUT, "run: --subject and --round require --task review")
@@ -1169,6 +1174,7 @@ def _prepare_submit(args: argparse.Namespace,
         needs_shell=getattr(args, "needs_shell", None),
         provider_qos=getattr(args, "qos", None),
         waiting_session=getattr(args, "for_session", None),
+        disk_gb=getattr(args, "disk_gb", None),
         task=args.task,
         tier=args.tier,
         pinned_model=args.m,
@@ -1405,6 +1411,7 @@ BATCH_KEYS: dict[str, tuple[str, str]] = {
     "needs_shell": ("needs_shell", "bool"),
     "qos": ("qos", "str"),
     "for_session": ("for_session", "str"),
+    "disk_gb": ("disk_gb", "number"),
 }
 BATCH_CHOICES = {"task": TASK_CHOICES, "tier": TIER_CHOICES,
                  "sandbox": SANDBOX_CHOICES, "qos": protocol.PROVIDER_QOS_REQUESTS}
@@ -1428,6 +1435,9 @@ def _batch_values(where: str, table: Any, base: Path) -> dict[str, Any]:
         if kind == "bool":
             if not isinstance(value, bool):
                 raise BatchError(f"{where}: {key} must be true or false")
+        elif kind == "number":
+            if not valid_disk_gb(value):
+                raise BatchError(f"{where}: {key} must be a positive finite number within the disk limit")
         elif kind == "list":
             if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
                 raise BatchError(f"{where}: {key} must be a list of strings")
@@ -1859,6 +1869,37 @@ def _wait_unknown(pending: set[str], mine: str | None, last: bool) -> None:
     note(f"{PROG} wait: the job's state is unknown. Check with {check}")
 
 
+def _look_at_pending(client: Client, pending: set[str], ends: float) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """C-15.4: which jobs of a timed-out `wait` have ended, and which it can't tell.
+
+    The daemon's timeout answer says that a job hasn't ended, not which one. So ask
+    what is running, then ask a `wait` that returns at once about the others."""
+    others = set(pending)
+    try:
+        options = {"running": True}
+        remaining = ends - time.monotonic()
+        if remaining <= 0:
+            return {}, others
+        try:
+            capabilities = _daemon_capabilities(client, timeout=remaining / 2, retry_busy=False)
+        except (DaemonUnavailable, DaemonError, ProtocolError, OSError):
+            capabilities = frozenset()
+        if protocol.JOBS_KIND_CAPABILITY in capabilities:
+            options["include_turns"] = True
+        running = rows_of(client.call("list", options, timeout=max(0.0, ends - time.monotonic()),
+                                      retry_busy=False).get("jobs"))
+        others -= {row.get("job_id") for row in running}
+        if not others:
+            return {}, set()
+        answer = client.call("wait", _asdict(protocol.WaitArgs(job_ids=sorted(others), deadline_s=0)),
+                             timeout=max(0.0, ends - time.monotonic()), retry_busy=False)
+    except (DaemonUnavailable, DaemonError, ProtocolError, OSError):
+        return {}, others
+    ended = {job_id: job for job_id, job in _jobs_from_wait(answer).items()
+             if job_id in others and job.get("state") in TERMINAL_STATES}
+    return ended, others - set(ended)
+
+
 def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
               timeout: float | None, mine: str | None = None,
               last: bool = False, quiet: bool = False, reached: bool = False) -> int:
@@ -1880,10 +1921,12 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
     retired_in_answers: set[str] = set()
     idle_polls = 0
     busy: DaemonError | None = None
+    busy_by: tuple[Any, Any] | None = None    # the lock's holder when that poll went out
     streak = 0
     window = RestartWindow()
     lost: DaemonUnavailable | ResponseLost | None = None
     answered_at = started
+    answered = False                          # a poll told us something of the jobs
     deadline_at = None if timeout is None else started + timeout
     as_json = quiet or bool(getattr(args, "json", False))
     refused = False                           # the daemon answered, and said no
@@ -1938,8 +1981,10 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     raise lost
                 timed_out = True
                 break
+            # The first poll may ask for no hold at all: `--timeout 1` would otherwise
+            # leave before any answer, and know nothing of the job.
             deadline = WAIT_POLL_MAX_S if remaining is None else max(
-                1, min(WAIT_POLL_MAX_S, int(remaining)))
+                int(answered), min(WAIT_POLL_MAX_S, int(remaining)))
             poll = protocol.WaitArgs(job_ids=sorted(pending), mine=mine,
                                      last=last, deadline_s=deadline)
             before = time.monotonic()
@@ -1950,6 +1995,7 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 budget = min(budget, limit - before)
                 if budget <= 0:
                     continue
+            asked = daemon_identity(client)
             try:
                 # C-16.7: busy is an empty poll here, and this loop asks again, so
                 # the next poll has its whole deadline. A retry inside `call` would
@@ -1959,9 +2005,11 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 result = client.call("wait", _asdict(poll), timeout=budget, retry_busy=False)
             except (DaemonError, DaemonUnavailable, ProtocolError) as exc:
                 # Diagnosis can use the last probe slot. A poll cut by our
-                # own --timeout is never the start of a daemon outage.
+                # own --timeout is never the start of a daemon outage. A refusal or
+                # a busy answer counts even just after the restart window.
                 now = time.monotonic()
-                if limit is not None and now >= limit and limit != deadline_at:
+                if (limit is not None and now >= limit and limit != deadline_at
+                        and not isinstance(exc, DaemonError)):
                     if isinstance(exc, (DaemonUnavailable, ResponseLost)):
                         lost = exc
                     continue
@@ -1985,7 +2033,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                         pending.discard(gone)
                         busy, streak = None, 0
                         continue
-                    busy = exc
+                    # The lock may have a new holder by now, who never said busy.
+                    busy, busy_by = exc, asked
                 elif isinstance(exc, (DaemonUnavailable, ResponseLost)):
                     if isinstance(exc, DaemonStopped) or (isinstance(exc, DaemonUnavailable) and not reached):
                         raise
@@ -1993,7 +2042,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     # backlog. A bounded wait can tolerate an uncertain lock.
                     backlog = False
                     if (busy is not None and isinstance(exc, DaemonUnavailable)
-                            and daemon_identity(client) == identity):
+                            and (busy_by is not None or deadline_at is not None)
+                            and daemon_identity(client) == busy_by):
                         verdict = refused_while_busy(client, exc, deadline_at=deadline_at)
                         backlog = verdict is True or (verdict is None and deadline_at is not None)
                         now = time.monotonic()
@@ -2006,7 +2056,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                         if not requested:
                             # A reconnect must resolve --mine/--last afresh.
                             pending.clear()
-                else:
+                # A poll that was never sent (C-16.3) says nothing of the daemon: ask again.
+                elif not (reached and isinstance(exc, RequestTimeout)):
                     raise
                 streak += 1
                 pause_for(busy_pause(streak))
@@ -2015,8 +2066,10 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
             if deadline_at is not None and now > deadline_at:
                 timed_out = True
                 window.answered()
+                # Too late to act on, but an answer that says nothing has ended still says so.
+                answered = answered or bool(result.get("timeout"))
                 break
-            busy, streak, reached, answered_at = None, 0, True, now
+            busy, streak, reached, answered, answered_at = None, 0, True, True, now
             identity = _wait_answered(window, client, identity)
             if adopting:
                 reported = {job_id for job_id in _retired_from_wait(result) if job_id not in requested}
@@ -2060,24 +2113,34 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
         end_early()
         return code
 
-    silent = timed_out and window.since is not None     # the deadline passed during an outage
+    elapsed = time.monotonic() - started
+    ends = deadline_at + WAIT_LOOK_S if timed_out and deadline_at is not None else None
+    outage = timed_out and window.since is not None     # the deadline passed during an outage
+    silent = outage or timed_out and not answered       # so the jobs' state isn't known
     if timed_out and busy is not None:
         note(f"{PROG} wait: the daemon was still busy ({busy}); the jobs are unaffected")
-    if silent:
+    if outage:
         note(f"{PROG} wait: the daemon has not answered for "
              f"{time.monotonic() - answered_at:.0f}s ({lost})")
+    unsure: set[str] = set()        # C-15.4: jobs the look below learned nothing about
+    if timed_out and not silent and not adopting and len(pending) > 1:
+        assert ends is not None
+        ended, unsure = _look_at_pending(client, pending, ends)
+        finished.update(ended)
+        pending -= set(ended)
+        timed_out = bool(pending)
     worst = report_finished()
     if finished:
-        _offer_waited(client, finished.values())
-    elapsed = time.monotonic() - started
+        _offer_waited(client, finished.values(), ends=ends)
     for job_id in sorted(pending):
+        unknown = silent or job_id in unsure
         if as_json:
-            emit({"job_id": job_id, "state": "unknown" if silent else "running", "timeout": True,
+            emit({"job_id": job_id, "state": "unknown" if unknown else "running", "timeout": True,
                   "waited_s": round(elapsed, 1)})
         else:
-            note(f"{PROG} wait: {job_id} " + ("not known to have ended" if silent else "still running")
+            note(f"{PROG} wait: {job_id} " + ("not known to have ended" if unknown else "still running")
                  + f" after {elapsed:.0f}s (timeout)")
-        worst = max(worst, int(Exit.WAIT_TIMEOUT))
+        worst = int(Exit.WAIT_TIMEOUT)      # a job is left, whatever the others came to
     if timed_out and not pending:
         # --mine and --last never seed `pending`, so a deadline that expires
         # before the daemon names a job is still a timeout, not success.
@@ -2090,8 +2153,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
         worst = max(worst, int(Exit.WAIT_TIMEOUT))
     if retired:
         note(_retired_note(retired))
-    if silent:
-        _wait_unknown(pending, mine, last)
+    if silent or unsure:
+        _wait_unknown(unsure or pending, mine, last)
     return worst
 
 
@@ -2113,7 +2176,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
 # --- runs (C-17.1, C-17.5) ----------------------------------------------------
 
-def _daemon_capabilities(client: Client) -> frozenset[str]:
+def _daemon_capabilities(client: Client, **kwargs: Any) -> frozenset[str]:
     """C-25.1: the capability names this daemon advertises.
 
     A daemon older than the `capabilities` op answers "unknown op" (the check
@@ -2121,7 +2184,7 @@ def _daemon_capabilities(client: Client) -> frozenset[str]:
     nothing. Any other failure is the daemon's to report and propagates.
     """
     try:
-        result = client.call("capabilities", {})
+        result = client.call("capabilities", {}, **kwargs)
     except DaemonError as exc:
         if protocol.UNKNOWN_OP in str(exc):
             return frozenset()
@@ -2397,7 +2460,7 @@ def _format_job(job: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _offer_waited(client: Client, jobs: Iterable[dict[str, Any]]) -> None:
+def _offer_waited(client: Client, jobs: Iterable[dict[str, Any]], *, ends: float | None = None) -> None:
     """C-15.3, C-15.9: after `wait` (or an attached `run`) has printed terminal
     results, mark its session's own pending notices for them `offered`, with
     transport `wait`, so no completion wake repeats a result the caller has
@@ -2420,10 +2483,13 @@ def _offer_waited(client: Client, jobs: Iterable[dict[str, Any]]) -> None:
                   and not isinstance(notice.get("notice_id"), bool)})
     if not ids:
         return
+    timeout = DEFAULT_TIMEOUT_S if ends is None else ends - time.monotonic()
+    if timeout <= 0:
+        return
     try:
         client.call("notice.mark", _asdict(protocol.NoticeMarkArgs(
             session_id=session, notice_ids=ids, state="offered", transport="wait")),
-            timeout=DEFAULT_TIMEOUT_S)
+            timeout=timeout)
     except (DaemonUnavailable, DaemonError, ProtocolError, OSError):
         pass
 
@@ -2528,8 +2594,13 @@ def cmd_runs_show(args: argparse.Namespace) -> int:
                     reasons = render.rejection_reasons(rejected, evaluation)
                     rejected.update(reason=reasons[0], reasons=reasons)
     emit(job)
-    for line in render.attempt_activity(rows_of(job.get("attempts"))):
+    attempts = rows_of(job.get("attempts"))
+    for line in render.attempt_activity(attempts):
         note(line)
+    for attempt in attempts:
+        if qos := attempt.get("qos"):
+            for line in render.launch_qos_lines(qos):
+                note(line)
     review_line = _review_line(job)
     if review_line:
         note(review_line)
@@ -4343,6 +4414,11 @@ def build_parser() -> argparse.ArgumentParser:
                             "admission.priority_callers (C-6.16) or the job has a live bump (C-6.25). When "
                             "admission.normal_qos is set, priority and other eligible callers share its "
                             "limit. See `why` for the decision")
+    p_run.add_argument("--disk-gb", type=float, metavar="N",
+                       help="For writers, state peak disk growth in decimal GB (batch field disk_gb). "
+                            "Read-only jobs default to a small booking (0.1 GB). "
+                            "Refused unless the policy sets a cap, admission.disk.max_stated_gb; N must be positive"
+                            " and within it.")
     p_run.add_argument("--for-session", metavar="ID",
                        help="count this job as session work while the named Claude Code session "
                             "(UUID) is live, without changing caller identity (C-6.28)")

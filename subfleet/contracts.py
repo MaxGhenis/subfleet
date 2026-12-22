@@ -96,6 +96,15 @@ class OutcomeClass(str, enum.Enum):  # C-9.2
     UNKNOWN = "unknown"
 
 
+#: C-9.2, C-15.1: what the notice, `wait` and `runs show` tell the caller of a job the
+#: provider's safeguard stopped. Until 2026-12-22 the Codex text said to reword the prompt
+#: and resubmit, and sessions did. A stop is not a clearance and has no route around it.
+CONTENT_FILTER_RULE = (
+    "Stopped by the provider's content filter. Nothing was cleared. Don't read its partial report, "
+    "reword it, rerun it or send it to another model. Post the job id to Fleet ops."
+)
+
+
 # D-WALL1, D-WALL-RETRY1: settled outside faults give back their provider time.
 # State and killed_by must also permit exclusion; a live or stopped attempt counts.
 WALL_EXEMPT_OUTCOME_CLASSES = (

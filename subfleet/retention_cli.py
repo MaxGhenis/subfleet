@@ -46,6 +46,10 @@ def add_verbs(sub) -> None:
                         help="estimate from N sampled jobs what retirement frees versus archives (read-only)")
     survey.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     offload = verbs.add_parser("offload", help="move settled archives' stored files and bundles to another volume")
+    offload.add_argument("--only", metavar="FILE@SHA256",
+                         help="required even for dry runs: absolute archive list path and full SHA-256")
+    offload.add_argument("--show-holds", action="store_true",
+                         help="include up to 100 held archive names per rule (default: counts only)")
     offload.add_argument("--cleared", type=Path, metavar="FILE",
                          help="required JSON object with repositories (Git common paths) and optional patterns")
     offload.add_argument("--to", type=Path, required=True, metavar="DIR",
@@ -174,15 +178,22 @@ def cmd_retention(args: argparse.Namespace) -> int:
 def _offload(root: Path, args: argparse.Namespace, as_json: bool) -> int:
     from . import retention_offload as rof
     from .cli import emit, fail, out
+    if getattr(args, "only", None) is None:
+        return fail(Exit.INVALID_INPUT, "retention offload: --only is required",
+                    only=None, not_listed=0, listed_missing=0)
     if args.limit is not None and args.limit < 1:
         return fail(Exit.INVALID_INPUT, "retention offload: --limit must be at least 1")
     if args.max_files is not None and args.max_files < 0:
         return fail(Exit.INVALID_INPUT, "retention offload: --max-files must be non-negative")
     try:
         report = rof.offload(root, args.to, cleared=args.cleared, limit=args.limit,
+                             only=args.only, show_holds=args.show_holds,
                              min_bytes=args.min_bytes, max_files=args.max_files,
                              keep_internal=args.keep_internal, dry_run=args.dry_run,
                              allow_unencrypted=args.allow_unencrypted)
+    except rof.InvalidOnly as exc:
+        return fail(Exit.INVALID_INPUT, f"retention offload: {exc}",
+                    only=None, not_listed=0, listed_missing=0)
     except OSError as exc:
         return fail(Exit.OPERATIONAL, f"retention offload: {exc}")
     failed = any(r.get("outcome") == "failed" for r in report["results"])
@@ -198,6 +209,8 @@ def _offload(root: Path, args: argparse.Namespace, as_json: bool) -> int:
         encrypted = {True: "encrypted", False: "not encrypted", None: "encryption unknown"}[t.get("encrypted")]
         out(f"target {t['dir']} on volume {t['name']} ({t['uuid']}), {t['fstype']}, {encrypted}, "
             f"{t['free']:,} B free")
+    out(f"only {report['only']['names']} names, not_listed {report['not_listed']}, "
+        f"listed_missing {report['listed_missing']}")
     for reason in report["refused"]:
         out(f"refused: {reason}")
     for rule, detail in report["screen"].items():

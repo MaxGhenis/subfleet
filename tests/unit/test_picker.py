@@ -54,6 +54,23 @@ def test_codex_uses_weekly_reset_order_and_preserves_input(policy):
     assert result["advisory"] is True
 
 
+@pytest.mark.parametrize("family,model", [("codex", "astra"), ("claude", "opus")])
+def test_picker_and_daemon_agree_on_near_equal_resets(policy, family, model):
+    """C-11.3, C-11.5: exact and unspecified model picks use the daemon's order."""
+    from subfleet.scheduler import evaluate
+
+    first, second = f"{family}-1", f"{family}-2"
+    policy["reserve"]["models"] = []
+    data = view([lane(first), lane(second)], [reading(first, .70, resets_at="2026-09-20T21:59:06Z"),
+                                             reading(second, .01, resets_at="2026-09-20T22:05:09Z")])
+    decision = evaluate(policy, data, {"pinned_model": model, "sandbox": "read-only"})
+    expected = decision.evaluations[0]["candidates"]
+    assert expected == [second, first]
+    for requested in (model, None):
+        result = picker.rank(policy, data, family=family, model=requested)
+        assert [row["lane_id"] for row in result["ranked"]] == expected
+
+
 def test_picker_and_why_explain_each_candidates_reserve_and_binding_window(policy, monkeypatch, capsys):
     """C-11.5: real decisions expose the scoped window that supplies the reset."""
     from dataclasses import asdict

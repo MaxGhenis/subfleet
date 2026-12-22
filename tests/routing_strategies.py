@@ -26,7 +26,7 @@ NOW = datetime(2026, 9, 26, 12, 0, 0, 400000, tzinfo=timezone.utc)
 LANE_IDS = ("claude-1", "claude-2", "claude-3", "codex-1", "codex-2")
 SPARE_LANES = ("claude-4", "codex-3")
 ACCOUNTS = ("a@example.invalid", "b@example.invalid", "c@example.invalid")
-SCOPES = ("account", "claude-opus-5-5", "claude-fable-5-1", "claude-sonnet-5", "claude-haiku-4-5-20251001",
+SCOPES = ("account", "claude-opus-5-6", "claude-fable-5-1", "claude-sonnet-5-6", "claude-haiku-5-5",
           "gpt-6-astra", "gpt-5.6-terra")
 ACTIVE = ("reserved", "starting", "running", "finalizing")
 ENDED = ("succeeded", "failed", "cancelled", "interrupted", "lost", "quarantined")

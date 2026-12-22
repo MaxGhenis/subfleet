@@ -77,7 +77,7 @@ remove inherited `CODEX_API_KEY` and `OPENAI_API_KEY`, matching daemon launches.
 `SUBFLEET_NO_AUTOPICK` requires an explicit home. Raw `exec resume` and `exec fork` also require their
 original `CODEX_HOME`; managed continuations use `subfleet resume JOB_ID`.
 
-Claude and Codex spend weekly capacity by earliest binding reset within the
+Claude and Codex spend weekly capacity by earliest binding reset band within the
 existing desktop, turn affinity, load band, Claude stranded and measured keys.
 The binding weekly window is the applicable account or model window with least
 headroom; its reset travels with it. Missing resets follow known ones, and a
@@ -93,7 +93,9 @@ do not exclude lanes or queue work:
 | `stall_notice_s` | `1800` | Flag a running attempt after this many quiet seconds if the provider has no live work among its descendants. Set a positive whole number of seconds. `null` disables the notice. |
 
 The two reserves are finite fractions in [0, 1]. After them, rank by earliest
-weekly reset, greater weekly headroom, fewer in-flight attempts, then lane id.
+weekly reset rounded to the nearest six hours UTC, greater weekly headroom,
+earlier exact reset, fewer in-flight attempts, then lane id. The bands change
+at 03:00, 09:00, 15:00 and 21:00 UTC, even for resets seconds apart.
 `pick --all` and `why` show reserve class, weekly reset/headroom, five-hour
 headroom and reading age; JSON includes scoped model details. Probe cycles read
 idle and busy lanes through no-turn sensors; busy reads hold no slot lease.

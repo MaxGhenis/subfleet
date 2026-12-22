@@ -17,7 +17,7 @@ from subfleet.adapters import codex as codex_module
 from subfleet.adapters.base import AdapterError
 from subfleet.adapters.codex import CodexAdapter
 from subfleet.contracts import (
-    Attestation, ClockSource, Credential, ExitInfo, JobSpec, Lane, LaneOwner,
+    CONTENT_FILTER_RULE, Attestation, ClockSource, Credential, ExitInfo, JobSpec, Lane, LaneOwner,
     Launch, Outcome, OutcomeClass, Sandbox,
 )
 
@@ -407,6 +407,8 @@ CYBER_FLAGS = (
     "If you're doing authorized security work, apply for Daybreak access before retrying.",
     "This request was flagged for possible cyber risk",
 )
+USAGE_POLICY_FLAG = ("Invalid prompt: your prompt was flagged as potentially violating our usage policy. "
+                     "Please try again with a different prompt.")
 SURROUNDING = st.text(alphabet=st.characters(categories=("Ll", "Lu", "Nd", "Zs", "Po")), max_size=60)
 CASES = st.sampled_from((str, str.lower, str.upper))
 
@@ -423,12 +425,41 @@ def test_cli_diagnostics_naming_those_words_are_not_refusals(tmp_path, line):
     assert outcome.cls != OutcomeClass.CONTENT_FILTER
 
 
-def test_a_content_filter_refusal_asks_for_a_reworded_prompt(tmp_path):
-    """C-4.5 invariant 39: the outcome detail, which the caller's notice carries, says to reword."""
+def test_a_content_filter_refusal_tells_the_caller_to_stop(tmp_path):
+    """C-4.5 invariant 39: the outcome detail, which the caller's notice and `wait` carry, gives the
+    whole rule. It used to say to reword the prompt and resubmit it (2026-12-22)."""
     launch = _events(tmp_path, {"type": "turn.failed", "error": {"message": CYBER_FLAGS[0]}})
     outcome = CodexAdapter().classify(tmp_path, launch, _exit())
     assert outcome.cls == OutcomeClass.CONTENT_FILTER
-    assert "reword" in outcome.detail and "not retried" in outcome.detail
+    assert outcome.detail == CONTENT_FILTER_RULE
+    for words in ("Nothing was cleared", "Don't read its partial report", "reword it", "rerun it",
+                  "send it to another model", "Post the job id to Fleet ops"):
+        assert words in CONTENT_FILTER_RULE
+    assert "resubmit" not in CONTENT_FILTER_RULE
+
+
+@pytest.mark.parametrize("failed", [
+    {"type": "turn.failed", "error": {"message": USAGE_POLICY_FLAG}},
+    {"type": "error", "message": USAGE_POLICY_FLAG},
+    {"type": "turn.failed", "error": {"message": json.dumps(
+        {"error": {"message": USAGE_POLICY_FLAG, "code": "invalid_prompt"}})}},
+])
+def test_a_usage_policy_flag_is_a_content_filter_refusal(tmp_path, failed):
+    """C-9.2: "your prompt was flagged as potentially violating our usage policy" was recorded as
+    `unknown`, so its caller did not know the provider had stopped it (2026-12-15)."""
+    outcome = CodexAdapter().classify(tmp_path, _events(tmp_path, failed), _exit(1))
+    assert outcome.cls == OutcomeClass.CONTENT_FILTER
+    assert outcome.detail == CONTENT_FILTER_RULE and outcome.closure is None
+
+
+@pytest.mark.parametrize("line", [
+    "warning: cache entry flagged as potentially violating the size budget",
+    "Error loading config /Users/someone/usage policy/config.toml: permission denied",
+])
+def test_diagnostics_that_share_the_usage_policy_words_are_not_refusals(tmp_path, line):
+    """C-9.2: only a flagged prompt, request, content, input or message is a refusal."""
+    outcome = CodexAdapter().classify(tmp_path, _events(tmp_path, stderr=line + "\n"), _exit())
+    assert outcome.cls != OutcomeClass.CONTENT_FILTER
 
 
 @settings(deadline=None)  # each example writes and reads files; the deadline measured load, not the property

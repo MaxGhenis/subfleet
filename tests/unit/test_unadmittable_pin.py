@@ -362,7 +362,7 @@ def test_c11_8_what_a_wait_ends_is_not_standing():
     """Capacity comes back by itself: a slot, a reading, the floor, a closure within the horizon."""
     assert reasons(one_lane(lane_row("claude-9"))) is None
     assert reasons(one_lane(lane_row("claude-9"), closures=[closure(FAR)])) is None             # at the horizon: a wait
-    assert reasons(one_lane(lane_row("claude-9"), closures=[closure(3 * 86400, "claude-opus-5-5",
+    assert reasons(one_lane(lane_row("claude-9"), closures=[closure(3 * 86400, "claude-opus-5-6",
                                                                      "provider-limit")])) is None
     assert reasons(one_lane(lane_row("claude-9", desktop=1), in_use=False)) is None          # not in use: a candidate
     # An expired token latches the slot, but the heal the timers have yet to try may renew it (C-23.47).

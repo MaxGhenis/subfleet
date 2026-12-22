@@ -26,7 +26,10 @@ and deaths at each durable write, and check:
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import io
 import json
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -36,6 +39,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
 from subfleet import cli
+from subfleet.gate import cli as gate_cli
 from subfleet.gate.merge import MergeActions
 from subfleet.gate.service import RECOVERING, GateService, dispatch
 from tests.fake.test_gate_end_to_end import arguments, finish, wire
@@ -420,6 +424,79 @@ def test_d1_a_job_of_another_kind_or_round_is_not_adopted(column, value):
         assert world.core._gate_service._load(world.gate_id)["rounds"][-1]["peer_run_id"] is None
 
 
+@contextlib.contextmanager
+def submit_errs_after_its_commit():
+    """A round prepared and not yet submitted, in a daemon whose submit commits the job
+    and then can't read back the manifest it wrote (one I/O error, not a crash)."""
+    with gate_world("plan", ("after", "round-prepared")) as world:
+        read, errors = world.core._read_json, [OSError(5, "Input/output error")]
+
+        def _read_json(path):
+            if errors and Path(path).name == "manifest.json":
+                raise errors.pop()
+            return read(path)
+        world.core._read_json = _read_json
+        assert world.core.store.query("SELECT * FROM jobs") == []
+        yield world
+        assert not errors
+
+
+def test_d1_an_error_after_the_peer_job_committed_leaves_its_gate_the_job():
+    """The submit raised and its job is real: the round names that job and follows it,
+    where it had ended blocked (4, at every later poll) with the job left running."""
+    with submit_errs_after_its_commit() as world:
+        answer = world.poll()
+        job, = world.core.store.query("SELECT * FROM jobs")
+        assert (answer["code"], answer["job_id"]) == (None, job["job_id"]), answer
+        final = world.drain()
+        assert final["code"] == 0, final
+        world.check_d1_to_d3()
+        world.check_d4(final)
+
+
+def test_d1_a_look_up_that_fails_leaves_the_round_open_for_the_next_poll():
+    """The submit raised and the store could not say whether its job committed: nothing
+    is journaled, so nothing is forgotten. A next poll whose own look-up fails submits
+    nothing and leaves the round as it was, and the one after it finds the job."""
+    with submit_errs_after_its_commit() as world:
+        store, before = world.core.store, world.transitions()
+        one, failures = store.one, ["after the submit", "at the next poll"]
+        submitted = []
+
+        def lossy(sql, params=()):
+            if sql.startswith("SELECT job_id FROM jobs WHERE request_id=?") and submitted and failures:
+                raise sqlite3.OperationalError(f"disk I/O error {failures.pop(0)}")
+            return one(sql, params)
+        submit = world.core.submit
+        world.core.submit = lambda args: submitted.append(args) or submit(args)
+        store.one = lossy
+        rc, line = poll_command(world)
+        assert rc == 1 and "Input/output error" in line and "could not look up" in line, line
+        with pytest.raises(sqlite3.OperationalError):       # the wire's code 1; the CLI names the resume
+            world.poll()
+        assert not failures and world.transitions() == before
+        job, = store.query("SELECT * FROM jobs")
+        assert world.poll()["job_id"] == job["job_id"] and len(submitted) == 1
+        final = world.drain()
+        assert final["code"] == 0, final
+        world.check_d1_to_d3()
+
+
+def test_a_submission_refused_before_a_job_exists_blocks_the_round():
+    """No job carries the round's request id, so the round was refused: blocked, with
+    the refusal, and no later poll submits it again."""
+    with gate_world("plan", ("after", "round-prepared")) as world:
+        def refuse(args):
+            raise ValueError("no lane may run this")
+        world.core.submit = refuse
+        answer = world.poll()
+        assert (answer["code"], answer["status"]) == (4, "blocked"), answer
+        assert answer["message"] == "peer submission failed: no lane may run this"
+        del world.core.submit
+        assert world.poll() == answer and world.core.store.query("SELECT * FROM jobs") == []
+        world.check_d4(answer)
+
+
 @pytest.mark.parametrize("kind, flags", [("plan", "--expect-sha256 SHA256"),
                                          ("pr", "--expect-head HEAD --expect-base BASE")])
 def test_a_start_that_died_before_its_round_answers_a_code_not_none_for_ever(kind, flags):
@@ -452,6 +529,98 @@ def test_d3_a_daemon_killed_during_the_merge_never_merges_again(landed):
         world.check_d4(final)
 
 
+@contextlib.contextmanager
+def approved_and_unanswered(kind: str):
+    """A `proceed` gate whose daemon died after it journaled `completed`: the approval is
+    on record and its caller never read it."""
+    with gate_world(kind) as world:
+        state = world.core._gate_service._load(world.gate_id)
+        if state["on_agreement"] == "merge":
+            state["on_agreement"] = "proceed"           # as `gate pr` without --on-agreement
+            world.core._gate_service._save(state, "proceed")
+        world.finish_peer()
+        world.deaths.armed = ("after", "completed")
+        assert world.poll() is None and world.died == 1
+        yield world
+
+
+def poll_command(world: World) -> tuple[int, str]:
+    """`subfleet gate poll` against the world's daemon: its exit and its one line."""
+    class Client:
+        def call(self, op, args, **_):
+            return dispatch(world.core, op, args)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = gate_cli.run(cli.build_parser().parse_args(["gate", "poll", world.gate_id]),
+                          client=Client(), root=world.core.root, poll_interval=0)
+    return rc, out.getvalue()
+
+
+def test_c23_8_a_poll_answers_an_approval_only_for_the_plan_it_approved():
+    """The plan changed between the approval and the poll that reads it: 4, naming both
+    revisions, and nothing of the gate's record changes, so the approved plan put back
+    is approved again. An unread plan is not taken for an unchanged one: 1."""
+    with approved_and_unanswered("plan") as world:
+        state = world.core._gate_service._load(world.gate_id)
+        plan, approved = Path(state["locator"]["path"]), state["rounds"][-1]["revision"]["sha256"]
+        body, before = plan.read_bytes(), world.snapshot()
+        plan.write_bytes(body + b"One more step.\n")
+        changed = hashlib.sha256(plan.read_bytes()).hexdigest()
+        assert poll_command(world) == (4, f"subfleet gate: {world.gate_id} · blocked — "
+                                          f"approved plan sha256 {approved}, but the artifact is now plan "
+                                          f"sha256 {changed}, which this gate has not approved\n")
+        plan.unlink()
+        rc, line = poll_command(world)
+        assert rc == 1 and f"approved plan sha256 {approved}, but" in line and "cannot read plan" in line, line
+        assert "completed" not in line
+        plan.write_bytes(body)
+        assert poll_command(world) == (0, f"subfleet gate: {world.gate_id} · completed — "
+                                          f"approved plan sha256 {approved}\n")
+        assert world.snapshot() == before
+        assert world.core._gate_service._load(world.gate_id) == state
+
+
+def test_c23_8_a_poll_answers_an_approval_only_for_the_pr_revision_it_approved():
+    """The same for a pull request gate that only proceeds: a new head or base is 4, a
+    pull request that can't be read is 1, and the poll runs no command but reads."""
+    with approved_and_unanswered("pr") as world:
+        before = world.snapshot()
+        world.runner.metadata["baseRefOid"] = "d" * 40
+        rc, line = poll_command(world)
+        assert rc == 4 and f"base {BASE}, but the artifact is now" in line and f"base {'d' * 40}" in line, line
+        world.runner.view_available = False
+        rc, line = poll_command(world)
+        assert rc == 1 and "could not be confirmed" in line and "completed" not in line, line
+        world.runner.metadata["baseRefOid"], world.runner.view_available = BASE, True
+        assert poll_command(world) == (0, f"subfleet gate: {world.gate_id} · completed — approved "
+                                          f"example/project#42 head {HEAD} base {BASE}\n")
+        assert world.snapshot() == before and not world.runner.writes
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_c23_8_completed_poll_ignores_checkout(changed):
+    with approved_and_unanswered("pr") as world:
+        if changed:
+            world.runner.metadata["headRefOid"] = "e" * 40
+        else:
+            world.runner.dirty = " M file"
+        rc, line = poll_command(world)
+        assert rc == (4 if changed else 0) and HEAD in line
+        if changed:
+            assert "e" * 40 in line
+
+
+def test_c23_8_a_gate_that_merged_keeps_its_answer():
+    """The merge was verified when it landed and moves the base itself, so later polls
+    answer it from the record and read nothing."""
+    with gate_world("pr") as world:
+        final = world.drain()
+        assert (final["code"], final["status"]) == (0, "completed")
+        world.runner.metadata["headRefOid"] = "d" * 40
+        commands = len(world.runner.commands)
+        assert world.poll() == final and len(world.runner.commands) == commands
+
+
 @pytest.mark.parametrize("death", _DEATHS)
 def test_d6_one_death_at_each_durable_write(death):
     """Every durable write of a plan gate and a merge gate, with the daemon dying
@@ -482,3 +651,37 @@ def test_d5_a_recovering_daemon_answers_without_touching_the_gate():
         world.finish_peer()
         world.recovering_poll()
         assert world.drain()["code"] == 0
+
+
+def test_c6_2_plan_names_the_gate_after_submit_and_lookup_fail(tmp_path, monkeypatch, capsys):
+    core = build_core(tmp_path, monkeypatch)
+    plan = tmp_path / "plan.md"
+    plan.write_text("Test plan")
+    submit = core.submit
+
+    from tests.fake.test_gate_end_to_end import FakeClient
+    client = FakeClient(core)
+
+    def lose_lookup(args):
+        raise sqlite3.OperationalError("lookup lost")
+
+    def lose_reply(args):
+        submit(args)
+        core._gate_service._peer_job = lose_lookup
+        raise OSError("reply lost")
+
+    try:
+        monkeypatch.setattr(core, "submit", lose_reply)
+        assert gate_cli.run(arguments(plan), client=client, root=core.root) == 1
+        out, err = capsys.readouterr()
+        assert "reply lost" in out and "lookup lost" in out
+        job, = core.store.query("SELECT job_id, request_id FROM jobs")
+        gate_id = job["request_id"].split(":")[1]
+        assert f"resume with: subfleet gate poll {gate_id}" in err
+        del core._gate_service._peer_job
+        args = cli.build_parser().parse_args(["gate", "poll", gate_id])
+        assert gate_cli.run(args, client=client, root=core.root, poll_interval=0) == 0
+        assert client.jobs == [job["job_id"]]
+        assert len(core.store.query("SELECT job_id FROM jobs")) == 1
+    finally:
+        core.store.close()

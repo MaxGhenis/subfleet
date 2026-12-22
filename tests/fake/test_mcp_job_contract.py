@@ -79,6 +79,22 @@ def observe_launch(daemon, attempt, monkeypatch, *, resume=False):
     return seen[0]
 
 
+@pytest.mark.parametrize("peak,amount", [(None, 1_500_000_000), (2.25, 2_250_000_000)])
+def test_writer_booking_keeps_mcp_servers(mcp_daemon, monkeypatch, peak, amount):
+    daemon, harness, _ = mcp_daemon
+    daemon.policy["admission"]["disk"].update(enabled=True, max_stated_gb=50)
+    monkeypatch.setattr("subfleet.disk.free_bytes", lambda path: 46_000_000_000)
+    args = submit_args(harness, mcp_servers=["selected"], disk_gb=peak)
+    job = daemon.dispatch("submit", args)["job_id"]
+    raw = daemon.store.one("SELECT * FROM jobs WHERE job_id=?", (job,))
+    assert module.scheduler.job_mcp_servers(raw) == ("selected",)
+    daemon._admit()
+    attempt, = daemon.store.list_attempts(job)
+    assert daemon._disk.reserved_bytes == amount
+    assert json.loads(attempt["evidence_json"])["disk_reservation"]["bytes"] == amount
+    assert observe_launch(daemon, attempt, monkeypatch).mcp_servers == ("selected",)
+
+
 def test_c12_9_submit_freezes_only_named_entries_and_show_records_opt_in(mcp_daemon):
     daemon, harness, project = mcp_daemon
     args = submit_args(harness, mcp_servers=["second", "selected", "selected"])

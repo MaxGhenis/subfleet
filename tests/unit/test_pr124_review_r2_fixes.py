@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_active_astra_only_catalog_publishes_fallback(svc, hard_claude):
     policy = {"models": {"astra": {"provider": "codex", "id": "gpt-6-astra"}}}
     if hard_claude:
-        policy["models"]["opus"] = {"provider": "claude", "id": "claude-opus-5-5"}
+        policy["models"]["opus"] = {"provider": "claude", "id": "claude-opus-5-6"}
         policy.update(tiers=["hard"], chains={"build": ["opus"]})
     svc.daemon.policy = policy
     result = svc.handle("models.list", {"provider": "codex"}, None)

@@ -494,6 +494,16 @@ def test_c15_4_a_timeout_on_a_healthy_daemon_says_nothing_about_the_daemon(fake,
     assert 1 <= fake.polls() <= 2 and only_waits_for(fake, [JOB])   # 1 if the first answer came late
 
 
+def test_c15_4_a_one_second_timeout_hears_from_a_healthy_daemon(fake, capsys):
+    """The wait asked the daemon to hold its first poll for a second and left before
+    the second was up, so it said `running` of a job it had heard nothing about."""
+    fake.start(original_process())
+    assert wait(JOB, "--timeout", "1") == int(Exit.WAIT_TIMEOUT)
+    assert fake.answered >= 1 and fake.requests[0]["args"]["deadline_s"] == 0
+    err = capsys.readouterr().err
+    assert f"{JOB} still running after 1s (timeout)" in err and daemon_lines(err) == []
+
+
 def test_c15_4_a_starved_daemon_that_answers_too_late_does_not_end_the_wait(fake, capsys, monkeypatch):
     """D-DS1, 2026-10-10 22:28Z to 22:32Z: with load1 about 465 on 18 CPUs the daemon
     took each poll and answered none within the 75 s budget ("no response from the
@@ -574,6 +584,29 @@ def test_c15_4_the_hook_rides_out_a_restart_silently(fake, monkeypatch):
     assert only_waits_for(fake, [JOB])
 
 
+def test_c15_2_the_hook_never_announces_a_job_it_was_not_waiting_for():
+    """An answer after a reconnect that names only another job. The hook claimed that
+    job's notice and printed it. It now asks again for its own."""
+    clock, asked = Clock(), []
+    replies = [ResponseLost(LOST), {"jobs": OUTSIDERS}, {"jobs": [*OUTSIDERS, {"job_id": JOB, "state": "failed"}]}]
+
+    def call(op, args, **kwargs):
+        asked.append((op, args.get("job_id")))
+        if op == "notice.pending":
+            return {"notices": [{"job_id": args["job_id"], "notice_id": 1, "text": f"{args['job_id']} failed"}]}
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    stderr = io.StringIO()
+    client = SimpleNamespace(call=call, root=Path("."), timeout=15)
+    assert hooks._wait_and_deliver(client, "s-1", JOB, 300.0, stderr=stderr,
+                                   now=clock.monotonic, sleep=clock.sleep) == 2
+    assert stderr.getvalue() == f"{JOB} failed\n"
+    assert asked == [("wait", None)] * 3 + [("notice.pending", JOB)]
+
+
 def test_c15_4_the_hook_gives_up_quietly_after_the_window(fake, monkeypatch):
     monkeypatch.setattr(client_module, "RESTART_WINDOW_S", 1.0)
     fake.start(original_process())
@@ -591,6 +624,56 @@ def test_c15_4_the_hook_gives_up_quietly_after_the_window(fake, monkeypatch):
     joined()
     # It asked again for the whole window (before D-WT1 it returned at the first loss).
     assert 1.0 <= time.monotonic() - started <= 1.0 + 1.0 + 2.0
+    assert fake.polls() == 1 and stderr.getvalue() == ""
+
+
+def suspend_in_preflight(monkeypatch, check: int, seconds: float, then=lambda: None):
+    """Stop this process for `seconds` in its `check`th look at the lock, before that
+    poll is sent (a battery guard's SIGSTOP): the client's clock jumps past its budget."""
+    skipped, checks = [0.0], []
+
+    def check_available(self, *, deadline_at=None):
+        checks.append(deadline_at)
+        if len(checks) == check:
+            skipped[0] += seconds
+            then()
+    monkeypatch.setattr(Client, "check_available", check_available)
+    monkeypatch.setattr(client_module, "_clock", lambda: time.monotonic() + skipped[0])
+    return checks
+
+
+def test_c15_4_a_poll_that_was_never_sent_is_asked_again(fake, monkeypatch, capsys):
+    """The wait had reached the daemon and then slept through one poll's budget before
+    sending it. It ended with exit 1, though the daemon had answered all along."""
+    fake.hold = 0
+    fake.start(original_process())
+    checks = suspend_in_preflight(monkeypatch, 2, POLL_BUDGET_S + 1,
+                                  lambda: fake.states.update({JOB: ("failed", 3)}))
+    assert wait(JOB) == 3
+    assert len(checks) == 3 and fake.polls() == 2 and only_waits_for(fake, [JOB])
+    assert daemon_lines(capsys.readouterr().err) == []
+
+
+def test_c15_4_a_first_poll_that_was_never_sent_still_ends_the_wait(fake, monkeypatch, capsys):
+    fake.start(original_process())
+    checks = suspend_in_preflight(monkeypatch, 1, POLL_BUDGET_S + 1)
+    assert wait(JOB) == int(Exit.OPERATIONAL)
+    assert len(checks) == 1 and fake.polls() == 0
+    assert "deadline elapsed before sending" in capsys.readouterr().err
+
+
+def test_c15_4_the_hook_asks_again_after_a_poll_that_was_never_sent(fake, monkeypatch):
+    delivered = []
+    monkeypatch.setattr(hooks, "_deliver",
+                        lambda client, session, job, stderr, **kwargs: delivered.append(job) or 2)
+    fake.states[JOB] = ("succeeded", 0)
+    fake.start(original_process())
+    checks = suspend_in_preflight(monkeypatch, 1, WAIT_POLL_MAX_S + 11)
+    now, stderr = client_module._clock, io.StringIO()
+    client = Client(fake.root, verify_lock=False)
+    assert hooks._wait_and_deliver(client, "s-1", JOB, now() + 595, stderr=stderr,
+                                   now=now, sleep=time.sleep) == 2
+    assert [job["job_id"] for job in delivered] == [JOB] and len(checks) == 2
     assert fake.polls() == 1 and stderr.getvalue() == ""
 
 
@@ -762,6 +845,31 @@ def test_c15_4_an_answer_just_after_the_restart_window_counts(monkeypatch, capsy
     assert f"{JOB} SUCCEEDED" in err and "restart window" not in err
 
 
+@pytest.mark.parametrize("late, code", [(DaemonError(2, f"unknown job {JOB}", "check the id"), 2),
+                                        (busy_answer(), 0)], ids=["refused", "busy"])
+def test_c15_4_a_refusal_or_busy_just_after_the_restart_window_counts(monkeypatch, capsys, late, code):
+    """Both are answers. The wait gave up on the outage they had just ended: an unknown
+    job exited 69 and not 2, and a daemon back but busy was reported as gone."""
+    clock, done = Clock(), {"jobs": [{"job_id": JOB, "state": "succeeded", "rc": 0}]}
+    replies = iter([ResponseLost(LOST), late, done])
+
+    def call(op, args, *, timeout, **kwargs):
+        reply = next(replies)
+        if reply is late:
+            clock.sleep(timeout + .01)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(client_module, "RESTART_WINDOW_S", 3.0)
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    assert cli.wait_jobs(SimpleNamespace(), [JOB], timeout=None) == code
+    err = capsys.readouterr().err
+    assert clock.now > 3 and "restart window" not in err and "state is unknown" not in err
+    assert LINE.findall(err) == ([] if code else ["answered again"])
+
+
 def test_c15_4_a_timeout_during_an_outage_does_not_say_running(monkeypatch, capsys):
     """The daemon went silent before the deadline, so the wait doesn't know."""
     code, _ = scripted_wait(monkeypatch, [STILL_RUNNING, unavailable(FileNotFoundError(2, "gone"))], timeout=20)
@@ -782,6 +890,18 @@ def test_c15_4_a_json_timeout_during_an_outage_says_unknown(monkeypatch, capsys,
     code, _ = scripted_wait(monkeypatch, [{"timeout": True}], ids=ids, timeout=20, json=True, **options)
     row = json.loads(capsys.readouterr().out)
     assert code == 124 and row["state"] == "running"
+
+
+@pytest.mark.parametrize("reached", [False, True])
+@pytest.mark.parametrize("timeout", [0, 3])
+def test_c15_4_a_timeout_before_any_answer_says_unknown(monkeypatch, capsys, timeout, reached):
+    """No poll was answered, so `running` was made up. A poll cut by `--timeout` is still
+    no outage, so nothing is said of the daemon."""
+    code, polls = scripted_wait(monkeypatch, [ResponseLost(LOST)], timeout=timeout, reached=reached, json=True)
+    out, err = capsys.readouterr()
+    assert code == 124 and len(polls) == bool(timeout)
+    assert json.loads(out)["state"] == "unknown" and json.loads(out)["timeout"] is True
+    assert err == f"subfleet wait: the job's state is unknown. Check with subfleet runs show {JOB}\n"
 
 
 @pytest.mark.parametrize("options, check", [({"last": True}, "subfleet runs --last 1"),
@@ -820,11 +940,12 @@ def test_c15_4_a_raw_socket_error_ends_by_saying_the_state_is_unknown(monkeypatc
 def test_c15_4_an_answer_just_after_the_deadline_ends_the_outage(monkeypatch, capsys, late):
     """The answer is too late to change what the wait returns, but the daemon isn't silent."""
     replies = iter([STILL_RUNNING, unavailable(FileNotFoundError(2, "gone")), late])
-    clock = Clock()
+    clock, polls = Clock(), []
 
     def call(op, args, *, timeout, **kwargs):
         reply = next(replies)
-        if reply is late:
+        polls.append(op)
+        if len(polls) == 3:         # by count: a late STILL_RUNNING is also the first reply
             clock.now += timeout + 0.1
         if isinstance(reply, Exception):
             raise reply
@@ -834,8 +955,27 @@ def test_c15_4_an_answer_just_after_the_deadline_ends_the_outage(monkeypatch, ca
     monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
     code = cli.wait_jobs(SimpleNamespace(json=True), (JOB,), timeout=20)
     out, err = capsys.readouterr()
-    assert code == 124 and json.loads(out)["state"] == "running"
+    assert code == 124 and polls == ["wait"] * 3 and json.loads(out)["state"] == "running"
     assert "has not answered" not in err and "state is unknown" not in err
+
+
+@pytest.mark.parametrize("reply, state", [
+    ({"timeout": False, "jobs": [{"job_id": JOB, "state": "succeeded", "rc": 0}]}, "unknown"),
+    (STILL_RUNNING, "running")], ids=["ended", "running"])
+def test_c15_4_a_first_answer_after_the_deadline_keeps_only_what_it_said(monkeypatch, capsys, reply, state):
+    """`running` is reported only if the late answer said so; of one that reports an end it would be false."""
+    clock, polls = Clock(), []
+
+    def call(op, args, *, timeout, **kwargs):
+        polls.append(op)
+        clock.now += timeout + 0.1
+        return reply
+
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    code = cli.wait_jobs(SimpleNamespace(json=True), (JOB,), timeout=20)
+    out, _ = capsys.readouterr()
+    assert code == 124 and polls == ["wait"] and json.loads(out)["state"] == state
 
 
 def test_c15_3_a_refused_wait_marks_the_results_it_printed(monkeypatch, capsys):
@@ -899,10 +1039,40 @@ def test_c15_4_refusal_diagnosis_uses_the_wait_deadline(monkeypatch, capsys):
         return False
 
     monkeypatch.setattr(cli, "time", clock)
-    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call, lock_holder_alive=probe))
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(
+        call=call, lock_info=lambda: {"pid": 4000}, lock_holder_alive=probe))
     assert cli.wait_jobs(SimpleNamespace(), [JOB], timeout=1.0) == 124
     assert probes == [1.0] and polls == ["wait", "wait"] and clock.now == 1.0
     assert "restart window" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("overtaken", [False, True, None], ids=["same-daemon", "overtaken", "missing_identity"])
+def test_c16_7_busy_is_the_answer_of_the_daemon_that_was_asked(monkeypatch, capsys, overtaken):
+    """A daemon answers busy and stops, and its successor takes the lock before the wait
+    reads it. The successor lives and never listens. Taken for the busy daemon's full
+    backlog, its refusals held a wait with no `--timeout` for ever. The same daemon's
+    backlog is still no outage, however long it lasts."""
+    clock, holder, polls = Clock(), [None if overtaken is None else 4000], []
+
+    def call(op, args, **kwargs):
+        polls.append(op)
+        clock.now += EPS
+        assert clock.now < 400, "still asking a daemon that never listened"
+        if len(polls) == 1:
+            holder[0] = None if overtaken is None else holder[0] + overtaken
+            raise busy_answer()
+        if not overtaken and clock.now > 350:
+            return {"jobs": [{"job_id": JOB, "state": "succeeded", "rc": 0}]}
+        raise unavailable(ConnectionRefusedError(61, "Connection refused"))
+
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(
+        call=call, lock_info=lambda: {"pid": holder[0]}, lock_holder_alive=lambda **kw: True))
+    code = cli.wait_jobs(SimpleNamespace(), [JOB], timeout=None)
+    err = capsys.readouterr().err
+    outage = overtaken is not False
+    assert code == (69 if outage else 0) and ("restart window" in err) == outage
+    assert clock.now == pytest.approx(300, abs=2) if outage else clock.now > 350
 
 
 class ModelDaemon:
@@ -920,6 +1090,8 @@ class ModelDaemon:
     or wedged daemon). An answer that would come after the caller's transport
     budget is lost (C-16.3). Each call is logged as (time after it, kind,
     `daemon.lock` generation, whether every requested job has been reported).
+    The look at a timed-out wait's jobs is not a poll, so it takes no step and is
+    kept in `looks`: the `lost` and `gone` tails leave it unanswered.
     """
 
     def __init__(self, clock: Clock, script, tail: str, alive, outcomes, requested,
@@ -934,6 +1106,7 @@ class ModelDaemon:
         self.calls: list[tuple[str, dict, object, object]] = []
         self.log: list[tuple[float, str, int, bool]] = []
         self.tail_started: float | None = None
+        self.looks: list[str] = []
 
     def lock_info(self) -> dict:
         return {"pid": 4000 + self.generation, "proc_start": "Sat Oct 10 09:00:00 2026"}
@@ -951,6 +1124,8 @@ class ModelDaemon:
 
     def call(self, op, args=None, *, timeout=None, retry_busy=None, request_id=""):
         args = dict(args or {})
+        if op == "capabilities" or self.looks:
+            return self._look(op, args, timeout, retry_busy)
         self.calls.append((op, args, retry_busy, timeout))
         index = len(self.log)
         if index < len(self.script):
@@ -988,6 +1163,25 @@ class ModelDaemon:
         self._record("answer")
         return {"jobs": [dict(row) for row in rows] + (OUTSIDERS if self.outsiders else []),
                 "timeout": not rows}
+
+
+    def _look(self, op, args, timeout, retry_busy):
+        assert retry_busy is False and 0 < timeout <= cli.WAIT_LOOK_S
+        self.looks.append(op)
+        if self.tail == "gone":
+            raise unavailable(FileNotFoundError(2, "No such file or directory"))
+        if self.tail == "lost":
+            self.clock.now += timeout
+            raise ResponseLost(LOST, op=op)
+        if op == "capabilities":
+            return {"capabilities": []}
+        if op == "list":
+            assert args == {"running": True}
+            return {"jobs": [{"job_id": job_id, "state": "running"} for job_id in self.requested
+                             if job_id not in self.ended]}
+        assert args["job_ids"] == sorted(set(args["job_ids"]) & set(self.ended))
+        self.reported.update(args["job_ids"])
+        return {"jobs": [dict(self.ended[job_id]) for job_id in args["job_ids"]], "timeout": False}
 
 
 FAILED_CONNECT = {"refused": REFUSED, "respawned": REFUSED, "gone": GONE}
@@ -1119,7 +1313,9 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
     for op, args, retry_busy, _budget in model.calls:
         assert op == "wait" and retry_busy is False
         assert set(args["job_ids"]) <= set(requested) and args["mine"] is None and not args["last"]
-        assert 1 <= args["deadline_s"] <= WAIT_POLL_MAX_S
+        assert 0 <= args["deadline_s"] <= WAIT_POLL_MAX_S
+    if "still running" in err:
+        assert "answer" in [kind for _at, kind, *_ in model.log]
 
     # W3: the wait stopped at the first poll the rule stops at, never before (it asked
     # again inside the window) and never after.
@@ -1137,7 +1333,7 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
         rows = [model.ended[job_id] for job_id in requested if job_id in model.reported]
         exits = [cli.exit_for_job(row, quiet=True) for row in rows]
         missing = [job_id for job_id in requested if job_id not in model.reported]
-        assert code == max(exits + ([int(Exit.WAIT_TIMEOUT)] if missing else [])), (code, verdicts)
+        assert code == (int(Exit.WAIT_TIMEOUT) if missing else max(exits)), (code, verdicts)
         if missing:
             # W2: 124 only once `--timeout` has passed; and then the closing lines.
             assert timeout is not None and elapsed >= timeout - 1e-9
@@ -1148,7 +1344,14 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
                 lines.append(f"subfleet wait: the daemon has not answered for "
                              f"{elapsed - expected['answered_then']:.0f}s ({reason})")
         else:
-            assert verdicts[last] == "answer" and model.log[last][3]
+            assert model.looks or verdicts[last] == "answer" and model.log[last][3]
+    # The look: once, by a wait out of time with several jobs left, and never in an
+    # outage. After it no job that has ended is called running.
+    assert model.looks in ([], ["capabilities"], ["capabilities", "list"], ["capabilities", "list", "wait"])
+    if model.looks:
+        assert elapsed >= timeout and count > 1 and expected["failing"] is None
+    if count > 1:
+        assert not [job_id for job_id in model.ended if f"{job_id} still running" in err], err
     if code == 0:
         assert all(model.ended.get(job_id, {}).get("state") == "succeeded" and job_id in model.reported
                    for job_id in requested)
@@ -1160,7 +1363,8 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
 
     # W2: `--timeout` bounds every path.
     if timeout is not None:
-        assert elapsed <= timeout + 1e-9, (elapsed, timeout)
+        look = cli.WAIT_LOOK_S if model.looks else 0
+        assert elapsed <= timeout + look + 1e-9, (elapsed, timeout)
     # W3: every outage is bounded, even if the next poll would have succeeded.
     end = None
     for (at, *_), verdict in zip(model.log, verdicts):

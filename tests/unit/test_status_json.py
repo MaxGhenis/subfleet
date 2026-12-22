@@ -231,7 +231,7 @@ def test_c29_6_conversations_section_groups_live_turns_by_conversation():
             _turn("t-old-1", "succeeded", "cv-a", rc=0, finished_at="2026-09-20T15:01:00Z"),
             _turn("t-waiting-3", "waiting", "cv-b", wait_reason="capacity", next_check_at="2026-09-20T15:09:00Z"),
             _job("j-running-9", "running", kind="dispatch")]
-    attempts = [{"job_id": "t-running-2", "seq": 1, "lane_id": "claude-4", "model_requested": "claude-opus-5-5"}]
+    attempts = [{"job_id": "t-running-2", "seq": 1, "lane_id": "claude-4", "model_requested": "claude-opus-5-6"}]
     snapshot = {"lanes": [], "jobs": jobs, "attempts": attempts,
                 "conversations": _summary(_item("cv-a", "approval-needed", pending=1), _item("cv-b", "waiting"),
                                           _item("cv-c", "queued"))}
@@ -242,7 +242,7 @@ def test_c29_6_conversations_section_groups_live_turns_by_conversation():
     a, b, c = section["items"]
     assert (a["conversation_id"], a["state"], a["pending_approvals"]) == ("cv-a", "approval-needed", 1)
     assert a["turn"]["job_id"] == "t-running-2" and a["turn"]["kind"] == "turn"
-    assert (a["turn"]["lane_id"], a["turn"]["model"]) == ("claude-4", "claude-opus-5-5")
+    assert (a["turn"]["lane_id"], a["turn"]["model"]) == ("claude-4", "claude-opus-5-6")
     assert (b["turn"]["state"], b["turn"]["wait_reason"]) == ("waiting", "capacity")
     assert c["turn"] is None                                                  # queued, no turn job yet
     assert json.loads(json.dumps(section)) == section
@@ -263,7 +263,7 @@ def test_c29_6_an_unread_conversation_store_is_unknown_never_zero(summary, error
 # --- C-29.6, D-27: per-account windows keyed by (scope, window) (IR-34) -------------
 
 FABLE = "claude-fable-5-1"
-NAMES = {FABLE: "fable", "claude-opus-5-5": "opus"}
+NAMES = {FABLE: "fable", "claude-opus-5-6": "opus"}
 
 
 def claude_reading(scope="account", window="seven_day", utilization=0.4, **extra):
@@ -276,14 +276,14 @@ def test_c29_6_every_provider_window_is_published_keyed_by_scope_and_window():
     rows = [claude_reading(window="five_hour", utilization=0.1, resets_at="2026-09-05T15:00:00Z", source="oauth-usage"),
             claude_reading(utilization=0.4, resets_at="2026-09-09T12:00:00Z", source="oauth-usage"),
             claude_reading(scope=FABLE, utilization=0.9, resets_at="2026-09-08T12:00:00Z", source="oauth-usage"),
-            claude_reading(scope="claude-opus-5-5", utilization=0.5, observed_at="2026-09-05T11:00:00Z"),
+            claude_reading(scope="claude-opus-5-6", utilization=0.5, observed_at="2026-09-05T11:00:00Z"),
             claude_reading(scope=FABLE, window="admission", utilization=None, label="admission-observed",
                            resets_at="2026-09-05T13:00:00Z", source="rate_limit_event")]
     view = build_view([lane("claude")], rows, now=NOW)
     windows = build_status({**view, "model_names": NAMES})["claude"]["accounts"][0]["windows"]
     assert [(w["scope"], w["window"], w["model"]) for w in windows] == [
         ("account", "five_hour", None), ("account", "seven_day", None),
-        (FABLE, "seven_day", "fable"), ("claude-opus-5-5", "seven_day", "opus")]
+        (FABLE, "seven_day", "fable"), ("claude-opus-5-6", "seven_day", "opus")]
     five, week, fable, opus = windows
     assert (five["used_percent"], five["reset_at"], five["status"], five["stale"]) == (
         10, "2026-09-05T15:00:00Z", "provider", False)
@@ -505,7 +505,7 @@ class Usage:
 @pytest.fixture
 def fleet(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    policy = {"models": {"haiku": {"id": "claude-haiku-4-5-20251001"}},
+    policy = {"models": {"haiku": {"id": "claude-haiku-5-5"}},
               "timers": {"probe_interval_s": 300, "keepalive_interval_s": 18300},
               "reset_credits": {"enabled": False}, "alerts": {}, "caps": {}}
     records, sent = {}, []

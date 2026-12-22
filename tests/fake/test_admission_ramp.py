@@ -738,7 +738,8 @@ def test_disabled_absent_matches_frozen_pre_change_pass(tmp_path_factory, queue,
             machine = {"load1": 400, "load5": 400, "cpus": 18, "memory_pressure": 4}
             patch.setattr("subfleet.machine.read", lambda: dict(machine))
             if gate == "disk":
-                service.policy["admission"]["disk"]["enabled"] = True
+                # Hold disk sizing constant against the pre-ramp pass, which booked every job as a writer.
+                service.policy["admission"]["disk"].update(enabled=True, read_only_reserve_gb=1.5)
             elif gate == "machine":
                 service.policy["admission"]["machine_guard"] = copy.deepcopy(LEGACY_GUARD)
             for lane in service.store.list_lanes():

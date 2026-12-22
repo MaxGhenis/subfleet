@@ -91,17 +91,29 @@
     },
     "opus": {
       "provider": "claude",
-      "id": "claude-opus-5-5",
+      "id": "claude-opus-5-6",
       "priority": 3
+    },
+    "opus55_resume": {
+      "provider": "claude",
+      "id": "claude-opus-5-5",
+      "priority": 3,
+      "resume_only": true
     },
     "sonnet": {
       "provider": "claude",
-      "id": "claude-sonnet-5",
+      "id": "claude-sonnet-5-6",
       "priority": 2
+    },
+    "sonnet55_resume": {
+      "provider": "claude",
+      "id": "claude-sonnet-5-5",
+      "priority": 2,
+      "resume_only": true
     },
     "haiku": {
       "provider": "claude",
-      "id": "claude-haiku-4-5-20251001",
+      "id": "claude-haiku-5-5",
       "priority": 1
     },
     "astra": {
@@ -130,7 +142,11 @@
   "retired": {
     "sol": "sol62",
     "claude-fable-5": "fable",
-    "claude-fable-5-1": "fable"
+    "claude-fable-5-1": "fable",
+    "claude-opus-5-5": "opus",
+    "claude-sonnet-5": "sonnet",
+    "claude-sonnet-5-5": "sonnet",
+    "claude-haiku-4-5-20251001": "haiku"
   },
   "desktop_login": "never",
   "caps": {
@@ -212,6 +228,8 @@
       "floor_gb": 40,
       "resume_margin_gb": 5,
       "placement_reserve_gb": 1.5,
+      "read_only_reserve_gb": 0.1,
+      "max_stated_gb": 0,
       "reserve_ttl_s": 600,
       "path": null,
       "lower_path": null,
@@ -223,8 +241,7 @@
     "pin_hold_far_s": 604800,
     "prove_idle_s": 900,
     "prove_wait_s": 300,
-    "probe_deadline_s": 180,
-    "probe_reading_age_s": null
+    "probe_deadline_s": 180
   },
   "conversations": {
     "approval_wait_s": null,

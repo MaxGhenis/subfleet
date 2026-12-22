@@ -524,8 +524,8 @@ def test_c26_8_the_served_chip_shows_what_served_the_turn(core_probe, tmp_path, 
               {"type": "user", "uuid": mid, "isReplay": True, "message": {"role": "user", "content": "go"}},
               # C-26.8: the provider's `get_settings` answer; it applied no effort.
               {"type": "control_response", "response": {"subtype": "success", "request_id": "subfleet-settings",
-               "response": {"applied": {"model": "claude-opus-5-5", "effort": None, "ultracode": False}}}},
-              {"type": "system", "subtype": "init", "model": "claude-opus-5-5", "permissionMode": "default",
+               "response": {"applied": {"model": "claude-opus-5-6", "effort": None, "ultracode": False}}}},
+              {"type": "system", "subtype": "init", "model": "claude-opus-5-6", "permissionMode": "default",
                "fast_mode_state": "off"},
               claude_assistant("m1", [{"type": "text", "text": "ok"}]), claude_result())
     queued = harness.submit(cid, "later", after=mid)["message_id"]
@@ -538,7 +538,7 @@ def test_c26_8_the_served_chip_shows_what_served_the_turn(core_probe, tmp_path, 
         {"events": harness.call("conversation.events", conversation_id=cid, after=0), "conversation_id": cid},
     ])
     chip = out["chips"][mid]
-    assert chip["account"] == "served@example.invalid" and chip["model"] == "claude-opus-5-5"
+    assert chip["account"] == "served@example.invalid" and chip["model"] == "claude-opus-5-6"
     assert chip["effort"] == "default effort"                  # what the provider reported, not the request
     assert chip["fast"] == "off" and chip["warnings"] == ["Fast was asked for; this turn ran at standard speed"]
     assert out["stops"][queued] == {"action": "cancel", "message_id": queued}
@@ -554,7 +554,7 @@ def test_c26_8_an_effort_the_provider_did_not_confirm_is_labelled_so(core_probe,
     turn = harness.attempt(cid, mid)
     turn.feed(claude_init(email="served@example.invalid"),
               {"type": "user", "uuid": mid, "isReplay": True, "message": {"role": "user", "content": "go"}},
-              {"type": "system", "subtype": "init", "model": "claude-opus-5-5", "permissionMode": "default",
+              {"type": "system", "subtype": "init", "model": "claude-opus-5-6", "permissionMode": "default",
                "fast_mode_state": "off"},
               claude_assistant("m1", [{"type": "text", "text": "ok"}]), claude_result())
     out = store(core_probe, tmp_path, [

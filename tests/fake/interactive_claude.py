@@ -97,18 +97,18 @@ from pathlib import Path
 DIRECTIVE = re.compile(r"\[fake:([a-z-]+)\]")
 LEVELS = ["low", "medium", "high", "xhigh", "max"]
 CATALOG = [
-    {"value": "default", "resolvedModel": "claude-opus-5-5[1m]", "displayName": "Default (recommended)",
+    {"value": "default", "resolvedModel": "claude-opus-5-6[1m]", "displayName": "Default (recommended)",
      "supportsEffort": True, "supportedEffortLevels": LEVELS, "supportsFastMode": True},
-    {"value": "opus[1m]", "resolvedModel": "claude-opus-5-5[1m]", "displayName": "Opus",
+    {"value": "opus[1m]", "resolvedModel": "claude-opus-5-6[1m]", "displayName": "Opus",
      "supportsEffort": True, "supportedEffortLevels": LEVELS, "supportsFastMode": True},
     {"value": "claude-fable-5-1[1m]", "resolvedModel": "claude-fable-5-1[1m]", "displayName": "Fable",
      "supportsEffort": True, "supportedEffortLevels": LEVELS, "supportsFastMode": False},
-    {"value": "sonnet", "resolvedModel": "claude-sonnet-5", "displayName": "Sonnet",
+    {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet",
      "supportsEffort": True, "supportedEffortLevels": ["low", "medium", "high"], "supportsFastMode": False},
-    {"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001", "displayName": "Haiku"},
+    {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku"},
 ]
-ALIASES = {"opus": "claude-opus-5-5", "fable": "claude-fable-5-1", "sonnet": "claude-sonnet-5",
-           "haiku": "claude-haiku-4-5-20251001"}
+ALIASES = {"opus": "claude-opus-5-6", "fable": "claude-fable-5-1", "sonnet": "claude-sonnet-5-6",
+           "haiku": "claude-haiku-5-5"}
 
 
 def flag(argv: list[str], name: str) -> str | None:
@@ -126,6 +126,20 @@ def served_model(value: str | None) -> str:
             return entry["resolvedModel"]
     base = value[:-4] if value.endswith("[1m]") else value
     return ALIASES.get(base, base) + ("[1m]" if value.endswith("[1m]") else "")
+
+
+def catalog(value: str | None) -> list[dict]:
+    """The models `initialize` lists. Claude Code adds a model named by `--model` that its own
+    list doesn't offer (2.1.332, observed 2026-12-22), so a session that began on an older
+    model can go on with it."""
+    def base(name: str) -> str:
+        return name[:-4] if name.endswith("[1m]") else name
+
+    if not value or base(value) in ALIASES or any(
+            base(value) in (base(entry["value"]), base(entry["resolvedModel"])) for entry in CATALOG):
+        return CATALOG
+    return [*CATALOG, {"value": value, "resolvedModel": value, "displayName": value, "description": "Custom model",
+                       "supportsEffort": True, "supportedEffortLevels": LEVELS, "supportsFastMode": True}]
 
 
 def account_email() -> str:
@@ -333,7 +347,7 @@ class Fake:
             "subtype": "success", "request_id": row.get("request_id"), "response": {
                 "account": {"email": account_email(), "organization": "Fake org",
                             "subscriptionType": "max", "apiProvider": "firstParty"},
-                "models": CATALOG, "fast_mode_state": fast,
+                "models": catalog(self.model_value), "fast_mode_state": fast,
                 "fast_mode_disabled_reason": None if fast == "on" else "fake: off",
                 "current_permission_mode": flag(self.argv, "--permission-mode") or "default",
                 "pid": os.getpid()}}})
@@ -364,7 +378,7 @@ class Fake:
             self.interrupted.wait(float(os.environ.get("SUBFLEET_FAKE_LATE_INIT_S") or 0))
         model = served_model(self.model_value)
         if scenario == "wrong-model":
-            model = "claude-haiku-4-5-20251001"
+            model = "claude-haiku-5-5"
         self.emit({"type": "system", "subtype": "init", "model": model, "cwd": os.getcwd(),
                    "permissionMode": flag(self.argv, "--permission-mode") or "default",
                    "capabilities": ["msg_lifecycle_v1", "interrupt_receipt_v1", "interrupt_cancel_queued_v1"],

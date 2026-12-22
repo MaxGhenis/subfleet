@@ -169,6 +169,18 @@ def _iso(value: Any) -> str | None:
     return iso_utc(when) if when else None
 
 
+def _iso_end(value: Any) -> str | None:
+    """An end, rounded up to the whole second the file keeps: rounded down, it would pass before it came."""
+    when = parse_time(value)
+    if when is None:
+        return None
+    try:
+        when += timedelta(microseconds=-when.microsecond % 1_000_000)
+    except OverflowError:
+        pass
+    return iso_utc(when)
+
+
 def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
@@ -204,7 +216,7 @@ def parse_grant(raw: Any) -> dict[str, Any] | None:
         "resets_total": total if total is not None else left,
         "resets_left": left,
         "starts_at": _iso(raw.get("starts_at")),
-        "ends_at": _iso(raw.get("ends_at")),
+        "ends_at": _iso_end(raw.get("ends_at")),
         "clears": _names(raw.get("clears")),
         "paused": raw.get("paused") is True,
         "usable_now": raw.get("usable_now") is True,
@@ -261,7 +273,7 @@ def parse_credits(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
             "limit_dollars": limit,
             "used_dollars": _money(block.get("used_dollars")),
             "remaining_dollars": remaining,
-            "expires_at": _iso(block.get("resets_at")),
+            "expires_at": _iso_end(block.get("resets_at")),
             "locked_reason": _text(block.get("locked_reason")),
         })
     return credits
@@ -289,7 +301,7 @@ def parse_claim(payload: Any) -> dict[str, Any] | None:
         "claimed": payload.get("claimed") is True,
         "state": claim_state(payload.get("state")),
         "claimed_at": _iso(payload.get("claimed_at")),
-        "expires_at": _iso(payload.get("expires_at")),
+        "expires_at": _iso_end(payload.get("expires_at")),
     }
 
 

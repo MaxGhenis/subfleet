@@ -15,7 +15,7 @@ import json
 from subfleet.contracts import MODEL_CAPACITY_STEER_S, TRANSIENT_RETRY_DELAY_S
 
 CODEX_REFUSES = {"SUBFLEET_FAKE_CODEX_SCENARIO": "model-at-capacity-sol"}
-ASTRA, OPUS = "gpt-6-astra", "claude-opus-5-5"
+ASTRA, OPUS = "gpt-6-astra", "claude-opus-5-6"
 
 
 def seconds(later: str, earlier: str) -> float:

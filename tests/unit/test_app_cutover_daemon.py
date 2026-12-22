@@ -241,8 +241,8 @@ def test_activity_times_keeps_all_provider_bound_entries_and_ignores_bad_mtimes(
 def test_models_publish_provider_defaults_without_changing_routing(svc):
     svc.daemon.policy = load_policy(DEFAULT_POLICY_PATH)
     out = svc.handle("models.list", {}, None)
-    assert out["default_models"]["claude"] == "claude-opus-5-5"
+    assert out["default_models"]["claude"] == "claude-opus-5-6"
     assert out["default_models"]["codex"] in {row["id"] for row in out["models"] if row["provider"] == "codex"}
     claude = svc.handle("models.list", {"provider": "claude"}, None)
-    assert claude["default_models"] == {"claude": "claude-opus-5-5"}
-    assert {row["id"] for row in claude["models"]} == {"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5", "claude-haiku-4-5-20251001"}
+    assert claude["default_models"] == {"claude": "claude-opus-5-6"}
+    assert {row["id"] for row in claude["models"]} == {"claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"}

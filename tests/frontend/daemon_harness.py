@@ -193,9 +193,9 @@ class Attempt:
 
 LEVELS = ["low", "medium", "high", "xhigh", "max"]
 CLAUDE_CATALOG = [
-    {"value": "default", "resolvedModel": "claude-opus-5-5[1m]", "supportsEffort": True,
+    {"value": "default", "resolvedModel": "claude-opus-5-6[1m]", "supportsEffort": True,
      "supportedEffortLevels": LEVELS, "supportsFastMode": True},
-    {"value": "opus[1m]", "resolvedModel": "claude-opus-5-5[1m]", "supportsEffort": True,
+    {"value": "opus[1m]", "resolvedModel": "claude-opus-5-6[1m]", "supportsEffort": True,
      "supportedEffortLevels": LEVELS, "supportsFastMode": True},
 ]
 
@@ -234,7 +234,7 @@ def claude_block(message_id: str, index: int, block: dict, pieces: list[str] = (
     return rows
 
 
-def claude_assistant(message_id: str, blocks: list[dict], model: str = "claude-opus-5-5") -> dict:
+def claude_assistant(message_id: str, blocks: list[dict], model: str = "claude-opus-5-6") -> dict:
     return {"type": "assistant", "parent_tool_use_id": None,
             "message": {"id": message_id, "type": "message", "role": "assistant", "model": model, "content": blocks}}
 

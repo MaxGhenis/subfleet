@@ -38,7 +38,7 @@ from typing import Any
 
 from . import capacity, scheduler
 from .contracts import Decision
-from .policy import PolicyError
+from .policy import PolicyError, admission_settings
 
 #: C-6.12: what an evaluation raises for a job whose route cannot be evaluated.
 ROUTE_ERRORS = (ValueError, KeyError, TypeError, AttributeError, IndexError, PolicyError)
@@ -125,7 +125,7 @@ def still_stands(policy: Mapping[str, Any], job: Mapping[str, Any], decision: De
     `now` must not be earlier than the view's clock.
     """
     # `capacity.build_view` keeps closures and labels readings on the clock it is
-    # given, and gives `evaluate` that clock in whole seconds: so here.
+    # given. Only C-11.4's optional exception needs that clock below a second.
     precise = capacity._time(now)
     instant = capacity._time(capacity._iso(precise))
     ttl = view.get("reading_ttl_s", capacity.READING_TTL_S)
@@ -148,6 +148,10 @@ def still_stands(policy: Mapping[str, Any], job: Mapping[str, Any], decision: De
     held_now = held_then if holding is None else set(holding)
     changed = {lane_id for lane_id, horizon in clocks.items() if precise >= horizon}
     changed |= held_then ^ held_now
+    # A turn takes no detached slot, but it ends the idle-lane exception.
+    if admission_settings(policy)["probe_reading_age_s"] is not None:
+        previous_turns = view.get("in_flight_turns", {})
+        changed.update(lane_id for lane_id, count in turns.items() if count != previous_turns.get(lane_id, 0))
     for lane_id in then_lanes.keys() | now_lanes.keys():
         then, current = then_lanes.get(lane_id), now_lanes.get(lane_id)
         if (then is None or current is None or lane_facts(then) != lane_facts(current)
@@ -157,7 +161,8 @@ def still_stands(policy: Mapping[str, Any], job: Mapping[str, Any], decision: De
                 or (lane_id in unavailable_then) != (lane_id in unavailable)
                 or unavailable_then.get(lane_id) != unavailable.get(lane_id)):
             changed.add(lane_id)
-    skeleton = {"now": capacity._iso(instant), "lanes": list(now_lanes.values()), "in_flight": detached,
+    skeleton = {"now": capacity._iso(instant), "precise_now": precise,
+                "lanes": list(now_lanes.values()), "in_flight": detached,
                 "in_flight_turns": turns, "reserved_probes": reserved_probes, "attempts": attempts,
                 "jobs": [dict(row) for row in jobs]}
     # A reservation/completion in the OTHER pool or on another lane can change
@@ -308,5 +313,5 @@ def as_now(decision: Decision, setup: Mapping[str, Any], replaced: list[set[str]
                             "evaluated_at": capacity._iso(instant)})
     lane, model = chosen or (None, None)
     return Decision(tuple(row["model"] for row in evaluations), tuple(evaluations), lane, model,
-                    scheduler.decision_reason(evaluations, lane, instant, setup["steered"],
-                        required_review_family=scheduler.required_review_family(setup["job"])), decision.policy_hash)
+                    scheduler.decision_reason(evaluations, lane, instant, setup["steered"], job=setup["job"]),
+                    decision.policy_hash)

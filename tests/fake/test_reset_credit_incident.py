@@ -377,7 +377,7 @@ def test_a_job_held_at_the_door_is_not_codex_demand(fleet, monkeypatch, door):
         monkeypatch.setattr(daemon_module.scheduler, "machine_hold",
                             lambda policy, reading, klass: {"reason": "machine-busy", "class": klass})
     else:
-        monkeypatch.setattr(service, "_disk_hold", lambda klass: {"reason": "disk", "class": klass})
+        monkeypatch.setattr(service, "_disk_hold", lambda klass, job: {"reason": "disk", "class": klass})
     service._admit()
     assert service._holds[job_id]["reason"] == door
     assert service._reset_demand() == []
@@ -402,7 +402,7 @@ def test_a_job_held_at_the_door_is_no_demand_from_that_moment(fleet, monkeypatch
     assert [row["job_id"] for row in service._reset_demand()] == [first]
     seen = []
 
-    def look(klass):
+    def look(klass, job):
         seen.append([row["job_id"] for row in service._reset_demand()])
         return {"reason": "disk", "class": klass} if door == "disk" else None
     monkeypatch.setattr(service, "_disk_hold", look)

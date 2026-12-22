@@ -323,6 +323,7 @@ def lane_horizons(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TTL_S
     A reading's label (`stale-provider` past `reading_ttl_s`) and its age are
     evidence, not judgement; the check gives them again at its own clock."""
     instant = _time(view["now"])
+    probe_now = _time(view.get("precise_now", instant)) if probe_reading_age_s is not None else None
     found: dict[str, datetime] = {}
 
     def note(lane_id: str, clock: datetime | None) -> None:
@@ -332,8 +333,10 @@ def lane_horizons(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TTL_S
         row = _row(item)
         observed = _time(row["observed_at"])
         note(row["lane_id"], fresh_until([row], now=instant, reading_ttl_s=reading_ttl_s))
-        if probe_reading_age_s is not None:
-            note(row["lane_id"], probe_reading_until(row, now=instant, probe_reading_age_s=probe_reading_age_s))
+        if probe_now is not None:
+            # Any future observation can hide its window's previous reading.
+            note(row["lane_id"], observed if observed > probe_now else
+                 probe_reading_until(row, now=probe_now, probe_reading_age_s=probe_reading_age_s))
         # C-11.3's renewal uncertainty and explanatory evidence both use the
         # recent-reading set. Even a stale-labelled row with no reset can
         # change reading_observed_at when it enters or leaves that set.
@@ -377,7 +380,7 @@ def decision_horizon(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TT
 
 
 def _display_order(lane: Mapping[str, Any], *, now: datetime, reading_ttl_s: int) -> tuple:
-    """C-11.3: mirror provider ordering for the account-wide status view."""
+    """Account-wide status order. C-11.3 ranks candidates separately for each job and model."""
     measured = [reading for reading in lane["readings"]
                 if fresh_provider(reading, now=now, reading_ttl_s=reading_ttl_s)]
     if lane["provider"] == "codex":
@@ -487,7 +490,7 @@ def build_view(lanes: Iterable[Any], readings: Iterable[Any] = (), closures: Ite
             "attempts": attempt_rows, "jobs": job_rows,
             "in_flight": {lane["lane_id"]: counts[lane["lane_id"]] for lane in roster},
             "in_flight_turns": {lane["lane_id"]: turn_counts[lane["lane_id"]] for lane in roster},
-            "now": timestamp, "reading_ttl_s": reading_ttl_s}
+            "now": timestamp, "precise_now": instant.isoformat(), "reading_ttl_s": reading_ttl_s}
 
 
 def credential_latched(lane: Mapping[str, Any]) -> bool:
