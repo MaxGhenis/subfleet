@@ -39,6 +39,13 @@ def revision(subject: dict[str, Any]) -> dict[str, Any]:
     raise GateError("artifact kind must be pr or plan")
 
 
+def revision_text(value: dict[str, Any]) -> str:
+    """The revision as a gate's one-line answer names it."""
+    if value["kind"] == "plan":
+        return f"plan sha256 {value['sha256']}"
+    return f"{value['repository']}#{value['number']} head {value['head_sha']} base {value['base_sha']}"
+
+
 def expected_revision(args: Any, subject: dict[str, Any]) -> dict[str, Any]:
     """Build only the fingerprint supplied by the main, never one just observed."""
     if subject["kind"] == "pr":

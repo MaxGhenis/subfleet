@@ -24,7 +24,7 @@ from ..protocol import SubmitArgs, GateStartArgs, GateContinueArgs, coerce_args,
 from .certificate import certificate, load_state, private_dir, write_bytes, write_json
 from .errors import GateError
 from .revision import (assert_expected, assert_optional_expected, expected_revision,
-                       fingerprint, plan, revision)
+                       fingerprint, plan, revision, revision_text)
 from .round import prepare
 from .verdict import parse_verdict, validate_attestation
 
@@ -201,6 +201,8 @@ class GateService:
             code = {"completed": 0, "changes_requested": 3, "blocked": 4,
                     "action_failed": 5, "action_queued": 5}.get(state["status"])
         last = (state.get("rounds") or [{}])[-1]
+        if message is None and state["status"] == "completed" and state["on_agreement"] == "proceed":
+            message = f"approved {revision_text(last['revision'])}"
         return {"gate_id": state["id"], "status": state["status"], "code": code,
                 "round": len(state.get("rounds", [])), "subject": state.get("subject"),
                 "action": state.get("action"), "job_id": last.get("peer_run_id"),
@@ -370,6 +372,8 @@ class GateService:
                 return self._action_result(state, result)
             if state["status"] != "reviewing":
                 self._project(state)
+                if state["status"] == "completed" and state["on_agreement"] == "proceed":
+                    return self._still_approved(state)
                 if state["status"] == "ready":
                     # The start died before it reserved a round. A poll
                     # cannot supply the missing approval.
@@ -385,6 +389,22 @@ class GateService:
             if job and job["state"] not in _TERMINAL:
                 return self._result(state)
             return self._consume(state, job)
+
+    def _still_approved(self, state):
+        """C-23.8: a poll of a completed `proceed` gate answers 0 only while the artifact
+        is still the revision approved. The poll that completed the gate may have lost its
+        answer (C-15.4), and the artifact may have changed since. The record stays as it is."""
+        answer = self._result(state)
+        try:
+            current, _ = capture(state, runner=self.runner)
+            if revision(current) == state["rounds"][-1]["revision"]:
+                return answer
+            code, why = 4, f"the artifact is now {revision_text(current)}, which this gate has not approved"
+        except GateError as exc:
+            # An artifact that could not be read is not known to be unchanged.
+            code, why = 4 if exc.code == 4 else 1, f"the artifact could not be confirmed as that revision: {exc}"
+        return {**answer, "code": code, "status": "blocked" if code == 4 else "error",
+                "message": f"{answer['message']}, but {why}"}
 
     def _consume(self, state, job):
         record = state["rounds"][-1]

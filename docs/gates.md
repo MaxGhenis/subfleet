@@ -35,7 +35,7 @@ Under C-23.43, a round can count when its peer is attested for the requested mod
 
 After contact, the CLI retries interrupted gate polls for up to 300 seconds per outage. A daemon still completing startup recovery can explicitly ask the CLI to retry a request it has not acted on. The CLI never repeats a start or continuation whose answer was lost.
 
-Use `subfleet gate poll <gate-id>` to resume polling after an interruption. This supplies no new approval. Polling can advance a previously approved round or merge, using the gate journal and the existing operation key. A gate with no reserved round returns 4 and names the continuation command. If polling gives up, the CLI exits 1 and prints the resume command. See [the gate decision](decisions/2026-10-10-gate-survives-restart.md).
+Use `subfleet gate poll <gate-id>` to resume polling after an interruption. This supplies no new approval. A completed `proceed` gate answers 0 only while its artifact is still the approved revision, which the answer names. It answers 4 if the artifact has changed and 1 if it cannot be read. Polling can advance a previously approved round or merge, using the gate journal and the existing operation key. A gate with no reserved round returns 4 and names the continuation command. If polling gives up, the CLI exits 1 and prints the resume command. See [the gate decision](decisions/2026-10-10-gate-survives-restart.md).
 
 ## Merge actions
 

@@ -26,6 +26,8 @@ and deaths at each durable write, and check:
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import io
 import json
 import subprocess
 import tempfile
@@ -36,6 +38,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
 from subfleet import cli
+from subfleet.gate import cli as gate_cli
 from subfleet.gate.merge import MergeActions
 from subfleet.gate.service import RECOVERING, GateService, dispatch
 from tests.fake.test_gate_end_to_end import arguments, finish, wire
@@ -450,6 +453,85 @@ def test_d3_a_daemon_killed_during_the_merge_never_merges_again(landed):
         assert (final["code"], final["status"]) == ((0, "completed") if landed else (5, "action_failed"))
         world.check_d1_to_d3()
         world.check_d4(final)
+
+
+@contextlib.contextmanager
+def approved_and_unanswered(kind: str):
+    """A `proceed` gate whose daemon died after it journaled `completed`: the approval is
+    on record and its caller never read it."""
+    with gate_world(kind) as world:
+        state = world.core._gate_service._load(world.gate_id)
+        if state["on_agreement"] == "merge":
+            state["on_agreement"] = "proceed"           # as `gate pr` without --on-agreement
+            world.core._gate_service._save(state, "proceed")
+        world.finish_peer()
+        world.deaths.armed = ("after", "completed")
+        assert world.poll() is None and world.died == 1
+        yield world
+
+
+def poll_command(world: World) -> tuple[int, str]:
+    """`subfleet gate poll` against the world's daemon: its exit and its one line."""
+    class Client:
+        def call(self, op, args, **_):
+            return dispatch(world.core, op, args)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = gate_cli.run(cli.build_parser().parse_args(["gate", "poll", world.gate_id]),
+                          client=Client(), root=world.core.root, poll_interval=0)
+    return rc, out.getvalue()
+
+
+def test_c23_8_a_poll_answers_an_approval_only_for_the_plan_it_approved():
+    """The plan changed between the approval and the poll that reads it: 4, naming both
+    revisions, and nothing of the gate's record changes, so the approved plan put back
+    is approved again. An unread plan is not taken for an unchanged one: 1."""
+    with approved_and_unanswered("plan") as world:
+        state = world.core._gate_service._load(world.gate_id)
+        plan, approved = Path(state["locator"]["path"]), state["rounds"][-1]["revision"]["sha256"]
+        body, before = plan.read_bytes(), world.snapshot()
+        plan.write_bytes(body + b"One more step.\n")
+        changed = hashlib.sha256(plan.read_bytes()).hexdigest()
+        assert poll_command(world) == (4, f"subfleet gate: {world.gate_id} · blocked — "
+                                          f"approved plan sha256 {approved}, but the artifact is now plan "
+                                          f"sha256 {changed}, which this gate has not approved\n")
+        plan.unlink()
+        rc, line = poll_command(world)
+        assert rc == 1 and f"approved plan sha256 {approved}, but" in line and "cannot read plan" in line, line
+        assert "completed" not in line
+        plan.write_bytes(body)
+        assert poll_command(world) == (0, f"subfleet gate: {world.gate_id} · completed — "
+                                          f"approved plan sha256 {approved}\n")
+        assert world.snapshot() == before
+        assert world.core._gate_service._load(world.gate_id) == state
+
+
+def test_c23_8_a_poll_answers_an_approval_only_for_the_pr_revision_it_approved():
+    """The same for a pull request gate that only proceeds: a new head or base is 4, a
+    pull request that can't be read is 1, and the poll runs no command but reads."""
+    with approved_and_unanswered("pr") as world:
+        before = world.snapshot()
+        world.runner.metadata["baseRefOid"] = "d" * 40
+        rc, line = poll_command(world)
+        assert rc == 4 and f"base {BASE}, but the artifact is now" in line and f"base {'d' * 40}" in line, line
+        world.runner.view_available = False
+        rc, line = poll_command(world)
+        assert rc == 1 and "could not be confirmed" in line and "completed" not in line, line
+        world.runner.metadata["baseRefOid"], world.runner.view_available = BASE, True
+        assert poll_command(world) == (0, f"subfleet gate: {world.gate_id} · completed — approved "
+                                          f"example/project#42 head {HEAD} base {BASE}\n")
+        assert world.snapshot() == before and not world.runner.writes
+
+
+def test_c23_8_a_gate_that_merged_keeps_its_answer():
+    """The merge was verified when it landed and moves the base itself, so later polls
+    answer it from the record and read nothing."""
+    with gate_world("pr") as world:
+        final = world.drain()
+        assert (final["code"], final["status"]) == (0, "completed")
+        world.runner.metadata["headRefOid"] = "d" * 40
+        commands = len(world.runner.commands)
+        assert world.poll() == final and len(world.runner.commands) == commands
 
 
 @pytest.mark.parametrize("death", _DEATHS)

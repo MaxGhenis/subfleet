@@ -83,7 +83,9 @@ Every step that acts is fenced by something it leaves in the store:
   `changes_requested`, `blocked`, `action_failed` and `action_queued` are
   projected and answered. `action_attempting` (another holder's merge in flight)
   reconciles on each poll and journals what it read. It makes no job, action or
-  merge.
+  merge. A completed `proceed` gate also captures its artifact again (C-23.8,
+  2026-12-21): it answers 4 if that has changed and 1 if it can't be read. The
+  record of the approval stays.
 
 So one poll never advances a gate twice. A poll sent again also gains nothing a
 caller could not already do: `gate continue` reaches the same steps through
@@ -196,7 +198,7 @@ during `gate.start` and during `gh pr merge`.
 - **D3.** At most one `gh pr merge` and one merge action per gate.
 - **D4.** Once a poll has answered a code, further polls change nothing: no
   journal entry (except `action_attempting`'s reconciliation), job, action or
-  merge, and the same answer.
+  merge, and the same answer while the artifact is unchanged.
 - **D5.** A recovering daemon's answer does nothing.
 - **D6.** With no death, the gate ends as a lossless run does. With one, it ends
   in a code a death may leave (blocked, or an unverified merge), and D1 to D4
