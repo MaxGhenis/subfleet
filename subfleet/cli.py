@@ -118,6 +118,7 @@ PING_STDIN_WAIT_ENV = "SUBFLEET_PING_STDIN_WAIT_S"
 STDIN_MAX_BYTES = 8 * 1024 * 1024
 WAIT_TRANSPORT_SLACK_S = 15    # time to receive the reply after the server poll
 WAIT_BACKOFF_MAX_S = 5.0        # cap on the pause after an immediate long poll
+WAIT_LOOK_S = 2.0               # cap on the look at a timed-out wait's jobs, past its `--timeout`
 PLIST_LABEL = "com.subfleet.daemon"
 PLIST_PATH = "~/Library/LaunchAgents/com.subfleet.daemon.plist"
 
@@ -1867,6 +1868,28 @@ def _wait_unknown(pending: set[str], mine: str | None, last: bool) -> None:
     note(f"{PROG} wait: the job's state is unknown. Check with {check}")
 
 
+def _look_at_pending(client: Client, pending: set[str]) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """C-15.4: which jobs of a timed-out `wait` have ended, and which it can't tell.
+
+    The daemon's timeout answer says that a job hasn't ended, not which one. So ask
+    what is running, then ask a `wait` that returns at once about the others."""
+    ends = time.monotonic() + WAIT_LOOK_S
+    others = set(pending)
+    try:
+        running = rows_of(client.call("list", {"running": True}, timeout=WAIT_LOOK_S,
+                                      retry_busy=False).get("jobs"))
+        others -= {row.get("job_id") for row in running}
+        if not others:
+            return {}, set()
+        answer = client.call("wait", _asdict(protocol.WaitArgs(job_ids=sorted(others), deadline_s=0)),
+                             timeout=max(0.0, ends - time.monotonic()), retry_busy=False)
+    except (DaemonUnavailable, DaemonError, ProtocolError, OSError):
+        return {}, others
+    ended = {job_id: job for job_id, job in _jobs_from_wait(answer).items()
+             if job_id in others and job.get("state") in TERMINAL_STATES}
+    return ended, others - set(ended)
+
+
 def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
               timeout: float | None, mine: str | None = None,
               last: bool = False, quiet: bool = False, reached: bool = False) -> int:
@@ -2074,18 +2097,25 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
     if silent:
         note(f"{PROG} wait: the daemon has not answered for "
              f"{time.monotonic() - answered_at:.0f}s ({lost})")
+    unsure: set[str] = set()        # C-15.4: jobs the look below learned nothing about
+    if timed_out and not silent and not adopting and len(pending) > 1:
+        ended, unsure = _look_at_pending(client, pending)
+        finished.update(ended)
+        pending -= set(ended)
+        timed_out = bool(pending)
     worst = report_finished()
     if finished:
         _offer_waited(client, finished.values())
     elapsed = time.monotonic() - started
     for job_id in sorted(pending):
+        unknown = silent or job_id in unsure
         if as_json:
-            emit({"job_id": job_id, "state": "unknown" if silent else "running", "timeout": True,
+            emit({"job_id": job_id, "state": "unknown" if unknown else "running", "timeout": True,
                   "waited_s": round(elapsed, 1)})
         else:
-            note(f"{PROG} wait: {job_id} " + ("not known to have ended" if silent else "still running")
+            note(f"{PROG} wait: {job_id} " + ("not known to have ended" if unknown else "still running")
                  + f" after {elapsed:.0f}s (timeout)")
-        worst = max(worst, int(Exit.WAIT_TIMEOUT))
+        worst = int(Exit.WAIT_TIMEOUT)      # a job is left, whatever the others came to
     if timed_out and not pending:
         # --mine and --last never seed `pending`, so a deadline that expires
         # before the daemon names a job is still a timeout, not success.
@@ -2098,8 +2128,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
         worst = max(worst, int(Exit.WAIT_TIMEOUT))
     if retired:
         note(_retired_note(retired))
-    if silent:
-        _wait_unknown(pending, mine, last)
+    if silent or unsure:
+        _wait_unknown(unsure or pending, mine, last)
     return worst
 
 

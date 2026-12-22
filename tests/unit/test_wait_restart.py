@@ -920,6 +920,8 @@ class ModelDaemon:
     or wedged daemon). An answer that would come after the caller's transport
     budget is lost (C-16.3). Each call is logged as (time after it, kind,
     `daemon.lock` generation, whether every requested job has been reported).
+    The look at a timed-out wait's jobs is not a poll, so it takes no step and is
+    kept in `looks`: the `lost` and `gone` tails leave it unanswered.
     """
 
     def __init__(self, clock: Clock, script, tail: str, alive, outcomes, requested,
@@ -934,6 +936,7 @@ class ModelDaemon:
         self.calls: list[tuple[str, dict, object, object]] = []
         self.log: list[tuple[float, str, int, bool]] = []
         self.tail_started: float | None = None
+        self.looks: list[str] = []
 
     def lock_info(self) -> dict:
         return {"pid": 4000 + self.generation, "proc_start": "Sat Oct 10 09:00:00 2026"}
@@ -951,6 +954,8 @@ class ModelDaemon:
 
     def call(self, op, args=None, *, timeout=None, retry_busy=None, request_id=""):
         args = dict(args or {})
+        if op == "list" or self.looks:
+            return self._look(op, args, timeout, retry_busy)
         self.calls.append((op, args, retry_busy, timeout))
         index = len(self.log)
         if index < len(self.script):
@@ -988,6 +993,23 @@ class ModelDaemon:
         self._record("answer")
         return {"jobs": [dict(row) for row in rows] + (OUTSIDERS if self.outsiders else []),
                 "timeout": not rows}
+
+
+    def _look(self, op, args, timeout, retry_busy):
+        assert retry_busy is False and 0 < timeout <= cli.WAIT_LOOK_S
+        self.looks.append(op)
+        if self.tail == "gone":
+            raise unavailable(FileNotFoundError(2, "No such file or directory"))
+        if self.tail == "lost":
+            self.clock.now += timeout
+            raise ResponseLost(LOST, op=op)
+        if op == "list":
+            assert args == {"running": True}
+            return {"jobs": [{"job_id": job_id, "state": "running"} for job_id in self.requested
+                             if job_id not in self.ended]}
+        assert args["job_ids"] == sorted(set(args["job_ids"]) & set(self.ended))
+        self.reported.update(args["job_ids"])
+        return {"jobs": [dict(self.ended[job_id]) for job_id in args["job_ids"]], "timeout": False}
 
 
 FAILED_CONNECT = {"refused": REFUSED, "respawned": REFUSED, "gone": GONE}
@@ -1137,7 +1159,7 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
         rows = [model.ended[job_id] for job_id in requested if job_id in model.reported]
         exits = [cli.exit_for_job(row, quiet=True) for row in rows]
         missing = [job_id for job_id in requested if job_id not in model.reported]
-        assert code == max(exits + ([int(Exit.WAIT_TIMEOUT)] if missing else [])), (code, verdicts)
+        assert code == (int(Exit.WAIT_TIMEOUT) if missing else max(exits)), (code, verdicts)
         if missing:
             # W2: 124 only once `--timeout` has passed; and then the closing lines.
             assert timeout is not None and elapsed >= timeout - 1e-9
@@ -1148,7 +1170,14 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
                 lines.append(f"subfleet wait: the daemon has not answered for "
                              f"{elapsed - expected['answered_then']:.0f}s ({reason})")
         else:
-            assert verdicts[last] == "answer" and model.log[last][3]
+            assert model.looks or verdicts[last] == "answer" and model.log[last][3]
+    # The look: once, by a wait out of time with several jobs left, and never in an
+    # outage. After it no job that has ended is called running.
+    assert model.looks in ([], ["list"], ["list", "wait"])
+    if model.looks:
+        assert elapsed >= timeout and count > 1 and expected["failing"] is None
+    if count > 1:
+        assert not [job_id for job_id in model.ended if f"{job_id} still running" in err], err
     if code == 0:
         assert all(model.ended.get(job_id, {}).get("state") == "succeeded" and job_id in model.reported
                    for job_id in requested)
@@ -1160,7 +1189,8 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
 
     # W2: `--timeout` bounds every path.
     if timeout is not None:
-        assert elapsed <= timeout + 1e-9, (elapsed, timeout)
+        look = cli.WAIT_LOOK_S if model.looks else 0
+        assert elapsed <= timeout + look + 1e-9, (elapsed, timeout)
     # W3: every outage is bounded, even if the next poll would have succeeded.
     end = None
     for (at, *_), verdict in zip(model.log, verdicts):

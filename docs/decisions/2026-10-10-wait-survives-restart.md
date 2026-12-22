@@ -154,7 +154,9 @@ that step.
   and one pause of when the outage's first failed poll failed.
 - **W4:** no job outside the requested set changes the exit, the polls or the
   time (C-17.3).
-- **W5:** the polling loop sends only `wait`, and only for requested jobs.
+- **W5:** the polling loop sends only `wait`, and only for requested jobs. After the
+  loop, a `--timeout` with several named jobs left adds one `list` and one `wait`
+  that returns at once (C-15.4, 2026-12-22), for at most 2 s past T.
 - **W6:** there is one line per outage that an answer ended. It says
   "restarted" exactly when the lock names another process than at the answer
   before. Every other line about the daemon is one the rule calls for.
