@@ -1917,6 +1917,7 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
     window = RestartWindow()
     lost: DaemonUnavailable | ResponseLost | None = None
     answered_at = started
+    answered = False                          # a poll told us something of the jobs
     deadline_at = None if timeout is None else started + timeout
     as_json = quiet or bool(getattr(args, "json", False))
     refused = False                           # the daemon answered, and said no
@@ -1971,8 +1972,10 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     raise lost
                 timed_out = True
                 break
+            # The first poll may ask for no hold at all: `--timeout 1` would otherwise
+            # leave before any answer, and know nothing of the job.
             deadline = WAIT_POLL_MAX_S if remaining is None else max(
-                1, min(WAIT_POLL_MAX_S, int(remaining)))
+                int(answered), min(WAIT_POLL_MAX_S, int(remaining)))
             poll = protocol.WaitArgs(job_ids=sorted(pending), mine=mine,
                                      last=last, deadline_s=deadline)
             before = time.monotonic()
@@ -2047,7 +2050,7 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 streak += 1
                 pause_for(busy_pause(streak))
                 continue
-            now = time.monotonic()
+            answered, now = True, time.monotonic()
             if deadline_at is not None and now > deadline_at:
                 timed_out = True
                 window.answered()
@@ -2096,10 +2099,11 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
         end_early()
         return code
 
-    silent = timed_out and window.since is not None     # the deadline passed during an outage
+    outage = timed_out and window.since is not None     # the deadline passed during an outage
+    silent = outage or timed_out and not answered       # so the jobs' state isn't known
     if timed_out and busy is not None:
         note(f"{PROG} wait: the daemon was still busy ({busy}); the jobs are unaffected")
-    if silent:
+    if outage:
         note(f"{PROG} wait: the daemon has not answered for "
              f"{time.monotonic() - answered_at:.0f}s ({lost})")
     unsure: set[str] = set()        # C-15.4: jobs the look below learned nothing about

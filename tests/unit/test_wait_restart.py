@@ -494,6 +494,16 @@ def test_c15_4_a_timeout_on_a_healthy_daemon_says_nothing_about_the_daemon(fake,
     assert 1 <= fake.polls() <= 2 and only_waits_for(fake, [JOB])   # 1 if the first answer came late
 
 
+def test_c15_4_a_one_second_timeout_hears_from_a_healthy_daemon(fake, capsys):
+    """The wait asked the daemon to hold its first poll for a second and left before
+    the second was up, so it said `running` of a job it had heard nothing about."""
+    fake.start(original_process())
+    assert wait(JOB, "--timeout", "1") == int(Exit.WAIT_TIMEOUT)
+    assert fake.answered >= 1 and fake.requests[0]["args"]["deadline_s"] == 0
+    err = capsys.readouterr().err
+    assert f"{JOB} still running after 1s (timeout)" in err and daemon_lines(err) == []
+
+
 def test_c15_4_a_starved_daemon_that_answers_too_late_does_not_end_the_wait(fake, capsys, monkeypatch):
     """D-DS1, 2026-10-10 22:28Z to 22:32Z: with load1 about 465 on 18 CPUs the daemon
     took each poll and answered none within the 75 s budget ("no response from the
@@ -832,6 +842,18 @@ def test_c15_4_a_json_timeout_during_an_outage_says_unknown(monkeypatch, capsys,
     code, _ = scripted_wait(monkeypatch, [{"timeout": True}], ids=ids, timeout=20, json=True, **options)
     row = json.loads(capsys.readouterr().out)
     assert code == 124 and row["state"] == "running"
+
+
+@pytest.mark.parametrize("reached", [False, True])
+@pytest.mark.parametrize("timeout", [0, 3])
+def test_c15_4_a_timeout_before_any_answer_says_unknown(monkeypatch, capsys, timeout, reached):
+    """No poll was answered, so `running` was made up. A poll cut by `--timeout` is still
+    no outage, so nothing is said of the daemon."""
+    code, polls = scripted_wait(monkeypatch, [ResponseLost(LOST)], timeout=timeout, reached=reached, json=True)
+    out, err = capsys.readouterr()
+    assert code == 124 and len(polls) == bool(timeout)
+    assert json.loads(out)["state"] == "unknown" and json.loads(out)["timeout"] is True
+    assert err == f"subfleet wait: the job's state is unknown. Check with subfleet runs show {JOB}\n"
 
 
 @pytest.mark.parametrize("options, check", [({"last": True}, "subfleet runs --last 1"),
@@ -1219,7 +1241,9 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
     for op, args, retry_busy, _budget in model.calls:
         assert op == "wait" and retry_busy is False
         assert set(args["job_ids"]) <= set(requested) and args["mine"] is None and not args["last"]
-        assert 1 <= args["deadline_s"] <= WAIT_POLL_MAX_S
+        assert 0 <= args["deadline_s"] <= WAIT_POLL_MAX_S
+    if "still running" in err:
+        assert "answer" in [kind for _at, kind, *_ in model.log]
 
     # W3: the wait stopped at the first poll the rule stops at, never before (it asked
     # again inside the window) and never after.

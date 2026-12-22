@@ -1886,7 +1886,7 @@ def test_a_daemon_busy_to_the_end_is_a_wait_timeout(daemon, capsys):
     # doubling, and the loop again after it: backed off, a few dozen tries, not a spin.
     assert 2 <= len(poll.calls) <= 40, len(poll.calls)
     err = capsys.readouterr().err
-    assert "still busy" in err and "still running" in err
+    assert "still busy" in err and "not known to have ended" in err   # it never said more
 
 
 def test_wait_still_ends_on_other_refusals(daemon, capsys):
