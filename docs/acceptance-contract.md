@@ -9,7 +9,7 @@ Language: Python 3.12 or newer, standard library only. Packaging with `uv`. No b
 - C-9.10 (2026-12-22). An end in the last second of year 9999 keeps that second when rounding up would overflow.
 - C-6.2 (2026-12-22). When submission and lookup both fail, starting, continuing or polling a gate exits 1 and leaves the round open to recover its job.
 - C-23.8 (2026-12-22). A poll of a completed proceed gate compares the pull request revision even when the checkout is dirty or behind.
-- C-16.7 (2026-12-22). A refused connection after a busy answer opens the restart window if either identity is missing.
+- C-16.7 (2026-12-22). A refused connection after a busy answer opens the restart window if both identities are missing and the wait has no `--timeout`, or if the identities differ.
 - C-15.4 (2026-12-22). The final look and notice mark share two seconds after the timeout. Neither adds to the wait reported.
 - C-15.4 (2026-12-22). A timed-out wait asks for running turns when the daemon supports them. A turn could hide the results of jobs that had ended.
 - C-15.4 (2026-12-22). A `wait --timeout` on several named jobs asks which of them have ended before it reports. It called every one of them running, the finished ones included, because the daemon's timeout answer names none.
