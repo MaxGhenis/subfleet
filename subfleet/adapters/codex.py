@@ -1,7 +1,7 @@
 """Codex subscription adapter (C-9, C-10, C-12); no store or process ownership."""
 from __future__ import annotations
 
-from ..contracts import launch_capability
+from ..contracts import CONTENT_FILTER_RULE, launch_capability
 from ..review_publish import codex_environment_overrides, protect_launch, publishing_denied
 
 import base64
@@ -62,10 +62,13 @@ LIMIT_RE = re.compile(
 )
 # The provider's safety refusals. "This content was flagged for possible cybersecurity risk
 # ... apply for Daybreak access" is gpt-6.1-sol's wording on 2026-10-09; "trusted access" is
-# the older one. The new phrases need their refusal context, so a CLI diagnostic that merely
-# names a path like ".../daybreak access/config.toml" is not a refusal.
+# the older one. "Invalid prompt: your prompt was flagged as potentially violating our usage
+# policy" is the general refusal; 2.1.14 recorded it as `unknown` (2026-12-15). The new phrases
+# need their refusal context, so a CLI diagnostic that merely names a path like
+# ".../daybreak access/config.toml" is not a refusal.
 CONTENT_RE = re.compile(r"content[ _-]filter|trusted access|apply for daybreak access|"
                         r"this (?:content|request) was flagged for possible [\w -]{0,40}risk|"
+                        r"(?:prompt|request|content|input|message)s? (?:was|were) flagged as potentially violating|"
                         r"can('|’)t (help|assist) with", re.I)
 OLD_CLI_RE = re.compile(
     r"cli.{0,45}(?:too old|outdated)|"
@@ -759,8 +762,7 @@ class CodexAdapter(Adapter):
                 evidence["authentication"] = event or text
                 return result(OutcomeClass.AUTH_DEAD, "Subscription authentication rejected")
         for regex, cls, detail in ((OLD_CLI_RE, OutcomeClass.CLI_TOO_OLD, "Codex CLI must be upgraded"),
-                                   (CONTENT_RE, OutcomeClass.CONTENT_FILTER,
-                                    "The provider's content filter refused the prompt; reword it and resubmit (not retried)")):
+                                   (CONTENT_RE, OutcomeClass.CONTENT_FILTER, CONTENT_FILTER_RULE)):
             for event, text in signals:
                 if regex.search(text):
                     evidence["admission"] = event or text

@@ -28,7 +28,7 @@ would be a lie about capacity.
 
 from __future__ import annotations
 
-from ..contracts import launch_capability
+from ..contracts import CONTENT_FILTER_RULE, launch_capability
 from ..review_publish import claude_settings_args, protect_launch
 
 import hashlib
@@ -1927,7 +1927,7 @@ class ClaudeAdapter(Adapter):
         if _refused(summary):
             return finish(
                 OutcomeClass.CONTENT_FILTER,
-                "content-filter: the turn ended with stop_reason refusal",
+                f"content-filter: the turn ended with stop_reason refusal. {CONTENT_FILTER_RULE}",
                 answered={"content": "stop_reason=refusal"},
             )
 

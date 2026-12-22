@@ -495,7 +495,7 @@
  },
  {
   "id": 39,
-  "invariant": "Never retry a Codex content-filter refusal; fail it fast and ask for a defensive prompt rewrite.",
+  "invariant": "Never retry a content-filter refusal; fail it fast and tell the caller not to reread, reword, rerun or reroute it.",
   "v1_location": "`bin/subfleet-codex:567-570`",
   "class": "routing-policy",
   "disposition": "keep",

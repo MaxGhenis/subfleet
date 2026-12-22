@@ -14247,7 +14247,9 @@ class Daemon:
                 summary = (f"attempt a{a['seq']}: {outcome.cls.value}, rc={'-' if rc is None else rc}: "
                            f"{outcome.detail}{uncertainty}")
                 if not accepted and deliverable and deliverable["bytes"]:
-                    summary += f"\noutput kept, not accepted: {deliverable_path}"
+                    # A safeguard's stop names no path to the partial report nobody may read.
+                    summary += ("\npartial output kept, not accepted" if outcome.cls is OutcomeClass.CONTENT_FILTER
+                                else f"\noutput kept, not accepted: {deliverable_path}")
                     if job["out_path"]:
                         summary += f"; -o {job['out_path']} was not written"
                 summary += self._salvage_summary(job, salvage_artifacts, salvage_evidence)
