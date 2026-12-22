@@ -1039,26 +1039,27 @@ def test_c15_4_refusal_diagnosis_uses_the_wait_deadline(monkeypatch, capsys):
         return False
 
     monkeypatch.setattr(cli, "time", clock)
-    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call, lock_holder_alive=probe))
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(
+        call=call, lock_info=lambda: {"pid": 4000}, lock_holder_alive=probe))
     assert cli.wait_jobs(SimpleNamespace(), [JOB], timeout=1.0) == 124
     assert probes == [1.0] and polls == ["wait", "wait"] and clock.now == 1.0
     assert "restart window" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("overtaken", [False, True], ids=["same-daemon", "overtaken"])
+@pytest.mark.parametrize("overtaken", [False, True, None], ids=["same-daemon", "overtaken", "missing_identity"])
 def test_c16_7_busy_is_the_answer_of_the_daemon_that_was_asked(monkeypatch, capsys, overtaken):
     """A daemon answers busy and stops, and its successor takes the lock before the wait
     reads it. The successor lives and never listens. Taken for the busy daemon's full
     backlog, its refusals held a wait with no `--timeout` for ever. The same daemon's
     backlog is still no outage, however long it lasts."""
-    clock, holder, polls = Clock(), [4000], []
+    clock, holder, polls = Clock(), [None if overtaken is None else 4000], []
 
     def call(op, args, **kwargs):
         polls.append(op)
         clock.now += EPS
         assert clock.now < 400, "still asking a daemon that never listened"
         if len(polls) == 1:
-            holder[0] += overtaken
+            holder[0] = None if overtaken is None else holder[0] + overtaken
             raise busy_answer()
         if not overtaken and clock.now > 350:
             return {"jobs": [{"job_id": JOB, "state": "succeeded", "rc": 0}]}
@@ -1069,8 +1070,9 @@ def test_c16_7_busy_is_the_answer_of_the_daemon_that_was_asked(monkeypatch, caps
         call=call, lock_info=lambda: {"pid": holder[0]}, lock_holder_alive=lambda **kw: True))
     code = cli.wait_jobs(SimpleNamespace(), [JOB], timeout=None)
     err = capsys.readouterr().err
-    assert code == (69 if overtaken else 0) and ("restart window" in err) == overtaken
-    assert clock.now == pytest.approx(300, abs=2) if overtaken else clock.now > 350
+    outage = overtaken is not False
+    assert code == (69 if outage else 0) and ("restart window" in err) == outage
+    assert clock.now == pytest.approx(300, abs=2) if outage else clock.now > 350
 
 
 class ModelDaemon:

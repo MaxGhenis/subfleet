@@ -786,7 +786,8 @@ def test_c16_7_a_cli_wait_bounds_refusals_only_while_the_lock_cannot_say(monkeyp
         if polls[0] < 40:                                   # well past 5 s of refusals
             raise refused()
         return {"jobs": [{"job_id": "20261004-000009-done", "state": "succeeded", "rc": 0}], "timeout": False}
-    monkeypatch.setattr(cli, "_client", lambda *a, **k: SimpleNamespace(call=call, lock_holder_alive=lambda **kwargs: alive))
+    monkeypatch.setattr(cli, "_client", lambda *a, **k: SimpleNamespace(
+        call=call, lock_info=lambda: {"pid": 4000}, lock_holder_alive=lambda **kwargs: alive))
     args = cli.build_parser().parse_args(["wait", "20261004-000009-done"])
     code = cli.wait_jobs(args, ["20261004-000009-done"], timeout=timeout, quiet=True)
     if expected == "gives-up":

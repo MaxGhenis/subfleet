@@ -2038,7 +2038,7 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     # backlog. A bounded wait can tolerate an uncertain lock.
                     backlog = False
                     if (busy is not None and isinstance(exc, DaemonUnavailable)
-                            and daemon_identity(client) == busy_by):
+                            and busy_by is not None and daemon_identity(client) == busy_by):
                         verdict = refused_while_busy(client, exc, deadline_at=deadline_at)
                         backlog = verdict is True or (verdict is None and deadline_at is not None)
                         now = time.monotonic()
