@@ -1122,7 +1122,7 @@ class ModelDaemon:
 
     def call(self, op, args=None, *, timeout=None, retry_busy=None, request_id=""):
         args = dict(args or {})
-        if op == "list" or self.looks:
+        if op == "capabilities" or self.looks:
             return self._look(op, args, timeout, retry_busy)
         self.calls.append((op, args, retry_busy, timeout))
         index = len(self.log)
@@ -1171,6 +1171,8 @@ class ModelDaemon:
         if self.tail == "lost":
             self.clock.now += timeout
             raise ResponseLost(LOST, op=op)
+        if op == "capabilities":
+            return {"capabilities": []}
         if op == "list":
             assert args == {"running": True}
             return {"jobs": [{"job_id": job_id, "state": "running"} for job_id in self.requested
@@ -1343,7 +1345,7 @@ def test_c15_4_wait_invariants_over_every_interleaving(script, tail, alive, outc
             assert model.looks or verdicts[last] == "answer" and model.log[last][3]
     # The look: once, by a wait out of time with several jobs left, and never in an
     # outage. After it no job that has ended is called running.
-    assert model.looks in ([], ["list"], ["list", "wait"])
+    assert model.looks in ([], ["capabilities"], ["capabilities", "list"], ["capabilities", "list", "wait"])
     if model.looks:
         assert elapsed >= timeout and count > 1 and expected["failing"] is None
     if count > 1:

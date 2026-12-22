@@ -580,6 +580,8 @@ def cli_wait(core, monkeypatch, capsys, ids, *, before=lambda op: None):
     def call(op, args, *, timeout, **kwargs):
         ops.append(op)
         before(op)
+        if op == "capabilities":
+            return {"capabilities": [protocol.JOBS_KIND_CAPABILITY]}
         if op == "wait" and args["deadline_s"]:
             clock[0] += min(timeout, args["deadline_s"])
             if args["deadline_s"] >= timeout:
@@ -606,7 +608,7 @@ def test_c15_4_a_timed_out_wait_does_not_call_a_finished_job_running(daemon, mon
     end(daemon, THIRD)
     assert daemon.wait(protocol.WaitArgs(job_ids=ids, deadline_s=0)) == {"timeout": True}
     code, rows, err, ops = cli_wait(daemon, monkeypatch, capsys, ids)
-    assert code == 124 and ops == ["wait", "wait", "list", "wait"]
+    assert code == 124 and ops == ["wait", "wait", "capabilities", "list", "wait"]
     assert {job: row["state"] for job, row in rows.items()} == {
         FIRST: "cancelled", SECOND: "running", THIRD: "succeeded"}
     assert rows[SECOND]["timeout"] is True and "timeout" not in rows[FIRST] and "unknown" not in err
@@ -640,3 +642,13 @@ def test_c15_4_one_named_job_needs_no_look(daemon, monkeypatch, capsys):
     """A timeout answer about one job says that this job hasn't ended."""
     code, rows, _, ops = cli_wait(daemon, monkeypatch, capsys, [add_job(daemon, FIRST)])
     assert code == 124 and rows[FIRST]["state"] == "running" and ops == ["wait", "wait"]
+
+
+def test_c15_4_running_turn_beside_cancelled_job(daemon, monkeypatch, capsys):
+    ids = [add_job(daemon, job) for job in (FIRST, SECOND)]
+    end(daemon, FIRST, "cancelled")
+    with daemon.store.transaction("test.turn") as tx:
+        tx.execute("UPDATE jobs SET kind='turn' WHERE job_id=?", (SECOND,))
+    code, rows, _, _ = cli_wait(daemon, monkeypatch, capsys, ids)
+    assert code == 124
+    assert (rows[FIRST]["state"], rows[SECOND]["state"]) == ("cancelled", "running")

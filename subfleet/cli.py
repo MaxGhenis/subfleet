@@ -1877,7 +1877,10 @@ def _look_at_pending(client: Client, pending: set[str]) -> tuple[dict[str, dict[
     ends = time.monotonic() + WAIT_LOOK_S
     others = set(pending)
     try:
-        running = rows_of(client.call("list", {"running": True}, timeout=WAIT_LOOK_S,
+        options = {"running": True}
+        if protocol.JOBS_KIND_CAPABILITY in _daemon_capabilities(client, timeout=WAIT_LOOK_S, retry_busy=False):
+            options["include_turns"] = True
+        running = rows_of(client.call("list", options, timeout=max(0.0, ends - time.monotonic()),
                                       retry_busy=False).get("jobs"))
         others -= {row.get("job_id") for row in running}
         if not others:
@@ -2164,7 +2167,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
 # --- runs (C-17.1, C-17.5) ----------------------------------------------------
 
-def _daemon_capabilities(client: Client) -> frozenset[str]:
+def _daemon_capabilities(client: Client, **kwargs: Any) -> frozenset[str]:
     """C-25.1: the capability names this daemon advertises.
 
     A daemon older than the `capabilities` op answers "unknown op" (the check
@@ -2172,7 +2175,7 @@ def _daemon_capabilities(client: Client) -> frozenset[str]:
     nothing. Any other failure is the daemon's to report and propagates.
     """
     try:
-        result = client.call("capabilities", {})
+        result = client.call("capabilities", {}, **kwargs)
     except DaemonError as exc:
         if protocol.UNKNOWN_OP in str(exc):
             return frozenset()
