@@ -1996,9 +1996,11 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 result = client.call("wait", _asdict(poll), timeout=budget, retry_busy=False)
             except (DaemonError, DaemonUnavailable, ProtocolError) as exc:
                 # Diagnosis can use the last probe slot. A poll cut by our
-                # own --timeout is never the start of a daemon outage.
+                # own --timeout is never the start of a daemon outage. A refusal or
+                # a busy answer counts even just after the restart window.
                 now = time.monotonic()
-                if limit is not None and now >= limit and limit != deadline_at:
+                if (limit is not None and now >= limit and limit != deadline_at
+                        and not isinstance(exc, DaemonError)):
                     if isinstance(exc, (DaemonUnavailable, ResponseLost)):
                         lost = exc
                     continue

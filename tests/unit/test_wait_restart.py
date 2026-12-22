@@ -822,6 +822,31 @@ def test_c15_4_an_answer_just_after_the_restart_window_counts(monkeypatch, capsy
     assert f"{JOB} SUCCEEDED" in err and "restart window" not in err
 
 
+@pytest.mark.parametrize("late, code", [(DaemonError(2, f"unknown job {JOB}", "check the id"), 2),
+                                        (busy_answer(), 0)], ids=["refused", "busy"])
+def test_c15_4_a_refusal_or_busy_just_after_the_restart_window_counts(monkeypatch, capsys, late, code):
+    """Both are answers. The wait gave up on the outage they had just ended: an unknown
+    job exited 69 and not 2, and a daemon back but busy was reported as gone."""
+    clock, done = Clock(), {"jobs": [{"job_id": JOB, "state": "succeeded", "rc": 0}]}
+    replies = iter([ResponseLost(LOST), late, done])
+
+    def call(op, args, *, timeout, **kwargs):
+        reply = next(replies)
+        if reply is late:
+            clock.sleep(timeout + .01)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(client_module, "RESTART_WINDOW_S", 3.0)
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    assert cli.wait_jobs(SimpleNamespace(), [JOB], timeout=None) == code
+    err = capsys.readouterr().err
+    assert clock.now > 3 and "restart window" not in err and "state is unknown" not in err
+    assert LINE.findall(err) == ([] if code else ["answered again"])
+
+
 def test_c15_4_a_timeout_during_an_outage_does_not_say_running(monkeypatch, capsys):
     """The daemon went silent before the deadline, so the wait doesn't know."""
     code, _ = scripted_wait(monkeypatch, [STILL_RUNNING, unavailable(FileNotFoundError(2, "gone"))], timeout=20)
