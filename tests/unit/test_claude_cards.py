@@ -2098,3 +2098,7 @@ def test_a_kept_cards_expiry_alert_says_the_sensor_cannot_read_cards_outside_cla
                     f"unknown: check Settings, Usage." in body)
             assert "ineligible" not in body and "listed none" not in body
         assert "Settings > Usage" not in body and "Use it from Settings, Usage, Reset for free" in body
+
+
+def test_c9_10_last_second():
+    assert cc._iso_end("9999-12-31T23:59:59.5Z") == "9999-12-31T23:59:59Z"

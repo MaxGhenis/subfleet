@@ -172,7 +172,13 @@ def _iso(value: Any) -> str | None:
 def _iso_end(value: Any) -> str | None:
     """An end, rounded up to the whole second the file keeps: rounded down, it would pass before it came."""
     when = parse_time(value)
-    return iso_utc(when + timedelta(microseconds=-when.microsecond % 1_000_000)) if when else None
+    if when is None:
+        return None
+    try:
+        when += timedelta(microseconds=-when.microsecond % 1_000_000)
+    except OverflowError:
+        pass
+    return iso_utc(when)
 
 
 def _int(value: Any) -> int | None:
