@@ -4,15 +4,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import itertools
 import json
 import os
 import struct
 import tarfile
+import time
 import zipfile
 import zlib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import random
 from hypothesis import HealthCheck, given, settings, strategies as st
 
 from subfleet import retention_cli
@@ -339,9 +343,9 @@ def policy(tmp_path):
     ("it was clear", "'was'"), ("add-ons", "(ons)"), ("Was it?", "[was]"),
     ("Was it?", "**was**"), ("wasp", "$was"), ("add-ons", "${ons}"),
     ('{"wasp":"raw"}', '{"was":"raw"}'), ('{"source":"one"}', '{"source":"ons"}'),
-    ("WASs", "WAS"), ("onss", "ONS"), ("LFSs", "the lfs quarter"),
-    ("wasData", "WAS’s weights"), ("myONS", "ons"), ("rawWas2019", "$lfs"),
-    ("FRSFile", "LFS pointer"), ("wasp-wave7.tab", "was-wave7.tab"),
+    ("wass", "WAS"), ("onss", "ONS"), ("lfss", "the lfs quarter"),
+    ("wasdata", "WAS’s weights"), ("myons", "ons"), ("rawwas2019", "$lfs"),
+    ("frsfile", "LFS pointer"), ("wasp-wave7.tab", "was-wave7.tab"),
     ("one-release.csv", "ons-release.csv"), ("nonexistent-r7.dta", "was-r7.dta"),
     ("nonexistent-round-7.dta", "was-round-7.dta"), ("neutral.w7.tab", "was.w7.tab"),
     ("wasp-2018", "was-2018"), ("wasp_2018.tab", "was_2018.tab"),
@@ -368,14 +372,14 @@ def policy(tmp_path):
     ("git lfs", "git lfs/raw"), ("git-lfs", "/nonexistent/git-lfs"),
     ("GIT_LFS_PATH", "NOTGIT_LFS_PATH"), ("git-lfs", "GIT_LFS_"),
     ("git lfs pull", "git -C repo lfs pull"), ("git lfs", "filter.lfs.smudge"),
-    ("frs123456789", "frs1"), ("frs123456789", "frs12345678"), ("2019frs", "frs20192020"),
-    ("frsFile", "frs_2019_20"), ("frsFile", "FRS-2019/20"), ("frsFile", "frs-2021v2.csv"),
-    ("frsFile", "frs1920"), ("frsFile", "frs19_20"), ("frsFile", "frs2019.csv"),
-    ("lcfsFile", "lcfs2021_22.dta"), ("wasp7.tab", "was7.tab"), ("onss", "ons42"),
-    ("hbai2021v222", "hbai2021v2"), ("frs2021v2data", "frs2021v2.csv"),
-    ("lfs2021q5", "lfs2021q1"), ("frs19q0", "frs19q1"), ("WASwave1", "wasW7.tab"),
-    ("WAS7abc", "WAS7a"), ("frs²", "frs９９"), ("éFRS", "frs٢٠١٩"),
-    ("FRSé", "frſ"), ("ｗａｓ", "WAſ"), ("wa\ns", "ſpi"), ("FR\nS", "spı"),
+    ("xfrs123456789", "frs1"), ("xfrs123456789", "frs12345678"), ("2019xfrs", "frs20192020"),
+    ("frsfile", "frs_2019_20"), ("frsfile", "FRS-2019/20"), ("frsfile", "frs-2021v2.csv"),
+    ("frsfile", "frs1920"), ("frsfile", "frs19_20"), ("frsfile", "frs2019.csv"),
+    ("lcfsfile", "lcfs2021_22.dta"), ("wasp7.tab", "was7.tab"), ("onss", "ons42"),
+    ("xhbai2021v222", "hbai2021v2"), ("xfrs2021v2data", "frs2021v2.csv"),
+    ("xlfs2021q5", "lfs2021q1"), ("xfrs19q0", "frs19q1"), ("waswave1", "wasW7.tab"),
+    ("xwas7abc", "WAS7a"), ("frs²", "frs９９"), ("éfrs", "frs٢٠١٩"),
+    ("frsé", "frſ"), ("ｗａｓ", "WAſ"), ("wa\ns", "ſpi"), ("FR\nS", "spı"),
     ("F.R.S.", "e\u0301FRS"), ("F-R-S", "Family\nResources Survey"),
     ("wealth of nations", "wealth and\nassets survey"), ("wealth of nations", "Wealth & Assets Survey"),
     ("wealth of nations", "Wealth&Assets\nSurvey"), ("living expenses", "Living Costs & Food Survey"),
@@ -383,7 +387,7 @@ def policy(tmp_path):
     ("hours", "Annual Survey of Hours and Earnings"), ("family", "Family Resource Survey"),
     ("APS", "Annual Population Survey"), ("HSE", "Health Survey for England"),
     ("ELSA", "English Longitudinal Study of Ageing"), ("NCDS", "Families and Children Study"),
-    ("MCS", "Families & Children Study"), ("CSEW", "QLFS"), ("UK-HLS", "UKLFS"),
+    ("MCS", "Families & Children Study"), ("CSEW", "QLFS"), ("UK-HL", "UKLFS"),
     ("SRS", "APSP"), ("APPS", "apsp"), ("/dev/spi0", "spi2019"),
     ("spi1", "spi201920"), ("spi0.0", "spi20192020"), ("SPI12345678", "SPI bus"),
     ("java.util.Service", "java.util.spi.ToolProvider"), ("character", "ETB character"),
@@ -459,13 +463,13 @@ def test_standalone_command_and_directory_records(synthetic, leaf):
 def test_chunk_boundaries_and_deadline(policy, monkeypatch):
     scan = screen._Scan(policy)
     pad = "x " * (screen._CHUNK // 2 - 1)
-    for token in ("frsX", "it was fine", "git lfs", "frs123456789"):
+    for token in ("frsx", "it was fine", "git lfs", "xfrs123456789"):
         scan.check(pad + token, "records", prose=True)
     for token in ("frs", "WAS", "was_2019", "Family" + "-" * (screen._CHUNK * 2) + "Resources Survey"):
         with pytest.raises(screen.Hold, match="excluded job record"):
             scan.check(pad + token, "records", prose=True)
     edge = "x " * (screen._CHUNK // 2 - 2) + " "
-    scan.check(edge + "frsX", "records", prose=True)
+    scan.check(edge + "frsx", "records", prose=True)
     scan.check("x" * (screen._CHUNK - 160) + "frs" + "x" * 157 + " neutral", "records", prose=True)
     for suffix in ("-" * screen._CHUNK, ".csv"):
         with pytest.raises(screen.Hold, match="excluded job record"):
@@ -534,9 +538,9 @@ def test_skip_after_copy_keeps_strict_names(synthetic, monkeypatch):
 
 
 def test_strict_suffixes_and_context_limits(policy):
-    for clear, hold in (("spi0.0", "spi2019"), ("spi1", "spi202021"), ("frs123456789", "frs12345678"),
-                        ("frsX", "frs1"), ("frs19q5", "frs19q4"), ("wasp", "wasW7.tab"),
-                        ("frs2021v222", "frs2021v2.csv")):
+    for clear, hold in (("spi0.0", "spi2019"), ("spi1", "spi202021"), ("xfrs123456789", "frs12345678"),
+                        ("frsx", "frs1"), ("xfrs19q5", "frs19q4"), ("wasp", "wasW7.tab"),
+                        ("xfrs2021v222", "frs2021v2.csv")):
         policy.check(clear, "name")
         with pytest.raises(screen.Hold, match="excluded archive"):
             policy.check(hold, "name")
@@ -1381,3 +1385,492 @@ def test_staged_name_in_worktree_registration(synthetic):
             assert dry(a)["batch_archives"] == 1
         else:
             held(a, "history", "SPI.csv")
+
+
+# The sources below spell a Unicode escape as B + "u...", so no tool that
+# rewrites this file can turn the escape into the character it stands for.
+B, ESC, BEL = "\\", "\x1b", "\x07"
+# Made-up names of three, four and five letters, and one of two words. The
+# tests pass them as an operator's own patterns.
+NAMES = ["kug", "zorp", "plimb", "glim vorp"]
+ROUTES = ({}, {"prose": True}, {"structured": True})
+
+
+def nest(text: str, depth: int) -> str:
+    for _ in range(depth):
+        text = json.dumps(text)
+    return text
+
+
+@pytest.fixture
+def named(policy):
+    """The same policy with the made-up names. `policy` itself stays clear."""
+    policy.path.write_text(json.dumps({"repositories": [], "patterns": NAMES}))
+    return screen.load(policy.path)
+
+
+@pytest.fixture
+def listed(policy, monkeypatch):
+    """The made-up names on the built-in list, with no operator pattern."""
+    monkeypatch.setattr(screen, "_NAMES", (*NAMES, "spi", "was"))
+    return replace(policy, names=screen._matcher([]), prose=screen._matcher([], prose=True))
+
+
+@pytest.fixture
+def everyday(policy, monkeypatch):
+    """`kug` as a listed name that is also an everyday word when it stands alone."""
+    monkeypatch.setattr(screen, "_NAMES", ("kug",))
+    monkeypatch.setattr(screen, "_EVERYDAY", ("kug",))
+    monkeypatch.setattr(screen, "_AMBIGUOUS", screen.re.compile(r"(?<![^\W_])kug(?![^\W_])", screen.re.I))
+    monkeypatch.setattr(screen, "_ordinary", lambda text, match: screen._isolated(text, *match.span()))
+    return screen.load(policy.path)
+
+
+def kept(named, text: str) -> None:
+    for route in ROUTES:
+        with pytest.raises(screen.Hold, match="excluded job record"):
+            screen._Scan(named).check(text, "records", **route)
+
+
+def passes(policy, text: str) -> None:
+    for route in ROUTES:
+        screen._Scan(policy).check(text, "records", **route)
+
+
+CODES = (ESC, r"\x1b", r"\x1B", r"\033", r"\e", B + "u001b", B + "u001B")
+# A name straight after each kind of escape. At the commit before this branch
+# they all passed: the end of the escape made another word of the name, as in
+# `nkug`, `31mkug` or `u000akug`.
+AFTER = [
+    r"x\nNAME", r"x\tNAME", r"x\rNAME", r"x\bNAME", r"x\fNAME", r"x\r\nNAME2019",
+    *(nest("x\nNAME", depth) for depth in range(1, 9)),
+    # Unicode escapes, doubled, and as a pair. A backslash can be one itself.
+    B + "u000aNAME", B * 2 + "u000aNAME", B * 4 + "u000aNAME", B + "ufeffNAME", B + "ud83d" + B + "ude00NAME",
+    B + "u005c" + B + "u000aNAME",
+    # Colours, raw and in each form a log writes.
+    *(code + "[31mNAME" for code in CODES), ESC + "[0;1;38;5;208mNAME",
+    nest(ESC + "[31mNAME", 1), nest(ESC + "[31mNAME", 3), ESC + "[01;31m" + ESC + "[KNAME" + ESC + "[m" + ESC + "[K",
+    ESC + "[31m" + B + "nNAME", r"\e[33m\nNAME",
+    # A raw ESC straight before a JSON escape is not the end of a title.
+    ESC + B + "nNAME", ESC + B + "u000aNAME", "x" + ESC + B + "tNAME2019",
+    # A cursor move or a cleared line, with no space around it.
+    "x" + ESC + "[5GNAME", "x" + ESC + "[1;1HNAME", "x" + ESC + "[2KNAME", r"x\x1b[2JNAME", "x" + ESC + "[?1049hNAME",
+    # The written end of a title, and two-character escapes.
+    r"\e]0;t\aNAME", r"\033]0;t\007NAME", r"\x1b]0;t\x07NAME",
+    ESC + "cNAME", ESC + "7NAME", ESC + "(BNAME", r"\ecNAME", r"\0337NAME",
+]
+
+
+@pytest.mark.parametrize("name", NAMES[:2])
+@pytest.mark.parametrize("text", AFTER)
+def test_names_written_against_an_escape(policy, named, monkeypatch, text, name):
+    text = text.replace("NAME", name)
+    passes(policy, text)
+    kept(named, text)
+    # Each check finds the name with the other one switched off.
+    for other in ("_found", "_plain"):
+        with monkeypatch.context() as patch:
+            patch.setattr(screen._Matcher, other, lambda *args: False)
+            kept(named, text)
+
+
+# A name with an escape inside it. Only the first check can put it together.
+@pytest.mark.parametrize("text", [
+    B + "u006bug", "ku" + B + "u0067", "ku" + B + "u0067 2019", B * 2 + "u006bug", B * 4 + "u006bug",
+    B + "u005c" + B + "u006bug", B + "u005cnkug", "zo" + B + "u0072p",
+    *("k" + code + "[1;31mug" for code in CODES), "ku" + ESC + "[0mg", "zo" + ESC + "[0mrp",
+    "glim" + ESC + "[0m vorp", r"glim\nvorp", "load" + B + "u004bugFile",
+    # An escape that is only whole once the colours are out, and a code that is.
+    "k" + B + "u00" + ESC + "[31m75" + ESC + "[0mg", r"k\x1" + ESC + "[0mb[31mug",
+    # Written sequences that end or go on with the letters of a JSON escape.
+    r"k\enug", r"k\033nug", "k" + ESC + "nug", r"zo\e]8;;path\e\rp", r"zo\e]8;;C:\etc\e\rp",
+    "zo" + B + "u001b]8;;path" + B + "u001b" + B * 2 + "rp",
+    # Titles and links, with either end.
+    "k" + ESC + "]0;t" + BEL + "ug", "k" + ESC + "]8;;u" + ESC + B + "ug", r"k\x1b]8;;u\x1b\\ug",
+    nest("k" + ESC + "]8;;u" + ESC + B + "ug", 1), "k" + ESC + "(Bug",
+])
+def test_names_with_an_escape_inside(policy, named, text):
+    passes(policy, text)
+    kept(named, text)
+
+
+# A reader sees one longer word in each, so these passed when only the first
+# check ran. The second check does not know that, and holds them.
+@pytest.mark.parametrize("text", [
+    "b" + ESC + "[31mkug" + ESC + "[0mai", r"b\e[31mkug\e[0mai", B + "ud835" + B + "udc1fkug",
+    r"\skug", r"\xakug", r"\buildkug",
+])
+def test_the_second_check_holds_what_a_reader_would_join(named, monkeypatch, text):
+    kept(named, text)
+    monkeypatch.setattr(screen._Matcher, "_plain", lambda *args: False)
+    passes(named, text)
+
+
+# The first three forms were held before this branch, as `kug_hh` is a name and
+# a word. The others passed, because words were split only at punctuation.
+@pytest.mark.parametrize("name", NAMES[:2])
+@pytest.mark.parametrize("form", [
+    "{0}2019", "{0}_hh", "hh_{0}", "2019{0}", "x2019{0}2019x", "{0}123456789", "{0}2021v2data", "v2{0}X",
+    "load{1}File", "load{1}", "{1}File", "{0}File", "x{1}2", "load{1}2019File", "my_load{1}File.csv",
+    "{2}File", "{2}file", "{2}wave1", "load{2}", "load{2}File", "load{2}file", "XY{0}", "\u00e9{1}", "{2}\u00e9",
+])
+def test_names_inside_a_longer_word(policy, named, form, name):
+    text = form.format(name, name.title(), name.upper())
+    passes(policy, text)
+    kept(named, text)
+    kept(named, "x " * screen._CHUNK + text + " neutral")
+
+
+# Random identifiers and signatures hold every short name sooner or later.
+@pytest.mark.parametrize("text", ["q7KugX2b9TzR4mWc", "id_a1B2kug3C4d5E6f7G8", "kug".join(["1aB2"] * 40)])
+def test_a_short_name_inside_a_random_identifier_passes(named, listed, text):
+    passes(listed, text)
+    kept(named, text)  # An operator's own pattern has no such exception.
+
+
+# The same length, but written by a person; and random text beside a whole name.
+# Two file names change at exactly two in five positions. The last one changes
+# far more often, but a year follows the name.
+@pytest.mark.parametrize("text", [
+    "loadKugDataFrom2019File", "KUG2019Q1weightsV2final", "getKUGHouseholdWeights2019", "x2019kugHouseholdData",
+    "q7KugX2b9TzR4mW", "q7X2b9TzR4mWcA1b kug", "q7X2b9TzR4mWcA1b/kug2019", "q7X2b9PlimbTzR4mWcA1b",
+    "q7X2b9Pl" + B + "u0069mbTzR4mWcA1b",
+    "Kug2019Q1V2Final.csv", "getKugByIdV2Json", "Kug2019Q1V2W3R2b5T.csv",
+])
+def test_a_name_in_a_long_compound_word_is_held(policy, named, listed, text):
+    passes(policy, text)
+    kept(named, text)
+    kept(listed, text)
+
+
+def test_random_text_is_rarely_held():
+    letters, chance = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", random.Random(1222)
+    names = screen._matcher([])
+    streams = ["\n".join("msg_" + "".join(chance.choices(letters, k=24)) for _ in range(270)) for _ in range(40)]
+    assert sum(map(names.search, streams)) <= 4
+
+
+def test_compound_words_are_not_taken_for_random_ones():
+    """Every compound word of 16 letters or digits or more in the Python 3.14
+    library and Subfleet, listed on 2026-12-22. Only an alphabet is."""
+    words = (Path(__file__).parents[1] / "fixtures" / "compound_words.txt").read_text().split()
+    assert len(set(words)) == 1028
+    assert [word for word in words if screen._random(word, None)] == ["AaBbCcDdEeFfGgHhIiJj"]
+
+
+def outcome(policy, text: str, **route) -> str:
+    scan = screen._Scan(policy)
+    try:
+        scan.check(text, "records", **route)
+    except screen.Hold:
+        return "held"
+    return "spared" if scan.spared else "clear"
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_the_exception_is_noted_exactly_when_it_decides(listed, everyday, monkeypatch, route):
+    letters, chance = "aBcDkugKUG1234", random.Random(1223)
+    texts = ["neutral", "q7KugX2b9TzR4mWc", "a q7KugX2b9TzR4mWc and kug2019", "loadKugDataFrom2019File",
+             *("".join(chance.choices(letters, k=24)) for _ in range(300))]
+    for policy in (listed, everyday):
+        found = [outcome(policy, text, **route) for text in texts]
+        assert {"spared", "clear", "held"} == set(found)
+        with monkeypatch.context() as patch:
+            patch.setattr(screen, "_random", lambda word, deadline: False)
+            without = [outcome(policy, text, **route) for text in texts]
+        assert "spared" not in without
+        assert found == ["spared" if one != "held" and other == "held" else one for one, other in zip(found, without)]
+
+
+def test_the_report_counts_archives_cleared_only_by_the_exception(synthetic, capsys):
+    prompts = ["q7FrsX2b9TzR4mWc", "x id_a1B2frs3C4d5E6f7G8 x", "neutral", "q7FrsX2b9TzR4mWc and FRS"]
+    a = synthetic(1, bundle=False)
+    others = [synthetic(1, bundle=False, beside=a) for _ in prompts[1:]]
+    for each, prompt in zip((a, *others), prompts):
+        rows = json.loads((each.internal / "rows.json").read_text())
+        rows["rows"]["jobs"][0]["prompt"] = prompt
+        (each.internal / "rows.json").write_text(json.dumps(rows))
+    report = a.report(*others, dry_run=True)
+    assert report["batch_archives"] == 3 and report["screen"]["records"]["count"] == 1
+    assert report["cleared_by_exception"] == 2
+    # A count only: nothing says which archives they are.
+    assert "exception" not in json.dumps({key: value for key, value in report.items() if key != "cleared_by_exception"})
+    assert a.report(*others)["cleared_by_exception"] == 2
+
+
+# Five letters or more need no boundary, and nothing between them counts.
+@pytest.mark.parametrize("text", [
+    "xplimbx", "PLimB", "p-l-i-m-b", "plim\nb", "p l" + " " * screen._CHUNK + "imb", "GLIMvorps", "preglim-vorpal",
+    r"\\\xplimb", "p" + "/" * 300 + "limb", "plimb1234567890",
+])
+def test_long_names_match_among_the_letters_alone(policy, named, monkeypatch, text):
+    passes(policy, text)
+    kept(named, text)
+    monkeypatch.setattr(screen._Matcher, "_found", lambda *args: False)
+    kept(named, text)
+
+
+@pytest.mark.parametrize("text", [
+    "kugs", "skug", "Skug", "xkugx", "kuge2019", "zorps", "czorp", "k-u-g", "ku g", "z.orp", "plim", "limb",
+    r"\nkugs", r"\nzorps", ESC + "[31mkugs", r"\abcdefkug", r"x\n" + "a" * 9 + "kug", "kug\u00b2x",
+])
+def test_part_of_another_word_still_passes(named, text):
+    passes(named, text)
+
+
+# All of these passed before this branch and must go on passing.
+@pytest.mark.parametrize("text", [
+    r"C:\new\table\bin\report.txt", r"C:\repo\.git\refs\heads\main", r"C:\repo\.git\refs\tags\v1",
+    nest(r"C:\repo\.git\refs\tags\v1", 2), nest("x\nrefs/heads/main", 2), r"\\server\share\new",
+    r"^\s*(?:\d+|\bfoo\b)\t[^\n]+\\$",
+    r"\begin{equation}\frac{\beta}{\nu}\rightarrow\tau\epsilon\end{equation}", r"\section{Notes}\label{sec:new}\\",
+    r'printf("\x1b[1mready\033[0m\n")', r"PS1='\e]0;\w\a\u@\h\$ '", "s/" + B + "/" + B + B + "/g", B * 255, B + "u00",
+    ESC + "]8;;file:///x/refs" + ESC + B + "refs" + ESC + "]8;;" + ESC + B, ESC, ESC + "[", ESC + "]0;neutral",
+    nest("x\nneutral", 8), nest(ESC + "[1mneutral" + ESC + "[0m", 4), nest("x \U0001f600 neutral", 3),
+    "loadNeutralFile2019", "XMLHttpRequest2", "0123456789abcdef" * 4,
+])
+def test_ordinary_text_still_passes(policy, named, text):
+    passes(policy, text)
+    passes(named, text)
+
+
+# The text as written holds these. Some would be lost if only the new reading
+# counted: `\fub` becomes a form feed and `ub`, and a terminal shows no title.
+@pytest.mark.parametrize("text", [
+    r"C:\data\fub.csv", r"\fub", ESC + B + "fub", ESC + "]0;fub" + BEL + "neutral",
+    "fub" + ESC + "[0m", r"fub\n", "fub" + B * 600, r"C:\data\fubFile",
+])
+def test_escapes_never_lose_a_present_match(policy, text):
+    policy.path.write_text(json.dumps({"repositories": [], "patterns": ["fub"]}))
+    kept(screen.load(policy.path), text)
+
+
+@pytest.mark.parametrize("text", [
+    B + "ud83d", "x" + B + "ude00 neutral", B + "ud8" + ESC + "[0m00", nest(B + "udcff", 2), "neutral" + chr(0xDCFF),
+], ids=ascii)
+def test_text_that_could_not_be_decoded_is_held(policy, text):
+    for route in ROUTES:
+        with pytest.raises(screen.Hold, match="could not be fully checked"):
+            screen._Scan(policy).check(text, "records", **route)
+    assert policy.names.search(text)
+
+
+def test_everyday_names_in_prose_are_read_through_escapes(everyday):
+    # An operator's pattern is strict everywhere, so the name is a listed one.
+    scan = screen._Scan(everyday)
+    # Many escapes ahead of the word put its decoded place far from its written one.
+    for before in ("it" + B + "n", ("word" + B + "n") * 300, (ESC + "[1m") * 300, "x " * screen._CHUNK + B + "n",
+                   "it" + B + "u00a0"):
+        for word in ("kug", "Kug"):
+            scan.check(before + word + " slow", "records", prose=True)
+            scan.check(before + word + " slow", "records", structured=True)
+            for text in (word + ".csv", word + "Ready"):
+                with pytest.raises(screen.Hold, match="excluded job record"):
+                    scan.check(before + text, "records", prose=True)
+            with pytest.raises(screen.Hold, match="excluded job record"):
+                scan.check(before + word + " slow", "records")
+    # A raw ESC straight before a JSON escape gets the same prose rule.
+    scan.check(ESC + B + "nkug slow", "records", prose=True)
+    with pytest.raises(screen.Hold, match="excluded job record"):
+        scan.check(ESC + B + "nkug.csv", "records", prose=True)
+    for text in ("kugReady", "isKug", "2019kug"):
+        for route in ROUTES:
+            with pytest.raises(screen.Hold, match="excluded job record"):
+                scan.check("it " + text + " slow", "records", **route)
+
+
+# The names are listed for the strict check alone. The prose check misses them,
+# so only a line that is recognised as generated keeps the text here.
+@pytest.mark.parametrize("line", ["modified: NAME", "new file:   NAME.csv", "# NAME", "\tNAME", "Merge branch NAME"])
+@pytest.mark.parametrize("name", NAMES[:2])
+def test_generated_lines_after_a_written_line_break(policy, named, line, name):
+    scan = screen._Scan(replace(policy, names=named.names))
+    for depth in (1, 2):
+        for path, prefix in (("MERGE_MSG", ""), ("logs/HEAD", "commit: ")):
+            scan.admin(path, prefix + nest("fix\nthe NAME".replace("NAME", name), depth))
+            with pytest.raises(screen.Hold, match="excluded Git"):
+                scan.admin(path, prefix + nest("fix\n" + line.replace("NAME", name) + "\n", depth))
+
+
+@pytest.mark.parametrize("name", NAMES[:2])
+@pytest.mark.parametrize("form,clear", [
+    (B + "nNAME", B + "nNAMEs"), (B + "u000aNAME", B + "u000aNAMEs"), (ESC + "[31mNAME", ESC + "[31mNAMEs"),
+    (r"\x1b[31mNAME", r"\x1b[31mNAMEs"), ("loadNAMEFile", "loadNAMEsFile"), ("2019NAME2019", "2019NAMEs2019"),
+])
+def test_names_across_block_boundaries(named, form, clear, name):
+    name = name.title() if form.startswith("load") else name
+    text, clear = form.replace("NAME", name), clear.replace("NAME", name)
+    for back in range(len(text) + 3):
+        at = screen._CHUNK - back
+        pad = "x " * (at // 2) + " " * (at % 2)
+        assert not named.operators.search(pad + clear + " neutral")
+        for after in ("", " neutral", "-" * screen._CHUNK):
+            assert named.operators.search(pad + text + after)
+
+
+def test_long_names_across_block_boundaries(named):
+    for text in ("xplimbx", "p-l-i-m-b", "xglim.vorpx"):
+        for back in range(len(text) + 1):
+            pad = "z " * (screen._CHUNK // 2 - back) + "z" * back
+            assert not named.operators.search(pad + "neutral")
+            assert named.operators.search(pad + text + " neutral")
+
+
+def test_text_nested_too_deeply_is_held(policy):
+    scan = screen._Scan(policy)
+    for text in (nest("x\nneutral", 9), B * 512, "neutral " + B * 4096 + "n"):
+        for route in ROUTES:
+            with pytest.raises(screen.Hold, match="screening limit"):
+                scan.check(text, "records", **route)
+        # Offload asks this about its own error messages, outside any scan.
+        assert policy.names.search(text)
+
+
+@pytest.mark.parametrize("route,rule", [
+    ("rows", "records"), ("prompt", "records"), ("command", "records"), ("stream", "records"),
+    ("message", "history"), ("tag", "history"), ("tree", "history"), ("file", "name"), ("member", "container"),
+])
+def test_every_route_runs_both_checks(synthetic, route, rule):
+    a = synthetic()
+
+    def write(text: str) -> None:
+        if route == "rows":
+            (a.internal / "rows.json").write_text(json.dumps(a.rows(other=text)))
+        elif route in ("prompt", "command"):
+            stored(a, route + ".md", text.encode())
+        elif route == "stream":
+            # Provider output is often a JSON document inside a JSON string.
+            stored(a, "attempt/stream.jsonl", json.dumps({"text": json.dumps({"output": text})}).encode() + b"\n")
+        elif route in ("message", "tag"):
+            history(a, **{route: text.encode()})
+        elif route == "tree":
+            history(a, old=text.encode())
+        elif route == "file":
+            stored(a, text, b"neutral")
+        else:
+            stored(a, "outer", nested_zip(text))
+
+    history(a)
+    a.cleared.write_text(json.dumps({"repositories": [manifest(a)["git"]["common"]], "patterns": NAMES}))
+    for form, name in (("x-" + ESC + "[31m%s", "kug"), ("x-" + ESC + "[31m%s.csv", "zorp"), ("load%sFile", "Kug"),
+                       ("x%sx", "plimb")):
+        write(form % "neutral")
+        assert dry(a)["batch_archives"] == 1
+        write(form % name)
+        held(a, rule, name)
+
+
+def test_stream_with_a_document_inside_a_string(synthetic):
+    a = synthetic(1, bundle=False)
+    a.cleared.write_text(json.dumps({"repositories": [manifest(a)["git"]["common"]], "patterns": NAMES}))
+    for word in ("neutral", "kug"):
+        document = json.dumps({"output": "first\n" + word})
+        stored(a, "stdout", json.dumps({"text": document}).encode())
+        if word == "neutral":
+            assert dry(a)["batch_archives"] == 1
+        else:
+            held(a, "records", "kug")
+
+
+@pytest.mark.parametrize("shape", [
+    B + "n", B + "u0066 ", B * 255 + "n", B * 3, ESC, ESC + "[31m", ESC + "[", ESC + "]", ESC + "]0;", ESC + "P" + B,
+    ESC + " ", r"\e]0;", r"\e]8;;C:\etc", r"\x1b[", ESC + "[" + "0" * (1 << 20), ESC + "]" + "x" * (1 << 20),
+    ESC + "[" + "0;" * (1 << 18) + " " * (1 << 19),
+    # Near misses for each new pattern, with and without an escape.
+    "kugs ", "Xkugs9", "9kugs", "plim", B + "nkugs ", ESC + "[0;1mzorps", ESC + "]0;kugs", B + "kugskugs",
+], ids=lambda shape: ascii(shape[:12]))
+def test_large_texts_stay_within_a_time_bound(named, shape):
+    text = shape * max(1, (1 << 19) // len(shape))
+    scan = screen._Scan(named)
+    started = time.monotonic()
+    if shape == B * 3:  # One run of half a million never settles.
+        with pytest.raises(screen.Hold, match="screening limit"):
+            scan.check(text, "records")
+    else:
+        scan.check(text, "records")
+    assert time.monotonic() - started < 10
+
+
+# Half a million names in one word that looks random. An operator's own pattern
+# would be found at the first of them, so the names here are listed ones.
+def test_a_repeated_name_in_one_long_word_takes_linear_time(listed):
+    scan = screen._Scan(listed)
+    started = time.monotonic()
+    scan.check("1Kug" * (1 << 19), "records")
+    assert time.monotonic() - started < 10
+
+
+# A letter that an escape can end with is skipped only after a real escape.
+@pytest.mark.parametrize("text", ["nKug.csv", r"nKug.csv C:\docs", r"C:\docs rKug.csv", r"u000aKug.csv C:\docs",
+                                  r"31mKug.csv C:\docs", r"nKug C:\docs"])
+def test_an_unrelated_backslash_does_not_hide_a_file_name(everyday, named, text):
+    kept(everyday, text)
+    kept(named, text)
+
+
+@pytest.mark.parametrize("text,strict,prose", [
+    ("q7KugX2b9TzR4mWc", False, False), ("spi20191", False, False), ("spi2019", True, True),
+    ("neutral kugs skug Kuge9", False, False), (r"xx nKug.csv C:\docs", True, True), ("wasw7.tab", True, True),
+    ("load" + B + "u004bugFile was", True, True), ("it was red, k" + ESC + "[31mug", True, True),
+    ("glim--\n--vorp", True, True), ("x p-l.i m_b", True, True), ("add" + B + "nWas red", True, False),
+    ("it was red. " + ESC + "[1mOK" + ESC + "[0m", True, False), ("it was red; was.csv", True, True),
+])
+def test_no_split_point_changes_the_answer(listed, monkeypatch, text, strict, prose):
+    for size in (screen._CHUNK, *range(1, len(text) + 1)):
+        monkeypatch.setattr(screen, "_CHUNK", size)
+        assert (listed.names.search(text), listed.prose.search(text)) == (strict, prose), size
+
+
+# One rule for the case of a text and a name: capital I with a dot, small i
+# without one, long s, the Kelvin sign, sharp s and both small sigmas.
+@pytest.mark.parametrize("letter", [chr(c) for c in (0x130, 0x131, 0x17F, 0x212A, 0xDF, 0x3A3, 0x3C2)], ids=ascii)
+def test_text_and_names_ignore_case_alike(policy, letter):
+    for name in ("K" + letter + "G", "PL" + letter + "MB"):
+        texts = [name, "load" + name + "File", name.lower() if letter != chr(0x130) else "k-" + name, name + "2019"]
+        for text in texts:
+            assert not screen._matcher(["zorp"]).search(text)
+            assert screen._matcher([name]).search(text), ascii(text)
+    for text in (letter, "a" + letter, letter + "b" + letter):
+        assert len(screen._fold(text)) == len(text)
+        assert screen._fold(text) == "".join(map(screen._fold, text))
+
+
+@pytest.mark.parametrize("end", ["\n", "\r", "\r\n", r"\n", r"\r", r"\r\n"])
+def test_generated_lines_after_any_line_break(policy, named, end):
+    scan = screen._Scan(replace(policy, names=named.names))
+    scan.admin("MERGE_MSG", "summary" + end + "the kug")
+    with pytest.raises(screen.Hold, match="excluded Git"):
+        scan.admin("MERGE_MSG", "summary" + end + "modified: kug")
+
+
+def test_readings_are_distinct_and_bounded(policy, monkeypatch):
+    text = "x"
+    for _ in range(8):  # A colour at every level of nesting.
+        text = json.dumps(ESC + "[1m" + text)
+    text = ESC + "[1m" + text
+    readings = list(screen._readings(text, None))
+    assert readings[0] == text and len(set(readings)) == len(readings)
+    assert any(ESC not in r and B not in r for r in readings)
+    passes(policy, text)
+    monkeypatch.setattr(screen, "_READINGS", len(readings) - 1)
+    with pytest.raises(screen.Hold, match="screening limit"):
+        screen._Scan(policy).check(text, "records")
+
+
+def test_deadline_is_checked_while_escapes_are_read(named, monkeypatch):
+    deadline = 1000.0
+    for text in ((B + "n") * 1000, (ESC + "[1m") * 1000):
+        for step in (lambda: list(screen._readings(text, deadline)), lambda: named.names._plain(text, deadline)):
+            clock = itertools.count(deadline - 100)
+            with monkeypatch.context() as patch:
+                patch.setattr(screen.time, "monotonic", lambda: next(clock))
+                with pytest.raises(screen.Hold, match="screening limit"):
+                    step()
+
+
+def test_text_without_escapes_is_read_once(named, monkeypatch):
+    # No escape pattern may run at all on text with no backslash and no ESC.
+    for pattern in ("_ESCAPE", "_TERMINAL", "_MARKS"):
+        monkeypatch.setattr(screen, pattern, None)
+    assert list(screen._readings("neutral /n text", None)) == ["neutral /n text"]
+    passes(named, "neutral /n text")

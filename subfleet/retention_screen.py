@@ -13,14 +13,13 @@ import os
 import re
 import select
 import stat
-import string
 import struct
 import subprocess
 import tarfile
 import time
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -66,17 +65,18 @@ _NAMES = (
 )
 _PARTS = re.compile(r"[^\W_]+")
 _SEPARATORS = re.compile(r"[\W_]+")
-_AMBIGUOUS = re.compile(r"(?<![^\W_])(?:was|ons|lfs)(?![^\W_])", re.I)
+# Survey names that are also everyday words. Prose is judged by its context.
+_EVERYDAY = ("was", "ons", "lfs")
+_AMBIGUOUS = re.compile(r"(?<![^\W_])(?:%s)(?![^\W_])" % "|".join(_EVERYDAY), re.I)
 _SURVEY = re.compile(r"(?:rounds?|waves?|microdata|weights?|surveys?|releases?|datasets?|(?:19|20)\d\d)\d*", re.I)
 _GIT = re.compile(r"(?:git(?:[ \t]+|-)|(?:filter|diff|merge)=)\Z", re.I | re.ASCII)
 _ENV = re.compile(r"_[a-zA-Z0-9_]+")
 _SUFFIX = r"(?:\d{1,8}(?:v\d{1,2}|q[1-4])?|\d{1,2}[a-z]|w\d{1,2}[a-z]?|v\d{1,2}|q[1-4])"
 _YEAR = r"(?:19|20)\d{2}(?:(?:19|20)?\d{2})?(?:v\d{1,2}|q[1-4])?"
+_YEARS = re.compile(_YEAR + r"(?!\d)", re.I)
+# Suffixes that no change of case or digit sets off, as in `abcw7` and `abcv2`.
+_ATTACHED = re.compile(r"(?:w\d{1,2}[a-z]?|v\d{1,2}|q[1-4])(?![^\W_])", re.I)
 _CHUNK = 32 << 10
-_ASCII_SEPARATORS = string.punctuation + string.whitespace
-# A literal is at most 128 characters. Collapsing separator runs leaves room
-# for the longest suffix and both boundaries, even across many chunks.
-_OVERLAP = 160
 _FREE_TEXT = frozenset({"prompt", "message", "text", "note", "notes"})
 _PROMPT = re.compile(r"(?:^|[^a-z0-9])prompts?(?![a-z0-9])", re.I)
 _COMMAND = re.compile(r"(?:^|[^a-z0-9])(?:command|cmd|argv|cwd|workdir|worktree|working.?directory)s?(?![a-z0-9])", re.I)
@@ -94,6 +94,52 @@ _GENERATED = re.compile(
     r"#|(?:modified|new file|renamed|deleted|copied|typechange|both modified|both added|both deleted):"
     r"|Merge (?:branch|branches|remote-tracking branch|tag|pull request)\b", re.I,
 )
+# A log can hold text still carrying JSON escapes or terminal sequences, and
+# their letters then run into the next word. Each level of nested JSON is one
+# more decoding, so a newline eight levels down has 128 backslashes. Colours at
+# every one of those levels give about 50 distinct readings.
+_LEVELS = 8
+_READINGS = 64
+_ESC = r"e|x1[bB]|033|u001[bB]"  # What follows the backslash in a written ESC.
+_BEL = r"a|007|x07|u0007"  # The same for the BEL that ends a title.
+_CSI = r"\[[0-?]*+[ -/]*+[@-\[\]-~]"
+# JSON escapes. The first two alternatives keep a backslash that is no escape:
+# the end of a title or link, and `refs\heads`, a Git folder in a Windows path.
+_ESCAPE = re.compile(
+    r"\x1b(?P<title>[\]PX^_][^\x07\x1b]*+)\x1b\\|\\refs\\(?:heads|notes|remotes|stash|tags)(?![^\W_])"
+    r"|\\(?:(?P<one>[\"\\/bfnrt])"
+    r"|u(?P<high>[dD][89abAB][0-9a-fA-F]{2})\\u(?P<low>[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|u(?P<unit>[0-9a-fA-F]{4}))"
+)
+_SHORT = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+# Terminal sequences, raw or written. Those that move the cursor or clear what
+# came before separate words. The rest, such as colours and links, leave the
+# text on both sides joined. A doubled backslash is no ESC until it is decoded.
+_TERMINAL = re.compile(
+    r"(?:\x1b|\\(?:(?P<pair>\\)|" + _ESC + r"))(?(pair)|(?:"
+    r"(?P<apart>\[(?:[0-9;:]*+[@-IL-MPSTZ`adefrsu]|\??[1-3][JK]|\?(?:47|104[79])[hl])|[8cDEM])"
+    r"|" + _CSI +
+    # A title or link ends at BEL or at ESC backslash. Looking for the end stops
+    # at the next sequence of this kind, so many open titles take linear time.
+    r"|[\]PX^_](?:[^\x07\x1b\\]++|\\\\|\\(?!" + _BEL + r"|(?:" + _ESC + r")[\[\\\]PX^_]))*+"
+    r"(?:\x07|\\(?:" + _BEL + r")|\x1b\\|\\(?:" + _ESC + r")\\{1,2})"
+    r"|[ -/]+[0-~]|[0-OQ-WYZ\\`-~]))"
+)
+_HAS_TERMINAL = re.compile(r"\x1b|\\(?:" + _ESC + ")")
+# Half of a surrogate pair stands for text that could not be decoded.
+_BROKEN = re.compile(r"[\ud800-\udfff]")
+# The second check decodes nothing. It takes the words and parameters straight
+# after each backslash or ESC. A complete title or link is passed over, so the
+# backslash that ends it is not a mark, and neither is one before `refs/heads`.
+_MARKS = re.compile(
+    r"\x1b\][^\x07\x1b\\]*\x1b\\"
+    r"|[\\\x1b](?![nrt]?refs[\\/]+(?:heads|notes|remotes|stash|tags)(?![^\W_]))"
+    r"([0-9A-Za-z\x80-\U0010ffff\[\](){}:;<=>?]+)"
+)
+_DOTS = {0x130: "i", 0x131: "i"}  # The capital I with a dot and the small one without.
+_LONG = 5  # A name this long is matched without looking at its boundaries.
+_DROP = 5  # The longest escape that can run into a name, as in `u000a`.
+_RANDOM_LENGTH = 16  # Shorter words are never taken for random ones.
 
 
 def _isolated(text: str, start: int, end: int) -> bool:
@@ -137,66 +183,259 @@ def _deadline(deadline: float | None) -> None:
         _require(time.monotonic() < deadline, "limit")
 
 
+def _pieces(text: str, deadline: float | None) -> Iterator[str]:
+    """Bound the work between two looks at the clock."""
+    for start in range(0, len(text), _CHUNK):
+        _deadline(deadline)
+        yield text[start:start + _CHUNK]
+
+
+def _show(text: str, deadline: float | None) -> str:
+    """What a terminal leaves of its control sequences, raw or written."""
+    def out(match: re.Match[str]) -> str:
+        _deadline(deadline)
+        return match[0] if match["pair"] else " " if match["apart"] else ""
+
+    return _TERMINAL.sub(out, text) if _HAS_TERMINAL.search(text) else text
+
+
+def _decode(text: str, deadline: float | None) -> str:
+    """What a JSON reader makes of one level of escapes."""
+    def out(match: re.Match[str]) -> str:
+        _deadline(deadline)
+        title, one, high, low, unit = match.groups()
+        if title:
+            return "\x1b" + _ESCAPE.sub(out, title) + "\x1b\\"
+        if one:
+            return _SHORT[one]
+        if high:
+            return chr(0x10000 + ((int(high, 16) & 0x3FF) << 10) + (int(low, 16) & 0x3FF))
+        return chr(int(unit, 16)) if unit else match[0]
+
+    return _ESCAPE.sub(out, text) if "\\" in text else text
+
+
+def _readings(text: str, deadline: float | None) -> Iterator[str]:
+    """Yield the text, then each distinct text that showing and decoding it
+    give, in any order. Each is complete, so offsets need no mapping."""
+    seen = {text}
+    level = [text]
+    for depth in range(_LEVELS + 1):
+        decoded: list[str] = []
+        for reading in level:  # This list grows while it is read.
+            yield reading
+            if "\\" not in reading and "\x1b" not in reading:
+                continue
+            for step, found in ((_show, level), (_decode, decoded)):
+                new = step(reading, deadline)
+                if new not in seen:
+                    _require(len(seen) < _READINGS and (found is level or depth < _LEVELS), "limit")
+                    seen.add(new)
+                    found.append(new)
+        level = decoded
+
+
+def _fold(text: str) -> str:
+    """Ignore case, for texts and names alike. Each character gives exactly one,
+    whatever stands around it, so offsets hold and a text can be cut anywhere."""
+    if text.isascii():
+        return text.lower()
+    text = text.translate(_DOTS)
+    folded = text.casefold()
+    if len(folded) == len(text):
+        return folded
+    return "".join(c.casefold() if len(c.casefold()) == 1 else c.lower() for c in text)
+
+
+def _words(text: str, deadline: float | None) -> tuple[str, str]:
+    """Keep one space between words, and return them as written and folded."""
+    words = "".join(_SEPARATORS.sub(" ", piece) for piece in _pieces(text, deadline))
+    while "  " in words:  # A run of separators that was cut leaves several.
+        words = words.replace("  ", " ")
+    return words, "".join(map(_fold, _pieces(words, deadline)))
+
+
+def _places(text: str, name: str, deadline: float | None) -> Iterator[int]:
+    """Each search covers the names that start in one block, wherever they end."""
+    for block in range(0, len(text), _CHUNK):
+        _deadline(deadline)
+        at = block - 1
+        while (at := text.find(name, at + 1, block + _CHUNK + len(name) - 1)) >= 0:
+            yield at
+
+
+def _break(words: str, at: int) -> bool:
+    """Whether a word ends here: at a space, between a letter and a digit, or
+    at a change of case, as in load|Abc|File, ABC|File and ABC|file."""
+    if at in (0, len(words)) or " " in words[at - 1:at + 1]:
+        return True
+    left, right = words[at - 1], words[at]
+    if left.isdecimal() != right.isdecimal():
+        return True
+    if right.isupper():
+        return left.islower() or words[at + 1:at + 2].islower()
+    return right.islower() and left.isupper() and words[at - 2:at - 1].isupper()
+
+
+def _apart(words: str, start: int, end: int, years: bool) -> bool:
+    """Whether a name is a word, or is set off on both sides within one. It may
+    have a number, version, quarter or wave attached, or just a year."""
+    if not _break(words, start):
+        return False
+    if years and words[end:end + 1].isdecimal():
+        return bool(_YEARS.match(words, end))
+    return (_break(words, end) or words[end - 1].isdecimal() and words[end].isdecimal()
+            or not years and bool(_ATTACHED.match(words, end)))
+
+
+def _random(word: str, deadline: float | None) -> bool:
+    """Whether a word is an identifier, key or signature made of random
+    characters. Those change case or turn to a digit at half of their positions
+    or more, so a short name turns up in them by chance. People's own compound
+    words, such as loadAbcDataFrom2019File, do so at two in five at most."""
+    if len(word) < _RANDOM_LENGTH:
+        return False
+    breaks = 0
+    for start in range(0, len(word), _CHUNK):
+        _deadline(deadline)
+        breaks += sum(_break(word, at) for at in range(max(1, start), min(start + _CHUNK, len(word))))
+    return breaks * 5 > (len(word) - 1) * 2
+
+
+def _inside(words: str, lower: str, names: tuple[tuple[str, bool], ...], deadline: float | None,
+            *, bare: bool = True, spared: Callable[[], None] | None = None) -> bool:
+    """The one place where a short name is decided. All it needs is the word or
+    words that hold the name, up to the space on each side. It has the complete
+    text, so they are always there, and the end of a block changes nothing.
+    `spared` is called for a name that only the exception for random words lets
+    through."""
+    random: dict[int, bool] = {}
+    for name, strict in names:
+        left = right = 0  # The last word looked at. Each word is judged once.
+        for start in _places(lower, name, deadline):
+            end = start + len(name)
+            if not _apart(words, start, end, name == "spi" and not strict):
+                continue
+            if not bare and words[start - 1:start] in ("", " ") and words[end:end + 1] in ("", " "):
+                continue
+            if strict or _YEARS.match(words, end):
+                return True
+            if start >= right:
+                left = words.rfind(" ", 0, start) + 1
+                right = words.find(" ", end)
+                right = len(words) if right < 0 else right
+                if left not in random:
+                    random[left] = _random(words[left:right], deadline)
+            if not random[left]:
+                return True
+            if spared:
+                spared()
+    return False
+
+
 @dataclass(frozen=True)
 class _Matcher:
-    pattern: re.Pattern[str] | None
+    """Two checks, where a hit in either is a match. The first looks for every
+    name in every reading. The second looks for short names in the text as
+    written, straight after an escape."""
+    # Names under five letters or digits, and whether an operator gave them.
+    names: tuple[tuple[str, bool], ...] = ()
+    long: tuple[str, ...] = ()
     prose: bool = False
+    # In prose, the listed names that are also everyday words, and an escape
+    # written straight before one.
+    everyday: tuple[tuple[str, bool], ...] = ()
+    written: re.Pattern[str] | None = None
+    short: re.Pattern[str] | None = None
 
-    def search(self, text: str, *, deadline: float | None = None, structured: bool = False) -> bool:
-        """Bound each regex call. Keep one separator between words even
-        across chunk edges, and inspect bare prose candidates in the original."""
-        if self.pattern is None:
+    def search(self, text: str, *, deadline: float | None = None, structured: bool = False,
+               spared: Callable[[], None] | None = None) -> bool:
+        """Text that cannot be settled is a match for a caller with no
+        deadline, which wants an answer and not a hold."""
+        if not (self.names or self.long or self.everyday):
             return False
-        tail = ""
-        for start in range(0, len(text), _CHUNK):
-            _deadline(deadline)
-            end = min(start + _CHUNK, len(text))
-            block = text[start:end]
-            if not block.strip(_ASCII_SEPARATORS):
-                # One separator is sufficient, even across a long run of
-                # punctuation. Flush a deferred match at the preceding edge.
-                if not tail or tail.endswith(" "):
-                    continue
-                words = tail + " "
-            else:
-                words = _SEPARATORS.sub(" ", tail + block)
-            # A truncated first word cannot establish a left boundary. Defer
-            # a match at the right edge until its next character is known.
-            found = self.pattern.search(words, int(len(tail) == _OVERLAP))
-            if found and (found.end() < len(words) or end == len(text)):
+        try:
+            if self._plain(text, deadline):
                 return True
-            tail = words[-_OVERLAP:]
-            # Decoded fields decide the meaning of bare tokens in JSON. Still
-            # check the complete wire text for phrases and operator patterns.
-            if self.prose and not structured:
-                for candidate in _AMBIGUOUS.finditer(text, start, end + 3):
-                    if candidate.start() >= end:
-                        break
-                    _deadline(deadline)
-                    if not _ordinary(text, candidate):
-                        return True
-        _deadline(deadline)
+            for reading in _readings(text, deadline):
+                _require(reading.isascii() or not _BROKEN.search(reading), "unreadable")
+                words, lower = _words(reading, deadline)
+                # Offsets do not matter among the letters, so spell out `ss` too.
+                letters = lower.replace(" ", "").casefold()
+                if (any(True for name in self.long for _ in _places(letters, name, deadline))
+                        or self._found(reading, words, lower, deadline, structured, spared)):
+                    return True
+            return False
+        except Hold:
+            if deadline is None:
+                return True
+            raise
+
+    def _found(self, text: str, words: str, lower: str, deadline: float | None, structured: bool,
+               spared: Callable[[], None] | None = None) -> bool:
+        if _inside(words, lower, self.names, deadline, spared=spared):
+            return True
+        if not self.everyday:
+            return False
+        # Written `\nWas` is an everyday word on a new line. Only an escape that
+        # really stands there is taken out, and only for these names.
+        if self.written and ("\\" in text or "\x1b" in text):
+            words, lower = _words(self.written.sub(" ", text), deadline)
+        if _inside(words, lower, self.everyday, deadline, bare=False, spared=spared):
+            return True
+        # Decoded fields decide the meaning of bare tokens in JSON. Elsewhere the
+        # text around one decides, and it is read from the whole text too.
+        for start in range(0, 0 if structured else len(text), _CHUNK):
+            _deadline(deadline)
+            for match in _AMBIGUOUS.finditer(text, start, start + _CHUNK + 3):
+                if match.start() < start + _CHUNK and not _ordinary(text, match):
+                    return True
+        return False
+
+    def _plain(self, text: str, deadline: float | None) -> bool:
+        """The second check. It uses no decoding, so a fault in the readings
+        cannot hide a short name from both checks. A long name needs no
+        boundary, so the text as written, the first reading, does that for it."""
+        if self.short and ("\\" in text or "\x1b" in text):
+            for mark in _MARKS.finditer(text):
+                _deadline(deadline)
+                if mark[1] and self.short.search(_fold(mark[1])):
+                    return True
         return False
 
 
 def _matcher(extra: list[str], *, prose: bool = False, operators_only: bool = False) -> _Matcher:
-    expressions = []
+    names: dict[str, bool] = {}
+    everyday: dict[str, bool] = {}
+    short: list[str] = []
+    long: dict[str, None] = {}
+
+    def add(name: str, *, strict: bool = False) -> None:
+        parts = [_fold(part) for part in _PARTS.findall(name)]
+        _require(parts)
+        joined = "".join(parts)
+        if len(joined) >= _LONG:
+            long[joined.casefold()] = None
+            return
+        bare = prose and not strict and name in _EVERYDAY
+        for spelling in (joined, " ".join(parts)):
+            (everyday if bare else names).setdefault(spelling, strict)  # An operator's own name comes first.
+        suffix = _YEAR if name == "spi" and not strict else _SUFFIX
+        short.append(re.escape(joined) + (suffix if bare else f"(?:{suffix})?"))
+
     for name in extra:
         _require(isinstance(name, str) and 0 < len(name) <= 128)
-        parts = _PARTS.findall(name)
-        _require(parts)
-        expressions.append(" ?".join(map(re.escape, parts)) + _SUFFIX + "?")
+        add(name, strict=True)
     if not operators_only:
         for name in _NAMES:
-            # An ampersand is itself a separator, including without spaces.
-            spellings = (name, name.replace(" and ", " & ")) if " and " in name else (name,)
-            for spelling in spellings:
-                base = " ?".join(_PARTS.findall(spelling))
-                suffix = _YEAR if name == "spi" else _SUFFIX
-                bare = prose and name in ("was", "ons", "lfs")
-                expressions.append(base + (suffix if bare else f"(?:{suffix})?"))
-    pattern = re.compile(r"(?<!\S)(?:%s)(?!\S)" % "|".join(expressions), re.I) if expressions else None
-    return _Matcher(pattern, prose)
+            add(name)
+            if " and " in name:  # An ampersand is itself a separator, including without spaces.
+                add(name.replace(" and ", " & "))
+    after = r"(?<![^\W_])[^\W_]{0,%d}(?:%s)(?![^\W_])" % (_DROP, "|".join(short))
+    written = (r"(?:\\(?:[bfnrt]|u[0-9a-fA-F]{4})|(?:\x1b|\\(?:" + _ESC + r"))" + _CSI + r")"
+               r"(?=(?i:" + "|".join(everyday) + r")(?![^\W_]))")
+    return _Matcher(tuple(names.items()), tuple(long), prose, tuple(everyday.items()),
+                    re.compile(written) if everyday else None, re.compile(after) if short else None)
 
 
 class Hold(Exception):
@@ -268,8 +507,10 @@ class Policy:
         raise Hold("changed")
 
     def check(self, text: str, rule: str, *, prose: bool = False,
-              deadline: float | None = None, structured: bool = False) -> None:
-        if (self.prose if prose or structured else self.names).search(text, deadline=deadline, structured=structured):
+              deadline: float | None = None, structured: bool = False,
+              spared: Callable[[], None] | None = None) -> None:
+        if (self.prose if prose or structured else self.names).search(
+                text, deadline=deadline, structured=structured, spared=spared):
             raise Hold(rule)
 
 
@@ -297,6 +538,10 @@ class _Scan:
         self.remaining = 256 << 20
         self.entries = 200_000
         self.members = 10_000
+        self.spared = False  # Whether the exception for random words let a name through.
+
+    def spare(self) -> None:
+        self.spared = True
 
     def tick(self, size: int = 0) -> None:
         self.remaining -= size
@@ -305,7 +550,7 @@ class _Scan:
                  and time.monotonic() < self.deadline, "limit")
 
     def check(self, text: str, rule: str, *, prose: bool = False, structured: bool = False) -> None:
-        self.policy.check(text, rule, prose=prose, structured=structured, deadline=self.deadline)
+        self.policy.check(text, rule, prose=prose, structured=structured, deadline=self.deadline, spared=self.spare)
 
     def strings(self, obj: Any, rule: str, *, fields: bool = True) -> None:
         if isinstance(obj, str):
@@ -326,18 +571,21 @@ class _Scan:
     def message(self, text: str, *, reflog: bool = False) -> None:
         # Preserve phrases spanning lines. Re-check structural lines strictly,
         # including the identity and action before a reflog commit subject.
+        # A written `\n` also starts a line, so look at every reading.
         self.check(text, "history", prose=True)
-        for line in io.StringIO(text):
-            self.tick()
-            if reflog:
-                commit = _COMMIT.match(line, 0, 4096)
-                if not commit:
+        for level, reading in enumerate(_readings(text, self.deadline)):
+            for line in io.StringIO(reading, newline=None):
+                self.tick()
+                if reflog:
+                    commit = _COMMIT.match(line, 0, 4096)
+                    if commit:
+                        self.check(commit[0], "history")
+                        line = line[commit.end():]
+                    elif not level:
+                        self.check(line, "history")
+                        continue
+                if line.startswith("\t") or _GENERATED.match(line.lstrip()):
                     self.check(line, "history")
-                    continue
-                self.check(commit[0], "history")
-                line = line[commit.end():]
-            if line.startswith("\t") or _GENERATED.match(line.lstrip()):
-                self.check(line, "history")
 
     def admin(self, path: str, text: str) -> None:
         if path.startswith("logs/"):
@@ -963,8 +1211,9 @@ class _Bundle:
 
 
 def check(policy: Policy, plan: Plan, archive: int, payload: int,
-          bundle_sha256: str | None, fallback: Callable[[], int] | None = None) -> tuple[str | None, str]:
-    """Return the digests of the inspected bundle and job rows, or hold."""
+          bundle_sha256: str | None, fallback: Callable[[], int] | None = None) -> tuple[str | None, str, bool]:
+    """Return the digests of the inspected bundle and job rows, and whether only
+    the exception for random words cleared the archive. Or hold."""
     try:
         scan = _Scan(policy)
         scan.manifest(plan)
@@ -983,7 +1232,7 @@ def check(policy: Policy, plan: Plan, archive: int, payload: int,
             # damaged external copy only from a complete, independently screened
             # internal copy, within the same budget and without a bundle fallback.
             digest = scan.payload(plan, archive, jobs[0], bundle_sha256)
-        return digest, hashlib.sha256(raw).hexdigest()
+        return digest, hashlib.sha256(raw).hexdigest(), scan.spared
     except Hold:
         raise
     except Exception:

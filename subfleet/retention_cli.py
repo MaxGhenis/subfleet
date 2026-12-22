@@ -218,6 +218,9 @@ def _offload(root: Path, args: argparse.Namespace, as_json: bool) -> int:
             out(f"screen {rule} ({detail['count']})  {detail['reason']}")
     if report["screen_omitted"]:
         out(f"{report['screen_omitted']} further screening skips included in the counts")
+    if report["cleared_by_exception"]:
+        out(f"{report['cleared_by_exception']} of {report['batch_archives']} archives cleared only by the exception "
+            "for short names inside long random words")
     for skip in report["skipped"]:
         out(f"skip {skip['archive']}: {skip['reason']}")
     verb = "would offload" if report["dry_run"] else "batch"
