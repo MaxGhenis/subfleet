@@ -128,6 +128,20 @@ def served_model(value: str | None) -> str:
     return ALIASES.get(base, base) + ("[1m]" if value.endswith("[1m]") else "")
 
 
+def catalog(value: str | None) -> list[dict]:
+    """The models `initialize` lists. Claude Code adds a model named by `--model` that its own
+    list doesn't offer (2.1.332, observed 2026-12-22), so a session that began on an older
+    model can go on with it."""
+    def base(name: str) -> str:
+        return name[:-4] if name.endswith("[1m]") else name
+
+    if not value or base(value) in ALIASES or any(
+            base(value) in (base(entry["value"]), base(entry["resolvedModel"])) for entry in CATALOG):
+        return CATALOG
+    return [*CATALOG, {"value": value, "resolvedModel": value, "displayName": value, "description": "Custom model",
+                       "supportsEffort": True, "supportedEffortLevels": LEVELS, "supportsFastMode": True}]
+
+
 def account_email() -> str:
     token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
     if not token:
@@ -333,7 +347,7 @@ class Fake:
             "subtype": "success", "request_id": row.get("request_id"), "response": {
                 "account": {"email": account_email(), "organization": "Fake org",
                             "subscriptionType": "max", "apiProvider": "firstParty"},
-                "models": CATALOG, "fast_mode_state": fast,
+                "models": catalog(self.model_value), "fast_mode_state": fast,
                 "fast_mode_disabled_reason": None if fast == "on" else "fake: off",
                 "current_permission_mode": flag(self.argv, "--permission-mode") or "default",
                 "pid": os.getpid()}}})
