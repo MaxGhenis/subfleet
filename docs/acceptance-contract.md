@@ -6,6 +6,7 @@ Language: Python 3.12 or newer, standard library only. Packaging with `uv`. No b
 
 ## Changes in version 3
 
+- C-6.2 (2026-12-22). When submission and lookup both fail, gate poll exits 1 and leaves the round open to recover its job.
 - C-23.8 (2026-12-22). A poll of a completed proceed gate compares the pull request revision even when the checkout is dirty or behind.
 - C-16.7 (2026-12-22). A refused connection after a busy answer opens the restart window if either identity is missing.
 - C-15.4 (2026-12-22). The final look and notice mark share two seconds after the timeout. Neither adds to the wait reported.

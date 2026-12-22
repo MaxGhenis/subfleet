@@ -470,8 +470,8 @@ def test_d1_a_look_up_that_fails_leaves_the_round_open_for_the_next_poll():
         submit = world.core.submit
         world.core.submit = lambda args: submitted.append(args) or submit(args)
         store.one = lossy
-        answer = world.poll()
-        assert (answer["code"], answer["status"], answer["job_id"]) == (None, "reviewing", None), answer
+        rc, line = poll_command(world)
+        assert rc == 1 and "Input/output error" in line and "could not look up" in line, line
         with pytest.raises(sqlite3.OperationalError):       # the wire's code 1; the CLI names the resume
             world.poll()
         assert not failures and world.transitions() == before
