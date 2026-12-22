@@ -20,7 +20,7 @@ import tarfile
 import time
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -66,12 +66,15 @@ _NAMES = (
 )
 _PARTS = re.compile(r"[^\W_]+")
 _SEPARATORS = re.compile(r"[\W_]+")
-_AMBIGUOUS = re.compile(r"(?<![^\W_])(?:was|ons|lfs)(?![^\W_])", re.I)
+# Survey names that are also everyday words. Prose is judged by its context.
+_EVERYDAY = ("was", "ons", "lfs")
+_AMBIGUOUS = re.compile(r"(?<![^\W_])(?:%s)(?![^\W_])" % "|".join(_EVERYDAY), re.I)
 _SURVEY = re.compile(r"(?:rounds?|waves?|microdata|weights?|surveys?|releases?|datasets?|(?:19|20)\d\d)\d*", re.I)
 _GIT = re.compile(r"(?:git(?:[ \t]+|-)|(?:filter|diff|merge)=)\Z", re.I | re.ASCII)
 _ENV = re.compile(r"_[a-zA-Z0-9_]+")
 _SUFFIX = r"(?:\d{1,8}(?:v\d{1,2}|q[1-4])?|\d{1,2}[a-z]|w\d{1,2}[a-z]?|v\d{1,2}|q[1-4])"
 _YEAR = r"(?:19|20)\d{2}(?:(?:19|20)?\d{2})?(?:v\d{1,2}|q[1-4])?"
+_YEARS = re.compile(_YEAR + r"(?!\d)", re.I)
 _CHUNK = 32 << 10
 _ASCII_SEPARATORS = string.punctuation + string.whitespace
 # A literal is at most 128 characters. Collapsing separator runs leaves room
@@ -94,6 +97,46 @@ _GENERATED = re.compile(
     r"#|(?:modified|new file|renamed|deleted|copied|typechange|both modified|both added|both deleted):"
     r"|Merge (?:branch|branches|remote-tracking branch|tag|pull request)\b", re.I,
 )
+# A log can hold text still carrying JSON escapes or terminal sequences, and
+# their letters then run into the next word. Each level of nested JSON is one
+# more decoding, so a newline eight levels down has 128 backslashes.
+_LEVELS = 8
+# The unnamed alternatives stay as they are: a title or link that ends in ESC
+# backslash, and `refs\heads`, a Git folder in a Windows path.
+_ESCAPE = re.compile(
+    r"\x1b[\]PX^_][^\x07\x1b\\]*\x1b\\|\\refs\\(?:heads|notes|remotes|stash|tags)(?![^\W_])"
+    r"|\\(?:(?P<one>[\"\\/bfnrt]|x1[bB]|033|e(?=[\[\]()*+#%\\=>0-9A-Zc])|x07|007)"
+    r"|u(?P<high>[dD][89abAB][0-9a-fA-F]{2})\\u(?P<low>[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|u(?P<unit>[0-9a-fA-F]{4}))"
+)
+_SHORT = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+          "x1b": "\x1b", "033": "\x1b", "e": "\x1b", "x07": "\a", "007": "\a"}
+# Sequences that move the cursor or clear what came before separate words. The
+# rest, such as colours and links, leave the text on both sides joined. Bash
+# prompts write the end of a title as `\a`.
+_TERMINAL = re.compile(
+    r"\x1b(?:(?P<apart>\[(?:[0-9;:]*[@-IL-MPSTZ`adefrsu]|\??[1-3][JK]|\?(?:47|104[79])[hl])|[8cDEM])"
+    r"|\[[0-?]*[ -/]*[@-~]|[\]PX^_][^\x07\x1b]*?(?:\x07|\x1b\\|\\a)"
+    r"|[ -/]+[0-~]|[0-OQ-WYZ\\`-~])"
+)
+# Half of a surrogate pair stands for text that could not be decoded.
+_BROKEN = re.compile(r"[\ud800-\udfff]")
+_DIGIT = re.compile(r"\d")
+# What an escape leaves before a word when the text is read as written.
+_LEFTOVER = re.compile(r"(?:^| )(?:[bfnrt]|u[0-9a-f]{4}|\d{1,3}m)\Z")
+# The second check decodes nothing. It takes the words and parameters straight
+# after each backslash or ESC. A complete title or link is passed over, so the
+# backslash that ends it is not a mark, and neither is one before `refs/heads`.
+_MARKS = re.compile(
+    r"\x1b\][^\x07\x1b\\]*\x1b\\"
+    r"|[\\\x1b](?![nrt]?refs[\\/]+(?:heads|notes|remotes|stash|tags)(?![^\W_]))"
+    r"([0-9A-Za-z\x80-\U0010ffff\[\](){}:;<=>?]+)"
+)
+_LONG = 5  # A name this long is matched without looking at its boundaries.
+_DROP = 5  # The longest escape that can run into a name, as in `u000a`.
+_RANDOM_LENGTH = 16  # Shorter words are never taken for random ones.
+_RANDOM_SHARE = 0.4  # Random letters and digits measure 0.5 to 0.6.
+_RANDOM_REACH = 64  # Looking further along one word would add only time.
 
 
 def _isolated(text: str, start: int, end: int) -> bool:
@@ -137,16 +180,97 @@ def _deadline(deadline: float | None) -> None:
         _require(time.monotonic() < deadline, "limit")
 
 
+def _readings(text: str, deadline: float | None) -> Iterator[str]:
+    """Yield the text, then what a terminal shows and what a JSON reader sees
+    at each level of nesting. Each is complete, so offsets need no mapping."""
+    yield text
+    if "\\" not in text and "\x1b" not in text:
+        return
+
+    def unescape(match: re.Match[str]) -> str:
+        _deadline(deadline)
+        one, high, low, unit = match.groups()
+        if one:
+            return _SHORT[one.lower()]
+        if high:
+            return chr(0x10000 + ((int(high, 16) & 0x3FF) << 10) + (int(low, 16) & 0x3FF))
+        return chr(int(unit, 16)) if unit else match[0]
+
+    def show(match: re.Match[str]) -> str:
+        _deadline(deadline)
+        return " " if match["apart"] else ""
+
+    for level in range(_LEVELS + 1):
+        if "\x1b" in text:
+            shown = _TERMINAL.sub(show, text)
+            if shown != text:
+                yield shown
+        decoded = _ESCAPE.sub(unescape, text) if "\\" in text else text
+        if decoded == text:
+            return
+        _require(level < _LEVELS, "limit")
+        text = decoded
+        yield text
+
+
+def _break(words: str, at: int) -> bool:
+    """Whether a word ends here: at a space, between a letter and a digit, or
+    at a change of case, as in load|Abc|File, ABC|File and ABC|file."""
+    if at in (0, len(words)) or " " in words[at - 1:at + 1]:
+        return True
+    left, right = words[at - 1], words[at]
+    if left.isdecimal() != right.isdecimal():
+        return True
+    if right.isupper():
+        return left.islower() or words[at + 1:at + 2].islower()
+    return right.islower() and left.isupper() and words[at - 2:at - 1].isupper()
+
+
+def _random(words: str, start: int, end: int) -> bool:
+    """Whether the word around this is an identifier, key or signature made of
+    random characters. Those change case or turn to a digit at about every
+    second character, so a short name turns up in them by chance. People's own
+    compound words, such as loadAbcDataFrom2019File, do so far less often."""
+    if " " in words[start:end]:
+        return False
+    left = max(words.rfind(" ", 0, start) + 1, start - _RANDOM_REACH)
+    right = words.find(" ", end)
+    right = min(len(words) if right < 0 else right, end + _RANDOM_REACH)
+    breaks = sum(_break(words, at) for at in range(left + 1, right))
+    return right - left >= _RANDOM_LENGTH and breaks >= _RANDOM_SHARE * (right - left - 1)
+
+
 @dataclass(frozen=True)
 class _Matcher:
+    """Two checks, where a hit in either is a match. The first reads escapes
+    and uses `pattern` and `parts`. The second uses `short` and `long`."""
     pattern: re.Pattern[str] | None
     prose: bool = False
+    # Each name, with what must follow it if the next character is a digit.
+    parts: tuple[tuple[str, re.Pattern[str] | None], ...] = ()
+    short: re.Pattern[str] | None = None
+    long: tuple[str, ...] = ()
 
     def search(self, text: str, *, deadline: float | None = None, structured: bool = False) -> bool:
-        """Bound each regex call. Keep one separator between words even
-        across chunk edges, and inspect bare prose candidates in the original."""
+        """Run both checks, the first on every reading. Text that cannot be
+        settled is a match for a caller with no deadline, which wants an
+        answer and not a hold."""
         if self.pattern is None:
             return False
+        try:
+            return self._plain(text, deadline) or any(
+                self._found(reading, deadline, structured) for reading in _readings(text, deadline))
+        except Hold:
+            if deadline is None:
+                return True
+            raise
+
+    def _found(self, text: str, deadline: float | None, structured: bool) -> bool:
+        """Bound each regex call. Keep one separator between words even
+        across chunk edges, and inspect bare prose candidates in the original."""
+        assert self.pattern is not None
+        _require(text.isascii() or not _BROKEN.search(text), "unreadable")
+        escaped = "\\" in text or "\x1b" in text
         tail = ""
         for start in range(0, len(text), _CHUNK):
             _deadline(deadline)
@@ -165,6 +289,8 @@ class _Matcher:
             found = self.pattern.search(words, int(len(tail) == _OVERLAP))
             if found and (found.end() < len(words) or end == len(text)):
                 return True
+            if self._inside(words, len(tail) == _OVERLAP, end < len(text), escaped):
+                return True
             tail = words[-_OVERLAP:]
             # Decoded fields decide the meaning of bare tokens in JSON. Still
             # check the complete wire text for phrases and operator patterns.
@@ -178,25 +304,86 @@ class _Matcher:
         _deadline(deadline)
         return False
 
+    def _inside(self, words: str, cut: bool, more: bool, escaped: bool) -> bool:
+        """Find a name inside a longer word, set off by a change of case or a
+        digit. `pattern` has already tried every complete word."""
+        # The one capital with a longer lower case would move the offsets.
+        lower = words.replace("\u0130", "i").lower()
+        if lower == words and not _DIGIT.search(words):
+            return False
+        for name, digits in self.parts:
+            start = -1
+            while (start := lower.find(name, start + 1)) >= 0:
+                end = start + len(name)
+                before, after = words[max(0, start - 1):start], words[end:end + 2]
+                # The previous block settled a name at a cut left edge. The
+                # next one settles a name whose next two characters are there.
+                if cut and start < 2 or more and len(after) < 2 and after != " ":
+                    continue
+                complete = after[:1] in ("", " ")
+                if complete and before in ("", " ") or not (_break(words, start) and _break(words, end)):
+                    continue
+                if digits and after[:1].isdecimal() and not digits.match(words, end):
+                    continue
+                # Written `\nWas` is an everyday word on a new line. As without
+                # the escape, its own field or the decoded text settles it.
+                if (self.prose and escaped and complete and name in _EVERYDAY
+                        and _LEFTOVER.search(lower[max(0, start - 6):start])):
+                    continue
+                if _random(words, start, end):
+                    continue
+                return True
+        return False
+
+    def _plain(self, text: str, deadline: float | None) -> bool:
+        """The second check, on the text as written. It uses no decoding, so
+        a fault in the readings above cannot hide a name from both checks."""
+        letters, keep = "", max(map(len, self.long), default=1)
+        for start in range(0, len(text), _CHUNK):
+            _deadline(deadline)
+            letters = letters[-keep:] + _SEPARATORS.sub("", text[start:start + _CHUNK]).casefold()
+            if any(name in letters for name in self.long):
+                return True
+        if self.short and ("\\" in text or "\x1b" in text):
+            for mark in _MARKS.finditer(text):
+                _deadline(deadline)
+                if mark[1] and self.short.search(mark[1]):
+                    return True
+        return False
+
 
 def _matcher(extra: list[str], *, prose: bool = False, operators_only: bool = False) -> _Matcher:
-    expressions = []
+    expressions: list[str] = []
+    inside: dict[str, re.Pattern[str] | None] = {}
+    short: list[str] = []
+    long: set[str] = set()
+
+    def add(parts: list[str], suffix: str, digits: re.Pattern[str] | None = None) -> None:
+        expressions.append(" ?".join(map(re.escape, parts)) + suffix)
+        joined = "".join(parts)
+        for spelling in (joined.lower(), " ".join(parts).lower()):
+            inside.setdefault(spelling, digits)  # An operator's own name comes first.
+        if len(joined) < _LONG:
+            short.append(re.escape(joined) + suffix)
+        else:
+            long.add(joined.casefold())
+
     for name in extra:
         _require(isinstance(name, str) and 0 < len(name) <= 128)
         parts = _PARTS.findall(name)
         _require(parts)
-        expressions.append(" ?".join(map(re.escape, parts)) + _SUFFIX + "?")
+        add(parts, _SUFFIX + "?")
     if not operators_only:
         for name in _NAMES:
             # An ampersand is itself a separator, including without spaces.
             spellings = (name, name.replace(" and ", " & ")) if " and " in name else (name,)
             for spelling in spellings:
-                base = " ?".join(_PARTS.findall(spelling))
                 suffix = _YEAR if name == "spi" else _SUFFIX
-                bare = prose and name in ("was", "ons", "lfs")
-                expressions.append(base + (suffix if bare else f"(?:{suffix})?"))
+                bare = prose and name in _EVERYDAY
+                add(_PARTS.findall(spelling), suffix if bare else f"(?:{suffix})?", _YEARS if name == "spi" else None)
     pattern = re.compile(r"(?<!\S)(?:%s)(?!\S)" % "|".join(expressions), re.I) if expressions else None
-    return _Matcher(pattern, prose)
+    after = r"(?<![^\W_])[^\W_]{0,%d}(?:%s)(?![^\W_])" % (_DROP, "|".join(short))
+    return _Matcher(pattern, prose, tuple(inside.items()), re.compile(after, re.I) if short else None, tuple(long))
 
 
 class Hold(Exception):
@@ -326,18 +513,21 @@ class _Scan:
     def message(self, text: str, *, reflog: bool = False) -> None:
         # Preserve phrases spanning lines. Re-check structural lines strictly,
         # including the identity and action before a reflog commit subject.
+        # A written `\n` also starts a line, so look at every reading.
         self.check(text, "history", prose=True)
-        for line in io.StringIO(text):
-            self.tick()
-            if reflog:
-                commit = _COMMIT.match(line, 0, 4096)
-                if not commit:
+        for level, reading in enumerate(_readings(text, self.deadline)):
+            for line in io.StringIO(reading):
+                self.tick()
+                if reflog:
+                    commit = _COMMIT.match(line, 0, 4096)
+                    if commit:
+                        self.check(commit[0], "history")
+                        line = line[commit.end():]
+                    elif not level:
+                        self.check(line, "history")
+                        continue
+                if line.startswith("\t") or _GENERATED.match(line.lstrip()):
                     self.check(line, "history")
-                    continue
-                self.check(commit[0], "history")
-                line = line[commit.end():]
-            if line.startswith("\t") or _GENERATED.match(line.lstrip()):
-                self.check(line, "history")
 
     def admin(self, path: str, text: str) -> None:
         if path.startswith("logs/"):
