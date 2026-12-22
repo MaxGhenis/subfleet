@@ -651,3 +651,37 @@ def test_d5_a_recovering_daemon_answers_without_touching_the_gate():
         world.finish_peer()
         world.recovering_poll()
         assert world.drain()["code"] == 0
+
+
+def test_c6_2_plan_names_the_gate_after_submit_and_lookup_fail(tmp_path, monkeypatch, capsys):
+    core = build_core(tmp_path, monkeypatch)
+    plan = tmp_path / "plan.md"
+    plan.write_text("Test plan")
+    submit = core.submit
+
+    from tests.fake.test_gate_end_to_end import FakeClient
+    client = FakeClient(core)
+
+    def lose_lookup(args):
+        raise sqlite3.OperationalError("lookup lost")
+
+    def lose_reply(args):
+        submit(args)
+        core._gate_service._peer_job = lose_lookup
+        raise OSError("reply lost")
+
+    try:
+        monkeypatch.setattr(core, "submit", lose_reply)
+        assert gate_cli.run(arguments(plan), client=client, root=core.root) == 1
+        out, err = capsys.readouterr()
+        assert "reply lost" in out and "lookup lost" in out
+        job, = core.store.query("SELECT job_id, request_id FROM jobs")
+        gate_id = job["request_id"].split(":")[1]
+        assert f"resume with: subfleet gate poll {gate_id}" in err
+        del core._gate_service._peer_job
+        args = cli.build_parser().parse_args(["gate", "poll", gate_id])
+        assert gate_cli.run(args, client=client, root=core.root, poll_interval=0) == 0
+        assert client.jobs == [job["job_id"]]
+        assert len(core.store.query("SELECT job_id FROM jobs")) == 1
+    finally:
+        core.store.close()

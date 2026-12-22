@@ -321,7 +321,8 @@ class GateService:
             try:
                 job = self._peer_job(args)
             except Exception as lookup:
-                raise GateError(f"peer submission failed: {exc}; could not look up the round's job: {lookup}", 1) from lookup
+                message = f"peer submission failed: {exc}; could not look up the round's job: {lookup}"
+                return self._result(state, 1, message)
             if job is None:
                 # Durable prepared inputs allow safe inspection; no provider output counts.
                 record.update(status="blocked", error=f"peer submission failed: {exc}", finished_at=utc_now())
