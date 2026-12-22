@@ -763,10 +763,10 @@ def test_heal_turn_argv_environment_and_session(tmp_path, monkeypatch):
     import signal
     kills = []           # the fake pid is no process of the test's; nothing is signalled for real
     monkeypatch.setattr(cc, "_kill_group", lambda pid, sig=signal.SIGKILL: kills.append((pid, sig)))
-    rc, out, _err = cc.heal_turn(tmp_path / "max@example.org", claude_bin="claude", model="claude-haiku-4-5-20251001",
+    rc, out, _err = cc.heal_turn(tmp_path / "max@example.org", claude_bin="claude", model="claude-haiku-5-5",
                                  prompt="Reply with exactly: ok", popen=Child)
     assert (rc, out) == (0, "ok") and kills == [(4242, signal.SIGKILL)]
-    assert seen["argv"] == ["claude", "-p", "Reply with exactly: ok", "--model", "claude-haiku-4-5-20251001",
+    assert seen["argv"] == ["claude", "-p", "Reply with exactly: ok", "--model", "claude-haiku-5-5",
                             "--max-turns", "1", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                             "--settings", '{"env":{"CLAUDE_CODE_RETRY_WATCHDOG":"0"}}']    # d1031
     assert seen["start_new_session"] is True and seen["env"]["CLAUDE_CONFIG_DIR"] == str(tmp_path / "max@example.org")

@@ -155,12 +155,12 @@ def test_folder_refusal_disables_start_and_scratch_recovers(cutover_model_probe,
     assert show(cutover_model_probe, tmp_path, data)["snapshots"][-1]["draft"]["can_start"]
 
 
-@pytest.mark.parametrize("remembered", [None, "claude-sonnet-5"])
+@pytest.mark.parametrize("remembered", [None, "claude-sonnet-5-6"])
 def test_model_uses_provider_memory_or_daemon_opus_default(cutover_model_probe, tmp_path, world, remembered):
     data = input_for(tmp_path, world, remembered={"claude": remembered} if remembered else {},
                      steps=[{"action": "open"}])
     draft = show(cutover_model_probe, tmp_path, data)["snapshots"][-1]["draft"]
-    expected = remembered or "claude-opus-5-5"
+    expected = remembered or "claude-opus-5-6"
     assert draft["settings"]["model"] == expected and draft["resolution"] == "Claude · " + expected
 
 
@@ -173,9 +173,9 @@ def test_daemon_default_selects_its_observed_model_value(cutover_model_probe, tm
 
 def test_model_used_in_existing_conversation_becomes_new_conversation_default(cutover_model_probe, tmp_path, world):
     data = input_for(tmp_path, world, list={"conversations": [conversation("existing", "2026-10-03T12:45:00Z")]},
-                     steps=[{"action": "send-existing", "id": "existing", "settings": world.settings(model="claude-sonnet-5")},
+                     steps=[{"action": "send-existing", "id": "existing", "settings": world.settings(model="claude-sonnet-5-6")},
                             {"action": "open"}])
-    assert show(cutover_model_probe, tmp_path, data)["snapshots"][-1]["draft"]["settings"]["model"] == "claude-sonnet-5"
+    assert show(cutover_model_probe, tmp_path, data)["snapshots"][-1]["draft"]["settings"]["model"] == "claude-sonnet-5-6"
 
 
 def test_migration_exposes_both_failed_creates_and_footer_selects_the_saved_message(cutover_model_probe, tmp_path, world):

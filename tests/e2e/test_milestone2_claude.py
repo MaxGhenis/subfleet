@@ -32,6 +32,8 @@ def test_allowed_readings_percentages_and_raw_stream(e2e):
     """C-1.7, C-6.7, C-8.2, C-9.1, C-9.8, C-12.4–C-12.6: real Claude evidence persists."""
     scenario = "success-allowed"
     want = expected(scenario)
+    # Replay the recorded Haiku request so the unmodified transcript can attest it.
+    e2e.policy_update(lambda policy: policy["models"]["haiku"].update(id=want["requested_model"]))
     e2e.start(scenario=scenario)
     result = e2e.cli(*e2e.run_args("haiku", "--wait"))
     assert result.rc == 0, result

@@ -75,7 +75,7 @@ def populated(harness: ServiceHarness) -> dict:
     turn = harness.attempt(cid, first["message_id"])
     turn.feed(claude_init(), {"type": "user", "uuid": first["message_id"], "isReplay": True,
                               "message": {"role": "user", "content": "hello"}},
-              {"type": "system", "subtype": "init", "model": "claude-opus-5-5", "permissionMode": "default",
+              {"type": "system", "subtype": "init", "model": "claude-opus-5-6", "permissionMode": "default",
                "fast_mode_state": "off"},
               *claude_stream("msg_a", ["Hel", "lo\nthere"]),
               claude_assistant("msg_a", [{"type": "text", "text": "Hello\nthere"}]), claude_result())
@@ -109,7 +109,7 @@ def test_c25_2_every_result_decodes_without_losing_a_field(core_probe, tmp_path,
     # A catalog with one native session, as catalog.build writes it.
     (harness.root / "catalog.json").write_text(json.dumps({"generated_at": "2026-09-24T12:00:00.000Z", "complete": True,
         "items": [{"provider": "claude", "native_session_id": str(uuid.uuid4()), "path": "/x/y.jsonl", "home": None,
-                   "title": None, "first_prompt": "fix the build", "cwd": str(harness.workspace), "model": "claude-opus-5-5",
+                   "title": None, "first_prompt": "fix the build", "cwd": str(harness.workspace), "model": "claude-opus-5-6",
                    "permission_mode": "default", "mtime": 1790000000.25, "continuable": True, "continue_blocker": None,
                    "archived": False, "live_elsewhere": True}]}))
     (harness.root / "conversations").mkdir(exist_ok=True)

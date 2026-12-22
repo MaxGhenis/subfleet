@@ -21,7 +21,7 @@ from tests.unit.test_route_check import check
 
 NOW = "2026-10-13T07:22:09Z"
 UNTIL = "2026-10-13T07:37:09Z"          # the refusal's finish plus MODEL_CAPACITY_STEER_S
-ASTRA, OPUS = "gpt-6-astra", "claude-opus-5-5"
+ASTRA, OPUS = "gpt-6-astra", "claude-opus-5-6"
 SETTINGS = settings(max_examples=40, deadline=None, derandomize=True,
                     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large,
                                            HealthCheck.filter_too_much])

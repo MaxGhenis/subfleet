@@ -76,5 +76,5 @@ def test_review_presentation_keeps_masked_command_and_serving_facts_in_their_pla
     assert out["acknowledgments"]["waiting"], "An unbound wait retains its reason and Withdraw action"
     assert out["acknowledgments"]["complete"]
     assert all(out["acknowledgments"][s] for s in ("queued", "steering", "steered", "delivery-unknown", "unknown", "sending"))
-    assert "max@example.com" in out["tooltip"] and "claude-opus-5-5" in out["tooltip"]
+    assert "max@example.com" in out["tooltip"] and "claude-opus-5-6" in out["tooltip"]
     assert out["home"] == "~/project" and out["outside"] == "/Users/examples/project"

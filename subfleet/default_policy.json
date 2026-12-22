@@ -91,17 +91,29 @@
     },
     "opus": {
       "provider": "claude",
-      "id": "claude-opus-5-5",
+      "id": "claude-opus-5-6",
       "priority": 3
+    },
+    "opus55_resume": {
+      "provider": "claude",
+      "id": "claude-opus-5-5",
+      "priority": 3,
+      "resume_only": true
     },
     "sonnet": {
       "provider": "claude",
-      "id": "claude-sonnet-5",
+      "id": "claude-sonnet-5-6",
       "priority": 2
+    },
+    "sonnet55_resume": {
+      "provider": "claude",
+      "id": "claude-sonnet-5-5",
+      "priority": 2,
+      "resume_only": true
     },
     "haiku": {
       "provider": "claude",
-      "id": "claude-haiku-4-5-20251001",
+      "id": "claude-haiku-5-5",
       "priority": 1
     },
     "astra": {
@@ -130,7 +142,11 @@
   "retired": {
     "sol": "sol62",
     "claude-fable-5": "fable",
-    "claude-fable-5-1": "fable"
+    "claude-fable-5-1": "fable",
+    "claude-opus-5-5": "opus",
+    "claude-sonnet-5": "sonnet",
+    "claude-sonnet-5-5": "sonnet",
+    "claude-haiku-4-5-20251001": "haiku"
   },
   "desktop_login": "never",
   "caps": {

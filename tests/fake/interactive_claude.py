@@ -97,18 +97,18 @@ from pathlib import Path
 DIRECTIVE = re.compile(r"\[fake:([a-z-]+)\]")
 LEVELS = ["low", "medium", "high", "xhigh", "max"]
 CATALOG = [
-    {"value": "default", "resolvedModel": "claude-opus-5-5[1m]", "displayName": "Default (recommended)",
+    {"value": "default", "resolvedModel": "claude-opus-5-6[1m]", "displayName": "Default (recommended)",
      "supportsEffort": True, "supportedEffortLevels": LEVELS, "supportsFastMode": True},
-    {"value": "opus[1m]", "resolvedModel": "claude-opus-5-5[1m]", "displayName": "Opus",
+    {"value": "opus[1m]", "resolvedModel": "claude-opus-5-6[1m]", "displayName": "Opus",
      "supportsEffort": True, "supportedEffortLevels": LEVELS, "supportsFastMode": True},
     {"value": "claude-fable-5-1[1m]", "resolvedModel": "claude-fable-5-1[1m]", "displayName": "Fable",
      "supportsEffort": True, "supportedEffortLevels": LEVELS, "supportsFastMode": False},
-    {"value": "sonnet", "resolvedModel": "claude-sonnet-5", "displayName": "Sonnet",
+    {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet",
      "supportsEffort": True, "supportedEffortLevels": ["low", "medium", "high"], "supportsFastMode": False},
-    {"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001", "displayName": "Haiku"},
+    {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku"},
 ]
-ALIASES = {"opus": "claude-opus-5-5", "fable": "claude-fable-5-1", "sonnet": "claude-sonnet-5",
-           "haiku": "claude-haiku-4-5-20251001"}
+ALIASES = {"opus": "claude-opus-5-6", "fable": "claude-fable-5-1", "sonnet": "claude-sonnet-5-6",
+           "haiku": "claude-haiku-5-5"}
 
 
 def flag(argv: list[str], name: str) -> str | None:
@@ -364,7 +364,7 @@ class Fake:
             self.interrupted.wait(float(os.environ.get("SUBFLEET_FAKE_LATE_INIT_S") or 0))
         model = served_model(self.model_value)
         if scenario == "wrong-model":
-            model = "claude-haiku-4-5-20251001"
+            model = "claude-haiku-5-5"
         self.emit({"type": "system", "subtype": "init", "model": model, "cwd": os.getcwd(),
                    "permissionMode": flag(self.argv, "--permission-mode") or "default",
                    "capabilities": ["msg_lifecycle_v1", "interrupt_receipt_v1", "interrupt_cancel_queued_v1"],

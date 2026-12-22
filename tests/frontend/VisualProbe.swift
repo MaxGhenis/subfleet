@@ -34,7 +34,7 @@ import Foundation
             turn.state = "waiting"
             turn.hasBoundJob = true
             acknowledgments["waiting-bound"] = turn.showsMessageAcknowledgment
-            let chip = ServedChip(account: "max@example.com", model: "claude-opus-5-5", effort: "medium", warnings: [])
+            let chip = ServedChip(account: "max@example.com", model: "claude-opus-5-6", effort: "medium", warnings: [])
             let group = WorkGroup(id: "work", items: [], completed: true, duration: "3m 12s")
             print(String(data: try JSONSerialization.data(withJSONObject: [
                 "headline": ApprovalPresentation.headline(card),

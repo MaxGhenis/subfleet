@@ -69,7 +69,7 @@ from .claude_stream import (
 PROVIDER = "claude"
 
 #: The enrolment / probe turn (C-10.2), exactly as experiment-0 ran it.
-ENROLL_MODEL = "claude-haiku-4-5-20251001"
+ENROLL_MODEL = "claude-haiku-5-5"
 ENROLL_PROMPT = "Reply with exactly: ok"
 ENROLL_TIMEOUT_S = 180
 
@@ -88,8 +88,8 @@ USAGE_TIMEOUT_S = 15.0
 #: Fallback ids for callers without a policy and families with no matching Claude model.
 #: The usage endpoint still rejects the whole response if a display name has
 #: no family in the map (C-9.9, C-11.7).
-SCOPED_MODEL_IDS = {"fable": "claude-fable-5-2", "opus": "claude-opus-5-5",
-                    "sonnet": "claude-sonnet-5", "haiku": "claude-haiku-4-5-20251001"}
+SCOPED_MODEL_IDS = {"fable": "claude-fable-5-2", "opus": "claude-opus-5-6",
+                    "sonnet": "claude-sonnet-5-6", "haiku": "claude-haiku-5-5"}
 
 
 def resolve_scoped_model_ids(policy: Mapping[str, Any] | None = None) -> dict[str, str]:

@@ -212,9 +212,9 @@ def test_c25_7_the_folder_is_checked_as_create_checks_one(svc, repo, tmp_path):
 
 def test_c25_7_the_model_is_one_the_fleet_routes(svc):
     refused("unknown-model", 2, suggest, svc, model="gpt-9")
-    assert suggest(svc, model="claude-opus-5-5")["suggestion"]["model"] == "claude-opus-5-5"
+    assert suggest(svc, model="claude-opus-5-6")["suggestion"]["model"] == "claude-opus-5-6"
     # A policy short name becomes the value models.list names for it.
-    assert suggest(svc, model="opus")["suggestion"]["model"] == "claude-opus-5-5"
+    assert suggest(svc, model="opus")["suggestion"]["model"] == "claude-opus-5-6"
     assert suggest(svc, model="opus[1m]")["suggestion"]["model"] == "opus[1m]"
     refused("unknown-model", 2, suggest, svc, provider="codex", model="opus")
     refused("bad-model", 2, suggest, svc, model="m" * 81)
@@ -302,7 +302,7 @@ def test_c25_7_a_start_makes_one_conversation_whose_first_message_is_the_brief(p
     assert started["started_conversation_id"] == view["conversation_id"] != origin
     assert view["workspace"] == svc.test_workspace and view["workspace_kind"] == "in-place"
     assert view["title"] == row["title"] and view["origin"] == "new"
-    assert view["settings"]["permission"] == "ask" and view["settings"]["model"] == "claude-opus-5-5"
+    assert view["settings"]["permission"] == "ask" and view["settings"]["model"] == "claude-opus-5-6"
     # message.submit semantics: the canonical UUID the claim chose (random, so no caller
     # can take it first), the text published under the conversation, a receipt,
     # intent before any job. The new conversation has no request id: the suggestion

@@ -26,20 +26,46 @@ def write_policy(tmp_path, value):
     return path
 
 
-def test_shipped_fable_resume_is_excluded_from_fresh_choices():
+@pytest.mark.parametrize("alias,old_id,current_id", [
+    ("opus", "claude-opus-5-5", "claude-opus-5-6"),
+    ("sonnet", "claude-sonnet-5", "claude-sonnet-5-6"),
+    ("sonnet", "claude-sonnet-5-5", "claude-sonnet-5-6"),
+    ("haiku", "claude-haiku-4-5-20251001", "claude-haiku-5-5"),
+])
+def test_shipped_claude_pins_select_current_model(alias, old_id, current_id):
+    """C-17.2: all three spellings of a fresh -m pin reach the same policy entry."""
+    from subfleet import cli
+    from subfleet.daemon import _pinned_model
+
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    parser = cli.build_parser()
+    for pin in (alias, old_id, current_id):
+        args = parser.parse_args(["run", "-m", pin])
+        cli._apply_deprecations(args)
+        short = _pinned_model(policy, args.m)
+        assert (short, policy["models"][short]["id"]) == (alias, current_id)
+
+
+@pytest.mark.parametrize("alias,legacy,old_id", [
+    ("fable", "fable51_resume", "claude-fable-5-1"),
+    ("opus", "opus55_resume", "claude-opus-5-5"),
+    ("sonnet", "sonnet55_resume", "claude-sonnet-5-5"),
+])
+def test_shipped_resume_is_excluded_from_fresh_choices(alias, legacy, old_id):
+    from subfleet.conversations.service import policy_model
     from subfleet.daemon import _resume_pin
     from subfleet.scheduler import _higher_model_scopes
 
     policy = load_policy(DEFAULT_POLICY_PATH)
-    legacy = "fable51_resume"
-    old_id = "claude-fable-5-1"
-    assert policy["models"][legacy] == {**policy["models"]["fable"], "id": old_id, "resume_only": True}
-    assert resolve_model(policy, old_id, note=False) == "fable"
-    assert _resume_pin(policy, "fable", old_id) == legacy
+    assert policy["models"][legacy] == {**policy["models"][alias], "id": old_id, "resume_only": True}
+    assert resolve_model(policy, old_id, note=False) == alias
+    assert _resume_pin(policy, alias, old_id) == legacy
+    for suffix in ("", "[1m]"):
+        assert policy_model(policy, "claude", old_id + suffix, continuation=True) == legacy
     assert all(legacy not in flatten_chain(chain) for chain in policy["chains"].values())
     assert legacy not in review_family_defaults(policy).values()
     assert default_model(policy, "claude") == "opus"
-    assert old_id not in _higher_model_scopes(policy, "opus")
+    assert old_id not in _higher_model_scopes(policy, "haiku")
     assert policy["models"]["fable"]["id"] in _higher_model_scopes(policy, "opus")
 
 
@@ -49,6 +75,7 @@ def test_unavailable_builtin_reviewers_are_skipped(tmp_path, policy_data):
     for name in ("sol62", "opus"):
         policy_data["models"][name]["resume_only"] = True
     policy_data["retired"].pop("sol")
+    policy_data["retired"].pop("claude-opus-5-5")
     policy_data["permissions"] = {"*": "read-only"}
     policy = load_policy(write_policy(tmp_path, policy_data))
     assert review_family_defaults(policy) == {"claude": None, "codex": None}
@@ -199,7 +226,7 @@ def test_default_probe_age_preserves_the_shipped_decision_and_signature(policy_d
     policy = load_policy(DEFAULT_POLICY_PATH)
     assert policy["admission"]["probe_reading_age_s"] is None
     legacy = {**policy, "admission": policy_data["admission"],
-              "_policy_hash": "782da0c96eeae2c5aa8bd93c6a990a2efe6feae7dfeb78dafefb60a54a84bd94"}
+              "_policy_hash": "b25915f388ad03a95e5eca10a22b837add47db45d0edbe9c918cb09663ee6448"}
     view = {"now": "2026-12-15T12:00:00Z", "lanes": []}
     job = {"pinned_model": "astra", "sandbox": "workspace-write"}
     before = scheduler.evaluate(legacy, view, job)

@@ -174,7 +174,7 @@ exec(compile((Path(__file__).parents[1] / 'fixtures/review_shell_routing_before.
 @st.composite
 def routing_cases(draw):
     models = {'sol61': {'provider': 'codex', 'id': 'gpt-6.1-sol'},
-              'opus': {'provider': 'claude', 'id': 'claude-opus-5-5'},
+              'opus': {'provider': 'claude', 'id': 'claude-opus-5-6'},
               'luna': {'provider': 'codex', 'id': 'gpt-6-luna'}}
     tiers = ['trivial', 'easy', 'standard', 'hard']
     entry = st.one_of(st.sampled_from(list(models)),

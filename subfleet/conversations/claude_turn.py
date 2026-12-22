@@ -74,7 +74,7 @@ def catalog_entry(models: Any, value: str, model_ref: str | None = None) -> dict
     """The `initialize` catalog entry a turn's model resolves to (design D-19).
 
     The entry whose `value` is the conversation's model; else, when the
-    conversation names the model itself (a policy id such as `claude-opus-5-5`,
+    conversation names the model itself (a policy id such as `claude-opus-5-6`,
     which `--model` accepts but the catalog lists as `opus[1m]` or `default`),
     the first entry resolving to the model admission routed the turn to. None
     when this account's catalog offers neither (observed 2026-09-24: values

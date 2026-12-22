@@ -96,7 +96,7 @@ def leases(store):
 @contextmanager
 def make_rig(root: Path, **caps):
     clock = Clock()
-    policy = {"models": {"haiku": {"id": "claude-haiku-4-5-20251001"}},
+    policy = {"models": {"haiku": {"id": "claude-haiku-5-5"}},
               "timers": {"probe_interval_s": 60, "keepalive_interval_s": 18300},
               "reset_credits": {"enabled": False}, "alerts": {}, "reserve": {"usage_spacing_s": 0},
               # Main's defaults spelled out, so the release line's uncapped defaults

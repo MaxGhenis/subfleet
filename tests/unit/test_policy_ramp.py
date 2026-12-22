@@ -23,8 +23,9 @@ def test_shipped_policy_preserves_raw_hash_and_disabled_ramp_defaults():
     # choices. C-11.11 adds fable51_resume for existing Fable 5.1 sessions and
     # C-6.27 adds the stall notice interval; #432 turns the mirror's Ultracode default off.
     # Loading ramp defaults still changes no bytes.
-    # C-6.17 adds read_only_reserve_gb and max_stated_gb.
-    before = "782da0c96eeae2c5aa8bd93c6a990a2efe6feae7dfeb78dafefb60a54a84bd94"
+    # C-6.17 adds read_only_reserve_gb and max_stated_gb. The Claude refresh keeps
+    # Opus and Sonnet 5.5 for resumes.
+    before = "b25915f388ad03a95e5eca10a22b837add47db45d0edbe9c918cb09663ee6448"
     assert "ramp" not in json.loads(DEFAULT_POLICY_PATH.read_bytes())["admission"]
     assert policy_hash(DEFAULT_POLICY_PATH) == before
     loaded = load_policy(DEFAULT_POLICY_PATH)

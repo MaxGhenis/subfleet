@@ -59,7 +59,7 @@ def test_unready_initial_default_waits_and_rechecks_recent_folders(review_probe,
     assert shots[-1]["check_calls"] == 2
 
 
-@pytest.mark.parametrize("provider,model", [("claude", "claude-sonnet-5"), ("codex", "gpt-5.6-terra")])
+@pytest.mark.parametrize("provider,model", [("claude", "claude-sonnet-5-6"), ("codex", "gpt-5.6-terra")])
 def test_saved_model_survives_opening_before_catalog_load(review_probe, tmp_path, world, provider, model):
     data = data_for(tmp_path, world, steps=[{"action": "open"}, {"action": "models"}, {"action": "reload"}])
     data["delayed_models"] = data["models"]

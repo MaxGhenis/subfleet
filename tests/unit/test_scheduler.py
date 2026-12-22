@@ -547,7 +547,7 @@ def test_c17_2_an_email_pin_still_resolves_when_the_key_is_two_uuids(policy):
 # --- C-11.7: the reserve rule ------------------------------------------------
 
 FABLE = "claude-fable-5-2"
-OPUS = "claude-opus-5-5"
+OPUS = "claude-opus-5-6"
 
 
 def usage(identity, shared, fable=None, **changes):
@@ -765,7 +765,7 @@ def test_c23_37_stranded_claude_capacity_precedes_otherwise_better_lane(policy):
 
 
 @pytest.mark.parametrize("scope,changes", [
-    ("claude-haiku-4-5-20251001", {}),
+    ("claude-haiku-5-5", {}),
     (FABLE, {"until_at": "2026-09-05T10:32:00Z"}),
     (FABLE, {"released_at": NOW}),
     ("unknown-model", {}),

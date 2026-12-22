@@ -39,7 +39,7 @@ from tests.fake.test_state_contract import receipt_fixture, state_daemon  # noqa
 from tests.fake_adapter import FakeAdapter
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "codex" / "model-at-capacity-sol"
-ASTRA, OPUS = "gpt-6-astra", "claude-opus-5-5"
+ASTRA, OPUS = "gpt-6-astra", "claude-opus-5-6"
 
 
 class Refused(FakeAdapter):

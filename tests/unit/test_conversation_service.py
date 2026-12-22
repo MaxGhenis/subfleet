@@ -50,7 +50,7 @@ from tests.unit.test_conversation_handoff import handoff, world  # noqa: F401 (a
 from tests.unit.test_conversation_handoff import source as handoff_source
 
 SETTINGS = {"model": "opus", "effort": None, "fast": False, "permission": "ask", "auto_continue": True}
-POLICY = {"models": {"opus": {"provider": "claude", "id": "claude-opus-5-5"}},
+POLICY = {"models": {"opus": {"provider": "claude", "id": "claude-opus-5-6"}},
           "caps": {"workspace_git_timeout_s": 30, "worktree_add_timeout_s": 60},
           "conversations": {"catalog_interval_s": 60, "compact_after_s": 0, "compact_per_tick": 20,
                             "approval_wait_s": 3600}}
@@ -1006,7 +1006,7 @@ def turn_attempt(svc, message_id: str, *, state: str, n: int, job_id: str | None
                              workdir="/w", prompt_path="/p", sandbox="read-only", state="running")
     attempt_id = f"{job_id}/a1"
     svc.daemon.store.add_attempt(attempt_id=attempt_id, job_id=job_id, seq=1, lane_id="claude-1",
-                                 model_requested="claude-opus-5-5", state=state)
+                                 model_requested="claude-opus-5-6", state=state)
     return attempt_id
 
 
@@ -1797,7 +1797,7 @@ def test_an_op_handed_a_fifo_answers_at_once_and_close_returns(tmp_path, op):
 INIT_OK = json.dumps({"type": "control_response", "response": {
     "subtype": "success", "request_id": INIT_REQUEST_ID, "response": {
         "account": {"email": "max@example.org"}, "fast_mode_state": "off",
-        "models": [{"value": "opus", "resolvedModel": "claude-opus-5-5", "supportsEffort": True,
+        "models": [{"value": "opus", "resolvedModel": "claude-opus-5-6", "supportsEffort": True,
                     "supportedEffortLevels": ["high"]}]}}})
 ASK = json.dumps({"type": "control_request", "request_id": "req-1", "request": {
     "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}, "tool_use_id": "tu1"}})
@@ -2339,7 +2339,7 @@ def test_a_model_catalog_waiting_for_a_file_write_holds_no_service_lock(svc, mon
     assert hold.entered.wait(30), "the text was never published"
     monkeypatch.setattr(svc.store, "writing", writing)
     merger = threading.Thread(target=svc._on_catalog, args=("claude", "claude-1",
-                                                           [{"model": "claude-opus-5-5", "value": "opus"}]))
+                                                           [{"model": "claude-opus-5-6", "value": "opus"}]))
     merger.start()
     try:
         assert entering.wait(30), "the merge never reached the write guard"
@@ -2351,7 +2351,7 @@ def test_a_model_catalog_waiting_for_a_file_write_holds_no_service_lock(svc, mon
         hold.go.set()
         sender.join(30)
         merger.join(30)
-    assert json.loads((svc.root / "conversations" / "models.json").read_text())["claude"]["claude-opus-5-5"]
+    assert json.loads((svc.root / "conversations" / "models.json").read_text())["claude"]["claude-opus-5-6"]
 
 
 @pytest.mark.parametrize("write", ["message text", "approval request", "model catalog"])
@@ -2371,7 +2371,7 @@ def test_no_conversation_file_write_makes_the_state_root(svc, write):
             svc.store.add_approval(message_id=mid, conversation_id=cid, attempt_id="j/a1", provider_request_id="r1",
                                    kind="tool", request={"x": 1}, display={}, options=("allow",))
         else:
-            svc._on_catalog("claude", "claude-1", [{"model": "claude-opus-5-5", "value": "opus"}])
+            svc._on_catalog("claude", "claude-1", [{"model": "claude-opus-5-6", "value": "opus"}])
     assert (err.value.reason, err.value.code) == ("state-root-gone", 1)
     assert not svc.root.exists()
 
@@ -2731,7 +2731,7 @@ def test_only_chargeable_failures_use_up_readmissions(endings, unread):
                                      workdir=str(workspace), prompt_path="p", sandbox="workspace-write",
                                      name=f"turn-{cid}", in_place=1, max_attempts=1, state="failed")
                 daemon.store.add_attempt(attempt_id=f"{job_id}/a1", job_id=job_id, seq=1, lane_id="claude-1",
-                                         model_requested="claude-opus-5-5", state="failed")
+                                         model_requested="claude-opus-5-6", state="failed")
                 adir = root / "jobs" / job_id / "a1"
                 adir.mkdir(parents=True)
                 (adir / "turn.json").write_text(json.dumps({"ended_by": "driver", "user_frame_written": False,
@@ -2850,7 +2850,7 @@ def test_a_conversation_lists_the_runs_its_turns_dispatched(svc):
     job("j-revive", "s-conv", "2026-09-25T03:30:00Z", kind="revive")
     job("j-other", "s-else", "2026-09-25T04:00:00Z")
     store.put_lane(Lane("codex-2", "codex", "codex:two", Credential("codex", "/h", "home"), "/h", LaneOwner.V2, False))
-    store.add_attempt(attempt_id="j-new/a1", job_id="j-new", seq=1, lane_id="claude-1", model_requested="claude-opus-5-5",
+    store.add_attempt(attempt_id="j-new/a1", job_id="j-new", seq=1, lane_id="claude-1", model_requested="claude-opus-5-6",
                       state="failed")
     store.add_attempt(attempt_id="j-new/a2", job_id="j-new", seq=2, lane_id="codex-2", model_requested="gpt-6-astra",
                       model_served="gpt-6-astra", state="running")
