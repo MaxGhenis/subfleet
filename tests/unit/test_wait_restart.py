@@ -955,6 +955,34 @@ def test_c15_4_refusal_diagnosis_uses_the_wait_deadline(monkeypatch, capsys):
     assert "restart window" not in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("overtaken", [False, True], ids=["same-daemon", "overtaken"])
+def test_c16_7_busy_is_the_answer_of_the_daemon_that_was_asked(monkeypatch, capsys, overtaken):
+    """A daemon answers busy and stops, and its successor takes the lock before the wait
+    reads it. The successor lives and never listens. Taken for the busy daemon's full
+    backlog, its refusals held a wait with no `--timeout` for ever. The same daemon's
+    backlog is still no outage, however long it lasts."""
+    clock, holder, polls = Clock(), [4000], []
+
+    def call(op, args, **kwargs):
+        polls.append(op)
+        clock.now += EPS
+        assert clock.now < 400, "still asking a daemon that never listened"
+        if len(polls) == 1:
+            holder[0] += overtaken
+            raise busy_answer()
+        if not overtaken and clock.now > 350:
+            return {"jobs": [{"job_id": JOB, "state": "succeeded", "rc": 0}]}
+        raise unavailable(ConnectionRefusedError(61, "Connection refused"))
+
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(
+        call=call, lock_info=lambda: {"pid": holder[0]}, lock_holder_alive=lambda **kw: True))
+    code = cli.wait_jobs(SimpleNamespace(), [JOB], timeout=None)
+    err = capsys.readouterr().err
+    assert code == (69 if overtaken else 0) and ("restart window" in err) == overtaken
+    assert clock.now == pytest.approx(300, abs=2) if overtaken else clock.now > 350
+
+
 class ModelDaemon:
     """The daemon a property run waits on: a script of failures and answers, then a
     tail repeated for ever, on a fake clock.

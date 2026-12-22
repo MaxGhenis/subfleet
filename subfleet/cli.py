@@ -1912,6 +1912,7 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
     retired_in_answers: set[str] = set()
     idle_polls = 0
     busy: DaemonError | None = None
+    busy_by: tuple[Any, Any] | None = None    # the lock's holder when that poll went out
     streak = 0
     window = RestartWindow()
     lost: DaemonUnavailable | ResponseLost | None = None
@@ -1982,6 +1983,7 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 budget = min(budget, limit - before)
                 if budget <= 0:
                     continue
+            asked = daemon_identity(client)
             try:
                 # C-16.7: busy is an empty poll here, and this loop asks again, so
                 # the next poll has its whole deadline. A retry inside `call` would
@@ -2017,7 +2019,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                         pending.discard(gone)
                         busy, streak = None, 0
                         continue
-                    busy = exc
+                    # The lock may have a new holder by now, who never said busy.
+                    busy, busy_by = exc, asked
                 elif isinstance(exc, (DaemonUnavailable, ResponseLost)):
                     if isinstance(exc, DaemonStopped) or (isinstance(exc, DaemonUnavailable) and not reached):
                         raise
@@ -2025,7 +2028,7 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                     # backlog. A bounded wait can tolerate an uncertain lock.
                     backlog = False
                     if (busy is not None and isinstance(exc, DaemonUnavailable)
-                            and daemon_identity(client) == identity):
+                            and daemon_identity(client) == busy_by):
                         verdict = refused_while_busy(client, exc, deadline_at=deadline_at)
                         backlog = verdict is True or (verdict is None and deadline_at is not None)
                         now = time.monotonic()
