@@ -80,7 +80,7 @@ from typing import Any, Iterable, Sequence
 
 from . import render
 from .client import (Client, DEFAULT_TIMEOUT_S, DaemonError, DaemonStopped, DaemonUnavailable,
-                     ResponseLost, RestartWindow, busy_pause, refused_while_busy, state_root)
+                     RequestTimeout, ResponseLost, RestartWindow, busy_pause, refused_while_busy, state_root)
 from .contracts import Exit, JobState, WAIT_POLL_MAX_S
 from .protocol import ProtocolError, service_notice_on_wire
 
@@ -686,6 +686,8 @@ def _wait_and_deliver(client: Client, session: str, job_id: str, deadline: float
             streak += 1
             sleep(min(busy_pause(streak), max(0.0, poll_deadline - now())))
             continue
+        except RequestTimeout:
+            continue        # suspended before the poll was sent, so its whole budget has passed
         except (ProtocolError, OSError):
             return int(Exit.OK)
         window.answered()

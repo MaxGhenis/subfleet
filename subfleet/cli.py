@@ -63,6 +63,7 @@ from .client import (
     DaemonStopped,
     DaemonUnavailable,
     OutcomeUnknown,
+    RequestTimeout,
     ResponseLost,
     RestartWindow,
     busy_pause,
@@ -2037,7 +2038,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                         if not requested:
                             # A reconnect must resolve --mine/--last afresh.
                             pending.clear()
-                else:
+                # A poll that was never sent (C-16.3) says nothing of the daemon: ask again.
+                elif not (reached and isinstance(exc, RequestTimeout)):
                     raise
                 streak += 1
                 pause_for(busy_pause(streak))

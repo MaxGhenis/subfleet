@@ -594,6 +594,56 @@ def test_c15_4_the_hook_gives_up_quietly_after_the_window(fake, monkeypatch):
     assert fake.polls() == 1 and stderr.getvalue() == ""
 
 
+def suspend_in_preflight(monkeypatch, check: int, seconds: float, then=lambda: None):
+    """Stop this process for `seconds` in its `check`th look at the lock, before that
+    poll is sent (a battery guard's SIGSTOP): the client's clock jumps past its budget."""
+    skipped, checks = [0.0], []
+
+    def check_available(self, *, deadline_at=None):
+        checks.append(deadline_at)
+        if len(checks) == check:
+            skipped[0] += seconds
+            then()
+    monkeypatch.setattr(Client, "check_available", check_available)
+    monkeypatch.setattr(client_module, "_clock", lambda: time.monotonic() + skipped[0])
+    return checks
+
+
+def test_c15_4_a_poll_that_was_never_sent_is_asked_again(fake, monkeypatch, capsys):
+    """The wait had reached the daemon and then slept through one poll's budget before
+    sending it. It ended with exit 1, though the daemon had answered all along."""
+    fake.hold = 0
+    fake.start(original_process())
+    checks = suspend_in_preflight(monkeypatch, 2, POLL_BUDGET_S + 1,
+                                  lambda: fake.states.update({JOB: ("failed", 3)}))
+    assert wait(JOB) == 3
+    assert len(checks) == 3 and fake.polls() == 2 and only_waits_for(fake, [JOB])
+    assert daemon_lines(capsys.readouterr().err) == []
+
+
+def test_c15_4_a_first_poll_that_was_never_sent_still_ends_the_wait(fake, monkeypatch, capsys):
+    fake.start(original_process())
+    checks = suspend_in_preflight(monkeypatch, 1, POLL_BUDGET_S + 1)
+    assert wait(JOB) == int(Exit.OPERATIONAL)
+    assert len(checks) == 1 and fake.polls() == 0
+    assert "deadline elapsed before sending" in capsys.readouterr().err
+
+
+def test_c15_4_the_hook_asks_again_after_a_poll_that_was_never_sent(fake, monkeypatch):
+    delivered = []
+    monkeypatch.setattr(hooks, "_deliver",
+                        lambda client, session, job, stderr, **kwargs: delivered.append(job) or 2)
+    fake.states[JOB] = ("succeeded", 0)
+    fake.start(original_process())
+    checks = suspend_in_preflight(monkeypatch, 1, WAIT_POLL_MAX_S + 11)
+    now, stderr = client_module._clock, io.StringIO()
+    client = Client(fake.root, verify_lock=False)
+    assert hooks._wait_and_deliver(client, "s-1", JOB, now() + 595, stderr=stderr,
+                                   now=now, sleep=time.sleep) == 2
+    assert [job["job_id"] for job in delivered] == [JOB] and len(checks) == 2
+    assert fake.polls() == 1 and stderr.getvalue() == ""
+
+
 # --- properties over every interleaving (W1 to W6) -------------------------------
 
 #: What a refused connect or a busy answer costs on the fake clock.
