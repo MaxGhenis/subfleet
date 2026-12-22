@@ -5,7 +5,7 @@
 Use `--only NAME ...` to split the checks into short foreground slices.
 
 Each worker compiles one modified `rank_key` in memory and runs the real
-scheduler through its Hypothesis fleet properties. Source files are never
+scheduler or picker through its ranking tests. Source files are never
 rewritten. A mutation counts as killed only by a failing test assertion, not
 by collection errors or a mutation that no longer applies. Workers run in the
 foreground and are allowed to finish; the checker never terminates processes.
@@ -24,9 +24,29 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = "tests/unit/test_scheduler_weekly.py"
 MUTATIONS = {
     "latest-reset-first": (
-        'detail["seven_day_reset"] or "9999"',
-        '-_time(detail["seven_day_reset"]).timestamp() if detail["seven_day_reset"] else float("inf")',
-        "earlier_weekly_reset_never_ranks_worse",
+        'weekly_reset_band(reset)',
+        '-weekly_reset_band(reset) if reset is not None else math.inf',
+        "earlier_reset_band_beats_more_room",
+    ),
+    "exact-reset-first": (
+        'weekly_reset_band(reset)',
+        'reset if reset is not None else math.inf',
+        "near_equal_weekly_resets_prefer_room",
+    ),
+    "unknown-reset-first": (
+        'weekly_reset_band(reset)',
+        'weekly_reset_band(reset) if reset is not None else -math.inf',
+        "unknown_reset_follows_known_reset",
+    ),
+    "band-before-reserves": (
+        'detail["weekly_reserve"], detail["five_hour_reserve"],\n            weekly_reset_band(reset)',
+        'weekly_reset_band(reset), detail["weekly_reserve"], detail["five_hour_reserve"]',
+        "both_reserves_precede_an_earlier_reset_band",
+    ),
+    "picker-exact-reset-first": (
+        'weekly_reset_band(reset)',
+        'reset if reset is not None else math.inf',
+        "picker_and_daemon_agree_on_near_equal_resets",
     ),
     "less-weekly-headroom-first": (
         '-(detail["weekly_headroom"] or 0)',
@@ -36,12 +56,12 @@ MUTATIONS = {
     "ignore-weekly-reserve": (
         'detail["weekly_reserve"]',
         'False',
-        "a_lane_under_either_reserve_never_precedes",
+        "both_reserves_precede_an_earlier_reset_band",
     ),
     "ignore-five-hour-reserve": (
         'detail["five_hour_reserve"]',
         'False',
-        "a_lane_under_either_reserve_never_precedes",
+        "both_reserves_precede_an_earlier_reset_band",
     ),
     "swap-reserve-precedence": (
         'detail["weekly_reserve"], detail["five_hour_reserve"]',
@@ -93,8 +113,14 @@ def worker(name: str) -> int:
         return 2
     scope = dict(vars(scheduler))
     exec(compile(source.replace(original, replacement), f"<weekly-rank-mutant:{name}>", "exec"), scope)
-    scheduler.rank_key = scope["rank_key"]
-    return int(pytest.main(["-q", "-x", "-p", "no:cacheprovider", TESTS, "-k", law]))
+    if name == "picker-exact-reset-first":
+        from subfleet import picker
+        picker.rank_key = scope["rank_key"]
+        tests = "tests/unit/test_picker.py"
+    else:
+        scheduler.rank_key = scope["rank_key"]
+        tests = TESTS
+    return int(pytest.main(["-q", "-x", "-p", "no:cacheprovider", tests, "-k", law]))
 
 
 def main() -> int:

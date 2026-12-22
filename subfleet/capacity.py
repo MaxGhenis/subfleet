@@ -380,7 +380,7 @@ def decision_horizon(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TT
 
 
 def _display_order(lane: Mapping[str, Any], *, now: datetime, reading_ttl_s: int) -> tuple:
-    """C-11.3: mirror provider ordering for the account-wide status view."""
+    """Account-wide status order. C-11.3 ranks candidates separately for each job and model."""
     measured = [reading for reading in lane["readings"]
                 if fresh_provider(reading, now=now, reading_ttl_s=reading_ttl_s)]
     if lane["provider"] == "codex":

@@ -1,8 +1,7 @@
 """C-11.3: generated laws for use-it-or-lose-it weekly routing.
 
-These properties exercise the real admission path over fleets, rather than
-reimplementing the comparator. Admission is also compared with the prior
-contract's independent reference: reserves are preferences, never refusals.
+These properties exercise real admission over fleets and check the key
+against an independent pairwise ordering. Reserves are preferences, never refusals.
 """
 
 from __future__ import annotations
@@ -23,6 +22,8 @@ NOW = "2026-10-03T12:00:00Z"
 CLOCK = datetime(2026, 10, 3, 12, tzinfo=timezone.utc)
 PROVIDERS = [("claude", "opus"), ("codex", "astra")]
 LAWS = settings(max_examples=400, deadline=None, derandomize=True)
+CLUSTER = [f"2026-10-04T{clock}Z" for clock in
+           ("21:59:06", "22:00:00", "22:01:24", "22:02:40", "22:04:30", "22:05:09")]
 
 
 def reset(seconds: int) -> str:
@@ -72,6 +73,116 @@ def order(case):
     return evaluate(*case).evaluations[0]["candidates"]
 
 
+@pytest.mark.parametrize("provider,model", PROVIDERS)
+@pytest.mark.parametrize("turn", [False, True])
+def test_near_equal_weekly_resets_prefer_room_within_the_load_band(provider, model, turn):
+    """C-11.3: minutes of provider skew must not outweigh 30% versus 99% room."""
+    specs = [(room, .5, when, 0) for room, when in zip((.30, .75, .60, .45, .90, .99), CLUSTER)]
+    case = fleet(provider, specs, turn=turn)
+    assert order(case) == [f"{provider}-{i}" for i in (5, 4, 1, 2, 3, 0)]
+    case[1]["in_flight_turns" if turn else "in_flight"][f"{provider}-5"] = 2
+    assert order(case) == [f"{provider}-{i}" for i in (4, 1, 2, 3, 0, 5)]
+
+
+@pytest.mark.parametrize("provider,model", PROVIDERS)
+@pytest.mark.parametrize("early,late", [
+    (reset(86400), reset(6 * 86400)),
+    ("2026-10-04T20:59:59Z", "2026-10-04T21:00:00Z"),
+    ("2026-10-04T20:59:59Z", "2026-10-04T21:00:01Z"),
+])
+def test_earlier_reset_band_beats_more_room_even_across_an_edge(provider, model, early, late):
+    assert order(fleet(provider, [(.99, .5, late, 0), (.30, .5, early, 0)])) == [
+        f"{provider}-1", f"{provider}-0"]
+
+
+@pytest.mark.parametrize("provider,model", PROVIDERS)
+@pytest.mark.parametrize("weekly,five", [(.01, .5), (.5, .05)])
+def test_both_reserves_precede_an_earlier_reset_band(provider, model, weekly, five):
+    assert order(fleet(provider, [(weekly, five, reset(3600), 0), (.3, .5, reset(86400), 0)])) == [
+        f"{provider}-1", f"{provider}-0"]
+
+
+@pytest.mark.parametrize("provider,model", PROVIDERS)
+def test_equal_room_uses_exact_reset_then_load_then_id(provider, model):
+    specs = [(.5, .5, CLUSTER[-1], 0), (.5, .5, CLUSTER[0], 1),
+             (.5, .5, CLUSTER[0], 0), (.5, .5, CLUSTER[0], 0)]
+    case = fleet(provider, specs)
+    case[1]["lanes"].reverse()
+    assert order(case) == [f"{provider}-{i}" for i in (2, 3, 1, 0)]
+
+
+def test_synthetic_bursts_share_work_when_weekly_resets_cluster():
+    """C-11.3: refresh observed usage between bursts of three equal-cost starts."""
+    case = fleet("codex", [(1, .5, when, 0) for when in CLUSTER])
+    setup = prepare(*case)
+    width = setup["lane_spread"]
+
+    def replay(key):
+        details = evaluate(*case).evaluations[0]["candidate_details"]
+        starts = dict.fromkeys(details, 0)
+        for _ in range(200):
+            for identity, row in details.items():
+                row["weekly_headroom"] = 1 - starts[identity] / 1000
+                row["in_flight"] = 0
+            for _ in range(3):
+                chosen = min(details, key=lambda lane: key(lane, details[lane]))
+                starts[chosen] += 1
+                details[chosen]["in_flight"] += 1
+        return list(starts.values())
+
+    # Every lane is measured, clear of both reserves and in the same desktop class.
+    old = replay(lambda lane, row: (row["in_flight"] // width, row["seven_day_reset"],
+                                   -row["weekly_headroom"], row["in_flight"], lane))
+    new = replay(lambda lane, row: rank_key(setup, "astra", lane, row))
+    assert sum(old) == sum(new) == 600
+    assert max(old) > sum(old) / 2
+    assert max(new) <= sum(new) / len(CLUSTER) + width
+
+
+def written_band(when):
+    if when is None:
+        return None
+    shifted = datetime.fromisoformat(when).astimezone(timezone.utc) + timedelta(hours=3)
+    return shifted.date(), shifted.hour // 6
+
+
+@pytest.mark.parametrize("provider,model", PROVIDERS)
+@LAWS
+@given(data=st.data(), spread=st.sampled_from([None, 1, 2, 4]), turn=st.booleans())
+def test_rank_key_agrees_with_written_order_for_any_pair(provider, model, data, spread, turn):
+    """C-11.3: compare both directions, including ties through the final lane id."""
+    ids = [f"{provider}-a", f"{provider}-b"]
+    affinity = data.draw(st.sampled_from([None, *ids]))
+    setup = {"job": {"kind": "turn" if turn else "dispatch", "affinity_lane": affinity},
+             "policy": {"models": {model: {"provider": provider}}}, "lane_spread": spread}
+    flags = ("desktop", "stranded_scopes", "measured", "ranking_measured", "weekly_reserve", "five_hour_reserve")
+    lanes = []
+    for identity in ids:
+        row = {flag: data.draw(st.booleans()) for flag in flags}
+        row["in_flight"] = data.draw(st.integers(0, 12))
+        row["weekly_headroom"] = data.draw(st.one_of(st.none(), st.integers(0, 100).map(lambda n: n / 100)))
+        row["seven_day_reset"] = data.draw(st.one_of(st.none(), st.sampled_from(CLUSTER),
+                                                     st.integers(1, 604800).map(reset)))
+        lanes.append(row)
+    # Exercise deep ties often enough that desktop and load don't decide every example.
+    if data.draw(st.booleans()):
+        lanes[1].update({flag: lanes[0][flag] for flag in flags})
+        lanes[1]["in_flight"] = lanes[0]["in_flight"]
+
+    def written(identity, row):
+        when = row["seven_day_reset"]
+        return (row["desktop"], turn and identity != affinity,
+                row["in_flight"] // spread if spread else 0,
+                provider == "claude" and not row["stranded_scopes"],
+                not row["ranking_measured"], row["weekly_reserve"], row["five_hour_reserve"],
+                when is None, written_band(when), -(row["weekly_headroom"] or 0), when,
+                row["in_flight"], identity)
+
+    expected = [written(identity, row) for identity, row in zip(ids, lanes)]
+    actual = [rank_key(setup, model, identity, row) for identity, row in zip(ids, lanes)]
+    assert (actual[0] < actual[1], actual[0] > actual[1]) == (expected[0] < expected[1], expected[0] > expected[1])
+
+
 @st.composite
 def comparable_pairs(draw, *, same_reset=False):
     spread = draw(st.sampled_from([2, 4, None]))
@@ -94,11 +205,13 @@ def comparable_pairs(draw, *, same_reset=False):
 @pytest.mark.parametrize("provider,model", PROVIDERS)
 @LAWS
 @given(comparable_pairs())
-def test_earlier_weekly_reset_never_ranks_worse_in_one_band_and_reserve_class(provider, model, case):
-    """(a) Earlier expiry wins even when its weekly headroom and load are worse."""
+def test_weekly_reset_band_then_room_with_equal_load_band_and_reserves(provider, model, case):
+    """(a) A later expiry can win only with more room in the same reset band."""
     spread, specs = case
+    first, second = specs[:2]
+    later_wins = written_band(first[2]) == written_band(second[2]) and second[0] > first[0]
     candidates = order(fleet(provider, specs, spread=spread))
-    assert candidates.index(f"{provider}-0") < candidates.index(f"{provider}-1")
+    assert (candidates.index(f"{provider}-1") < candidates.index(f"{provider}-0")) == later_wins
 
 
 @pytest.mark.parametrize("provider,model", PROVIDERS)
@@ -289,7 +402,7 @@ def test_default_and_configured_reserve_boundaries_are_clear(provider, model, we
     case[0]["admission"].update(weekly_reserve=weekly, five_hour_reserve=five)
     result = evaluate(*case).evaluations[0]
     assert result["candidate_details"][f"{provider}-0"]["reserve_class"] == "clear"
-    assert result["candidates"] == [f"{provider}-0", f"{provider}-1"]
+    assert result["candidates"] == [f"{provider}-1", f"{provider}-0"]
 
 
 @pytest.mark.parametrize("provider,model", PROVIDERS)

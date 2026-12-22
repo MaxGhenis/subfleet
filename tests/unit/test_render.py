@@ -86,6 +86,7 @@ def test_status_codex_weekly_reset_waterfall_is_primary_order():
     result = status(view)
     assert result.index("codex-2") < result.index("codex-1") < result.index("codex-3")
     assert "Codex order: weekly reset ascending" in result
+    assert "weekly reset band (nearest 6 hours UTC), most weekly headroom, earliest exact reset" in result
     assert "Running jobs" in result
     assert "research/a1" in result and "gpt-6-astra" in result
 

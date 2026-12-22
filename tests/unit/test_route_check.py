@@ -230,6 +230,13 @@ def test_c6_3_a_reading_that_puts_another_lane_first_chooses_that_lane(policy):
     assert stands(policy, store, after) == (None, "codex-2")
 
 
+def test_c6_3_more_room_wins_on_recheck_despite_a_slightly_later_reset(policy):
+    """C-11.3: compare a changed lane with the untouched candidates in its reset band."""
+    store = fleet()
+    after = with_(store, readings=store["readings"] + [reading("codex-2", .1, 4, resets_in=86460)])
+    assert stands(policy, store, after) == (None, "codex-2")
+
+
 def test_c6_3_a_closure_on_the_chosen_lane_chooses_the_next(policy):
     store = fleet()
     closure = {"closure_id": 1, "lane_id": "codex-1", "scope": "account",

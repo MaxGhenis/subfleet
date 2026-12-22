@@ -288,8 +288,13 @@ def reference_evaluate(policy: Mapping[str, Any], view: Mapping[str, Any], job: 
             # above, but its slack no longer ranks candidates.
             band = 0 if spread is None else row["in_flight"] // int(spread)
             prefix = (band, not bool(row.get("stranded_scopes"))) if model["provider"] == "claude" else (band,)
+            reset = row["seven_day_reset"]
+            reset_band = float("inf")
+            if reset:
+                utc = datetime.fromisoformat(reset).astimezone(timezone.utc)
+                reset_band = 4 * utc.toordinal() + (utc.hour + 3) // 6
             return (*prefix, not row["ranking_measured"], row["weekly_reserve"], row["five_hour_reserve"],
-                    row["seven_day_reset"] or "9999", -(row["weekly_headroom"] or 0), row["in_flight"], identity)
+                    reset_band, -(row["weekly_headroom"] or 0), reset, row["in_flight"], identity)
 
         candidates.sort(key=comparator)
         if candidates:

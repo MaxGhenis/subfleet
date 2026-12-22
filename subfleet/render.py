@@ -374,7 +374,10 @@ def status(view: Mapping[str, Any]) -> str:
     snapshot = build_view(lanes, readings, closures, view.get("attempts", ()), view.get("jobs", ()),
                           now=view.get("now"), reading_ttl_s=view.get("reading_ttl_s", READING_TTL_S),
                           weekly_samples=view.get("weekly_samples"))
-    lines = [f"Capacity at {snapshot['now']}", "Codex order: weekly reset ascending, then lane id; unmeasured last."]
+    lines = [f"Capacity at {snapshot['now']}",
+             "Codex order: weekly reset ascending, then lane id; unmeasured last (display only).",
+             "Routing after reserves uses the earliest weekly reset band (nearest 6 hours UTC), "
+             "most weekly headroom, earliest exact reset (unknown last), fewest in flight, then lane id."]
     lines.extend(provider_cap_text(row) for row in view.get("provider_caps", ()))
     lines.extend(bump_line(row) for row in view.get("bumps", ()))
     if "restricted_runs_24h" in view:

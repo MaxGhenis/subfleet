@@ -1459,6 +1459,19 @@ def refused_for_good(policy: Mapping[str, Any], decision: Decision | Mapping[str
     return list(dict.fromkeys(found))
 
 
+# A provider-wide reset can stagger accounts by minutes. Let weekly room
+# decide within the nearest six hours, without consulting other lanes or now.
+# Even seconds apart, resets across 03/09/15/21 UTC still sort by band.
+WEEKLY_RESET_BAND_S = 6 * 60 * 60
+
+
+def weekly_reset_band(reset: float | None) -> float:
+    """Nearest UTC band for a Unix timestamp, rounding halfway forward."""
+    if reset is None:
+        return math.inf
+    return (reset + WEEKLY_RESET_BAND_S / 2) // WEEKLY_RESET_BAND_S
+
+
 def rank_key(setup: Mapping[str, Any], short: str, identity: str, detail: Mapping[str, Any]) -> tuple:
     """C-11.3, C-11.7, C-26.2, C-10.3: where a candidate lane stands; the least is chosen.
 
@@ -1469,17 +1482,19 @@ def rank_key(setup: Mapping[str, Any], short: str, identity: str, detail: Mappin
     (C-11.3, 2026-09-27). Claude's stranded term retains its position before
     measured status. Then both providers prefer measured lanes, lanes above
     the weekly reserve, lanes above the five-hour reserve, the binding weekly
-    reset ascending (unknown last), weekly headroom descending, in-flight
-    ascending and lane id. The reserves are preferences, never exclusions.
+    reset band ascending, weekly headroom descending, exact reset ascending
+    (unknown last for both), in-flight ascending and lane id. The reserves
+    are preferences, never exclusions.
     C-11.7 still guards reserved model capacity but its slack is no longer a
     comparator. Every key ends with lane id, so no two candidates tie."""
     job, provider = setup["job"], setup["policy"]["models"][short]["provider"]
     spread = setup.get("lane_spread")
     band = detail["in_flight"] // spread if spread else 0
     prefix = (band, not bool(detail.get("stranded_scopes"))) if provider == "claude" else (band,)
+    reset = _time(detail["seven_day_reset"]).timestamp() if detail["seven_day_reset"] else None
     base = (*prefix, not detail.get("ranking_measured", detail["measured"]), detail["weekly_reserve"], detail["five_hour_reserve"],
-            detail["seven_day_reset"] or "9999", -(detail["weekly_headroom"] or 0),
-            detail["in_flight"], identity)
+            weekly_reset_band(reset), -(detail["weekly_headroom"] or 0),
+            reset if reset is not None else math.inf, detail["in_flight"], identity)
     desktop = bool(detail.get("desktop"))
     affinity = job.get("affinity_lane") if job.get("kind") == "turn" else None
     if affinity is not None:
