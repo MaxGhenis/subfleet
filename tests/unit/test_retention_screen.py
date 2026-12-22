@@ -1550,6 +1550,54 @@ def test_random_text_is_rarely_held():
     assert sum(map(names.search, streams)) <= 4
 
 
+def test_compound_words_are_not_taken_for_random_ones():
+    """Every compound word of 16 letters or digits or more in the Python 3.14
+    library and Subfleet, listed on 2026-12-22. Only an alphabet is."""
+    words = (Path(__file__).parents[1] / "fixtures" / "compound_words.txt").read_text().split()
+    assert len(set(words)) == 1028
+    assert [word for word in words if screen._random(word, None)] == ["AaBbCcDdEeFfGgHhIiJj"]
+
+
+def outcome(policy, text: str, **route) -> str:
+    scan = screen._Scan(policy)
+    try:
+        scan.check(text, "records", **route)
+    except screen.Hold:
+        return "held"
+    return "spared" if scan.spared else "clear"
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_the_exception_is_noted_exactly_when_it_decides(listed, everyday, monkeypatch, route):
+    letters, chance = "aBcDkugKUG1234", random.Random(1223)
+    texts = ["neutral", "q7KugX2b9TzR4mWc", "a q7KugX2b9TzR4mWc and kug2019", "loadKugDataFrom2019File",
+             *("".join(chance.choices(letters, k=24)) for _ in range(300))]
+    for policy in (listed, everyday):
+        found = [outcome(policy, text, **route) for text in texts]
+        assert {"spared", "clear", "held"} == set(found)
+        with monkeypatch.context() as patch:
+            patch.setattr(screen, "_random", lambda word, deadline: False)
+            without = [outcome(policy, text, **route) for text in texts]
+        assert "spared" not in without
+        assert found == ["spared" if one != "held" and other == "held" else one for one, other in zip(found, without)]
+
+
+def test_the_report_counts_archives_cleared_only_by_the_exception(synthetic, capsys):
+    prompts = ["q7FrsX2b9TzR4mWc", "x id_a1B2frs3C4d5E6f7G8 x", "neutral", "q7FrsX2b9TzR4mWc and FRS"]
+    a = synthetic(1, bundle=False)
+    others = [synthetic(1, bundle=False, beside=a) for _ in prompts[1:]]
+    for each, prompt in zip((a, *others), prompts):
+        rows = json.loads((each.internal / "rows.json").read_text())
+        rows["rows"]["jobs"][0]["prompt"] = prompt
+        (each.internal / "rows.json").write_text(json.dumps(rows))
+    report = a.report(*others, dry_run=True)
+    assert report["batch_archives"] == 3 and report["screen"]["records"]["count"] == 1
+    assert report["cleared_by_exception"] == 2
+    # A count only: nothing says which archives they are.
+    assert "exception" not in json.dumps({key: value for key, value in report.items() if key != "cleared_by_exception"})
+    assert a.report(*others)["cleared_by_exception"] == 2
+
+
 # Five letters or more need no boundary, and nothing between them counts.
 @pytest.mark.parametrize("text", [
     "xplimbx", "PLimB", "p-l-i-m-b", "plim\nb", "p l" + " " * screen._CHUNK + "imb", "GLIMvorps", "preglim-vorpal",

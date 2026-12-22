@@ -1303,9 +1303,11 @@ class _BatchItem:
     manifest_sha256: str
     bundle_sha256: str | None
     rows_sha256: str
+    by_exception: bool
 
     @classmethod
-    def from_plan(cls, found: Plan, block: int, bundle_sha256: str | None, rows_sha256: str) -> _BatchItem:
+    def from_plan(cls, found: Plan, block: int, bundle_sha256: str | None, rows_sha256: str,
+                  by_exception: bool) -> _BatchItem:
         def allocation(size: int) -> int:
             # At least one data block, plus one block for the file record.
             return (max(1, (size + block - 1) // block) + 1) * block
@@ -1314,7 +1316,7 @@ class _BatchItem:
         if found.bundle:
             allocated += allocation(found.bundle_bytes)
         return cls(found.name, len(found.stores), found.total, allocated, found.manifest_sha256,
-                   bundle_sha256, rows_sha256)
+                   bundle_sha256, rows_sha256, by_exception)
 
 
 def _count_hold(report: dict, rule: str, show_holds: bool) -> bool:
@@ -1389,7 +1391,8 @@ def _offload_candidates(root: Path, where: Target, keep_internal: bool, policy: 
     return sized
 
 
-def _screen(root: Path, found: Plan, where: Target, stub: dict | None, policy: screen.Policy) -> tuple[str | None, str]:
+def _screen(root: Path, found: Plan, where: Target, stub: dict | None,
+            policy: screen.Policy) -> tuple[str | None, str, bool]:
     """Pin the internal records and whichever copy is authoritative for the payload."""
     with ExitStack() as stack:
         archive = _archive_fd(root, found.name)
@@ -1416,8 +1419,8 @@ def _select(root: Path, name: str, where: Target, policy: screen.Policy) -> _Bat
     found = plan(root, name, for_offload=True)
     if not found.stores and not found.bundle:
         return None
-    digests = _screen(root, found, where, read_stub(root, name), policy)
-    return _BatchItem.from_plan(found, where.volume.block_size, *digests)
+    cleared = _screen(root, found, where, read_stub(root, name), policy)
+    return _BatchItem.from_plan(found, where.volume.block_size, *cleared)
 
 
 def offload(root: Path, to: Path, *, only: str, show_holds: bool = False, cleared: Path | None = None,
@@ -1430,6 +1433,7 @@ def offload(root: Path, to: Path, *, only: str, show_holds: bool = False, cleare
                               "only": {"sha256": digest, "names": len(names)}, "not_listed": 0, "listed_missing": 0,
                               "skipped": [], "results": [], "not_examined": 0}
     report["screen_omitted"] = 0
+    report["cleared_by_exception"] = 0
     report["screen"] = {rule: {"reason": reason, "count": 0} for rule, reason in screen.REASONS.items()}
     try:
         policy = screen.load(cleared)
@@ -1495,6 +1499,7 @@ def offload(root: Path, to: Path, *, only: str, show_holds: bool = False, cleare
         report["batch"].append({"archive": name, "files": item.files, "bytes": item.total, "resume": resume})
         report["batch_files"] += item.files
         report["batch_bytes"] += item.total
+        report["cleared_by_exception"] += item.by_exception
     report["batch_archives"] = len(batch)
     allocated = sum(item.allocated for item in batch)
     need = allocated + int(allocated * HEADROOM)
@@ -1557,7 +1562,7 @@ def _offload_locked(root: Path, item: _BatchItem, where: Target, keep_internal: 
                     return {**result, "outcome": "skipped", "reason": reason}
                 try:
                     policy.confirm()
-                    digest, rows_digest = _screen(root, found, where, stub, policy)
+                    digest, rows_digest, _ = _screen(root, found, where, stub, policy)
                     policy.confirm()
                 except screen.Hold:
                     raise

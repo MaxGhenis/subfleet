@@ -44,7 +44,9 @@ Language: Python 3.12 or newer, standard library only. Packaging with `uv`. No b
   By default the screen counts holds by rule without naming archives in text, JSON or the log.
   A hold on recheck keeps the batch and result records with the name withheld. Ordinary skips remain named.
   `--show-holds` shows up to 100 holds per rule across planning and rechecks. Further holds count toward
-  `screen_omitted`. Names that themselves match an exclusion remain withheld. Tests are in
+  `screen_omitted`. Names that themselves match an exclusion remain withheld. `cleared_by_exception` counts
+  the archives in the batch that would be held if a short name inside a long random word counted as a match.
+  It is a count without names, also on a dry run. Tests are in
   `tests/unit/test_retention_offload_r4.py` and `tests/unit/test_retention_screen.py`.
 
 - C-11.4, C-6.3 (2026-12-15, #461). An optional reading age lets unpinned Codex jobs skip an admission probe. The reservation rechecks the age and reset. The measurement TTL stays the same.

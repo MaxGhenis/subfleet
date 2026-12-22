@@ -303,10 +303,12 @@ def _random(word: str, deadline: float | None) -> bool:
 
 
 def _inside(words: str, lower: str, names: tuple[tuple[str, bool], ...], deadline: float | None,
-            *, bare: bool = True) -> bool:
+            *, bare: bool = True, spared: Callable[[], None] | None = None) -> bool:
     """The one place where a short name is decided. All it needs is the word or
     words that hold the name, up to the space on each side. It has the complete
-    text, so they are always there, and the end of a block changes nothing."""
+    text, so they are always there, and the end of a block changes nothing.
+    `spared` is called for a name that only the exception for random words lets
+    through."""
     random: dict[int, bool] = {}
     for name, strict in names:
         left = right = 0  # The last word looked at. Each word is judged once.
@@ -326,6 +328,8 @@ def _inside(words: str, lower: str, names: tuple[tuple[str, bool], ...], deadlin
                     random[left] = _random(words[left:right], deadline)
             if not random[left]:
                 return True
+            if spared:
+                spared()
     return False
 
 
@@ -344,7 +348,8 @@ class _Matcher:
     written: re.Pattern[str] | None = None
     short: re.Pattern[str] | None = None
 
-    def search(self, text: str, *, deadline: float | None = None, structured: bool = False) -> bool:
+    def search(self, text: str, *, deadline: float | None = None, structured: bool = False,
+               spared: Callable[[], None] | None = None) -> bool:
         """Text that cannot be settled is a match for a caller with no
         deadline, which wants an answer and not a hold."""
         if not (self.names or self.long or self.everyday):
@@ -358,7 +363,7 @@ class _Matcher:
                 # Offsets do not matter among the letters, so spell out `ss` too.
                 letters = lower.replace(" ", "").casefold()
                 if (any(True for name in self.long for _ in _places(letters, name, deadline))
-                        or self._found(reading, words, lower, deadline, structured)):
+                        or self._found(reading, words, lower, deadline, structured, spared)):
                     return True
             return False
         except Hold:
@@ -366,8 +371,9 @@ class _Matcher:
                 return True
             raise
 
-    def _found(self, text: str, words: str, lower: str, deadline: float | None, structured: bool) -> bool:
-        if _inside(words, lower, self.names, deadline):
+    def _found(self, text: str, words: str, lower: str, deadline: float | None, structured: bool,
+               spared: Callable[[], None] | None = None) -> bool:
+        if _inside(words, lower, self.names, deadline, spared=spared):
             return True
         if not self.everyday:
             return False
@@ -375,7 +381,7 @@ class _Matcher:
         # really stands there is taken out, and only for these names.
         if self.written and ("\\" in text or "\x1b" in text):
             words, lower = _words(self.written.sub(" ", text), deadline)
-        if _inside(words, lower, self.everyday, deadline, bare=False):
+        if _inside(words, lower, self.everyday, deadline, bare=False, spared=spared):
             return True
         # Decoded fields decide the meaning of bare tokens in JSON. Elsewhere the
         # text around one decides, and it is read from the whole text too.
@@ -501,8 +507,10 @@ class Policy:
         raise Hold("changed")
 
     def check(self, text: str, rule: str, *, prose: bool = False,
-              deadline: float | None = None, structured: bool = False) -> None:
-        if (self.prose if prose or structured else self.names).search(text, deadline=deadline, structured=structured):
+              deadline: float | None = None, structured: bool = False,
+              spared: Callable[[], None] | None = None) -> None:
+        if (self.prose if prose or structured else self.names).search(
+                text, deadline=deadline, structured=structured, spared=spared):
             raise Hold(rule)
 
 
@@ -530,6 +538,10 @@ class _Scan:
         self.remaining = 256 << 20
         self.entries = 200_000
         self.members = 10_000
+        self.spared = False  # Whether the exception for random words let a name through.
+
+    def spare(self) -> None:
+        self.spared = True
 
     def tick(self, size: int = 0) -> None:
         self.remaining -= size
@@ -538,7 +550,7 @@ class _Scan:
                  and time.monotonic() < self.deadline, "limit")
 
     def check(self, text: str, rule: str, *, prose: bool = False, structured: bool = False) -> None:
-        self.policy.check(text, rule, prose=prose, structured=structured, deadline=self.deadline)
+        self.policy.check(text, rule, prose=prose, structured=structured, deadline=self.deadline, spared=self.spare)
 
     def strings(self, obj: Any, rule: str, *, fields: bool = True) -> None:
         if isinstance(obj, str):
@@ -1199,8 +1211,9 @@ class _Bundle:
 
 
 def check(policy: Policy, plan: Plan, archive: int, payload: int,
-          bundle_sha256: str | None, fallback: Callable[[], int] | None = None) -> tuple[str | None, str]:
-    """Return the digests of the inspected bundle and job rows, or hold."""
+          bundle_sha256: str | None, fallback: Callable[[], int] | None = None) -> tuple[str | None, str, bool]:
+    """Return the digests of the inspected bundle and job rows, and whether only
+    the exception for random words cleared the archive. Or hold."""
     try:
         scan = _Scan(policy)
         scan.manifest(plan)
@@ -1219,7 +1232,7 @@ def check(policy: Policy, plan: Plan, archive: int, payload: int,
             # damaged external copy only from a complete, independently screened
             # internal copy, within the same budget and without a bundle fallback.
             digest = scan.payload(plan, archive, jobs[0], bundle_sha256)
-        return digest, hashlib.sha256(raw).hexdigest()
+        return digest, hashlib.sha256(raw).hexdigest(), scan.spared
     except Hold:
         raise
     except Exception:
