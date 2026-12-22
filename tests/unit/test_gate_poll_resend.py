@@ -29,6 +29,7 @@ import contextlib
 import hashlib
 import io
 import json
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -421,6 +422,79 @@ def test_d1_a_job_of_another_kind_or_round_is_not_adopted(column, value):
         answer = world.poll()
         assert (answer["code"], answer["status"]) == (4, "blocked"), answer
         assert world.core._gate_service._load(world.gate_id)["rounds"][-1]["peer_run_id"] is None
+
+
+@contextlib.contextmanager
+def submit_errs_after_its_commit():
+    """A round prepared and not yet submitted, in a daemon whose submit commits the job
+    and then can't read back the manifest it wrote (one I/O error, not a crash)."""
+    with gate_world("plan", ("after", "round-prepared")) as world:
+        read, errors = world.core._read_json, [OSError(5, "Input/output error")]
+
+        def _read_json(path):
+            if errors and Path(path).name == "manifest.json":
+                raise errors.pop()
+            return read(path)
+        world.core._read_json = _read_json
+        assert world.core.store.query("SELECT * FROM jobs") == []
+        yield world
+        assert not errors
+
+
+def test_d1_an_error_after_the_peer_job_committed_leaves_its_gate_the_job():
+    """The submit raised and its job is real: the round names that job and follows it,
+    where it had ended blocked (4, at every later poll) with the job left running."""
+    with submit_errs_after_its_commit() as world:
+        answer = world.poll()
+        job, = world.core.store.query("SELECT * FROM jobs")
+        assert (answer["code"], answer["job_id"]) == (None, job["job_id"]), answer
+        final = world.drain()
+        assert final["code"] == 0, final
+        world.check_d1_to_d3()
+        world.check_d4(final)
+
+
+def test_d1_a_look_up_that_fails_leaves_the_round_open_for_the_next_poll():
+    """The submit raised and the store could not say whether its job committed: nothing
+    is journaled, so nothing is forgotten. A next poll whose own look-up fails submits
+    nothing and leaves the round as it was, and the one after it finds the job."""
+    with submit_errs_after_its_commit() as world:
+        store, before = world.core.store, world.transitions()
+        one, failures = store.one, ["after the submit", "at the next poll"]
+        submitted = []
+
+        def lossy(sql, params=()):
+            if sql.startswith("SELECT job_id FROM jobs WHERE request_id=?") and submitted and failures:
+                raise sqlite3.OperationalError(f"disk I/O error {failures.pop(0)}")
+            return one(sql, params)
+        submit = world.core.submit
+        world.core.submit = lambda args: submitted.append(args) or submit(args)
+        store.one = lossy
+        answer = world.poll()
+        assert (answer["code"], answer["status"], answer["job_id"]) == (None, "reviewing", None), answer
+        with pytest.raises(sqlite3.OperationalError):       # the wire's code 1; the CLI names the resume
+            world.poll()
+        assert not failures and world.transitions() == before
+        job, = store.query("SELECT * FROM jobs")
+        assert world.poll()["job_id"] == job["job_id"] and len(submitted) == 1
+        final = world.drain()
+        assert final["code"] == 0, final
+        world.check_d1_to_d3()
+
+
+def test_a_submission_refused_before_a_job_exists_blocks_the_round():
+    """No job carries the round's request id, so the round was refused: blocked, with
+    the refusal, and no later poll submits it again."""
+    with gate_world("plan", ("after", "round-prepared")) as world:
+        def refuse(args):
+            raise ValueError("no lane may run this")
+        world.core.submit = refuse
+        answer = world.poll()
+        assert (answer["code"], answer["status"]) == (4, "blocked"), answer
+        assert answer["message"] == "peer submission failed: no lane may run this"
+        del world.core.submit
+        assert world.poll() == answer and world.core.store.query("SELECT * FROM jobs") == []
+        world.check_d4(answer)
 
 
 @pytest.mark.parametrize("kind, flags", [("plan", "--expect-sha256 SHA256"),

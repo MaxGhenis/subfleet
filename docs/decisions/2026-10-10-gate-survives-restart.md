@@ -133,7 +133,10 @@ first answer.
 `_submit` looks the round's request id up in `jobs`. The round adopts a matching
 gate-review job only when it also carries the prepared round lease.
 So a daemon that died between the job and `round-submitted` costs neither a
-second job nor a blocked round, even under an edited policy.
+second job nor a blocked round, even under an edited policy. The same look-up
+follows a submit that raised (2026-12-21), because an error can come after the
+job committed. The round ends blocked only when no job carries its request id.
+If the look-up fails too, the round stays open and the next poll looks again.
 
 **7. A poll of a `ready` gate answers 4.** It names `subfleet gate continue <id>
 --main-approve` and the required revision flags. The caller must supply the

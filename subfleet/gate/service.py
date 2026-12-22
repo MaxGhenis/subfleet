@@ -300,23 +300,34 @@ class GateService:
         self._save(state, "round-prepared")
         return self._submit(state)
 
+    def _peer_job(self, args):
+        # Check the round as well as its unique request id (C-6.2).
+        return self.store.one("SELECT job_id FROM jobs WHERE request_id=? "
+                              "AND kind='gate-review' AND round_lease=?",
+                              (args["request_id"], args["round_lease"]))
+
     def _submit(self, state):
         record = state["rounds"][-1]
         # A crash can leave a committed job without its round-submitted
         # entry. Reuse it even if a new policy would change the submit hash.
-        # Check the round as well as its unique request id (C-6.2).
         args = record["submit_args"]
-        held = self.store.one("SELECT job_id FROM jobs WHERE request_id=? "
-                              "AND kind='gate-review' AND round_lease=?",
-                              (args["request_id"], args["round_lease"]))
+        held = self._peer_job(args)
         try:
             job = held if held is not None else self.daemon.submit(SubmitArgs(**args))
         except Exception as exc:
-            # Durable prepared inputs allow safe inspection; no provider output counts.
-            record.update(status="blocked", error=f"peer submission failed: {exc}", finished_at=utc_now())
-            state.update(status="blocked", blocker=record["error"])
-            self._save(state, "round-submit-failed")
-            return self._result(state)
+            # The error may have come after the job committed. Only a round without
+            # one was refused, and until that can be read the round stays open: the
+            # next poll looks for the job before it submits.
+            try:
+                job = self._peer_job(args)
+            except Exception:
+                return self._result(state)
+            if job is None:
+                # Durable prepared inputs allow safe inspection; no provider output counts.
+                record.update(status="blocked", error=f"peer submission failed: {exc}", finished_at=utc_now())
+                state.update(status="blocked", blocker=record["error"])
+                self._save(state, "round-submit-failed")
+                return self._result(state)
         record["peer_run_id"] = job["job_id"]
         self._save(state, "round-submitted")
         return self._result(state)
