@@ -1943,11 +1943,14 @@ def test_gate_polls_through_a_busy_daemon(unmanaged, tmp_path, capsys):
 
 
 def test_gate_gives_up_on_a_daemon_busy_past_the_poll_timeout(unmanaged, tmp_path, monkeypatch, capsys):
-    """F8: asked again for as long as one poll may take, then exit 1 with the reason."""
+    """F8, C-16.7: asked again while one poll may take and then for the restart window,
+    then exit 1 with the reason."""
+    from subfleet import client as client_module
     monkeypatch.setattr(unmanaged, "POLL_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(client_module, "RESTART_WINDOW_S", 1.0)
     client = GateClient(busy=10**6)
     assert unmanaged.run(gate_args(tmp_path), client=client, root=tmp_path, poll_interval=0) == 1
-    assert 2 <= client.polls <= 8
+    assert 2 <= client.polls <= 24
     assert "serving 512 connections" in capsys.readouterr().err
 
 

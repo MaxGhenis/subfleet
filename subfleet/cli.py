@@ -2056,6 +2056,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
             if deadline_at is not None and now > deadline_at:
                 timed_out = True
                 window.answered()
+                # Too late to act on, but an answer that says nothing has ended still says so.
+                answered = answered or bool(result.get("timeout"))
                 break
             busy, streak, reached, answered, answered_at = None, 0, True, True, now
             identity = _wait_answered(window, client, identity)

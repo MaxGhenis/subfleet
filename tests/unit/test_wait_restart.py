@@ -940,11 +940,12 @@ def test_c15_4_a_raw_socket_error_ends_by_saying_the_state_is_unknown(monkeypatc
 def test_c15_4_an_answer_just_after_the_deadline_ends_the_outage(monkeypatch, capsys, late):
     """The answer is too late to change what the wait returns, but the daemon isn't silent."""
     replies = iter([STILL_RUNNING, unavailable(FileNotFoundError(2, "gone")), late])
-    clock = Clock()
+    clock, polls = Clock(), []
 
     def call(op, args, *, timeout, **kwargs):
         reply = next(replies)
-        if reply is late:
+        polls.append(op)
+        if len(polls) == 3:         # by count: a late STILL_RUNNING is also the first reply
             clock.now += timeout + 0.1
         if isinstance(reply, Exception):
             raise reply
@@ -954,24 +955,27 @@ def test_c15_4_an_answer_just_after_the_deadline_ends_the_outage(monkeypatch, ca
     monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
     code = cli.wait_jobs(SimpleNamespace(json=True), (JOB,), timeout=20)
     out, err = capsys.readouterr()
-    assert code == 124 and json.loads(out)["state"] == "running"
+    assert code == 124 and polls == ["wait"] * 3 and json.loads(out)["state"] == "running"
     assert "has not answered" not in err and "state is unknown" not in err
 
 
-def test_c15_4_a_first_answer_after_the_deadline_says_unknown(monkeypatch, capsys):
-    """An answer too late to be used told the wait nothing, so `running` would be made up."""
+@pytest.mark.parametrize("reply, state", [
+    ({"timeout": False, "jobs": [{"job_id": JOB, "state": "succeeded", "rc": 0}]}, "unknown"),
+    (STILL_RUNNING, "running")], ids=["ended", "running"])
+def test_c15_4_a_first_answer_after_the_deadline_keeps_only_what_it_said(monkeypatch, capsys, reply, state):
+    """`running` is reported only if the late answer said so; of one that reports an end it would be false."""
     clock, polls = Clock(), []
 
     def call(op, args, *, timeout, **kwargs):
         polls.append(op)
         clock.now += timeout + 0.1
-        return {"timeout": False, "jobs": [{"job_id": JOB, "state": "succeeded", "rc": 0}]}
+        return reply
 
     monkeypatch.setattr(cli, "time", clock)
     monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
     code = cli.wait_jobs(SimpleNamespace(json=True), (JOB,), timeout=20)
     out, _ = capsys.readouterr()
-    assert code == 124 and polls == ["wait"] and json.loads(out)["state"] == "unknown"
+    assert code == 124 and polls == ["wait"] and json.loads(out)["state"] == state
 
 
 def test_c15_3_a_refused_wait_marks_the_results_it_printed(monkeypatch, capsys):
