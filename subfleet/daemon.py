@@ -3280,10 +3280,10 @@ class Daemon:
         demand. Returned in admission order, each entry `actions.demand_verdict`
         of the job's decision now, plus its id and tier.
 
-        The other-family rule (C-6.23) never adds a reason to spend. A review it
-        keeps from the caller's own family is demand only if it would also be
-        demand on the whole review chain. While a lane of the caller's family
-        could take it there, it waits.
+        The other-family rule (C-6.23) never adds a reason to spend, with consent
+        or without. A review whose caller's family is known is demand only if it
+        would also be demand on the plain review chain, in the same view. While a
+        lane of the caller's family could take it there, it waits.
         """
         # The running passes' holds before the last whole pass's: a pass that ends
         # between the two reads is then seen whole, never as neither.
@@ -3314,11 +3314,13 @@ class Daemon:
                 if retry and self._retry_waits_on_a_slot(retry, exclusions, desktop):
                     continue
                 # C-9.5: as admission routes it, its capacity steer included.
-                routed = self._route_job(job, previous)
-                verdict = demand_verdict(self._pick(routed, extra_exclusions=exclusions, desktop=desktop))
-                if verdict["verdict"] == "codex-demand" and scheduler.required_review_family(job):
-                    verdict = demand_verdict(self._pick({**routed, "caller_family": None},
-                                                        extra_exclusions=exclusions, desktop=desktop))
+                basis = {} if job.get("task") == "review" and job.get("caller_family") else None
+                verdict = demand_verdict(self._pick(self._route_job(job, previous), extra_exclusions=exclusions,
+                                                    desktop=desktop, basis=basis))
+                if basis and verdict["verdict"] == "codex-demand":
+                    # On the first look's own view: two views could each see a different lane shut.
+                    verdict = demand_verdict(scheduler.evaluate(basis["policy"], basis["view"],
+                                                                {**basis["job"], "caller_family": None}))
             except (*ROUTE_ERRORS, Unroutable, AdapterError):
                 continue            # C-6.12: a route that cannot be evaluated is no demand
             demand.append({"job_id": job["job_id"], "tier": job["tier"], **verdict})

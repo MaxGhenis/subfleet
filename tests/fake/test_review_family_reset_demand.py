@@ -20,7 +20,7 @@ from tests.fake.test_reset_credit_incident import (  # noqa: F401
 from tests.fake.test_routing_end_to_end import claude_lane
 from tests.fake.test_writable_fanout import make_repo
 
-ADVICE = "submit it again with --allow-same-family to allow claude models too"
+ADVICE = "to allow claude models too, cancel this job first, then submit the review again with --allow-same-family"
 
 
 def claude(service, state: str) -> None:
@@ -99,28 +99,56 @@ def test_consent_sends_the_review_to_the_open_claude_lane(full):
     assert lanes_of(service, job) == ["claude-1"] and http.consumed() == []
 
 
-@pytest.mark.parametrize("state,family,tier", itertools.product(
-    ["open", "full", "held"], ["claude", "codex"], ["trivial", "standard", "hard"]))
-def test_a_review_is_demand_only_if_the_whole_chain_would_be(full, state, family, tier):
-    """The same review with no known caller walks the whole chain, as every review did before the rule."""
+@pytest.mark.parametrize("state,family,tier,consent", itertools.product(
+    ["open", "full", "held"], ["claude", "codex"], ["trivial", "easy", "standard", "hard"], [False, True]))
+def test_a_review_is_demand_only_if_the_plain_chain_would_be(full, state, family, tier, consent):
+    """The same review with no known caller walks the plain chain, as every review did before the rule."""
     service, _ = full
     claude(service, state)
-    job = review(service, tier=tier, caller_family=family)
+    job = review(service, tier=tier, caller_family=family, allow_same_family=consent)
     service._admit()
-    if (state, family) == ("open", "codex"):
-        assert lanes_of(service, job) == ["claude-1"] and not verdicts(service)
+    if lanes_of(service, job):
+        assert state == "open" and (family == "codex" or consent) and not verdicts(service)
         return
-    ruled = verdicts(service)[job]
+    ruled = service._reset_demand()
     service.store.update_job(job, caller_family=None)
-    whole = verdicts(service)[job]
-    assert ruled != "codex-demand" or whole == "codex-demand", (ruled, whole)
-    if family == "claude":
-        assert ruled == whole
+    plain = service._reset_demand()
+    if family == "claude" or consent:
+        assert ruled == plain
+    else:                                       # only a Claude lane may take it, so a Codex credit is no help
+        assert ruled[0]["verdict"] == "no-codex-demand" and ruled[0]["limited_lanes"] == []
 
 
-def test_a_pinned_review_is_not_told_to_drop_the_rule(full):
+@pytest.mark.parametrize("changes", [{}, {"pinned_lane": "codex-2"}])
+def test_consent_does_not_bring_a_credit_to_a_chain_without_codex(full, changes):
+    """The rule puts the family's default reviewer first even where the policy's own chain names only Claude."""
+    service, http = full
+    service.policy["chains"]["review"] = ["opus"] * len(service.policy["tiers"])
+    claude(service, "held")
+    job = review(service, allow_same_family=True, **changes)
+    service._admit()
+    result = service.timers.reset_credits_cycle()
+    assert http.consumed() == [] and result.get("status") != "confirmed"
+    assert verdicts(service).get(job) != "codex-demand"
+
+
+def test_both_answers_come_from_one_view(full, monkeypatch):
+    """Two views could each see another lane shut, and agree on demand that neither shows."""
     service, _ = full
-    job = review(service, pinned_model="astra")
+    claude(service, "full")
+    job = review(service)
+    service._admit()
+    read, seen = service._capacity_rows, []
+    monkeypatch.setattr(service, "_capacity_rows", lambda *args, **kwargs: seen.append(1) or read(*args, **kwargs))
+    assert verdicts(service) == {job: "codex-demand"} and len(seen) == 1
+
+
+@pytest.mark.parametrize("changes", [{"pinned_model": "astra"}, {"parent_job_id": True}])
+def test_a_review_that_cannot_use_consent_is_not_told_to(full, changes):
+    service, _ = full
+    if "parent_job_id" in changes:
+        changes = {"parent_job_id": submit(service, "parent-1")}
+    job = review(service, **changes)
     service._admit()
     said = service.dispatch("why", {"job_id": job})["text"]
     assert "missing codex capacity" in said and "--allow-same-family" not in said

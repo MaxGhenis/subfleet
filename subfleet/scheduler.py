@@ -1537,8 +1537,10 @@ def decision_reason(evaluations: Iterable[Mapping[str, Any]], chosen_lane: str |
     if chosen_lane is None:
         job = _row(job) if job is not None else {}
         required = required_review_family(job)
-        consent = "" if job.get("pinned_model") or job.get("pinned_lane") else (
-            f" (submit it again with --allow-same-family to allow {job.get('caller_family')} models too)")
+        # A job inside a Subfleet job can't give consent (`same-family-consent`).
+        consent = "" if job.get("pinned_model") or job.get("pinned_lane") or job.get("parent_job_id") else (
+            f" (to allow {job.get('caller_family')} models too, cancel this job first, then submit the review again "
+            "with --allow-same-family)")
         if required and not evaluations and not steered:
             messages.append(f"waiting for other-family reviewer: policy names no {required} "
                             f"reviewer (review_family_defaults or chains.review) from this tier upward{consent}")
