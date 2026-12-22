@@ -20,7 +20,8 @@ from tests.fake.test_reset_credit_incident import (  # noqa: F401
 from tests.fake.test_routing_end_to_end import claude_lane
 from tests.fake.test_writable_fanout import make_repo
 
-ADVICE = "to allow claude models too, cancel this job first, then submit the review again with --allow-same-family"
+ADVICE = ("only --allow-same-family, given from outside a Subfleet job, allows claude models too; "
+          "cancel a review that is already waiting before submitting it again")
 
 
 def claude(service, state: str) -> None:
@@ -143,12 +144,20 @@ def test_both_answers_come_from_one_view(full, monkeypatch):
     assert verdicts(service) == {job: "codex-demand"} and len(seen) == 1
 
 
-@pytest.mark.parametrize("changes", [{"pinned_model": "astra"}, {"parent_job_id": True}])
-def test_a_review_that_cannot_use_consent_is_not_told_to(full, changes):
+def test_a_pinned_review_is_not_told_about_consent(full):
+    """The flag would add no model to it."""
     service, _ = full
-    if "parent_job_id" in changes:
-        changes = {"parent_job_id": submit(service, "parent-1")}
-    job = review(service, **changes)
+    job = review(service, pinned_model="astra")
     service._admit()
     said = service.dispatch("why", {"job_id": job})["text"]
     assert "missing codex capacity" in said and "--allow-same-family" not in said
+
+
+def test_the_advice_holds_for_a_child_job_and_for_a_preview(full):
+    """A preview has no job to cancel, and a child job can't give consent itself, so the one sentence says neither."""
+    service, _ = full
+    claude(service, "held")
+    child = review(service, parent_job_id=submit(service, "parent-1"))
+    service._admit()
+    assert ADVICE in service.dispatch("why", {"job_id": child})["text"]
+    assert ADVICE in service.dispatch("why", {"task": "review", "tier": "hard", "caller_family": "claude"})["text"]
