@@ -584,6 +584,29 @@ def test_c15_4_the_hook_rides_out_a_restart_silently(fake, monkeypatch):
     assert only_waits_for(fake, [JOB])
 
 
+def test_c15_2_the_hook_never_announces_a_job_it_was_not_waiting_for():
+    """An answer after a reconnect that names only another job. The hook claimed that
+    job's notice and printed it. It now asks again for its own."""
+    clock, asked = Clock(), []
+    replies = [ResponseLost(LOST), {"jobs": OUTSIDERS}, {"jobs": [*OUTSIDERS, {"job_id": JOB, "state": "failed"}]}]
+
+    def call(op, args, **kwargs):
+        asked.append((op, args.get("job_id")))
+        if op == "notice.pending":
+            return {"notices": [{"job_id": args["job_id"], "notice_id": 1, "text": f"{args['job_id']} failed"}]}
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    stderr = io.StringIO()
+    client = SimpleNamespace(call=call, root=Path("."), timeout=15)
+    assert hooks._wait_and_deliver(client, "s-1", JOB, 300.0, stderr=stderr,
+                                   now=clock.monotonic, sleep=clock.sleep) == 2
+    assert stderr.getvalue() == f"{JOB} failed\n"
+    assert asked == [("wait", None)] * 3 + [("notice.pending", JOB)]
+
+
 def test_c15_4_the_hook_gives_up_quietly_after_the_window(fake, monkeypatch):
     monkeypatch.setattr(client_module, "RESTART_WINDOW_S", 1.0)
     fake.start(original_process())

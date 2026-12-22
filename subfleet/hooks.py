@@ -697,8 +697,7 @@ def _wait_and_deliver(client: Client, session: str, job_id: str, deadline: float
             rows = ([row for row in jobs if isinstance(row, dict)] if isinstance(jobs, list)
                     else [row for row in jobs.values() if isinstance(row, dict)]
                     if isinstance(jobs, dict) else [])
-            job = next((row for row in rows if row.get("job_id") == job_id),
-                       rows[0] if rows else None)
+            job = next((row for row in rows if row.get("job_id") == job_id), None)
             if job is not None and job.get("state") in TERMINAL_STATES:
                 return _deliver(client, session, job, stderr=stderr, deadline=deadline, now=now)
         # A `wait` that returns early — a shorter server-side cap, a job the
