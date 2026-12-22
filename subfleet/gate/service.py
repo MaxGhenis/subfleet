@@ -407,7 +407,13 @@ class GateService:
         answer (C-15.4), and the artifact may have changed since. The record stays as it is."""
         answer = self._result(state)
         try:
-            current, _ = capture(state, runner=self.runner)
+            if state["kind"] == "pr":
+                from .merge import capture_pr
+                locator = state["locator"]
+                current = capture_pr(str(locator["number"]), cwd=Path(state["workdir"]),
+                                     repository=locator["repository"], runner=self.runner)
+            else:
+                current, _ = capture(state, runner=self.runner)
             if revision(current) == state["rounds"][-1]["revision"]:
                 return answer
             code, why = 4, f"the artifact is now {revision_text(current)}, which this gate has not approved"

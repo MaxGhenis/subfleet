@@ -597,6 +597,19 @@ def test_c23_8_a_poll_answers_an_approval_only_for_the_pr_revision_it_approved()
         assert world.snapshot() == before and not world.runner.writes
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_c23_8_completed_poll_ignores_checkout(changed):
+    with approved_and_unanswered("pr") as world:
+        if changed:
+            world.runner.metadata["headRefOid"] = "e" * 40
+        else:
+            world.runner.dirty = " M file"
+        rc, line = poll_command(world)
+        assert rc == (4 if changed else 0) and HEAD in line
+        if changed:
+            assert "e" * 40 in line
+
+
 def test_c23_8_a_gate_that_merged_keeps_its_answer():
     """The merge was verified when it landed and moves the base itself, so later polls
     answer it from the record and read nothing."""
