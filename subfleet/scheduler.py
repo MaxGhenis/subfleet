@@ -1526,19 +1526,24 @@ def model_reason(setup: Mapping[str, Any], index: int, short: str, candidates: l
 
 
 def decision_reason(evaluations: Iterable[Mapping[str, Any]], chosen_lane: str | None, now: datetime,
-                    steered: Mapping[str, str] | None = None, *, required_review_family: str | None = None) -> str:
+                    steered: Mapping[str, str] | None = None, *, job: Any = None) -> str:
     """C-11.5: a decision's reason: the models skipped for capacity (C-9.5, `prepare`'s
-    `steered`), each model's, then, with no lane, the earliest reset."""
+    `steered`), each model's, then, with no lane, the earliest reset. A waiting review of
+    `job`'s own choice of models also names the way to allow its own family (C-6.23)."""
     evaluations = list(evaluations)
     messages = [f"{short}: at capacity for this job until {until}, skipped by capacity steer (C-9.5)"
                 for short, until in (steered or {}).items()]
     messages += [row["reason"] for row in evaluations]
     if chosen_lane is None:
-        if required_review_family and not evaluations and not steered:
-            messages.append(f"waiting for other-family reviewer: policy names no {required_review_family} "
-                            "reviewer (review_family_defaults or chains.review) from this tier upward")
-        elif required_review_family:
-            messages.append(f"waiting for other-family reviewer: missing {required_review_family} capacity")
+        job = _row(job) if job is not None else {}
+        required = required_review_family(job)
+        consent = "" if job.get("pinned_model") or job.get("pinned_lane") else (
+            f" (submit it again with --allow-same-family to allow {job.get('caller_family')} models too)")
+        if required and not evaluations and not steered:
+            messages.append(f"waiting for other-family reviewer: policy names no {required} "
+                            f"reviewer (review_family_defaults or chains.review) from this tier upward{consent}")
+        elif required:
+            messages.append(f"waiting for other-family reviewer: missing {required} capacity{consent}")
         messages.append("earliest reset: " + (_earliest_reset(evaluations, now) or "unknown"))
     return "; ".join(messages)
 
@@ -1603,7 +1608,7 @@ def evaluate(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any) -> De
     digest = job.get("policy_hash") or policy.get("_policy_hash", "")
     return Decision(tuple(row["model"] for row in evaluations), tuple(evaluations),
                     chosen_lane, chosen_model, decision_reason(evaluations, chosen_lane, now, setup["steered"],
-                        required_review_family=required_review_family(job)), digest)
+                                                               job=job), digest)
 
 
 def reserve_verdict(identity: str, reserved_id: str, readings: Iterable[Mapping[str, Any]], *,

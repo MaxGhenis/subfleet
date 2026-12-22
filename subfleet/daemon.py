@@ -3279,6 +3279,11 @@ class Daemon:
         transient retry waiting for a slot on its own lane is waiting, not
         demand. Returned in admission order, each entry `actions.demand_verdict`
         of the job's decision now, plus its id and tier.
+
+        The other-family rule (C-6.23) never adds a reason to spend. A review it
+        keeps from the caller's own family is demand only if it would also be
+        demand on the whole review chain. While a lane of the caller's family
+        could take it there, it waits.
         """
         # The running passes' holds before the last whole pass's: a pass that ends
         # between the two reads is then seen whole, never as neither.
@@ -3309,10 +3314,14 @@ class Daemon:
                 if retry and self._retry_waits_on_a_slot(retry, exclusions, desktop):
                     continue
                 # C-9.5: as admission routes it, its capacity steer included.
-                decision = self._pick(self._route_job(job, previous), extra_exclusions=exclusions, desktop=desktop)
+                routed = self._route_job(job, previous)
+                verdict = demand_verdict(self._pick(routed, extra_exclusions=exclusions, desktop=desktop))
+                if verdict["verdict"] == "codex-demand" and scheduler.required_review_family(job):
+                    verdict = demand_verdict(self._pick({**routed, "caller_family": None},
+                                                        extra_exclusions=exclusions, desktop=desktop))
             except (*ROUTE_ERRORS, Unroutable, AdapterError):
                 continue            # C-6.12: a route that cannot be evaluated is no demand
-            demand.append({"job_id": job["job_id"], "tier": job["tier"], **demand_verdict(decision)})
+            demand.append({"job_id": job["job_id"], "tier": job["tier"], **verdict})
         return demand
 
     def _demand_held(self, job: dict, holds: dict[task_holds.HoldKey, dict]) -> bool:
