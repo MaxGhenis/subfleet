@@ -76,8 +76,8 @@ def _emit(result: dict, as_json: bool) -> None:
 
 
 #: How long one `gate.poll` may take, busy answers included: `Client.call` asks
-#: again after each (C-16.7), so this is how long a daemon that answers only
-#: "busy" is asked.
+#: again after each (C-16.7), so this bounds one poll of a daemon that answers
+#: only "busy", and `follow`'s window bounds the polls.
 POLL_TIMEOUT_S = 180
 
 
@@ -127,7 +127,7 @@ def follow(client, gate_id: str, *, poll_interval: float = .25, reached: bool = 
 
     A poll that found the daemon unreachable, lost its answer (dropped, later than
     `POLL_TIMEOUT_S` as from a daemon starved of CPU, or cut short), or was answered
-    by a daemon still recovering is sent again, after C-16.7's pause, for
+    by a daemon still busy or recovering is sent again, after C-16.7's pause, for
     `RESTART_WINDOW_S` from when the first such poll of that outage failed. Any other answer
     ends the outage, and an answer with a code ends the loop, so no poll follows a
     code. Past the window the last failure is raised. `reached` is False only for
@@ -145,6 +145,12 @@ def follow(client, gate_id: str, *, poll_interval: float = .25, reached: bool = 
                 raise               # no daemon has answered: no restart is in progress
             reached = True  # Even the first poll can connect and lose its reply.
             failure: Exception = exc
+        except DaemonError as exc:
+            if not exc.busy:
+                raise
+            # C-16.7: a busy answer read nothing, and a connect refused after one is
+            # reported busy too, though a restart may be what refused it.
+            reached, failure = True, exc
         else:
             reached = True
             if not _recovering(result):

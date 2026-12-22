@@ -96,7 +96,8 @@ class FakeGateDaemon:
     before it listens, as `Daemon.__init__` does. `hold` holds each poll's answer
     that long after running it (so a stop loses an answer whose poll ran);
     `recovering` answers every gate op as a daemon still in startup recovery does;
-    `drop` closes named ops unanswered after reading them; `mute` never answers.
+    `drop` closes named ops unanswered after reading them; `mute` never answers;
+    `busy` answers named ops as a daemon at its connection cap does (C-16.7).
     """
 
     def __init__(self, root: Path, gate: Gate):
@@ -106,6 +107,7 @@ class FakeGateDaemon:
         self.hold = 0.0
         self.recovering = False
         self.drop: set[str] = set()
+        self.busy: set[str] = set()
         self.mute = False
         self._lock = threading.Lock()
         self._held: set[socket.socket] = set()
@@ -176,6 +178,10 @@ class FakeGateDaemon:
             if self.mute or op in self.drop:
                 if self.mute:
                     self._held_until_stop(conn, float("inf"))
+                return
+            if op in self.busy:
+                conn.sendall((json.dumps({"v": 1, "id": "", "ok": False, "error": {
+                    "code": 69, "message": "the daemon is busy: serving 512 connections"}}) + "\n").encode())
                 return
             if op == "capabilities":
                 result = {"capabilities": [protocol.REVIEW_FAMILY_CAPABILITY]}
@@ -380,6 +386,30 @@ def test_c15_4_a_hung_daemon_is_bounded_by_the_window_and_one_poll_budget(fake, 
     # window, one more budget and one pause, with scheduling slack.
     first_failure = muted + .05 + .4
     assert ended - first_failure <= .6 + .4 + 1.0 + .5, ended - muted
+
+
+def test_c15_4_a_restart_just_after_a_busy_answer_is_ridden_out(fake, tmp_path, monkeypatch):
+    """The daemon answered a poll busy and was replaced in the pause before `Client.call`
+    asked again. That retry is refused by a socket the next daemon does not serve yet,
+    which reads as the busy daemon's full backlog, so the poll fails busy (C-16.7). It
+    was never read, and the loop had ended there, exit 1."""
+    def replaced(_seconds):
+        fake.stop(unlink=False)
+        fake.busy = set()
+        (fake.root / "daemon.lock").write_text(json.dumps(next_process(1)))
+
+    def listening_by_the_next_poll(seconds):
+        if fake._stop is None:
+            fake.start(next_process(1))
+        time.sleep(seconds)
+    monkeypatch.setattr(client_module, "_sleep", replaced)
+    monkeypatch.setattr(gate_cli, "time", SimpleNamespace(monotonic=time.monotonic,
+                                                          sleep=listening_by_the_next_poll))
+    fake.busy = {"gate.poll"}
+    fake.start(original_process())
+    rc, _out, err = gate(fake, tmp_path)
+    assert rc == 3 and LINE.findall(err) == [("restarted", GATE)], err
+    assert fake.ops().count("gate.start") == 1 and "busy" not in err
 
 
 def test_c15_4_each_outage_has_a_window_of_its_own(fake, tmp_path, monkeypatch):
@@ -611,7 +641,7 @@ def reference(script, steps: int, code: int, window: float) -> dict:
     exit. A lost, refused, gone or recovering poll is an outage: it starts at the
     first such poll's failure and each failure inside `window` of that start waits
     C-16.7's pause and polls again; past it the loop gives up with exit 1. A busy
-    poll that ran out its budget is the exit 1 it always was. An outage that an
+    poll that ran out its budget counts as a lost one: nothing read it. An outage that an
     answer ends prints one line: restarted when that answer's lock names another
     epoch than the answer before it.
     """
@@ -628,7 +658,6 @@ def reference(script, steps: int, code: int, window: float) -> dict:
             now += POLL_BUDGET
         if outcome == "busy-out":
             now += POLL_BUDGET / 2
-            return {"rc": 1, "polls": polls, "lines": lines, "end": now, "gave_up": False}
         if outcome == "answer":
             if since is not None:
                 lines.append("restarted" if epoch != epoch_seen else "answered again")
@@ -653,7 +682,7 @@ def scripts(draw):
     """Polls' fates; the epoch moves on only at a failure (a restart is an outage)."""
     entries, epoch = [], 0
     for outcome in draw(st.lists(st.sampled_from(OUTCOMES), max_size=40)):
-        if outcome in ("lost-after", "lost-before", "refused", "gone", "timeout", "recovering") \
+        if outcome in ("lost-after", "lost-before", "refused", "gone", "timeout", "recovering", "busy-out") \
                 and draw(st.booleans()):
             epoch += 1
         entries.append((outcome, epoch))

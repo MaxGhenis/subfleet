@@ -98,7 +98,9 @@ connect that found the
 socket gone or refused (`DaemonUnavailable`), and after a recovering answer. It
 waits C-16.7's pause (`busy_pause`) before each one. Busy keeps its own rule
 (review of the descriptor hotfix, F8): `Client.call` asks again inside half of
-`POLL_TIMEOUT_S`, and busy past that exits 1. Any other answer ends the outage,
+`POLL_TIMEOUT_S`, and a poll still busy after that is asked again within the
+window (2026-12-21), since a refused connect just after a busy answer reads as
+busy even when a restart refused it. Any other answer ends the outage,
 and an answer with a code ends the loop, so no poll follows a code. A recovering
 answer does not end an outage. A daemon stuck in recovery is then bounded by the
 window instead of holding the loop for ever.
