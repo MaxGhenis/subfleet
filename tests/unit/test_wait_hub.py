@@ -652,3 +652,33 @@ def test_c15_4_running_turn_beside_cancelled_job(daemon, monkeypatch, capsys):
     code, rows, _, _ = cli_wait(daemon, monkeypatch, capsys, ids)
     assert code == 124
     assert (rows[FIRST]["state"], rows[SECOND]["state"]) == ("cancelled", "running")
+
+
+@pytest.mark.parametrize("left", [0.5, 0.0])
+def test_c15_4_notice_budget(monkeypatch, capsys, left):
+    now, marks = [0.0], []
+
+    def call(op, args, *, timeout, **kwargs):
+        if op == "capabilities":
+            return {"capabilities": []}
+        if op == "list":
+            assert args == {"running": True}
+            return {"jobs": [{"job_id": SECOND}]}
+        if op == "notice.mark":
+            marks.append(timeout)
+            now[0] += timeout
+            return {}
+        if args["job_ids"] == [FIRST]:
+            now[0] += cli.WAIT_LOOK_S - left
+            return {"jobs": [{"job_id": FIRST, "state": "cancelled", "notices": [
+                {"session_id": "test", "state": "pending", "notice_id": 1}]}]}
+        now[0] += timeout
+        return {"timeout": True}
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    monkeypatch.setattr(cli, "session_id", lambda: "test")
+    monkeypatch.setattr("subfleet.hooks.launched_by_subfleet", lambda env: False)
+    assert cli.wait_jobs(SimpleNamespace(json=True), [FIRST, SECOND], timeout=5) == 124
+    assert marks == ([left] if left else [])
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["waited_s"] == 5

@@ -6,6 +6,7 @@ Language: Python 3.12 or newer, standard library only. Packaging with `uv`. No b
 
 ## Changes in version 3
 
+- C-15.4 (2026-12-22). The final look and notice mark share two seconds after the timeout. Neither adds to the wait reported.
 - C-15.4 (2026-12-22). A timed-out wait asks for running turns when the daemon supports them. A turn could hide the results of jobs that had ended.
 - C-15.4 (2026-12-22). A `wait --timeout` on several named jobs asks which of them have ended before it reports. It called every one of them running, the finished ones included, because the daemon's timeout answer names none.
 - C-4.5, C-9.2, C-15.1 (2026-12-22). A `content-filter` stop tells the caller to stop: its detail, which the finish notice, `wait` and `runs show` print, says that nothing was cleared, and not to read the partial report, reword it, rerun it or send it to another model, but to post the job id to Fleet ops. It said to reword and resubmit before. The notice names no path to the kept partial output. "Your prompt was flagged as potentially violating our usage policy" is `content-filter`; it was `unknown`.

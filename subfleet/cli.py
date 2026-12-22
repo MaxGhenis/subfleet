@@ -1869,16 +1869,18 @@ def _wait_unknown(pending: set[str], mine: str | None, last: bool) -> None:
     note(f"{PROG} wait: the job's state is unknown. Check with {check}")
 
 
-def _look_at_pending(client: Client, pending: set[str]) -> tuple[dict[str, dict[str, Any]], set[str]]:
+def _look_at_pending(client: Client, pending: set[str], ends: float) -> tuple[dict[str, dict[str, Any]], set[str]]:
     """C-15.4: which jobs of a timed-out `wait` have ended, and which it can't tell.
 
     The daemon's timeout answer says that a job hasn't ended, not which one. So ask
     what is running, then ask a `wait` that returns at once about the others."""
-    ends = time.monotonic() + WAIT_LOOK_S
     others = set(pending)
     try:
         options = {"running": True}
-        if protocol.JOBS_KIND_CAPABILITY in _daemon_capabilities(client, timeout=WAIT_LOOK_S, retry_busy=False):
+        remaining = ends - time.monotonic()
+        if remaining <= 0:
+            return {}, others
+        if protocol.JOBS_KIND_CAPABILITY in _daemon_capabilities(client, timeout=remaining, retry_busy=False):
             options["include_turns"] = True
         running = rows_of(client.call("list", options, timeout=max(0.0, ends - time.monotonic()),
                                       retry_busy=False).get("jobs"))
@@ -2106,6 +2108,8 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
         end_early()
         return code
 
+    elapsed = time.monotonic() - started
+    ends = deadline_at + WAIT_LOOK_S if timed_out and deadline_at is not None else None
     outage = timed_out and window.since is not None     # the deadline passed during an outage
     silent = outage or timed_out and not answered       # so the jobs' state isn't known
     if timed_out and busy is not None:
@@ -2115,14 +2119,14 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
              f"{time.monotonic() - answered_at:.0f}s ({lost})")
     unsure: set[str] = set()        # C-15.4: jobs the look below learned nothing about
     if timed_out and not silent and not adopting and len(pending) > 1:
-        ended, unsure = _look_at_pending(client, pending)
+        assert ends is not None
+        ended, unsure = _look_at_pending(client, pending, ends)
         finished.update(ended)
         pending -= set(ended)
         timed_out = bool(pending)
     worst = report_finished()
     if finished:
-        _offer_waited(client, finished.values())
-    elapsed = time.monotonic() - started
+        _offer_waited(client, finished.values(), ends=ends)
     for job_id in sorted(pending):
         unknown = silent or job_id in unsure
         if as_json:
@@ -2451,7 +2455,7 @@ def _format_job(job: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _offer_waited(client: Client, jobs: Iterable[dict[str, Any]]) -> None:
+def _offer_waited(client: Client, jobs: Iterable[dict[str, Any]], *, ends: float | None = None) -> None:
     """C-15.3, C-15.9: after `wait` (or an attached `run`) has printed terminal
     results, mark its session's own pending notices for them `offered`, with
     transport `wait`, so no completion wake repeats a result the caller has
@@ -2474,10 +2478,13 @@ def _offer_waited(client: Client, jobs: Iterable[dict[str, Any]]) -> None:
                   and not isinstance(notice.get("notice_id"), bool)})
     if not ids:
         return
+    timeout = DEFAULT_TIMEOUT_S if ends is None else ends - time.monotonic()
+    if timeout <= 0:
+        return
     try:
         client.call("notice.mark", _asdict(protocol.NoticeMarkArgs(
             session_id=session, notice_ids=ids, state="offered", transport="wait")),
-            timeout=DEFAULT_TIMEOUT_S)
+            timeout=timeout)
     except (DaemonUnavailable, DaemonError, ProtocolError, OSError):
         pass
 
