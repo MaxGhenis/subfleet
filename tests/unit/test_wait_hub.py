@@ -682,3 +682,32 @@ def test_c15_4_notice_budget(monkeypatch, capsys, left):
     assert cli.wait_jobs(SimpleNamespace(json=True), [FIRST, SECOND], timeout=5) == 124
     assert marks == ([left] if left else [])
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["waited_s"] == 5
+
+
+def test_c15_4_lost_capabilities(monkeypatch, capsys):
+    now = [0.0]
+
+    def call(op, args, *, timeout, **kwargs):
+        if op == "capabilities":
+            now[0] += timeout
+            raise ResponseLost("no reply")
+        if op == "list":
+            assert args == {"running": True}
+            assert 0 < timeout <= 7 - now[0]
+            now[0] += 0.5
+            return {"jobs": [{"job_id": SECOND}]}
+        assert op == "wait"
+        if args["job_ids"] == [FIRST]:
+            assert 0 < timeout <= 7 - now[0]
+            now[0] += 0.5
+            return {"jobs": [{"job_id": FIRST, "state": "cancelled", "rc": 130}]}
+        now[0] += timeout
+        return {"timeout": True}
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    monkeypatch.setattr(cli, "session_id", lambda: None)
+    assert cli.wait_jobs(SimpleNamespace(json=True), [FIRST, SECOND], timeout=5) == 124
+    rows = map(json.loads, capsys.readouterr().out.splitlines())
+    assert {row["job_id"]: row["state"] for row in rows} == {FIRST: "cancelled", SECOND: "running"}
+    assert now[0] <= 7

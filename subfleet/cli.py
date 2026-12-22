@@ -1880,7 +1880,11 @@ def _look_at_pending(client: Client, pending: set[str], ends: float) -> tuple[di
         remaining = ends - time.monotonic()
         if remaining <= 0:
             return {}, others
-        if protocol.JOBS_KIND_CAPABILITY in _daemon_capabilities(client, timeout=remaining, retry_busy=False):
+        try:
+            capabilities = _daemon_capabilities(client, timeout=remaining / 2, retry_busy=False)
+        except (DaemonUnavailable, DaemonError, ProtocolError, OSError):
+            capabilities = frozenset()
+        if protocol.JOBS_KIND_CAPABILITY in capabilities:
             options["include_turns"] = True
         running = rows_of(client.call("list", options, timeout=max(0.0, ends - time.monotonic()),
                                       retry_busy=False).get("jobs"))
