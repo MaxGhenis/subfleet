@@ -613,6 +613,38 @@ def test_card_unused_at_its_end_is_lost_and_a_used_one_is_not(tmp_path):
     assert "lost" not in spent["accounts"][0]
 
 
+def test_an_end_with_a_fraction_of_a_second_does_not_pass_early(tmp_path):
+    """C-9.10 (#383 review): the file keeps whole seconds, so an end is rounded up. A card listed in the
+    second it ends, but before it ends, isn't lost; the next read that still lists it records it."""
+    login, end = Login(expires_in_s=60 * 86400), NOW + timedelta(days=2)
+    payload = fixture("usage_unused_card_at_limit")
+    payload["cedar_ember"]["grants"][0]["ends_at"] = (end + timedelta(milliseconds=900)).isoformat()
+
+    def read(when, previous):
+        wire = {**healthy(), cc.CARDS_USAGE_URL: [(200, payload, None)]}
+        return cc.refresh(cc.Sensor(login_reader=login.read, heal=None, opener=Wire(wire), now=lambda: when),
+                          logins=[tmp_path / "a"], lanes=[], previous=previous, heal=False, heal_after_s=1)
+
+    before = read(end + timedelta(milliseconds=100), read(NOW, None))
+    assert before["accounts"][0]["cards"]["grants"][0]["ends_at"] == cc.iso_utc(end + timedelta(seconds=1))
+    assert "lost" not in before["accounts"][0]
+    after = read(end + timedelta(seconds=1), before)
+    assert after["accounts"][0]["lost"] == [
+        {"grant": CARD, "at": cc.iso_utc(end + timedelta(seconds=1)), "reason": "expired"}]
+
+
+@pytest.mark.parametrize("text, kept", [
+    ("2026-12-10T16:20:00Z", "2026-12-10T16:20:00Z"),
+    ("2026-12-10T16:20:00.000001Z", "2026-12-10T16:20:01Z"),
+    ("2026-12-31T23:59:59.5Z", "2027-01-01T00:00:00Z"),
+    ("2026-12-10T16:20:00", None),
+    (None, None),
+])
+def test_an_end_is_kept_rounded_up(text, kept):
+    """C-9.10: whole seconds stay as they are; a naive or missing end stays unknown."""
+    assert cc.parse_grant({"id": "x", "resets_left": 1, "ends_at": text})["ends_at"] == kept
+
+
 def test_a_stale_snapshot_never_asserts_a_loss_or_repeats_one(tmp_path):
     """C-9.10: an account no read can see (here: expired, no lane, no heal) is never said to have lost
     a card or credit at its end, however long it stays stale; and once a loss is recorded, two

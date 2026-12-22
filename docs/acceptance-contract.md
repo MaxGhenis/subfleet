@@ -7,6 +7,7 @@ Language: Python 3.12 or newer, standard library only. Packaging with `uv`. No b
 ## Changes in version 3
 
 - C-4.5, C-9.2, C-15.1 (2026-12-22). A `content-filter` stop tells the caller to stop: its detail, which the finish notice, `wait` and `runs show` print, says that nothing was cleared, and not to read the partial report, reword it, rerun it or send it to another model, but to post the job id to Fleet ops. It said to reword and resubmit before. The notice names no path to the kept partial output. "Your prompt was flagged as potentially violating our usage policy" is `content-filter`; it was `unknown`.
+- C-9.10 (2026-12-22, #383 review). The end of a card, a credit or a claim is kept rounded up to the whole second, so nothing is recorded as lost in the second before it ends.
 - C-5.1 (2026-12-18, #468 round 3). A receipt records the guardian's QoS selection before provider creation. It cannot establish that the provider started.
 - C-5.1 (2026-12-18, #468 round 3). An unreadable receipt retains the grant. Losing a previously observed inheritance receipt does not free capacity.
 - C-5.1 (2026-12-18, #468 round 2). After restart, an undecided start holds capacity provisionally until its receipt or abandonment. An unreadable receipt also holds capacity until resolved.
