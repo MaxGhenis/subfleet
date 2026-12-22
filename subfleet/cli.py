@@ -2052,12 +2052,12 @@ def wait_jobs(args: argparse.Namespace, ids: Sequence[str], *,
                 streak += 1
                 pause_for(busy_pause(streak))
                 continue
-            answered, now = True, time.monotonic()
+            now = time.monotonic()
             if deadline_at is not None and now > deadline_at:
                 timed_out = True
                 window.answered()
                 break
-            busy, streak, reached, answered_at = None, 0, True, now
+            busy, streak, reached, answered, answered_at = None, 0, True, True, now
             identity = _wait_answered(window, client, identity)
             if adopting:
                 reported = {job_id for job_id in _retired_from_wait(result) if job_id not in requested}

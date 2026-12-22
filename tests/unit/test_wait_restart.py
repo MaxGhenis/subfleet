@@ -958,6 +958,22 @@ def test_c15_4_an_answer_just_after_the_deadline_ends_the_outage(monkeypatch, ca
     assert "has not answered" not in err and "state is unknown" not in err
 
 
+def test_c15_4_a_first_answer_after_the_deadline_says_unknown(monkeypatch, capsys):
+    """An answer too late to be used told the wait nothing, so `running` would be made up."""
+    clock, polls = Clock(), []
+
+    def call(op, args, *, timeout, **kwargs):
+        polls.append(op)
+        clock.now += timeout + 0.1
+        return {"timeout": False, "jobs": [{"job_id": JOB, "state": "succeeded", "rc": 0}]}
+
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cli, "_client", lambda *a, **kw: SimpleNamespace(call=call))
+    code = cli.wait_jobs(SimpleNamespace(json=True), (JOB,), timeout=20)
+    out, _ = capsys.readouterr()
+    assert code == 124 and polls == ["wait"] and json.loads(out)["state"] == "unknown"
+
+
 def test_c15_3_a_refused_wait_marks_the_results_it_printed(monkeypatch, capsys):
     """The daemon is up, so a wake would otherwise repeat a result the caller just read.
     When the daemon is gone there is nothing to ask."""
