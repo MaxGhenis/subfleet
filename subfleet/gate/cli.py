@@ -11,8 +11,8 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from ..client import (Client, DaemonError, DaemonStopped, DaemonUnavailable, ResponseLost,
-                      RestartWindow, busy_pause, daemon_identity, state_root)
+from ..client import (Client, DaemonError, DaemonStopped, DaemonUnavailable, RequestTimeout,
+                      ResponseLost, RestartWindow, busy_pause, daemon_identity, state_root)
 from ..contracts import Exit
 from ..protocol import ProtocolError
 from .errors import GateError
@@ -125,7 +125,7 @@ def follow(client, gate_id: str, *, poll_interval: float = .25, reached: bool = 
     again after its answer was lost, or sent to the next daemon, takes the step the
     loop's next poll would have taken, never the one before it again.
 
-    A poll that found the daemon unreachable, lost its answer (dropped, later than
+    A poll that was never sent, found the daemon unreachable, lost its answer (dropped, later than
     `POLL_TIMEOUT_S` as from a daemon starved of CPU, or cut short), or was answered
     by a daemon still busy or recovering is sent again, after C-16.7's pause, for
     `RESTART_WINDOW_S` from when the first such poll of that outage failed. Any other answer
@@ -140,6 +140,8 @@ def follow(client, gate_id: str, *, poll_interval: float = .25, reached: bool = 
     while True:
         try:
             result = _poll(client, gate_id)
+        except RequestTimeout as exc:
+            failure = exc       # never sent (a paused process): no daemon was reached or missed
         except (DaemonUnavailable, ResponseLost) as exc:
             if isinstance(exc, DaemonStopped) or (isinstance(exc, DaemonUnavailable) and not reached):
                 raise               # no daemon has answered: no restart is in progress

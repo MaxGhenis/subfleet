@@ -103,7 +103,10 @@ window (2026-12-21), since a refused connect just after a busy answer reads as
 busy even when a restart refused it. Any other answer ends the outage,
 and an answer with a code ends the loop, so no poll follows a code. A recovering
 answer does not end an outage. A daemon stuck in recovery is then bounded by the
-window instead of holding the loop for ever.
+window instead of holding the loop for ever. A poll whose budget passed before it
+was sent (`RequestTimeout`, as when the process was paused) is also asked again
+(2026-12-21). It says nothing about the daemon, so a `gate poll` whose first one
+ends that way has still reached none.
 
 **3. The window is `RESTART_WINDOW_S` (300 s) per outage.** It runs from when
 the first failed poll of the outage failed, and the code reuses `RestartWindow`,

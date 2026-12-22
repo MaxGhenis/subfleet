@@ -43,7 +43,7 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 
 from subfleet import cli, protocol
 from subfleet import client as client_module
-from subfleet.client import DaemonError, DaemonUnavailable, ResponseLost
+from subfleet.client import DaemonError, DaemonUnavailable, RequestTimeout, ResponseLost
 from subfleet.gate import cli as gate_cli
 from subfleet.gate.service import RECOVERING
 
@@ -488,6 +488,26 @@ def test_c15_4_gate_poll_resumes_a_gate_and_finds_no_daemon_at_once(fake, tmp_pa
     assert set(fake.ops()) == {"gate.poll"}
 
 
+def test_c15_4_a_poll_whose_budget_passed_before_it_was_sent_is_sent(fake, tmp_path, monkeypatch):
+    """A client paused in its own preflight (the battery backoff's SIGSTOP, a starved
+    `ps`) wakes with the poll's budget spent and nothing sent. It polls again, and only
+    then learns whether a daemon is there: with none, `gate poll` ends at once."""
+    late, clock = [0.0], client_module._clock
+
+    def paused(client, **_):
+        late[0] = late[0] or gate_cli.POLL_TIMEOUT_S + 1.0
+    monkeypatch.setattr(client_module, "_clock", lambda: clock() + late[0])
+    monkeypatch.setattr(client_module.Client, "check_available", paused)
+    started = time.monotonic()
+    rc, _out, err = gate(fake, tmp_path, "poll", GATE)
+    assert rc == 1 and "no daemon at" in err and time.monotonic() - started < 1.0, err
+    late[0] = 0.0
+    fake.start(original_process())
+    rc, _out, err = gate(fake, tmp_path, "poll", GATE)
+    assert rc == 3 and LINE.findall(err) == [("answered again", GATE)], err
+    assert set(fake.ops()) == {"gate.poll"}
+
+
 def test_c15_4_a_gate_without_a_round_ends_at_once_on_an_older_daemon(fake, tmp_path):
     """A daemon from before this clause answers a gate that never reserved a round
     `ready` with no code, at every poll. The client gives it the code 4 a newer daemon
@@ -559,7 +579,7 @@ def test_an_interrupt_after_the_start_names_the_poll(tmp_path, capsys):
 
 POLL_BUDGET = gate_cli.POLL_TIMEOUT_S
 INTERVAL = .25
-OUTCOMES = ("answer", "lost-after", "lost-before", "timeout", "refused", "gone",
+OUTCOMES = ("answer", "lost-after", "lost-before", "timeout", "unsent", "refused", "gone",
             "recovering", "busy-out")
 
 
@@ -576,7 +596,8 @@ class ScriptedClient:
     """A daemon reached through `call`, its polls' fates drawn from `script`.
 
     Each entry is (outcome, epoch): `epoch` numbers the daemon process that
-    `daemon.lock` names while that poll is tried. `answer`, `lost-after` and
+    `daemon.lock` names while that poll is tried. `unsent` spends the poll's whole
+    budget before it is sent, and runs nothing. `answer`, `lost-after` and
     `timeout` run the poll (a lost answer's poll may have run); `lost-before`,
     `refused`, `gone`, `recovering` and `busy-out` run nothing. `timeout` and
     `busy-out` take time: a poll's whole budget, half of it. Past the script every
@@ -617,6 +638,9 @@ class ScriptedClient:
             self.gate.poll()
             self.clock.now += timeout
             raise ResponseLost(f"no response from the daemon within {timeout:g}s")
+        if outcome == "unsent":
+            self.clock.now += timeout
+            raise RequestTimeout()
         if outcome in ("refused", "gone"):
             error = ConnectionRefusedError() if outcome == "refused" else FileNotFoundError()
             raise DaemonUnavailable(f"no daemon at daemon.sock: {error!r}") from error
@@ -637,6 +661,7 @@ def reference(script, steps: int, code: int, window: float) -> dict:
     """The rule of C-15.4 for the gate's poll loop, stated separately from `follow`.
 
     One `gate.start`, answered at 0; a pause of the poll interval; then polls. An
+    `unsent` poll counts as a lost one, and takes its whole budget to fail. An
     answer with no code waits the interval and polls again; one with a code is the
     exit. A lost, refused, gone or recovering poll is an outage: it starts at the
     first such poll's failure and each failure inside `window` of that start waits
@@ -654,7 +679,7 @@ def reference(script, steps: int, code: int, window: float) -> dict:
         polls += 1
         if outcome in ("answer", "lost-after", "timeout") and advanced < steps:
             advanced += 1
-        if outcome == "timeout":
+        if outcome in ("timeout", "unsent"):
             now += POLL_BUDGET
         if outcome == "busy-out":
             now += POLL_BUDGET / 2
