@@ -11,8 +11,8 @@ def configured(tmp_path):
     data = json.loads(Path("subfleet/default_policy.json").read_text())
     data["models"]["neon"] = {"provider": "agy", "id": "gemini-4-neon-high"}
     data["providers"]["agy"] = {"max_active_attempts": 1}
-    data["chains"]["lookup"][2] = ["neon", "astra", "opus"]
-    data["chains"]["review"][2] = ["neon", "astra"]
+    data["chains"]["lookup"][2] = ["astra", "opus"]
+    data["chains"]["review"][2] = ["astra"]
     path = tmp_path / "policy.json"
     with path.open("x") as out:
         json.dump(data, out)
@@ -31,7 +31,9 @@ def test_unpinned(configured, changes):
 
 
 def test_explicit_only(configured):
-    assert "neon" in scheduler.prepare(configured, {}, {"task": "lookup", "sandbox": "read-only"})["chain"]
+    assert "neon" not in scheduler.prepare(configured, {}, {"task": "lookup", "sandbox": "read-only"})["chain"]
+    assert "neon" in scheduler.prepare(configured, {}, {"task": "lookup", "sandbox": "read-only",
+                                                       "pinned_model": "neon"})["chain"]
     assert "neon" not in scheduler.prepare(configured, {}, {"task": "research"})["chain"]
     configured["models"] = {"neon": configured["models"]["neon"]}
     assert "neon" not in scheduler.prepare(configured, {}, {})["chain"]

@@ -3763,7 +3763,7 @@ class Daemon:
                 if agy_pin:
                     from .adapters.agy import _copy
                     self._adapter("agy")
-                    preview = attempt_dir(self.root, "0" * 32, 1) / "reading-00000000"
+                    preview = attempt_dir(self.root, ids.job_id("x" * ids.JOB_ID_SLUG_MAX), 1) / "reading-00000000"
                     _copy(Path(args.workdir).expanduser().absolute(), preview, prompt, validate_only=True)
                 try:
                     out = None
@@ -12083,6 +12083,7 @@ class Daemon:
             command += ["--start-delay-s", str(self.guardian_start_delay_s)]
         command += [*guardian_qos_args(qos), *provider_env_args, "--", *launch.argv]
         child = None
+        closed = False
         try:
             child, root = self._spawn_guardian(command, env, read_fd, package_root)
             self._children[a["attempt_id"]] = child
@@ -12098,6 +12099,9 @@ class Daemon:
                     else "guardian identity is absent after 2 s")
             boot = procs.boot_id()
             with self.store.transaction("attempt.starting", job_id=a["job_id"], attempt_id=a["attempt_id"]) as tx:
+                if lane.provider == "agy" and self.store.list_closures(lane.lane_id, active_at=utcnow()):
+                    closed = True
+                    raise procs.InspectionError("agy lane closed before launch")
                 if job["kind"] == "turn" and tx.execute("SELECT cancel_requested_at FROM jobs WHERE job_id=?",
                                                         (a["job_id"],)).fetchone()[0]:
                     # Review IR-2: a message withdrawn during launch never starts.
@@ -12123,6 +12127,9 @@ class Daemon:
             # this daemon's own unreaped handle, before the attempt ends and its
             # job may retry, so no earlier guardian outlives the retry's start.
             self._reap_gated(child)
+            if closed:
+                self._unlaunched(a, "reserved-no-launch", lane_closed=True)
+                return
             # The attempt's detail and notice name an OS error by class and errno
             # (C-25.7); procs' own messages are ours. Its words go to daemon.log.
             self.log.error("attempt %s guardian identity unavailable: %s", a["attempt_id"], refusals.scrubbed_words(exc))
@@ -13065,7 +13072,7 @@ class Daemon:
                     "native_session_id", "model_served", "outcome_class")))
 
     def _unlaunched(self, a: dict, detail: str, *, deferred: SalvageError | None = None,
-                    census: procs.Containment | None = None) -> None:
+                    census: procs.Containment | None = None, lane_closed: bool = False) -> None:
         """An attempt that ended before its provider could run: `failed`, or
         `interrupted` when the job was cancelled, its leases released, and the job
         queued again while it has attempts left.
@@ -13107,6 +13114,11 @@ class Daemon:
                     and not self._attempt_answered(tx, a)
                     and self._uncharged(tx, job["job_id"], before=a["seq"], reason=detail)
                     < MAX_UNCHARGED_RESERVATIONS)
+            # The closed gate proves no launch even with a prepared directory.
+            if lane_closed and not cancel:
+                free = True
+                evidence = evidence or {}
+                evidence["lane_closed"] = True
             if free:
                 evidence["not_counted"] = "reserved-no-launch"
             if observers and isinstance(evidence, dict):
@@ -13126,6 +13138,8 @@ class Daemon:
             state = "queued" if retry else "cancelled" if cancel else "failed"
             rc = None if retry else 130 if cancel else 1
             tx.execute("UPDATE jobs SET state=?,rc=?,finished_at=?,wait_reason=NULL,next_check_at=NULL WHERE job_id=?", (state, rc, None if retry else utcnow(), job["job_id"]))
+            if retry and lane_closed:
+                tx.execute("UPDATE jobs SET state='waiting',wait_reason='capacity' WHERE job_id=?", (job["job_id"],))
             if retry and deferred is not None:
                 self._defer_after_launch(tx, job, deferred)
             if not retry:
@@ -14018,7 +14032,11 @@ class Daemon:
             launch = dataclasses.replace(launch, raw_stream_path=str(frozen_stream))
         stream_token = stream_receipt.get("file")
         lane = self.store.get_lane(a["lane_id"])
-        adapter = self.conversations.adapter(lane.provider) if job["kind"] == "turn" else self._adapter(lane.provider)
+        if lane.provider == "agy":
+            from .adapters.agy import AgyAdapter
+            adapter = AgyAdapter(None, state_dir=self.root)
+        else:
+            adapter = self.conversations.adapter(lane.provider) if job["kind"] == "turn" else self._adapter(lane.provider)
         if job["kind"] == "turn":
             self.conversations.release_socket(a["attempt_id"])
         receipt = self._read_json(adir / "exit.json")
@@ -14087,14 +14105,17 @@ class Daemon:
 
         if lane.provider == "agy":
             notice = outcome.evidence.get("agy_notice")
+            try:
+                probe = self._adapter("agy").probe_status(lane, {})
+            except AdapterError:
+                probe = {"status": "unknown", "readings": (), "reason": "agy-settings"}
+            self.timers._persist(lane, probe)
             if notice == "hold":
                 outcome = dataclasses.replace(outcome, closure=Closure(
                     lane.lane_id, "account", "9999-12-30T00:00:00Z", ClosureReason.OPERATOR_HOLD,
                     ClockSource.REPORTED, hold_source("Google account restriction")))
-            else:
-                probe = adapter.probe_status(lane, {})
-                self.timers._persist(lane, probe)
-                if notice == "quota" and probe.get("account_key") in (None, lane.account_key):
+            elif notice == "quota":
+                if probe.get("account_key") in (None, lane.account_key):
                     reset = probe.get("resets_at") or min(
                         (r.resets_at for r in probe["readings"] if r.resets_at and r.resets_at > utcnow()),
                         key=datetime.fromisoformat, default=None)

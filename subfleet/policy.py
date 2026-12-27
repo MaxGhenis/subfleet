@@ -714,6 +714,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
                 model_key = f"{entry_key}[{offset}]" if isinstance(entry, list) else entry_key
                 if not _name(model) or model not in models:
                     fail(model_key, f"unknown model {model!r}; expected a models key")
+                if models[model]["provider"] == "agy":
+                    fail(model_key, "agy requires an explicit lane, provider or model pin outside task chains")
                 if models[model].get("resume_only"):
                     fail(model_key, f"model {model!r} is resume-only")
                 if model in names[:offset]:

@@ -67,3 +67,60 @@ def test_cycle_independent(native, monkeypatch):
     timers.request_agy(lane)
     timers.wait_agy()
     assert len(calls) == 2
+
+
+def test_closed_before_gate(native):
+    from subfleet.daemon import Daemon
+    from subfleet.store import not_counted
+    from tests.fake.test_agy_end_to_end import complete
+
+    service, _ = native
+    service.policy["providers"]["agy"]["max_active_attempts"] = 2
+    first, second = submit(native, "notice-test"), submit(native)
+    service._admit()
+    reserved, = attempts(service, second)
+    assert complete(native, first)[0] == "failed"
+    Daemon._launch(service, reserved)
+    assert service.store.get_job(second)["state"] == "waiting"
+    assert not_counted(attempts(service, second)[0]) == "reserved-no-launch"
+    assert not service.store.one("SELECT 1 FROM leases WHERE lease_key LIKE 'lane:agy-1:%'")
+
+
+def test_settings_removed(native, monkeypatch):
+    from tests.fake.test_agy_end_to_end import complete
+
+    service, _ = native
+    finalize = service._finalize
+
+    def remove(attempt):
+        del service.policy["providers"]["agy"]
+        service._launches.clear()
+        finalize(attempt)
+
+    monkeypatch.setattr(service, "_finalize", remove)
+    assert complete(native, submit(native))[0] == "succeeded"
+    assert not service.store.one("SELECT 1 FROM leases WHERE lease_key LIKE 'lane:agy-1:%'")
+
+
+def test_switch_under_hold(native):
+    from tests.fake.test_agy_end_to_end import complete
+
+    service, _ = native
+    old = service.store.get_lane("agy-1").account_key
+    assert complete(native, submit(native, "notice-test switch-during"))[0] == "failed"
+    assert service.store.get_lane("agy-1").account_key != old
+    assert service.store.list_closures("agy-1")[0]["reason"] == "operator-hold"
+
+
+def test_long_preview(native):
+    from pathlib import Path
+    import pytest
+    from subfleet.adapters.base import AdapterError
+    from subfleet.daemon import attempt_dir
+
+    service, harness = native
+    args = harness.submit_args(name="x" * 40, pinned_model="neon")
+    path = attempt_dir(service.root, "0" * 32, 1) / "reading-00000000" / "inside.txt"
+    Path(args["prompt_path"]).write_bytes(b"x" * (45000 - len(str(path).encode()) - 145))
+    with pytest.raises(AdapterError, match="brief"):
+        service.dispatch("submit", args)

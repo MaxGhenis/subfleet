@@ -217,9 +217,9 @@ def _hooks(folder, log):
 class AgyAdapter(Adapter):
     provider = "agy"
 
-    def __init__(self, agy_bin, *, expected_version, expected_sha256, run=subprocess.run,
+    def __init__(self, agy_bin, *, expected_version=None, expected_sha256=None, run=subprocess.run,
                  now=lambda: datetime.now(timezone.utc), diagnostics=None, state_dir):
-        self.binary = Path(agy_bin).absolute()
+        self.binary = Path(agy_bin).absolute() if agy_bin else None
         self.state_dir = state_dir
         self.version = expected_version
         self.sha256 = expected_sha256
@@ -229,6 +229,8 @@ class AgyAdapter(Adapter):
         self.diagnostics = diagnostics or {}
 
     def _check(self, env, deadline):
+        if not self.binary or not self.version or not self.sha256:
+            raise AdapterError("Missing agy settings", reason="agy-settings")
         if _fingerprint(self.binary) != self.sha256:
             raise AdapterError(f"Expected agy {self.version}, actual version unverified (SHA-256 mismatch)", reason="agy-version")
         if (self.sha256, self.version) in _verified:
