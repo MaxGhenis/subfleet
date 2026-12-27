@@ -27,6 +27,9 @@ WINDOWS = {"gemini-5h": "five_hour", "gemini-weekly": "seven_day"}
 CONFIG = ("antigravity-cli/settings.json", "config/hooks.json", "config/mcp_config.json")
 MAX_BYTES = 4_000_000
 PART = 40_000
+# Each call starts a 315 MB program. On a busy Mac one took 18 s, and a reading needs up to three.
+READING_S = 60
+_verified = set()  # (fingerprint, version) pairs that this process has seen answer
 
 
 def _env(home):
@@ -65,7 +68,8 @@ def _salt(home):
     folder = home / ".subfleet-agy"
     folder.mkdir(mode=0o700, exist_ok=True)
     if folder.is_symlink() or stat.S_IMODE(folder.stat().st_mode) != 0o700:
-        raise AdapterError("agy needs a private lane folder")
+        raise AdapterError("The folder for agy's secret mark must be private.", reason="agy-salt",
+                               fix="check .subfleet-agy in Subfleet's state folder")
     path = folder / "salt"
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -74,7 +78,8 @@ def _salt(home):
             info = os.fstat(f.fileno())
             salt = f.read(33)
             if info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600 or len(salt) != 32:
-                raise AdapterError("Invalid agy lane salt")
+                raise AdapterError("The file with agy's secret mark isn't valid.", reason="agy-salt-file",
+                               fix="check .subfleet-agy/salt in Subfleet's state folder")
             return salt
     with os.fdopen(fd, "wb") as f:
         salt = secrets.token_bytes(32)
@@ -112,7 +117,8 @@ def _parts(data):
     start, used, spans = 1, 0, []
     for i, length in enumerate(lengths, 1):
         if length > PART:
-            raise AdapterError("A line exceeds 40,000 bytes")
+            raise AdapterError("A line exceeds 40,000 bytes", reason="agy-long-line",
+                               fix="wrap the long line, or hand the file over in another form")
         if used + length > PART or i - start >= agy_stream.CAP_LINES:
             spans.append(f"lines {start} to {i - 1}")
             start, used = i, 0
@@ -122,16 +128,19 @@ def _parts(data):
 
 def _copy(source, folder, prompt, *, validate_only=False):
     if not stat.S_ISDIR(source.lstat().st_mode) or source.resolve() in folder.parents:
-        raise AdapterError("Expected a separate job directory without links")
+        raise AdapterError("agy reads a job folder of its own, not a link to one.", reason="agy-folder",
+                               fix="give a folder that holds only the files to read")
     pending, files, total = [source], {}, 0
     while pending:
         parent = pending.pop()
         seen = {"brief.md"} if parent == source else set()
         for path in sorted(parent.iterdir()):
             if path.name.startswith(".") or not path.name.isprintable():
-                raise AdapterError("Hidden or non-printable name")
+                raise AdapterError("Hidden or non-printable name", reason="agy-file-name",
+                               fix="give a folder without hidden files, .git included")
             if path.name.casefold() in seen:
-                raise AdapterError("Conflicting file names")
+                raise AdapterError("Conflicting file names", reason="agy-file-names",
+                               fix="rename files that differ only in case, and any brief.md")
             seen.add(path.name.casefold())
             name = str(path.relative_to(source))
             dest = folder / name
@@ -142,25 +151,30 @@ def _copy(source, folder, prompt, *, validate_only=False):
                 pending.append(path)
                 continue
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise AdapterError("Links and special files are forbidden")
+                raise AdapterError("Links and special files are forbidden", reason="agy-file-kind",
+                               fix="put copies of the files into the folder")
             if len(files) >= 200:
-                raise AdapterError("More than 200 files")
+                raise AdapterError("More than 200 files", reason="agy-file-count",
+                               fix="give a folder with only the files to read")
             with open_stream(path) as f:
                 data = f.read(MAX_BYTES - total + 1)
             total += len(data)
             if total > MAX_BYTES:
-                raise AdapterError("More than 4 MB")
+                raise AdapterError("More than 4 MB", reason="agy-file-size",
+                               fix="give a folder with only the files to read")
             files[name] = data
             if not validate_only:
                 dest.write_bytes(data)
     if not files:
-        raise AdapterError("Empty job folder")
+        raise AdapterError("Empty job folder", reason="agy-empty",
+                               fix="put the files to read into the job folder")
     listing = "\n".join(f"- {folder / name}{_parts(data)}" for name, data in files.items())
     brief = (prompt + b"\n\nOne read gives at most 45,000 bytes and 800 lines, "
              b"and then the program stops without a word.\nRead every file and every listed range:\n"
              + listing.encode())
     if len(brief) > agy_stream.CAP or _measure(brief)[1] > agy_stream.CAP_LINES:
-        raise AdapterError("BRIEF.md exceeds one read")
+        raise AdapterError("The brief with its list of files is too long for one read.", reason="agy-brief",
+                               fix="shorten the brief, or give fewer files")
     if validate_only:
         return
     files["BRIEF.md"] = brief
@@ -216,49 +230,53 @@ class AgyAdapter(Adapter):
 
     def _check(self, env, deadline):
         if _fingerprint(self.binary) != self.sha256:
-            raise AdapterError(f"Expected agy {self.version}, actual version unverified (SHA-256 mismatch)")
+            raise AdapterError(f"Expected agy {self.version}, actual version unverified (SHA-256 mismatch)", reason="agy-version")
+        if (self.sha256, self.version) in _verified:
+            return  # The same bytes have named this version already.
         result = self._run(["--version"], env, deadline)
         match = re.fullmatch(r"(?:agy\s+)?v?(\d+\.\d+\.\d+)", result.stdout.strip())
         actual = match[1] if match and not result.returncode else "unknown"
         if actual != self.version or not match:
-            raise AdapterError(f"Expected agy {self.version}, got {actual}")
+            raise AdapterError(f"Expected agy {self.version}, got {actual}", reason="agy-version")
         if _fingerprint(self.binary) != self.sha256:
-            raise AdapterError(f"Expected agy {self.version}, got {actual} with changed SHA-256")
+            raise AdapterError(f"Expected agy {self.version}, got {actual} with changed SHA-256", reason="agy-version")
+        _verified.add((self.sha256, self.version))
 
     def _run(self, args, env, deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise AdapterError("agy timed out")
+            raise AdapterError("agy timed out", reason="agy-slow")
         try:
             return self.run([str(self.binary), *args], env=env, timeout=remaining,
                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError, UnicodeError):
-            raise AdapterError("agy command unavailable") from None
+            raise AdapterError("agy command unavailable", reason="agy-command") from None
 
     def _command(self, home, deadline, *args):
         env = _env(home)
         if os.path.lexists(Path(home) / ".gemini" / CONFIG[1]):
-            raise AdapterError("Existing user hooks are forbidden")
+            raise AdapterError("Existing user hooks are forbidden", reason="agy-hooks")
         self._check(env, deadline)
         return self._run(args, env, deadline)
 
     def enroll(self, credential):
         if credential.kind != "home":
-            raise AdapterError("agy requires its own home")
-        deadline = time.monotonic() + 12
+            raise AdapterError("agy is enrolled with its own sign-in on this Mac.", reason="agy-credential")
+        deadline = time.monotonic() + READING_S
         key = self._account(deadline)
         readings = self._probe("", deadline, key)["readings"]
         if not readings:
-            raise AdapterError("Unknown agy usage")
+            raise AdapterError("Unknown agy usage", reason="agy-usage")
         return LaneInfo(key, None, None, readings)
 
     def _account(self, deadline):
         status = self._command(Path.home(), deadline, "login", "--status")
         addresses = re.findall(r"[\w.+%-]+@[\w.-]+\.\w+", status.stdout)
         if status.returncode or not addresses:
-            raise AdapterError("agy is not signed in")
+            raise AdapterError("agy is not signed in", reason="agy-signed-out",
+                               fix="run agy login")
         if len(addresses) != 1 or status.stdout.count("@") != 1:
-            raise AdapterError("More than one agy account")
+            raise AdapterError("More than one agy account", reason="agy-accounts")
         return hmac.digest(_salt(self.state_dir), addresses[0].lower().encode(), "sha256").hex()
 
     def _probe(self, lane_id, deadline, key=None):
@@ -279,7 +297,7 @@ class AgyAdapter(Adapter):
                     resets_at=max(full, key=datetime.fromisoformat, default=None))
 
     def probe_status(self, lane, credential_env):
-        return self._probe(lane.lane_id, time.monotonic() + 12)
+        return self._probe(lane.lane_id, time.monotonic() + READING_S)
 
     def probe(self, lane, credential_env):
         return self.probe_status(lane, credential_env)["readings"]
@@ -291,24 +309,24 @@ class AgyAdapter(Adapter):
                 or job.review_subject or job.review_round is not None or job.round_lease
                 or job.task in ("review", "gate", "shell") or getattr(job, "needs_shell", False)
                 or job.mcp_servers or job.mcp_config or guard_override):
-            raise AdapterError("agy only accepts standalone reading jobs")
+            raise AdapterError("agy only accepts standalone reading jobs", reason="agy-job")
         model = re.fullmatch(r"gemini-4-(?:neon|carbon)-(low|medium|high|xhigh)", model_id)
         if not model or effort is not None and effort != model[1]:
-            raise AdapterError("Unsupported agy model or conflicting effort")
+            raise AdapterError("Unsupported agy model or conflicting effort", reason="agy-model")
         env = _env(Path.home())
         try:
             before = _settings(env["HOME"])
             if before[CONFIG[1]] is not None:
-                raise AdapterError("Existing user hooks are forbidden")
+                raise AdapterError("Existing user hooks are forbidden", reason="agy-hooks")
             folder = Path(tempfile.mkdtemp(dir=attempt_dir, prefix="reading-")).resolve()
             gate = folder.parent / (folder.name + ".gate.jsonl")
             hashes = _copy(Path(job.workdir), folder, prompt_path.read_bytes())
             hooks = _hooks(folder, gate)
-            self._check(env, time.monotonic() + 12)
+            self._check(env, time.monotonic() + READING_S)
             if _settings(env["HOME"]) != before:
-                raise AdapterError("agy settings changed during preparation")
+                raise AdapterError("agy settings changed during preparation", reason="agy-changed")
         except OSError:
-            raise AdapterError("Cannot verify agy or prepare the reading folder") from None
+            raise AdapterError("Cannot verify agy or prepare the reading folder", reason="agy-prepare") from None
         settings = {"useG1Credits": False, "allowNonWorkspaceAccess": False, "permissions": {
             "allow": [f"read_file({folder})"],
             "deny": ["write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]}}
@@ -381,16 +399,21 @@ class AgyAdapter(Adapter):
         except (OSError, ValueError, ArithmeticError, RecursionError, agy_stream.Unclear):
             reasons, answered, errors = ["unverifiable reading job"], False, set()
         evidence = {"model_answered": answered}
+        proven = not reasons and exit_info.rc == 0 and exit_info.signal is None
         stderr = self.read_text(Path(launch.stderr_path)).strip()
         errors.update(stderr.splitlines())
         diagnostic = "\n".join(line for error in errors for line in error.splitlines()
-                               if "SUBFLEET-GATE:" not in line and "nobody could be asked" not in line.lower())
+                               if "SUBFLEET-GATE:" not in line and "that headless mode cannot prompt for" not in line)
         if re.search(r"suspen|disabled|restrict|violat|terms of service|unusual|abus|forbidden|permission denied|403",
                      diagnostic, re.I):
-            return Outcome(OutcomeClass.UNKNOWN, "Google account restriction", dict(evidence, agy_notice="hold"))
-        if re.search(r"quota|exhausted|rate limit|too many requests|429", diagnostic, re.I):
-            return Outcome(OutcomeClass.UNKNOWN, "Google usage limit", dict(evidence, agy_notice="quota"))
-        if not reasons and exit_info.rc == 0 and exit_info.signal is None:
+            evidence["agy_notice"], notice = "hold", "Google account restriction"
+        elif re.search(r"quota|exhausted|rate limit|too many requests|429", diagnostic, re.I):
+            evidence["agy_notice"], notice = "quota", "Google usage limit"
+        else:
+            notice = None
+        if notice and not proven:
+            return Outcome(OutcomeClass.UNKNOWN, notice, evidence)
+        if proven:  # A notice closes the lane all the same; the proven answer isn't thrown away.
             evidence["answer_sha256"] = hashlib.sha256(answer).hexdigest()
             return Outcome(OutcomeClass.OK, "Verified reading", evidence)
         if stderr:

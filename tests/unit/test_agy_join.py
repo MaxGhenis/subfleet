@@ -1,9 +1,12 @@
+from dataclasses import replace
 import json
 from pathlib import Path
+import threading
+from types import SimpleNamespace
 
 import pytest
 
-from subfleet import policy
+from subfleet import policy, timers
 from subfleet.adapters import agy
 from subfleet.contracts import OutcomeClass
 from tests.unit.test_agy_adapter import case, replay, EXIT, usage, FIX
@@ -69,7 +72,8 @@ def test_diagnostics(case):
     replay(launch)
     stream = Path(launch.stdout_path)
     stream.write_text(stream.read_text().replace("canary-inside", "forbidden quota"))
-    for message in ("SUBFLEET-GATE: permission denied", "Nobody could be asked for permission"):
+    for message in ("SUBFLEET-GATE: permission denied", 'agy: no output produced — a tool required the "read_file" permission that headless mode cannot prompt for, '
+                    "so it was auto-denied: permission denied"):
         Path(launch.stderr_path).write_text(message)
         assert adapter.classify(attempt, launch, EXIT).cls == OutcomeClass.OK
     for kind, words in [("hold", ["suspended", "disabled", "restricted", "violation", "Terms of Service",
@@ -78,4 +82,36 @@ def test_diagnostics(case):
         for message in words:
             Path(launch.stderr_path).write_text(message)
             outcome = adapter.classify(attempt, launch, EXIT)
-            assert outcome.cls == OutcomeClass.UNKNOWN and outcome.evidence["agy_notice"] == kind
+            assert outcome.cls == OutcomeClass.OK and outcome.evidence["agy_notice"] == kind
+            assert adapter.deliverable(attempt, launch, outcome) == b"forbidden quota\n"
+            failed = adapter.classify(attempt, launch, replace(EXIT, rc=1))
+            assert failed.cls == OutcomeClass.UNKNOWN and failed.evidence["agy_notice"] == kind
+
+
+def test_one_version_check_per_program(case):
+    adapter, lane, _, _, _, calls, _ = case
+    adapter.probe_status(lane, {})
+    adapter.probe_status(lane, {})
+    assert calls.count(["--version"]) == 1 and calls.count(["usage", "--json"]) == 2
+
+
+@pytest.mark.parametrize("provider,answers", [("agy", True), ("codex", False)])
+def test_a_slow_usage_reading(monkeypatch, provider, answers):
+    """Three starts of the program can take 40 s on a busy Mac; a web request gets 15."""
+    seen = []
+
+    def clock():
+        seen.append(1)
+        return 100 if len(seen) == 1 else 140
+
+    monkeypatch.setattr(timers, "time", SimpleNamespace(monotonic=clock))
+    reader = SimpleNamespace(
+        _lock=threading.Lock(), _io_busy=set(), _io_slots=threading.Semaphore(1), policy={}, cancel=threading.Event(),
+        _run_worker=lambda work: work())
+    adapter = SimpleNamespace(probe_status=lambda lane, env: threading.Event().wait(.2) or {"status": "ok"})
+    lane = SimpleNamespace(lane_id="x", provider=provider)
+    if answers:
+        assert timers.Timers._read_probe(reader, adapter, lane, {}) == {"status": "ok"}
+    else:
+        with pytest.raises(TimeoutError, match="usage deadline"):
+            timers.Timers._read_probe(reader, adapter, lane, {})

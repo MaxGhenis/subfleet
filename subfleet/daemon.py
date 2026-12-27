@@ -3377,9 +3377,13 @@ class Daemon:
         `auth-dead` is the lane's (it disables the lane, C-23.44) and its answer proves
         the lane. Then a second `auth-dead` on a proven lane points at the job."""
         try:
-            # A native login can change between jobs, even with fresh stored readings.
+            # agy: a usage reading takes the place of a probe turn. It holds up the pass while it
+            # runs, so a reading that is still fresh (the end of each job takes one) is enough.
             if decision.chosen_lane and decision.chosen_lane.startswith("agy-"):
-                return True
+                ttl = self.policy["caps"]["reading_ttl_s"]
+                fresh = {row["window"] for row in self.store.list_readings(decision.chosen_lane)
+                         if capacity.fresh_provider(row, now=utcnow(), reading_ttl_s=ttl)}
+                return not {"five_hour", "seven_day"} <= fresh
             if scheduler.probe_required(decision, job):
                 return True
         except ROUTE_ERRORS as exc:

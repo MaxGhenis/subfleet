@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-from subfleet.adapters import agy_gate
+from subfleet.adapters import agy, agy_gate
 from subfleet.adapters.agy import AgyAdapter
 from subfleet.adapters.base import AdapterError
 from subfleet.contracts import (
@@ -41,6 +41,7 @@ def case(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     monkeypatch.setenv("LEAK", "no")
+    monkeypatch.setattr(agy, "_verified", set())
     source = tmp_path / "source"
     source.mkdir()
     (source / "inside.txt").write_bytes(b"canary-inside\n")
@@ -57,7 +58,7 @@ def case(tmp_path, monkeypatch):
                LANG=os.getenv("LANG", "C"), TMPDIR=str(tmp_path), AGY_CLI_DISABLE_AUTO_UPDATE="true")
 
     def run(argv, **kwargs):
-        assert kwargs["env"] == env and 0 < kwargs["timeout"] <= 12
+        assert kwargs["env"] == env and 0 < kwargs["timeout"] <= 60
         calls.append(argv[1:])
         return subprocess.run([sys.executable, "-I", *argv], **kwargs)
 
@@ -80,7 +81,7 @@ def replay(launch):
 def test_enroll(case):
     adapter, lane, _, _, _, calls, _ = case
     info = adapter.enroll(lane.credential)
-    assert calls == [["--version"], ["login", "--status"], ["--version"], ["usage", "--json"]]
+    assert calls == [["--version"], ["login", "--status"], ["usage", "--json"]]  # one check of the version is enough
     salt = adapter.state_dir / ".subfleet-agy/salt"
     data = salt.read_bytes()
     assert len(data) == 32 and stat.S_IMODE(salt.stat().st_mode) == 0o600
@@ -100,7 +101,7 @@ def test_enroll(case):
     adapter.run = upper
     assert adapter.enroll(lane.credential) == info and salt.read_bytes() == data
     salt.write_bytes(b"broken")
-    with pytest.raises(AdapterError, match="salt"):
+    with pytest.raises(AdapterError, match="secret mark"):
         adapter.enroll(lane.credential)
     assert salt.read_bytes() == b"broken"
 
@@ -190,6 +191,8 @@ def test_refuse_folder(case, bad):
         path.write_bytes(b"x" * 40_001)
     else:
         path.touch()
+        if bad == "INSIDE.txt" and path.samefile(original):
+            pytest.skip("this file system can't hold two names that differ only in case")
     with pytest.raises(AdapterError):
         launch()
 
@@ -346,7 +349,7 @@ def test_no_untrusted_details(case):
 def test_brief_bound(case):
     _, _, build, _, source, *_ = case
     (source.parent / "prompt").write_text("large\n" * 801)
-    with pytest.raises(AdapterError, match="BRIEF"):
+    with pytest.raises(AdapterError, match="too long for one read"):
         build()
 
 

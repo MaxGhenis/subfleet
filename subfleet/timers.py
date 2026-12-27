@@ -677,7 +677,9 @@ class Timers:
                 self._io_slots.release()
                 done.set()
         threading.Thread(target=self._run_worker, args=(read,), daemon=True, name='subfleet-usage-read').start()
-        deadline = time.monotonic() + min(15, self.policy.get('caps', {}).get('probe_timeout_s', 60))
+        # agy's usage comes from a program that starts anew for each question, not from one web request.
+        deadline = time.monotonic() + min(65 if lane.provider == 'agy' else 15,
+                                          self.policy.get('caps', {}).get('probe_timeout_s', 60))
         while not done.wait(.02):
             if self.cancel.is_set() or time.monotonic() >= deadline:
                 raise TimeoutError("usage deadline")

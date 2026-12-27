@@ -16,6 +16,8 @@ from tests.task_hold_support import attempts
 
 BIN = Path(__file__).resolve().parents[1] / "bin/agy"
 SECRET = "private-reading-question"
+# The recorded reset times lie in the week of the recording; these stay in the future.
+USAGE = (BIN.parents[1] / "fixtures/agy/usage.json").read_text().replace("2026-", "2098-").replace("2027-", "2099-")
 
 
 @pytest.fixture
@@ -23,6 +25,7 @@ def native(state_daemon, monkeypatch):
     service, harness = state_daemon
     home = harness.root / "native"
     home.mkdir()
+    (home / "usage.json").write_text(USAGE)
     monkeypatch.setenv("HOME", str(home))
     service.policy["models"]["neon"] = {"provider": "agy", "id": "gemini-4-neon-low"}
     service.policy["providers"]["agy"] = dict(binary=str(BIN), version="1.6.4",
@@ -82,7 +85,7 @@ def test_answer(native, scenario):
     service, _ = native
     old = service.store.get_lane("agy-1").account_key
     result = complete(native, submit(native, scenario))
-    if scenario in ("ok", "switch-during"):
+    if scenario in ("ok", "switch-during", "quota-test"):  # a limit notice closes the lane, but a proven answer stays
         assert result == ("succeeded", b"canary-inside\n")
         assert (old != service.store.get_lane("agy-1").account_key) == (scenario == "switch-during")
     else:
@@ -124,7 +127,7 @@ def test_usage_probe(native):
     key = submit(native)
     service._admit()
     assert not attempts(service, key)
-    usage.unlink()
+    usage.write_text(USAGE)
     service._execute_probe({}, lane, {}, "unused")
     assert complete(native, key)[0] == "succeeded"
 
@@ -204,7 +207,7 @@ def test_hold_survives_switch(native):
 
 def test_notice_stays_until_reset(native):
     service, _ = native
-    assert complete(native, submit(native, "quota-test"))[0] == "failed"
+    assert complete(native, submit(native, "quota-test"))[0] == "succeeded"
     lane = service.store.get_lane("agy-1")
     service._execute_probe({}, lane, {}, "unused")
     assert service.store.list_closures("agy-1", active_at=utcnow())
@@ -215,7 +218,27 @@ def test_new_account_limit_before_launch(native):
     (Path.home() / "switch").touch()
     usage = (BIN.parents[1] / "fixtures/agy/usage.json").read_text()
     (Path.home() / "usage.json").write_text(usage.replace("0.75", "0.02").replace("2026-", "2098-"))
+    age_readings(service)
     key = submit(native)
     service._admit()
     assert not attempts(service, key)
     assert service.store.list_closures("agy-1", active_at=utcnow())[0]["until_at"].startswith("2098-")
+
+
+def age_readings(service):
+    with service.store.transaction("test.age") as tx:
+        tx.execute("UPDATE readings SET observed_at='2026-01-01T00:00:00.000000Z' WHERE lane_id='agy-1'")
+
+
+def test_usage_is_read_again_only_when_stale(native, monkeypatch):
+    service, _ = native
+    seen, original = [], AgyAdapter.probe_status
+    monkeypatch.setattr(AgyAdapter, "probe_status", lambda self, *a: seen.append(1) or original(self, *a))
+    first = submit(native)
+    service._admit()
+    assert len(attempts(service, first)) == 1 and not seen  # enrolling took one a moment ago
+    age_readings(service)
+    service.policy["providers"]["agy"]["max_active_attempts"] = 2
+    second = submit(native)
+    service._admit()
+    assert len(attempts(service, second)) == 1 and len(seen) == 1
