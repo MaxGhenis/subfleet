@@ -727,7 +727,7 @@ class Timers:
             self.wake_admission()
 
     def _probe_lane(self, lane):
-        if lane.provider not in ('codex', 'claude', 'agy'):
+        if lane.provider not in ('codex', 'claude'):
             raise ValueError("unknown usage provider")
         if self.cancel.is_set() or lane.lane_id in self._io_busy:
             return None
@@ -745,8 +745,6 @@ class Timers:
             return None
         holder = self._claim(lane, 'probe')
         if holder is BUSY:
-            if lane.provider == 'agy':
-                return None  # Finalization refreshes the login after the answer is judged.
             # C-18.3: both providers have usage sensors that spend no turn. Read
             # beside the attempts, without holding a lease or healing a token.
             # Defer all busy reads until the idle homes have healed, published
@@ -757,10 +755,7 @@ class Timers:
             return None
         quarantined = False
         try:
-            if lane.provider == 'agy':
-                adapter = self.adapter_factory('agy')
-                probe = self._read_probe(adapter, lane, resolve_credential(lane.credential))
-            elif lane.provider == 'codex':
+            if lane.provider == 'codex':
                 adapter = self.adapter_factory('codex')
                 if hasattr(adapter, 'timeout'):
                     adapter.timeout = min(15, self.policy.get('caps', {}).get('probe_timeout_s', 60))
@@ -966,11 +961,6 @@ class Timers:
         readings = tuple(Reading(**r) if isinstance(r, dict) else r for r in probe.get('readings', ()))
         if lane.provider == 'agy':
             reason = probe.get('reason')
-            if status not in ('ok', 'limited'):
-                data = {'next_read_at': (self.now() + timedelta(seconds=60)).isoformat(),
-                        'status': status}
-                self.store.add_event('timer.usage-backoff', lane_id=lane.lane_id, data=data)
-                self._usage_backoff[lane.lane_id] = data
             probe = {k: probe[k] for k in ('status', 'limit_reached', 'readings', 'account_key') if k in probe}
             numeric = [r for r in readings if r.label == ReadingLabel.PROVIDER and r.utilization is not None]
             if numeric and status in ('limited', 'ok'):
@@ -1002,14 +992,19 @@ class Timers:
                     'agy-accounts', 'agy-hooks', 'agy-salt', 'agy-salt-file')
             meta['verdict'] = reason if reason in safe else 'agy-usage'
             meta['agy_unknown_since'] = previous.get('agy_unknown_since') or self.now().isoformat()
-        if status != 'identity-mismatch' and releases:
+        if lane.provider != 'agy' and status != 'identity-mismatch' and releases:
             self.actions.settle_by_usage(lane.lane_id, probe, now=self.now())
         with self.store.transaction('timer.probe', lane_id=lane.lane_id) as tx:
-            if lane.provider == 'agy' and actual_account:
+            if lane.provider == 'agy':
                 current = self.store.get_lane(lane.lane_id)
                 if current.account_key != lane.account_key:
                     return
-                if actual_account != current.account_key:
+                if status not in ('ok', 'limited'):
+                    data = {'next_read_at': (self.now() + timedelta(seconds=60)).isoformat(),
+                            'status': status}
+                    self.store.add_event('timer.usage-backoff', lane_id=lane.lane_id, data=data)
+                    self._usage_backoff[lane.lane_id] = data
+                if actual_account and actual_account != current.account_key:
                     with self.store.transaction('agy.account-changed', lane_id=lane.lane_id,
                                                 data={'old': current.account_key, 'new': actual_account}):
                         tx.execute("UPDATE lanes SET account_key=?,updated_at=? WHERE lane_id=?",

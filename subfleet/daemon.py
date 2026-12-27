@@ -8727,7 +8727,8 @@ class Daemon:
             decision, basis, ahead = self._probe_choice(job, decision_job, exclusions, desktop, decision, basis,
                                                         frozenset(busy))
             pair = (decision.chosen_lane, decision.chosen_model)
-            if pair[0] and pair[0].startswith("agy-") and self._needs_probe(decision, job):
+            needs_probe = self._needs_probe(decision, job)
+            if needs_probe and pair[0] and pair[0].startswith("agy-"):
                 with self.store.transaction("job.agy-usage", job_id=job["job_id"]) as tx:
                     if self._task_held_at_write(tx, current, None) is not None:
                         return None, desktop
@@ -8736,7 +8737,7 @@ class Daemon:
                                (job["job_id"],))
                 self.timers.request_agy(self.store.get_lane(pair[0]))
                 return None, desktop
-            if not self._needs_probe(decision, job) or pair in approved:
+            if not needs_probe or pair in approved:
                 # C-6.3: this evaluation is the one the reservation checks and
                 # reserves on; the job is not evaluated a second time before it.
                 self._early_routes[job["job_id"]] = (decision, basis)

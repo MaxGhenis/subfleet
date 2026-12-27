@@ -130,3 +130,28 @@ def test_long_preview(native):
     Path(args["prompt_path"]).write_bytes(b"x" * (45000 - len(str(path).encode()) - 145))
     with pytest.raises(AdapterError, match="brief"):
         service.dispatch("submit", args)
+
+
+def test_many_waiters_share_unknown(native, monkeypatch):
+    service, _ = native
+    timers = service.timers
+    calls = []
+    age_readings(service)
+    monkeypatch.setattr(AgyAdapter, "probe_status", lambda *a: calls.append(1) or {"status": "unknown"})
+    keys = [submit(native) for _ in range(5)]
+    service._admit()
+    timers.wait_agy()
+    service._admit()
+    timers.wait_agy()
+    assert calls == [1]
+    assert all(not attempts(service, key) for key in keys)
+
+
+def test_stale_unknown_cannot_delay_new_account(native):
+    service, _ = native
+    timers = service.timers
+    lane = service.store.get_lane("agy-1")
+    timers._persist(lane, dict(account_key="new", status="ok"))
+    timers._persist(lane, dict(status="unknown", reason="agy-signed-out"))
+    assert not timers._usage_wait(lane)
+    assert timers.metadata["agy-1"]["verdict"] == "ok"

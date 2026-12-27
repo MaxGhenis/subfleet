@@ -228,3 +228,13 @@ def test_gate_diagnostics(case):
     for line in (reason, "a permission that headless mode cannot prompt for"):
         Path(launch.stderr_path).write_text(line + " permission denied\n429")
         assert adapter.classify(attempt, launch, EXIT).evidence["agy_notice"] == "quota"
+
+
+def test_gate_unicode_and_line_count(case):
+    adapter, _, build, attempt, source, *_ = case
+    (source / "inside.txt").write_bytes(b"before\rafter\n")
+    launch = build()
+    replay(launch)
+    path = Path(launch.notes["gate"])
+    path.write_text(path.read_text().replace("inside the folder", "inside\u2028the folder"))
+    assert adapter.classify(attempt, launch, EXIT).cls == OutcomeClass.OK

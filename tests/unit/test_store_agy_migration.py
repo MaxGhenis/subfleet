@@ -243,3 +243,14 @@ def test_reserve_before_copy(old, monkeypatch):
     monkeypatch.setattr(store.shutil, "copyfileobj", lambda *a: pytest.fail("copy started"))
     with pytest.raises(store.SchemaVersionError, match="5 GB"):
         store.Store(old)
+
+
+def test_double_check(old):
+    with sqlite3.connect(old) as db:
+        db.execute("PRAGMA writable_schema=ON")
+        check = "CHECK (provider IN ('codex','claude'))"
+        db.execute("UPDATE sqlite_master SET sql=replace(sql, ?, ?) WHERE name='lanes'",
+                   (check, check + " " + check))
+    with pytest.raises(store.SchemaVersionError, match="provider"):
+        store.Store(old)
+    assert not old.with_name(old.name + ".before-v16").exists()
