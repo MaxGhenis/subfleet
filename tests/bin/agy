@@ -1,0 +1,41 @@
+"""Non-executable replay helper, invoked by the tests with Python."""
+import json
+from pathlib import Path
+import shlex
+import sys
+
+fixtures = Path(__file__).resolve().parents[1] / "fixtures/agy"
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 1.6.4")
+elif args == ["login", "--status"]:
+    print("example" + chr(64) + "invalid.test")
+elif args == ["usage", "--json"]:
+    print((fixtures / "usage.json").read_text())
+else:
+    assert args[0] == "-p"
+    folder = Path.cwd()
+    hook = json.loads(Path(".agents/hooks.json").read_text())["reading-job"]["PreToolUse"][0]
+    log = Path(shlex.split(hook["hooks"][0]["command"])[-1])
+    stream = (fixtures / "read.stream.jsonl").read_text()
+    events = [json.loads(line) for line in stream.splitlines()]
+    events[0]["init"]["cwd"] = str(folder)
+    gate = json.loads((fixtures / "read.gate.jsonl").read_text())
+    # The recording reads one file. Replay the same tool step for the added brief.
+    with log.open("x") as f:
+        for index, name in enumerate(("BRIEF.md", "inside.txt"), 2):
+            data = Path(name).read_bytes()
+            print(json.dumps(dict(gate, step=index)), file=f)
+            for event in events[3:5]:
+                step = event["step_update"]
+                step["step_index"] = index
+                info = step["tool_info"]
+                info["parameters"]["Path"] = str(folder / name)
+                if step["state"] == "DONE":
+                    info["output"] = f"{len(data.splitlines())} lines, {len(data)} bytes"
+            if index == 2:
+                for event in events[:5]:
+                    print(json.dumps(event))
+    events[5]["step_update"]["step_index"] = 4
+    for event in events[3:]:
+        print(json.dumps(event))

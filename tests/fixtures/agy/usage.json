@@ -1,0 +1,5 @@
+{"command":{"data":{"groups":[{"buckets":[
+  {"id":"gemini-5h","remaining_fraction":0.75,"reset_time":"2026-12-28T05:00:00Z"},
+  {"id":"other"},
+  {"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":"2027-01-03T00:00:00Z"}
+]}]}}}
