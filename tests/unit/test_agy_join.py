@@ -76,7 +76,8 @@ def test_diagnostics(case):
                     "so it was auto-denied: permission denied"):
         Path(launch.stderr_path).write_text(message)
         assert adapter.classify(attempt, launch, EXIT).cls == OutcomeClass.OK
-    for kind, words in [("hold", ["suspended", "disabled", "restricted", "violation", "Terms of Service",
+    for kind, words in [("hold", ["suspended", "account disabled", "disabled user", "access disabled",
+                                  "restricted", "violation", "Terms of Service",
                                   "unusual", "abuse", "forbidden", "permission denied", "403"]),
                         ("quota", ["quota", "exhausted", "rate limit", "too many requests", "429"])]:
         for message in words:
@@ -115,3 +116,49 @@ def test_a_slow_usage_reading(monkeypatch, provider, answers):
     else:
         with pytest.raises(TimeoutError, match="usage deadline"):
             timers.Timers._read_probe(reader, adapter, lane, {})
+
+
+@pytest.mark.parametrize("message", ["request 81403 finished", "14290", "disabled", "auto-update disabled by environment", "update failed 403"])
+def test_noise(case, message):
+    adapter, _, build, attempt, *_ = case
+    launch = build()
+    replay(launch)
+    Path(launch.stderr_path).write_text(message)
+    assert "agy_notice" not in adapter.classify(attempt, launch, EXIT).evidence
+
+
+@pytest.mark.parametrize("error,tail", [("403", "\n{"), ({"cause": ["bad", {"message": "account disabled"}]}, "")])
+def test_notice_survives(case, error, tail):
+    adapter, _, build, attempt, *_ = case
+    launch = build()
+    replay(launch)
+    path = Path(launch.stdout_path)
+    events = [json.loads(line) for line in path.read_text().split("\n") if line]
+    events[-1]["result"]["error"] = error
+    path.write_text("\n".join(map(json.dumps, events)) + tail)
+    outcome = adapter.classify(attempt, launch, EXIT)
+    assert outcome.cls == OutcomeClass.UNKNOWN
+    assert outcome.evidence["agy_notice"] == "hold"
+
+
+@pytest.mark.parametrize("marker", ["\u2028", "\u2029", "\x85", "checkpoint"])
+def test_answer_notes(case, marker):
+    adapter, _, build, attempt, *_ = case
+    launch = build()
+    replay(launch)
+    path = Path(launch.stdout_path)
+    events = [json.loads(line) for line in path.read_text().split("\n") if line]
+    if marker == "checkpoint":
+        step = events[-2]["step_update"]
+        events.insert(-2, {"event": "step_update", "step_update": dict(step, step_type="checkpoint")})
+        step["step_index"] += 1
+    else:
+        events[-1]["result"]["response"] = "before" + marker + "after"
+    path.write_text("\n".join(json.dumps(event, ensure_ascii=False) for event in events))
+    outcome = adapter.classify(attempt, launch, EXIT)
+    assert outcome.cls == OutcomeClass.OK
+    if marker == "checkpoint":
+        assert outcome.evidence["memory_shortened"] == 1
+        assert "shortened" in outcome.detail
+    else:
+        assert adapter.deliverable(attempt, launch, outcome) == ("before" + marker + "after").encode()

@@ -22,6 +22,7 @@ def decide(d, folder):
     paths = [v for k, v in args.items() if key(k) in ("path", "absolutepath", "filepath")]
     for k, v in args.items():
         if key(k) in ("path", "absolutepath", "filepath"): continue
+        if key(k) == "endline" and v is None: continue
         if key(k) not in ("startline", "endline", "byteoffset") or type(v) is not int or v < 0: return False, "an unknown argument"
     if len(paths) != 1 or not isinstance(paths[0], str) or not paths[0].startswith("/"): return False, "no single absolute path"
     top, real = os.path.realpath(folder), os.path.realpath(paths[0])

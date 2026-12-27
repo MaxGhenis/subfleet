@@ -24,7 +24,7 @@ else:
     hook = json.loads(Path(".agents/hooks.json").read_text())["reading-job"]["PreToolUse"][0]
     log = Path(shlex.split(hook["hooks"][0]["command"])[-1])
     stream = (fixtures / "read.stream.jsonl").read_text()
-    events = [json.loads(line) for line in stream.splitlines()]
+    events = [json.loads(line) for line in stream.split("\n") if line]
     events[0]["init"]["cwd"] = str(folder)
     events[0]["init"]["agent"] = args[args.index("--agent") + 1]
     gate = json.loads((fixtures / "read.gate.jsonl").read_text())
@@ -45,7 +45,8 @@ else:
                 info = step["tool_info"]
                 info["parameters"]["Path"] = str(folder / name)
                 if step["state"] == "DONE":
-                    info["output"] = f"{len(data.splitlines())} lines, {len(data)} bytes"
+                    lines = data.count(b"\n") + int(bool(data) and not data.endswith(b"\n"))
+                    info["output"] = f"{lines} lines, {len(data)} bytes"
             if index == 2:
                 for event in events[:5]:
                     print(json.dumps(event))

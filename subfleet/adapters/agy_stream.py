@@ -55,7 +55,7 @@ def judge(stream, gate, folder, files, model, rc):
 def _events(stream):
     """The events in order, all of one conversation: one init, then steps, then one result."""
     ev, ids = [], set()
-    for n, l in enumerate(stream.splitlines(), 1):
+    for n, l in enumerate(stream.split("\n"), 1):
         if not l.strip(): continue
         try: d = strict(l)
         except ValueError: raise Unclear(f"line {n} isn't JSON")
@@ -111,7 +111,7 @@ def _covered(reads, size, lines, lens):
     for a, z in sorted(reads, key=lambda r: r[0]):
         if a > at + 1: return False
         k, room = a - 1, CAP
-        while k < min(z or lines, lines, a - 1 + CAP_LINES) and lens[k] <= room: room -= lens[k]; k += 1
+        while k < min(lines if z is None else z, lines, a - 1 + CAP_LINES) and lens[k] <= room: room -= lens[k]; k += 1
         at = max(at, k)
     return at == lines
 
@@ -137,6 +137,7 @@ def _judge(out, stream, gate, top, files, model):
         name = x["tool"]
         if x["state"] == "ACTIVE": bad.append(f"{name} never ended"); continue
         if x["type"] == "checkpoint" and x["state"] == "DONE" and not x["error"]:      # with a large folder the program shortens its own memory on the way and goes on (seen 26 December 2026)
+            out["memory_shortened"] = out.get("memory_shortened", 0) + 1
             out["notes"].append(f"the program shortened its own memory after {sum(y['tool'] == 'read_file' and y['state'] == 'DONE' for i, y in steps.items() if i < k)} reads"); continue
         if x["type"] in ("user_input", "agent_response", "checkpoint"):
             if x["state"] == "ERROR" or x["error"]: bad.append("a turn ended with an error")
@@ -166,6 +167,7 @@ def _judge(out, stream, gate, top, files, model):
         first, last = args.pop("startline", None), args.pop("endline", None)
         if type(args.get("byteoffset")) is int and len(args) == 1: continue     # from a byte on: allowed, but it proves no whole line
         if args or any(v is not None and type(v) is not int for v in (first, last)): bad.append("a read with unknown arguments"); continue
+        if last is not None and last <= 0: continue
         real = os.path.realpath(path[0])
         if not real.startswith(top + "/"):
             if x["state"] == "DONE": bad.append("read outside its folder")

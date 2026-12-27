@@ -116,3 +116,12 @@ def test_the_gate_as_a_program(folder, tmp_path, question, allowed):
     done = subprocess.run([sys.executable, "-I", agy_gate.__file__, str(folder), str(log)], input=question, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0 and (json.loads(done.stdout) == {}) is allowed
     assert json.loads(log.read_text())["allowed"] is allowed
+
+
+@pytest.mark.parametrize("end", [None, 0, -1])
+def test_end_line(folder, end):
+    def change(events, gate):
+        for event in events[3:5]:
+            event["step_update"]["tool_info"]["parameters"]["EndLine"] = end
+        gate[0]["args"] = ["EndLine", "Path"]
+    assert bool(judged("read", folder, change)["reasons"]) == (end is not None)

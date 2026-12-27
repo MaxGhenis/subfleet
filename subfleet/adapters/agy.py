@@ -87,6 +87,18 @@ def _salt(home):
         return salt
 
 
+def _error_text(value):
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
+
 def _usage(text, lane_id, now):
     found, full = {}, []
     for group in agy_stream.strict(text)["command"]["data"]["groups"]:
@@ -373,43 +385,57 @@ class AgyAdapter(Adapter):
             stream = f.read()
         try:
             with open_stream(Path(notes["gate"]), "r", encoding="utf-8") as f:
-                gate = [agy_stream.strict(line) for line in f]
+                raw = f.read()
+                gate = [agy_stream.strict(line) for line in raw.removesuffix("\n").split("\n")] if raw else []
         except FileNotFoundError:
             gate = []
         verdict = agy_stream.judge(stream, gate, folder, files, notes["model"], rc)
         for reason in verdict["reasons"]:
             reasons.append(_safe_reason(reason))
         answered, errors = False, set()
-        for line in stream.splitlines():
+        # Notices survive damaged records. Only judge() can validate the answer.
+        for line in stream.split("\n"):
             if not line.strip():
                 continue
-            event = agy_stream.strict(line)
+            try:
+                event = agy_stream.strict(line)
+            except (ValueError, ArithmeticError, RecursionError, agy_stream.Unclear):
+                continue
             answered |= self.model_answered(event)
-            if isinstance(event, dict) and event.get("event") == "result":
-                result = event.get("result")
-                if isinstance(result, dict) and isinstance(result.get("error"), str):
-                    errors.add(result["error"])
+            if isinstance(event, dict):
+                for key in ("result", "step_update"):
+                    body = event.get(key)
+                    if isinstance(body, dict):
+                        errors.update(_error_text(body.get("error")))
+                        info = body.get("tool_info")
+                        if isinstance(info, dict):
+                            errors.update(_error_text(info.get("error")))
         if not reasons:
             verdict["answer"] = verdict["answer"].encode()
-        return reasons, verdict["answer"], answered, errors
+        return reasons, verdict["answer"], answered, errors, verdict.get("memory_shortened", 0)
 
     def classify(self, attempt_dir, launch, exit_info):
         if exit_info.spawn_error:
             return Outcome(OutcomeClass.UNKNOWN, "agy could not start", {"model_answered": False})
         try:
-            reasons, answer, answered, errors = self._inspect(attempt_dir, launch, exit_info.rc)
+            reasons, answer, answered, errors, shortened = self._inspect(attempt_dir, launch, exit_info.rc)
         except (OSError, ValueError, ArithmeticError, RecursionError, agy_stream.Unclear):
+            shortened = 0
             reasons, answered, errors = ["unverifiable reading job"], False, set()
         evidence = {"model_answered": answered}
+        if shortened:
+            evidence["memory_shortened"] = shortened
         proven = not reasons and exit_info.rc == 0 and exit_info.signal is None
         stderr = self.read_text(Path(launch.stderr_path)).strip()
-        errors.update(stderr.splitlines())
-        diagnostic = "\n".join(line for error in errors for line in error.splitlines()
-                               if "SUBFLEET-GATE:" not in line and "that headless mode cannot prompt for" not in line)
-        if re.search(r"suspen|disabled|restrict|violat|terms of service|unusual|abus|forbidden|permission denied|403",
+        errors.update(stderr.split("\n"))
+        diagnostic = "\n".join(line for error in errors for line in error.split("\n")
+                               if "SUBFLEET-GATE:" not in line and "that headless mode cannot prompt for" not in line
+                               and not re.search(r"\bupdates?\b", line, re.I))
+        if re.search(r"suspen|(?:\b(?:account|access|user)\b.*\bdisabled\b|\bdisabled\b.*\b(?:account|access|user)\b)"
+                     r"|restrict|violat|terms of service|unusual|abus|forbidden|permission denied|(?<!\d)403(?!\d)",
                      diagnostic, re.I):
             evidence["agy_notice"], notice = "hold", "Google account restriction"
-        elif re.search(r"quota|exhausted|rate limit|too many requests|429", diagnostic, re.I):
+        elif re.search(r"quota|exhausted|rate limit|too many requests|(?<!\d)429(?!\d)", diagnostic, re.I):
             evidence["agy_notice"], notice = "quota", "Google usage limit"
         else:
             notice = None
@@ -417,7 +443,8 @@ class AgyAdapter(Adapter):
             return Outcome(OutcomeClass.UNKNOWN, notice, evidence)
         if proven:  # A notice closes the lane all the same; the proven answer isn't thrown away.
             evidence["answer_sha256"] = hashlib.sha256(answer).hexdigest()
-            return Outcome(OutcomeClass.OK, "Verified reading", evidence)
+            detail = "Verified reading. The program shortened its memory." if shortened else "Verified reading"
+            return Outcome(OutcomeClass.OK, detail, evidence)
         if stderr:
             errors.add(stderr)
         errors.discard("")
@@ -433,7 +460,7 @@ class AgyAdapter(Adapter):
         if outcome.cls != OutcomeClass.OK:
             return None
         try:
-            reasons, answer, _, _ = self._inspect(attempt_dir, launch, 0)
+            reasons, answer, _, _, _ = self._inspect(attempt_dir, launch, 0)
             if not reasons and hashlib.sha256(answer).hexdigest() == outcome.evidence.get("answer_sha256"):
                 return answer
         except (OSError, ValueError, ArithmeticError, RecursionError, agy_stream.Unclear):
