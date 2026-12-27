@@ -1192,8 +1192,8 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
     identity = lane["lane_id"]
     reasons = []
     sandbox = _job_sandbox(policy, job)
-    if model["provider"] == "agy" and not policy.get("providers", {}).get("agy", {}).get("binary"):
-        reasons.append("Set providers.agy.binary, providers.agy.version and providers.agy.sha256.")
+    if model["provider"] == "agy" and not policy.get("agy", {}).get("binary"):
+        reasons.append("Set agy.binary, agy.version and agy.sha256.")
     if model["provider"] == "agy" and not agy_allowed(policy, job):
         reasons.append("agy accepts only fresh read-only dispatches")
     if job_needs_shell(policy, job) and not launch_has_shell(model["provider"], sandbox):
@@ -1249,6 +1249,8 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
     # C-6.4, C-26.9: None when the policy sets no per-lane cap for the job's pool.
     slot_cap = (turn_cap(setup["conversation_caps"], "turn_slots_per_lane") if setup["is_turn"] else
                 lane_slot_cap(caps, lane_measured))
+    if model["provider"] == "agy":
+        slot_cap = 1
     if identity in unavailable and not (setup["is_turn"] and pilot_block(unavailable[identity])):
         # C-6.14: a pilot's block holds detached attempts only; a turn is never held for one.
         detail["slot_block"] = unavailable[identity]

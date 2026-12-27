@@ -32,15 +32,18 @@ def test_hash(tmp_path, monkeypatch):
 def test_policy(tmp_path):
     data = json.loads(Path("subfleet/default_policy.json").read_text())
     path = tmp_path / "policy.json"
-    assert policy.provider_cap(data, "agy") == 1
+    assert policy.provider_cap(data, "agy") is None
     for n in (1, 2, 3, 4):
-        data["providers"]["agy"] = {"max_active_attempts": n}
+        data["agy"] = {"max_active_attempts": n}
         path.write_text(json.dumps(data))
-        assert policy.provider_cap(policy.load_policy(path), "agy") == n
+        with pytest.raises(policy.PolicyError, match="one job"):
+            policy.load_policy(path)
     pins = dict(binary="/agy", version="1.6.4", sha256="0" * 64)
-    data["providers"]["agy"] = pins
+    data["agy"] = pins
     path.write_text(json.dumps(data))
-    assert policy.load_policy(path)["providers"]["agy"] == pins
+    assert policy.load_policy(path)["agy"] == pins
+    data["models"]["neon"] = {"provider": "agy", "id": "gemini-4-neon-high"}
+    assert not policy.provider_caps_on(data)
     for provider, settings in [("agy", {"max_active_attempts": 5}), ("agy", {"binary": "/agy"}), ("claude", pins)]:
         data["providers"][provider] = settings
         path.write_text(json.dumps(data))

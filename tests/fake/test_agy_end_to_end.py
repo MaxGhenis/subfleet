@@ -28,7 +28,7 @@ def native(state_daemon, monkeypatch):
     (home / "usage.json").write_text(USAGE)
     monkeypatch.setenv("HOME", str(home))
     service.policy["models"]["neon"] = {"provider": "agy", "id": "gemini-4-neon-low"}
-    service.policy["providers"]["agy"] = dict(binary=str(BIN), version="1.6.4",
+    service.policy["agy"] = dict(binary=str(BIN), version="1.6.4",
                                                sha256=hashlib.sha256(BIN.read_bytes()).hexdigest())
     (harness.workdir / "inside.txt").write_text("canary-inside\n")
     original = AgyAdapter._run
@@ -134,7 +134,7 @@ def test_usage_probe(native):
 
 def test_missing_policy(native):
     service, harness = native
-    del service.policy["providers"]["agy"]
+    del service.policy["agy"]
     with pytest.raises(AdapterError, match="binary.*version.*sha256"):
         submit(native)
     del service.policy["models"]["neon"]
@@ -177,17 +177,16 @@ def test_unknown_waits(native):
 
 def test_missing_pins_status(native):
     service, _ = native
-    del service.policy["providers"]["agy"]
+    del service.policy["agy"]
     lane, = [row for row in service.timers.snapshot()["lanes"] if row["provider"] == "agy"]
     assert not lane["dispatchable"] and lane["verdict"] == "agy-settings"
 
 
-def test_two_slots(native):
+def test_one_slot(native):
     service, _ = native
-    service.policy["providers"]["agy"]["max_active_attempts"] = 2
     keys = [submit(native) for _ in range(3)]
     service._admit()
-    assert [row["job_id"] for row in attempts(service)] == keys[:2]
+    assert [row["job_id"] for row in attempts(service)] == keys[:1]
 
 
 def test_hold_survives_switch(native):
@@ -244,7 +243,6 @@ def test_usage_is_read_again_only_when_stale(native, monkeypatch):
     assert len(seen) == 1
     seen.clear()
     age_readings(service)
-    service.policy["providers"]["agy"]["max_active_attempts"] = 2
     second = submit(native)
     service._admit()
     service.timers.wait_agy()

@@ -319,8 +319,6 @@ def provider_cap(policy: Mapping[str, Any], provider: str) -> int | None:
     Do not inject this default into loaded policies: C-11.1 preserves their
     bytes and hashes, and existing policies need no new section.
     """
-    if provider == "agy":
-        return (policy.get("providers") or {}).get(provider, {}).get("max_active_attempts") or 1
     return (policy.get("providers") or {}).get(provider, {}).get("max_active_attempts")
 
 
@@ -330,8 +328,7 @@ def provider_caps_on(policy: Mapping[str, Any]) -> bool:
     Not whether the policy has a `providers` section: every loaded policy has
     one, because C-10.8's `providers.codex.ca_bundle` is filled in at load.
     """
-    return (any(provider_cap(policy, provider) is not None for provider in (policy.get("providers") or {}))
-            or any(model.get("provider") == "agy" for model in policy.get("models", {}).values()))
+    return any(provider_cap(policy, provider) is not None for provider in (policy.get("providers") or {}))
 
 
 def lane_slot_cap(caps: Mapping[str, Any] | None, measured: bool) -> int | None:
@@ -780,6 +777,16 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     providers = value.get("providers", {})
     if not isinstance(providers, dict):
         fail("providers", "must be an object")
+    pins = {"binary", "version", "sha256"}
+    if "agy" in value:
+        agy = value["agy"]
+        if isinstance(agy, dict) and "max_active_attempts" in agy:
+            fail("agy", "Antigravity runs one job at a time. Remove max_active_attempts.")
+        if (not isinstance(agy, dict) or set(agy) != pins or not all(isinstance(agy[k], str) for k in pins)
+                or not Path(agy["binary"]).is_absolute()
+                or not re.fullmatch(r"\d+\.\d+\.\d+", agy["version"])
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", agy["sha256"])):
+            fail("agy", "expected absolute binary path, numeric version and SHA-256")
     for provider, settings in providers.items():
         key = f"providers.{provider}"
         if provider not in PROVIDERS:
@@ -787,17 +794,10 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         if not isinstance(settings, dict):
             fail(key, "must be an object")
         item = settings.get("max_active_attempts")
-        pins = {"binary", "version", "sha256"}
+        if provider == "agy":
+            fail(key, "Use top-level agy settings. Antigravity runs one job at a time.")
         if pins.intersection(settings):
-            if provider != "agy" or not pins.issubset(settings):
-                fail(key, "binary, version and sha256 must be specified together for agy only")
-            if (not all(isinstance(settings[k], str) for k in pins)
-                    or not Path(settings["binary"]).is_absolute()
-                    or not re.fullmatch(r"\d+\.\d+\.\d+", settings["version"])
-                    or not re.fullmatch(r"[0-9a-fA-F]{64}", settings["sha256"])):
-                fail(key, "expected absolute binary path, numeric version and SHA-256")
-        if provider == "agy" and "max_active_attempts" in settings and (type(item) is not int or not 1 <= item <= 4):
-            fail(f"{key}.max_active_attempts", "agy supports one to four active attempts")
+            fail(key, "binary, version and sha256 are for top-level agy only")
         if item is not None and (type(item) is not int or item < 1):
             fail(f"{key}.max_active_attempts", "must be a positive integer, or null for no cap")
 

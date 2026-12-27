@@ -36,7 +36,7 @@ def test_other_provider(tmp_path, field):
     data = json.loads(Path("subfleet/default_policy.json").read_text())
     path = tmp_path / "policy.json"
     pins = dict(binary="/agy", version="1.7.2", sha256="a" * 64)
-    data["providers"]["agy"] = pins
+    data["agy"] = pins
     path.write_text(json.dumps(data))
     valid = policy.load_policy(path)
     from subfleet.adapters.registry import get_adapter

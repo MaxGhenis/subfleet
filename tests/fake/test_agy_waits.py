@@ -81,11 +81,12 @@ def test_closed_before_gate(native):
     from tests.fake.test_agy_end_to_end import complete
 
     service, _ = native
-    service.policy["providers"]["agy"]["max_active_attempts"] = 2
-    first, second = submit(native, "notice-test"), submit(native)
+    from subfleet.contracts import Closure, ClosureReason, ClockSource
+    second = submit(native)
     service._admit()
     reserved, = attempts(service, second)
-    assert complete(native, first)[0] == "failed"
+    service.store.add_closure(Closure("agy-1", "account", "2098-01-01T00:00:00Z",
+                                      ClosureReason.OPERATOR_HOLD, ClockSource.REPORTED, "fixture"))
     Daemon._launch(service, reserved)
     assert service.store.get_job(second)["state"] == "waiting"
     assert not_counted(attempts(service, second)[0]) == "reserved-no-launch"
@@ -99,7 +100,7 @@ def test_settings_removed(native, monkeypatch):
     finalize = service._finalize
 
     def remove(attempt):
-        del service.policy["providers"]["agy"]
+        del service.policy["agy"]
         service._launches.clear()
         finalize(attempt)
 

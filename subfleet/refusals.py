@@ -94,7 +94,7 @@ def full_access_policy_fix(details: dict) -> str:
 
 HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "no-review-model": ("No eligible review model is configured.", "configure a Codex or Claude reviewer"),
-    "agy-settings": ("Set providers.agy.binary, providers.agy.version and providers.agy.sha256.", None),
+    "agy-settings": ("Set agy.binary, agy.version and agy.sha256.", None),
     "agy-salt": ("The folder for agy's secret mark must be private.", "check .subfleet-agy in Subfleet's state folder"),
     "agy-salt-file": ("The file with agy's secret mark isn't valid.", "check .subfleet-agy/salt in Subfleet's state folder"),
     "agy-long-line": ("A line exceeds 40,000 bytes", "wrap the long line, or hand the file over in another form"),

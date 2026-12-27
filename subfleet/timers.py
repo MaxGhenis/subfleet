@@ -1127,7 +1127,7 @@ class Timers:
                                        (slot_cap is None or row['in_flight'] < slot_cap) and
                                        not full)
             if row['provider'] == 'agy':
-                pins = self.policy.get('providers', {}).get('agy', {})
+                pins = self.policy.get('agy', {})
                 if not all(pins.get(k) for k in ('binary', 'version', 'sha256')):
                     row.update(dispatchable=False, verdict='agy-settings')
                 elif row.get('agy_unknown_since'):

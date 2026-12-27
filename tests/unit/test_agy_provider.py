@@ -24,7 +24,7 @@ def test_native_login_and_lazy_adapter(monkeypatch):
         return SimpleNamespace(AgyAdapter=lambda *args, **kw: "stand-in")
     monkeypatch.setattr(registry.importlib, "import_module", load)
     pins = dict(binary="/agy", version="1.6.4", sha256="0" * 64)
-    assert registry.get_adapter("agy", policy={"providers": {"agy": pins}}, state_dir="/state") == "stand-in"
+    assert registry.get_adapter("agy", policy={"agy": pins}, state_dir="/state") == "stand-in"
     assert calls == ["subfleet.adapters.agy"]
 
 
@@ -81,5 +81,5 @@ def test_registry_constructor(monkeypatch):
     from types import SimpleNamespace
 
     monkeypatch.setattr(registry.importlib, "import_module", lambda name: SimpleNamespace(AgyAdapter=dict))
-    with pytest.raises(AdapterError, match="providers.agy.binary.*version.*sha256"):
+    with pytest.raises(AdapterError, match="agy.binary.*version.*sha256"):
         registry.get_adapter("agy")
