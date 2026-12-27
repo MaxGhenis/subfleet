@@ -141,3 +141,25 @@ def test_only_lane_children(old):
     with store.Store(old):
         pass
     assert not list(old.parent.glob("*.before-v16-*"))
+
+
+def test_retry_leaves_no_sidecars(old):
+    backup = old.with_name(old.name + ".before-v16")
+    with sqlite3.connect(old) as source, sqlite3.connect(backup) as copy:
+        source.backup(copy)
+        copy.execute("PRAGMA journal_mode=WAL")
+    source.close()
+    copy.close()
+    with store.Store(old):
+        pass
+    assert not list(old.parent.glob("*.before-v16-*"))
+
+
+def test_custom_reference(old):
+    with sqlite3.connect(old) as db:
+        db.executescript("""
+            CREATE TABLE extra(id REFERENCES lanes(lane_id));
+            INSERT INTO extra VALUES ('missing');
+        """)
+    with pytest.raises(store.SchemaVersionError, match="Foreign key"):
+        store.Store(old)

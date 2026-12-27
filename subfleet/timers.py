@@ -958,13 +958,14 @@ class Timers:
                 if current.account_key != lane.account_key:
                     return
                 if actual_account != current.account_key:
-                    tx.execute("UPDATE lanes SET account_key=?,updated_at=? WHERE lane_id=?",
-                               (actual_account, at, lane.lane_id))
+                    with self.store.transaction('agy.account-changed', lane_id=lane.lane_id,
+                                                data={'old': current.account_key, 'new': actual_account}):
+                        tx.execute("UPDATE lanes SET account_key=?,updated_at=? WHERE lane_id=?",
+                                   (actual_account, at, lane.lane_id))
                     tx.execute("DELETE FROM readings WHERE lane_id=?", (lane.lane_id,))
                     tx.execute("UPDATE closures SET released_at=? WHERE lane_id=? "
                                "AND reason='provider-limit' AND released_at IS NULL", (at, lane.lane_id))
-                    self.store.add_event('agy.account-changed', lane_id=lane.lane_id,
-                                         data={'old': current.account_key, 'new': actual_account})
+
             if status in ('auth-dead', 'identity-mismatch'):
                 self.store.update_lane(lane.lane_id, enabled=0)
             for reading in readings:

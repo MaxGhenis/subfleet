@@ -200,3 +200,22 @@ def test_hold_survives_switch(native):
     assert json.loads(changed["data_json"]) == {"old": lane.account_key,
                                                "new": service.store.get_lane("agy-1").account_key}
     assert len(service.store.query("SELECT * FROM readings WHERE lane_id='agy-1'")) == 2
+
+
+def test_notice_stays_until_reset(native):
+    service, _ = native
+    assert complete(native, submit(native, "quota-test"))[0] == "failed"
+    lane = service.store.get_lane("agy-1")
+    service._execute_probe({}, lane, {}, "unused")
+    assert service.store.list_closures("agy-1", active_at=utcnow())
+
+
+def test_new_account_limit_before_launch(native):
+    service, _ = native
+    (Path.home() / "switch").touch()
+    usage = (BIN.parents[1] / "fixtures/agy/usage.json").read_text()
+    (Path.home() / "usage.json").write_text(usage.replace("0.75", "0.02").replace("2026-", "2098-"))
+    key = submit(native)
+    service._admit()
+    assert not attempts(service, key)
+    assert service.store.list_closures("agy-1", active_at=utcnow())[0]["until_at"].startswith("2098-")
