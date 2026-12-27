@@ -922,7 +922,10 @@ WRITER = "subfleet/daemon_log.py"
 #: call them, so their stdout is a hook's reply and their stderr the review's shell, never
 #: daemon.log. A daemon loads both modules (through the adapters) but calls neither
 #: function; the guard test below keeps it so. Writes elsewhere in these modules count.
-OWN_PROCESS_ENTRY_POINTS = {"subfleet/publish_rule.py": frozenset({"hook_main"}),
+#: Antigravity's gate is run by agy as a file of its own, so it calls its entry point under
+#: `if __name__ == "__main__"`, which no import runs.
+OWN_PROCESS_ENTRY_POINTS = {"subfleet/adapters/agy_gate.py": frozenset({"gate_main"}),
+                            "subfleet/publish_rule.py": frozenset({"hook_main"}),
                             "subfleet/review_publish.py": frozenset({"wrapper_main"})}
 
 
@@ -993,9 +996,10 @@ def test_the_terminal_modules_are_front_ends_a_daemon_does_not_load():
 
 def test_the_own_process_entry_points_run_only_from_the_generated_scripts():
     """#221 review r6, P2-1: each exempt entry point exists and writes its streams (so
-    none is exempt for nothing); no module under subfleet/ calls or imports it; and
-    `review_publish` names each in the script it generates, which runs as its own
-    process. A write outside the named function is still a finding."""
+    none is exempt for nothing); no module under subfleet/ calls or imports it, except its
+    own module when that runs as a program; and `review_publish` names the other two in the
+    script it generates, which runs as its own process. A write outside the named function
+    is still a finding."""
     every = set()
     for module, names in OWN_PROCESS_ENTRY_POINTS.items():
         tree = ast.parse((REPO / module).read_text(encoding="utf-8"))
@@ -1006,6 +1010,8 @@ def test_the_own_process_entry_points_run_only_from_the_generated_scripts():
         every |= names
     for path in sorted((REPO / "subfleet").rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
+        if str(path.relative_to(REPO)) == "subfleet/adapters/agy_gate.py":
+            assert ast.unparse(tree.body.pop()) == "if __name__ == '__main__':\n    gate_main()"
         calls = [ast.unparse(n.func) for n in ast.walk(tree)
                  if isinstance(n, ast.Call) and ast.unparse(n.func).rsplit(".", 1)[-1] in every]
         imports = [a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names if a.name in every]

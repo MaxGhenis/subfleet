@@ -33,7 +33,7 @@ def decide(d, folder):
 def clean(v): return re.sub(r"[^A-Za-z0-9 ._()-]", "?", str(v))[:80]
 
 
-def main():
+def gate_main():
     ok, why, line = False, "unreadable question", {}
     try:
         d = json.load(sys.stdin); ok, why = decide(d, sys.argv[1]); t = d.get("toolCall") or {}
@@ -44,4 +44,5 @@ def main():
     except Exception: ok, why = False, "the check can't write its log"
     print(json.dumps({} if ok else {"decision": "deny", "reason": f"Refused ({why}). This job may only read files in its own folder with read_file."}))
 
-if __name__ == "__main__": main()
+if __name__ == "__main__":
+    gate_main()
