@@ -7,6 +7,12 @@ The first upgrade saves a checked version 15 database next to the store as
 On macOS the upgrade tries a file clone first. A full copy needs room for
 the database plus 5 GiB. An existing copy is checked and never overwritten.
 
+An interrupted copy can leave `state.sqlite3.before-v16-staging` beside the
+store. The next upgrade removes just the unfinished regular copy and its
+staging folder. Unexpected contents stop the upgrade and the error names
+the folder to inspect. The upgrade also checks that the lanes table has
+exactly one recognized provider constraint before publishing the copy.
+
 To go back, stop all writers and set aside the version 16 database together
 with its WAL and shared memory files. Restore a copy of the saved database
 under the original name before starting the older release. Changes made
