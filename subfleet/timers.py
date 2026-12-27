@@ -92,6 +92,9 @@ class Timers:
         self._running = set()
         self.active_holders = set()
         self._probe_holders = {}
+        self._agy = ThreadPoolExecutor(max_workers=4, thread_name_prefix='subfleet-agy')
+        self._agy_reads = {}
+        self.wake_admission = None
         self._due = {}
         self._io_busy = set()
         self._io_slots = threading.BoundedSemaphore(4)
@@ -553,6 +556,7 @@ class Timers:
         with self._lock:
             self.cancel.set()
         self._cycles.shutdown(wait=True, cancel_futures=True)
+        self._agy.shutdown(wait=True, cancel_futures=True)
         self._lanes.shutdown(wait=True, cancel_futures=True)
         self._mirror.shutdown(wait=True, cancel_futures=True)
         self._cards.shutdown(wait=True, cancel_futures=True)
@@ -658,7 +662,7 @@ class Timers:
         # too: four outstanding reads maximum, one per home, no late DB writes.
         key = lane.lane_id
         with self._lock:
-            if key in self._io_busy or not self._io_slots.acquire(blocking=False):
+            if key in self._io_busy or (lane.provider != 'agy' and not self._io_slots.acquire(blocking=False)):
                 raise TimeoutError("probe reader still occupied")
             self._io_busy.add(key)
         done, values = threading.Event(), []
@@ -674,7 +678,8 @@ class Timers:
             finally:
                 with self._lock:
                     self._io_busy.discard(key)
-                self._io_slots.release()
+                if lane.provider != 'agy':
+                    self._io_slots.release()
                 done.set()
         threading.Thread(target=self._run_worker, args=(read,), daemon=True, name='subfleet-usage-read').start()
         # agy's usage comes from a program that starts anew for each question, not from one web request.
@@ -686,6 +691,38 @@ class Timers:
         if isinstance(values[0], BaseException):
             raise values[0]
         return values[0]
+
+    def request_agy(self, lane):
+        with self._lock:
+            prior = self._agy_reads.get(lane.lane_id)
+            if self.cancel.is_set() or (prior and not prior.done()) or self._usage_wait(lane):
+                return
+            self._agy_reads[lane.lane_id] = self._agy.submit(self._run_worker, self._read_agy, lane)
+
+    def wait_agy(self):
+        with self._lock:
+            pending = list(self._agy_reads.values())
+        for future in pending:
+            future.result(timeout=5)
+
+    def _read_agy(self, lane):
+        if self.cancel.is_set() or lane.lane_id in self._io_busy:
+            return
+        holder = self._reserve(lane, 'probe')
+        if not holder:
+            return
+        try:
+            lane = self.store.get_lane(lane.lane_id)
+            try:
+                probe = self._read_probe(self.adapter_factory('agy'), lane, {})
+            except Exception:
+                probe = {'status': 'unknown', 'readings': ()}
+            if not self.cancel.is_set():
+                self._persist(lane, probe)
+        finally:
+            self._release(holder)
+        if self.wake_admission and not self.cancel.is_set():
+            self.wake_admission()
 
     def _probe_lane(self, lane):
         if lane.provider not in ('codex', 'claude', 'agy'):
@@ -926,6 +963,11 @@ class Timers:
         outcome = probe.get('outcome')
         readings = tuple(Reading(**r) if isinstance(r, dict) else r for r in probe.get('readings', ()))
         if lane.provider == 'agy':
+            if status not in ('ok', 'limited'):
+                data = {'next_read_at': (self.now() + timedelta(seconds=60)).isoformat(),
+                        'status': status}
+                self.store.add_event('timer.usage-backoff', lane_id=lane.lane_id, data=data)
+                self._usage_backoff[lane.lane_id] = data
             probe = {k: probe[k] for k in ('status', 'limit_reached', 'readings', 'account_key') if k in probe}
             numeric = [r for r in readings if r.label == ReadingLabel.PROVIDER and r.utilization is not None]
             if numeric and status in ('limited', 'ok'):
@@ -1106,8 +1148,13 @@ class Timers:
             self.cancel.wait(wait)
         if self.cancel.is_set():
             return
-        futures = [self._lanes.submit(self._run_worker, self._probe_lane, lane) for lane in self.store.list_lanes()
-                   if lane.enabled and lane.owner == 'v2']
+        futures = []
+        for lane in self.store.list_lanes():
+            if lane.enabled and lane.owner == 'v2':
+                if lane.provider == 'agy':
+                    self.request_agy(lane)
+                else:
+                    futures.append(self._lanes.submit(self._run_worker, self._probe_lane, lane))
         # Every holder this cycle took is released, whatever raised: one lane's
         # failure must not leave another lane's `slot:0` held until a restart
         # (review of PR #72). All homes heal before any cycle reading or verdict

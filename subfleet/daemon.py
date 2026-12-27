@@ -1374,6 +1374,7 @@ class Daemon:
         self.timers = Timers(self.store, self.root, self.policy, turn=self._timer_turn, adapter_factory=self._adapter,
                              deliver=self._timer_notice, demand=self._reset_demand,
                              references=self._withheld_references)
+        self.timers.wake_admission = self._wake_admission
         # C-23.16 (f): the policy is read once, here; say what it means for resets.
         resets = self.timers.actions.describe()
         self.log.info("reset credits: automatic redemption %s; no-reset marker %s",
@@ -3377,12 +3378,12 @@ class Daemon:
         `auth-dead` is the lane's (it disables the lane, C-23.44) and its answer proves
         the lane. Then a second `auth-dead` on a proven lane points at the job."""
         try:
-            # agy: a usage reading takes the place of a probe turn. It holds up the pass while it
-            # runs, so a reading that is still fresh (the end of each job takes one) is enough.
+            # Enrollment and finalization both supply measured windows.
             if decision.chosen_lane and decision.chosen_lane.startswith("agy-"):
                 ttl = self.policy["caps"]["reading_ttl_s"]
+                now = datetime.now(timezone.utc)
                 fresh = {row["window"] for row in self.store.list_readings(decision.chosen_lane)
-                         if capacity.fresh_provider(row, now=utcnow(), reading_ttl_s=ttl)}
+                         if capacity.fresh_provider(row, now=now, reading_ttl_s=ttl)}
                 return not {"five_hour", "seven_day"} <= fresh
             if scheduler.probe_required(decision, job):
                 return True
@@ -8724,6 +8725,15 @@ class Daemon:
             decision, basis, ahead = self._probe_choice(job, decision_job, exclusions, desktop, decision, basis,
                                                         frozenset(busy))
             pair = (decision.chosen_lane, decision.chosen_model)
+            if pair[0] and pair[0].startswith("agy-") and self._needs_probe(decision, job):
+                with self.store.transaction("job.agy-usage", job_id=job["job_id"]) as tx:
+                    if self._task_held_at_write(tx, current, None) is not None:
+                        return None, desktop
+                    tx.execute("UPDATE jobs SET state='waiting',wait_reason='agy-usage',next_check_at=NULL "
+                               "WHERE job_id=? AND state IN ('queued','waiting') AND cancel_requested_at IS NULL",
+                               (job["job_id"],))
+                self.timers.request_agy(self.store.get_lane(pair[0]))
+                return None, desktop
             if not self._needs_probe(decision, job) or pair in approved:
                 # C-6.3: this evaluation is the one the reservation checks and
                 # reserves on; the job is not evaluated a second time before it.
@@ -10297,6 +10307,9 @@ class Daemon:
             self._route_deferrals.pop(job["job_id"], None)
             if approved is None:
                 current = self._job(job["job_id"])
+                if current["wait_reason"] == "agy-usage":
+                    holds[job["job_id"]] = {"reason": "agy-usage"}
+                    continue
                 if current["state"] in TERMINAL or current["cancel_requested_at"]:
                     continue
                 if current["wait_reason"] in ("approval", "uncertain"):

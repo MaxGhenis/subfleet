@@ -166,9 +166,11 @@ def test_early(native, bad):
 
 def test_unknown_waits(native):
     service, _ = native
+    age_readings(service)
     (Path.home() / "usage.json").write_text("{}")
     key = submit(native)
     service._admit()
+    service.timers.wait_agy()
     assert not attempts(service, key)
     assert service.store.get_job(key)["state"] == "waiting"
 
@@ -221,6 +223,7 @@ def test_new_account_limit_before_launch(native):
     age_readings(service)
     key = submit(native)
     service._admit()
+    service.timers.wait_agy()
     assert not attempts(service, key)
     assert service.store.list_closures("agy-1", active_at=utcnow())[0]["until_at"].startswith("2098-")
 
@@ -237,8 +240,13 @@ def test_usage_is_read_again_only_when_stale(native, monkeypatch):
     first = submit(native)
     service._admit()
     assert len(attempts(service, first)) == 1 and not seen  # enrolling took one a moment ago
+    assert complete(native, first)[0] == "succeeded"
+    assert len(seen) == 1
+    seen.clear()
     age_readings(service)
     service.policy["providers"]["agy"]["max_active_attempts"] = 2
     second = submit(native)
+    service._admit()
+    service.timers.wait_agy()
     service._admit()
     assert len(attempts(service, second)) == 1 and len(seen) == 1

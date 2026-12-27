@@ -19,7 +19,8 @@ def enrolled(state_daemon, monkeypatch):
         def enroll(self, credential):
             assert credential.ref == "agy-native-login"
             reading = Reading("pending", "account", "five_hour", .1, None, ReadingLabel.PROVIDER, "probe", utcnow())
-            return LaneInfo("agy:fixture", None, None, (reading,))
+            from dataclasses import replace
+            return LaneInfo("agy:fixture", None, None, (reading, replace(reading, window="seven_day")))
 
         def probe_status(self, lane, env):
             return {"status": "ok", "readings": (Reading(lane.lane_id, "account", "five_hour", .1,

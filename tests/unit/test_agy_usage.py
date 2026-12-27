@@ -43,9 +43,11 @@ def test_usage_and_reset(tmp_path, monkeypatch):
         try:
             sensor.remaining = 0
             timer.probe_cycle()
+            timer.wait_agy()
             assert store.list_closures("agy-1")[0]["until_at"] == short
             sensor.remaining = .5
             timer.probe_cycle()
+            timer.wait_agy()
             assert store.one("SELECT 1 FROM closures WHERE released_at IS NULL") is None
             timer._turn(lane, "heal", "holder", 1)
             assert calls == ["agy", "agy"]
