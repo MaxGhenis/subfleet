@@ -619,7 +619,8 @@ class Store:
                 if rebuilding:
                     # A writer may have committed between checkpoint and BEGIN.
                     wal = self.path.with_name(self.path.name + "-wal")
-                    if wal.exists() and wal.stat().st_size:
+                    current = self.connection.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
+                    if current != version or (wal.exists() and wal.stat().st_size):
                         raise SchemaVersionError("Database changed before the pre-v16 copy. Retry the upgrade.")
                     _before_v16(self.path, self.connection, version)
                 migrated_from = None

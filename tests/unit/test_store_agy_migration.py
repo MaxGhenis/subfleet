@@ -89,3 +89,27 @@ def test_rollback(old, monkeypatch, fault):
         assert db.execute("SELECT MAX(version) FROM schema_version").fetchone() == (15,)
     if fault == "existing":
         assert backup.read_bytes() == b"invalid"
+
+
+def test_writer_excluded_until_rebuild(old, monkeypatch):
+    rebuild = store._rebuild_lanes
+    def guarded(db):
+        assert old.with_name(old.name + ".before-v16").exists()
+        assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+        with sqlite3.connect(old, timeout=0) as other, pytest.raises(sqlite3.OperationalError, match="locked"):
+            other.execute("BEGIN IMMEDIATE")
+        rebuild(db)
+    monkeypatch.setattr(store, "_rebuild_lanes", guarded)
+    with store.Store(old) as upgraded:
+        upgraded.conn.execute("UPDATE lanes SET provider='agy'")
+        with pytest.raises(sqlite3.IntegrityError):
+            upgraded.conn.execute("UPDATE lanes SET provider='other'")
+
+
+def test_wrong_counts(old):
+    backup = old.with_name(old.name + ".before-v16")
+    with sqlite3.connect(old) as source, sqlite3.connect(backup) as copy:
+        source.backup(copy)
+        copy.execute("DELETE FROM jobs")
+    with pytest.raises(store.SchemaVersionError, match="count"):
+        store.Store(old)
