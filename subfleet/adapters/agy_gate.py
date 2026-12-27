@@ -42,7 +42,7 @@ def gate_main():
     try:
         with open(sys.argv[2], "a") as f: f.write(json.dumps({**line, "allowed": ok, "why": why}) + "\n")
     except Exception: ok, why = False, "the check can't write its log"
-    print(json.dumps({} if ok else {"decision": "deny", "reason": f"Refused ({why}). This job may only read files in its own folder with read_file."}))
+    print(json.dumps({} if ok else {"decision": "deny", "reason": f"SUBFLEET-GATE: Refused ({why}). This job may only read files in its own folder with read_file."}))
 
 if __name__ == "__main__":
     gate_main()

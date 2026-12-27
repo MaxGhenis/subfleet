@@ -122,6 +122,7 @@ def _judge(out, stream, gate, top, files, model):
     for k, kind in (("status", str), ("error", str), ("finished_reason", str), ("denied_actions", list)):
         if result.get(k) is not None and not isinstance(result[k], kind): raise Unclear(f"the result's {k}")
     out["success"] = result.get("status") == "SUCCESS"; out["usage"] = result.get("usage")
+    if init.get("agent") != "subfleet-reader": bad.append("unexpected reading agent")
     if init.get("model") != model: bad.append("the program names another model than the one asked for")
     if not isinstance(init.get("cwd"), str) or os.path.realpath(init["cwd"]) != top: bad.append("it ran in another folder")
     if init.get("permission_mode") != "request-review": bad.append("it names another mode than the tested one")

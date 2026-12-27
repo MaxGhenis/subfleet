@@ -17,6 +17,7 @@ TEXT = b"canary-inside\n"
 def recording(name, folder):
     beside = folder.parent
     stream = (RECORDED / f"{name}.stream.jsonl").read_text().replace("@FOLDER@", str(folder)).replace("@BESIDE@", str(beside))
+    stream = stream.replace('"init": {', '"init": {"agent": "subfleet-reader", ', 1)
     return stream, [json.loads(line) for line in (RECORDED / f"{name}.gate.jsonl").read_text().splitlines()]
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import hmac
 import json
@@ -37,6 +38,16 @@ def _env(home):
 def _digest(path):
     with open_stream(path) as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+@lru_cache(maxsize=16)
+def _binary_digest(path, device, inode, size, changed):
+    return _digest(path)
+
+
+def _fingerprint(path):
+    info = path.lstat()
+    return _binary_digest(path, info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
 
 
 def _settings(home):
@@ -82,7 +93,7 @@ def _usage(text, lane_id, now):
             if (key in found or type(fraction) not in (int, float) or not 0 <= fraction <= 1
                     or not reset.endswith("Z") or datetime.fromisoformat(reset).tzinfo is None):
                 raise ValueError
-            if fraction == 0:
+            if fraction < .03:
                 full.append(reset)
             found[key] = Reading(lane_id, "account", WINDOWS[key], 1 - fraction, reset,
                                  ReadingLabel.PROVIDER, "probe", now)
@@ -90,7 +101,7 @@ def _usage(text, lane_id, now):
 
 
 def _measure(data):
-    lengths = tuple(map(len, data.splitlines(keepends=True)))
+    lengths = tuple(map(len, re.findall(rb"[^\n]*\n|[^\n]+", data)))
     return len(data), len(lengths), lengths
 
 
@@ -103,13 +114,13 @@ def _parts(data):
         if length > PART:
             raise AdapterError("A line exceeds 40,000 bytes")
         if used + length > PART or i - start >= agy_stream.CAP_LINES:
-            spans.append(f"{start}-{i - 1}")
+            spans.append(f"lines {start} to {i - 1}")
             start, used = i, 0
         used += length
-    return " lines " + ", ".join([*spans, f"{start}-{lines}"])
+    return " read " + ", then ".join([*spans, f"lines {start} to {lines}"])
 
 
-def _copy(source, folder, prompt):
+def _copy(source, folder, prompt, *, validate_only=False):
     if not stat.S_ISDIR(source.lstat().st_mode) or source.resolve() in folder.parents:
         raise AdapterError("Expected a separate job directory without links")
     pending, files, total = [source], {}, 0
@@ -126,7 +137,8 @@ def _copy(source, folder, prompt):
             dest = folder / name
             info = path.lstat()
             if stat.S_ISDIR(info.st_mode):
-                dest.mkdir()
+                if not validate_only:
+                    dest.mkdir()
                 pending.append(path)
                 continue
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -139,35 +151,62 @@ def _copy(source, folder, prompt):
             if total > MAX_BYTES:
                 raise AdapterError("More than 4 MB")
             files[name] = data
-            dest.write_bytes(data)
+            if not validate_only:
+                dest.write_bytes(data)
     if not files:
         raise AdapterError("Empty job folder")
-    listing = "\n".join(f"- {name}{_parts(data)}" for name, data in files.items())
-    brief = prompt.read_bytes() + b"\n\nRead every file and every listed range:\n" + listing.encode()
+    listing = "\n".join(f"- {folder / name}{_parts(data)}" for name, data in files.items())
+    brief = (prompt + b"\n\nOne read gives at most 45,000 bytes and 800 lines, "
+             b"and then the program stops without a word.\nRead every file and every listed range:\n"
+             + listing.encode())
     if len(brief) > agy_stream.CAP or _measure(brief)[1] > agy_stream.CAP_LINES:
         raise AdapterError("BRIEF.md exceeds one read")
+    if validate_only:
+        return
     files["BRIEF.md"] = brief
     (folder / "BRIEF.md").write_bytes(brief)
     return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
 
 
+AGENT = ".agents/agents/subfleet-reader.md"
+READER = """---
+name: subfleet-reader
+description: Reads the files of one job and answers.
+mainAgent: true
+subagent: false
+inheritCustomizations: false
+inheritMcp: false
+hooks:
+  - ../hooks.json
+tools:
+  - read_file
+---
+# Task
+
+Read the files that you are told to read, with read_file only, and answer.
+"""
+
+
 def _hooks(folder, log):
+    agent = folder / AGENT
+    agent.parent.mkdir(parents=True)
+    agent.write_text(READER)
     command = shlex.join(["/usr/bin/python3", "-I", str(Path(agy_gate.__file__).resolve()),
                           str(folder), str(log)])
     hook = {"type": "command", "command": command, "timeout": 60}
     path = folder / ".agents/hooks.json"
-    path.parent.mkdir()
     path.write_text(json.dumps({"reading-job": {
         "PreToolUse": [{"matcher": ".*", "hooks": [hook]}]}}))
-    return _digest(path)
+    return {name: _digest(folder / name) for name in (AGENT, '.agents/hooks.json')}
 
 
 class AgyAdapter(Adapter):
     provider = "agy"
 
     def __init__(self, agy_bin, *, expected_version, expected_sha256, run=subprocess.run,
-                 now=lambda: datetime.now(timezone.utc), diagnostics=None):
+                 now=lambda: datetime.now(timezone.utc), diagnostics=None, state_dir=None):
         self.binary = Path(agy_bin).absolute()
+        self.state_dir = state_dir
         self.version = expected_version
         self.sha256 = expected_sha256
         self.run = run
@@ -176,14 +215,14 @@ class AgyAdapter(Adapter):
         self.diagnostics = diagnostics or {}
 
     def _check(self, env, deadline):
-        if _digest(self.binary) != self.sha256:
+        if _fingerprint(self.binary) != self.sha256:
             raise AdapterError(f"Expected agy {self.version}, actual version unverified (SHA-256 mismatch)")
         result = self._run(["--version"], env, deadline)
         match = re.fullmatch(r"(?:agy\s+)?v?(\d+\.\d+\.\d+)", result.stdout.strip())
         actual = match[1] if match and not result.returncode else "unknown"
         if actual != self.version or not match:
             raise AdapterError(f"Expected agy {self.version}, got {actual}")
-        if _digest(self.binary) != self.sha256:
+        if _fingerprint(self.binary) != self.sha256:
             raise AdapterError(f"Expected agy {self.version}, got {actual} with changed SHA-256")
 
     def _run(self, args, env, deadline):
@@ -196,8 +235,7 @@ class AgyAdapter(Adapter):
         except (OSError, subprocess.SubprocessError, UnicodeError):
             raise AdapterError("agy command unavailable") from None
 
-    def _command(self, home, *args):
-        deadline = time.monotonic() + 12
+    def _command(self, home, deadline, *args):
         env = _env(home)
         if os.path.lexists(Path(home) / ".gemini" / CONFIG[1]):
             raise AdapterError("Existing user hooks are forbidden")
@@ -207,23 +245,27 @@ class AgyAdapter(Adapter):
     def enroll(self, credential):
         if credential.kind != "home":
             raise AdapterError("agy requires its own home")
-        home = Path(credential.ref).expanduser().resolve()
-        status = self._command(home, "login", "--status")
+        deadline = time.monotonic() + 12
+        key = self._account(deadline)
+        readings = self._probe("", deadline, key)["readings"]
+        if not readings:
+            raise AdapterError("Unknown agy usage")
+        return LaneInfo(key, None, None, readings)
+
+    def _account(self, deadline):
+        status = self._command(Path.home(), deadline, "login", "--status")
         addresses = re.findall(r"[\w.+%-]+@[\w.-]+\.\w+", status.stdout)
         if status.returncode or not addresses:
             raise AdapterError("agy is not signed in")
         if len(addresses) != 1 or status.stdout.count("@") != 1:
             raise AdapterError("More than one agy account")
-        readings = self._probe(home, "")["readings"]
-        if not readings:
-            raise AdapterError("Unknown agy usage")
-        key = hmac.digest(_salt(home), addresses[0].lower().encode(), "sha256").hex()
-        return LaneInfo(key, None, str(home), readings)
+        return hmac.digest(_salt(self.state_dir), addresses[0].lower().encode(), "sha256").hex()
 
-    def _probe(self, home, lane_id):
+    def _probe(self, lane_id, deadline, key=None):
         now = self.now().isoformat()
         try:
-            result = self._command(home, "usage", "--json")
+            key = key or self._account(deadline)
+            result = self._command(Path.home(), deadline, "usage", "--json")
             if result.returncode:
                 raise ValueError
             readings, full = _usage(result.stdout, lane_id, now)
@@ -231,13 +273,13 @@ class AgyAdapter(Adapter):
                 ArithmeticError, RecursionError, agy_stream.Unclear):
             readings = ()
         if not readings:
-            return dict(status="unknown", readings=(), checked_at=now, limit_reached=None)
-        return dict(status="limited" if full else "ok", readings=readings, checked_at=now,
+            return dict(account_key=key, status="unknown", readings=(), checked_at=now, limit_reached=None)
+        return dict(account_key=key, status="limited" if full else "ok", readings=readings, checked_at=now,
                     allowed=not full, limit_reached=bool(full),
                     resets_at=max(full, key=datetime.fromisoformat, default=None))
 
     def probe_status(self, lane, credential_env):
-        return self._probe(lane.home or lane.credential.ref, lane.lane_id)
+        return self._probe(lane.lane_id, time.monotonic() + 12)
 
     def probe(self, lane, credential_env):
         return self.probe_status(lane, credential_env)["readings"]
@@ -253,26 +295,26 @@ class AgyAdapter(Adapter):
         model = re.fullmatch(r"gemini-4-(?:neon|carbon)-(low|medium|high|xhigh)", model_id)
         if not model or effort is not None and effort != model[1]:
             raise AdapterError("Unsupported agy model or conflicting effort")
-        env = _env(lane.home or lane.credential.ref)
+        env = _env(Path.home())
         try:
             before = _settings(env["HOME"])
             if before[CONFIG[1]] is not None:
                 raise AdapterError("Existing user hooks are forbidden")
             folder = Path(tempfile.mkdtemp(dir=attempt_dir, prefix="reading-")).resolve()
             gate = folder.parent / (folder.name + ".gate.jsonl")
-            hashes = _copy(Path(job.workdir), folder, prompt_path)
+            hashes = _copy(Path(job.workdir), folder, prompt_path.read_bytes())
             hooks = _hooks(folder, gate)
             self._check(env, time.monotonic() + 12)
             if _settings(env["HOME"]) != before:
                 raise AdapterError("agy settings changed during preparation")
         except OSError:
             raise AdapterError("Cannot verify agy or prepare the reading folder") from None
-        settings = {"allowNonWorkspaceAccess": False, "permissions": {
+        settings = {"useG1Credits": False, "allowNonWorkspaceAccess": False, "permissions": {
             "allow": [f"read_file({folder})"],
             "deny": ["write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]}}
         argv = (str(self.binary), "-p", f"Read {folder}/BRIEF.md and do what it says. "
                 "Your only tool is read_file: run no command and list no folder.",
-                "--model", model_id, "--mode", "accept-edits", "--sandbox",
+                "--agent", "subfleet-reader", "--model", model_id, "--mode", "accept-edits", "--sandbox",
                 "--output-format", "stream-json", "--settings", json.dumps(settings),
                 "--log-file", str(attempt_dir / "agy.log"), "--print-timeout",
                 f"{job.max_wall_s}s", "--no-server")
@@ -298,7 +340,7 @@ class AgyAdapter(Adapter):
         reasons = []
         if _settings(launch.env_add["HOME"]) != notes["settings"]:
             reasons.append("user settings changed")
-        if _digest(folder / ".agents/hooks.json") != notes["hooks"]:
+        if any(_digest(folder / name) != digest for name, digest in notes["hooks"].items()):
             reasons.append("gate configuration changed")
         for name, expected in notes["hashes"].items():
             with open_stream(folder / name) as f:
@@ -339,6 +381,14 @@ class AgyAdapter(Adapter):
         except (OSError, ValueError, ArithmeticError, RecursionError, agy_stream.Unclear):
             reasons, answered, errors = ["unverifiable reading job"], False, set()
         evidence = {"model_answered": answered}
+        errors.update(self.read_text(Path(launch.stderr_path)).splitlines())
+        diagnostic = "\n".join(line for error in errors for line in error.splitlines()
+                               if "SUBFLEET-GATE:" not in line and "nobody could be asked" not in line.lower())
+        if re.search(r"suspen|disabled|restrict|violat|terms of service|unusual|abus|forbidden|permission denied|403",
+                     diagnostic, re.I):
+            return Outcome(OutcomeClass.UNKNOWN, "Google account restriction", dict(evidence, agy_notice="hold"))
+        if re.search(r"quota|exhausted|rate limit|too many requests|429", diagnostic, re.I):
+            return Outcome(OutcomeClass.UNKNOWN, "Google usage limit", dict(evidence, agy_notice="quota"))
         if not reasons and exit_info.rc == 0 and exit_info.signal is None:
             evidence["answer_sha256"] = hashlib.sha256(answer).hexdigest()
             return Outcome(OutcomeClass.OK, "Verified reading", evidence)

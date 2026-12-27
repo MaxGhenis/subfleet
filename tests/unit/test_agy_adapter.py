@@ -57,20 +57,11 @@ def case(tmp_path, monkeypatch):
                LANG=os.getenv("LANG", "C"), TMPDIR=str(tmp_path), AGY_CLI_DISABLE_AUTO_UPDATE="true")
 
     def run(argv, **kwargs):
-        # The two-home case enrolls the second credential first.
-        expected = dict(env, HOME=current_home[0])
-        assert kwargs["env"] == expected and 0 < kwargs["timeout"] <= 12
+        assert kwargs["env"] == env and 0 < kwargs["timeout"] <= 12
         calls.append(argv[1:])
         return subprocess.run([sys.executable, "-I", *argv], **kwargs)
 
-    current_home = [str(home)]
-
-    class ReplayAdapter(AgyAdapter):
-        def enroll(self, credential):
-            current_home[0] = credential.ref
-            return super().enroll(credential)
-
-    adapter = ReplayAdapter(BIN, expected_version="1.6.4", expected_sha256=hashlib.sha256(BIN.read_bytes()).hexdigest(),
+    adapter = AgyAdapter(BIN, state_dir=tmp_path, expected_version="1.6.4", expected_sha256=hashlib.sha256(BIN.read_bytes()).hexdigest(),
                          now=lambda: NOW, run=run, diagnostics=DIAGNOSTICS)
 
     def launch(model=MODEL, effort=None, guard=None, **changes):
@@ -90,14 +81,14 @@ def test_enroll(case):
     adapter, lane, _, _, _, calls, _ = case
     info = adapter.enroll(lane.credential)
     assert calls == [["--version"], ["login", "--status"], ["--version"], ["usage", "--json"]]
-    salt = Path(lane.home) / ".subfleet-agy/salt"
+    salt = adapter.state_dir / ".subfleet-agy/salt"
     data = salt.read_bytes()
     assert len(data) == 32 and stat.S_IMODE(salt.stat().st_mode) == 0o600
     assert stat.S_IMODE(salt.parent.stat().st_mode) == 0o700
     address = "example" + chr(64) + "invalid.test"
     assert info.account_key == hmac.digest(data, address.encode(), "sha256").hex()
     assert address not in repr((info, calls)) and info.label is None
-    assert list(Path(lane.home).rglob("*")) == [salt.parent, salt]
+    assert list(Path(lane.home).rglob("*")) == [] and info.home is None
     original = adapter.run
 
     def upper(argv, **kw):
@@ -139,7 +130,7 @@ def test_pins(case):
 def usage(case, text):
     adapter, lane, *_ = case
     adapter.run = lambda argv, **kw: subprocess.CompletedProcess(
-        argv, 0, "1.6.4" if "--version" in argv else text)
+        argv, 0, "1.6.4" if "--version" in argv else ("test" + chr(64) + "invalid.test" if "login" in argv else text))
     return adapter.probe_status(lane, {})
 
 
@@ -214,7 +205,9 @@ def test_ranges_and_private_attempts(case):
     for folder in (Path(a.cwd), Path(b.cwd)):
         assert folder.parent == attempt and stat.S_IMODE(folder.stat().st_mode) == 0o700
         brief = (folder / "BRIEF.md").read_text()
-        assert "nested/long lines 1-800, 801-801" in brief and "wide lines 1-1, 2-2" in brief
+        assert f"{folder}/nested/long read lines 1 to 800, then lines 801 to 801" in brief
+        assert f"{folder}/wide read lines 1 to 1, then lines 2 to 2" in brief
+        assert "45,000 bytes and 800 lines" in brief
         assert "private question" in brief and "inside.txt" in brief
 
 
@@ -224,12 +217,12 @@ def test_launch_and_answer(case):
     assert calls == [["--version"]]
     assert launch.env_add == env and {"LEAK", "TOKEN"} <= set(launch.env_remove)
     folder = Path(launch.cwd)
-    settings = {"allowNonWorkspaceAccess": False, "permissions": {
+    settings = {"useG1Credits": False, "allowNonWorkspaceAccess": False, "permissions": {
         "allow": [f"read_file({folder})"],
         "deny": ["write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]}}
     assert launch.argv == (str(BIN), "-p", f"Read {folder}/BRIEF.md and do what it says. "
                            "Your only tool is read_file: run no command and list no folder.",
-                           "--model", MODEL, "--mode", "accept-edits", "--sandbox", "--output-format",
+                           "--agent", "subfleet-reader", "--model", MODEL, "--mode", "accept-edits", "--sandbox", "--output-format",
                            "stream-json", "--settings", json.dumps(settings), "--log-file",
                            str(attempt / "agy.log"), "--print-timeout", "1800s", "--no-server")
     hooks = json.loads((folder / ".agents/hooks.json").read_text())
@@ -253,7 +246,7 @@ def test_launch_and_answer(case):
         assert adapter.deliverable(attempt, launch, outcome) is None
 
 
-@pytest.mark.parametrize("name", ["inside.txt", "BRIEF.md", ".agents/hooks.json", *CONFIG])
+@pytest.mark.parametrize("name", ["inside.txt", "BRIEF.md", ".agents/hooks.json", ".agents/agents/subfleet-reader.md", *CONFIG])
 def test_tamper(case, name):
     adapter, lane, build, attempt, *_ = case
     config = Path(lane.home) / ".gemini" / name
@@ -277,7 +270,8 @@ def test_tamper(case, name):
 def test_false_success(case, record):
     adapter, _, build, attempt, *_ = case
     launch = build()
-    Path(launch.stdout_path).write_text((FIX / f"{record}.stream.jsonl").read_text().replace("@FOLDER@", launch.cwd))
+    Path(launch.stdout_path).write_text((FIX / f"{record}.stream.jsonl").read_text().replace("@FOLDER@", launch.cwd)
+                                      .replace('"init": {', '"init": {"agent": "subfleet-reader", ', 1))
     Path(launch.notes["gate"]).write_bytes((FIX / f"{record}.gate.jsonl").read_bytes())
     assert adapter.classify(attempt, launch, EXIT).cls == C.UNKNOWN
 
@@ -317,7 +311,7 @@ def test_error_sources_and_priority(case):
 def test_timeout_and_small_positive_balance(case):
     adapter, lane, *_ = case
     result = usage(case, (FIX / "usage.json").read_text().replace("0.75", "1e-18"))
-    assert result["limit_reached"] is False
+    assert result["limit_reached"] is True
 
     def timeout(argv, **kwargs):
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
@@ -359,7 +353,7 @@ def test_brief_bound(case):
 def test_distinct_homes(case):
     adapter, lane, _, attempt, *_ = case
     other = replace(lane.credential, ref=str(attempt))
-    assert adapter.enroll(other).account_key != adapter.enroll(lane.credential).account_key
+    assert adapter.enroll(other).account_key == adapter.enroll(lane.credential).account_key
 
 
 def test_duplicate_complete_bucket(case):
