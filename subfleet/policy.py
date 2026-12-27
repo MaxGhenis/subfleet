@@ -116,7 +116,7 @@ def _usable_review_default(models: Mapping[str, Any], family: str, name: Any) ->
         return f"unknown model {name!r}; expected a models key"
     if models[name].get("resume_only"):
         return f"model {name!r} is resume-only"
-    if models[name].get("provider") == family:
+    if models[name].get("provider") != OTHER_FAMILY[family]:
         return "reviewer must be from the other model family"
     return None
 
@@ -182,6 +182,8 @@ def routing_chain(policy: Mapping[str, Any], task: str, tier_index: int = 0, *,
     appends today's chain after the independent choices.
     """
     chain = flatten_chain(policy["chains"][task], tier_index)
+    if task == "review":
+        chain = [name for name in chain if policy["models"][name]["provider"] in OTHER_FAMILY]
     if task != "review" or caller_family not in REVIEW_FAMILY_DEFAULTS:
         return chain
     default = review_family_defaults(policy)[caller_family]
@@ -316,6 +318,8 @@ def provider_cap(policy: Mapping[str, Any], provider: str) -> int | None:
     Do not inject this default into loaded policies: C-11.1 preserves their
     bytes and hashes, and existing policies need no new section.
     """
+    if provider == "agy":
+        return 1  # The native login is shared by all agy launches.
     return (policy.get("providers") or {}).get(provider, {}).get("max_active_attempts")
 
 
@@ -325,7 +329,8 @@ def provider_caps_on(policy: Mapping[str, Any]) -> bool:
     Not whether the policy has a `providers` section: every loaded policy has
     one, because C-10.8's `providers.codex.ca_bundle` is filled in at load.
     """
-    return any(provider_cap(policy, provider) is not None for provider in (policy.get("providers") or {}))
+    return (any(provider_cap(policy, provider) is not None for provider in (policy.get("providers") or {}))
+            or any(model.get("provider") == "agy" for model in policy.get("models", {}).values()))
 
 
 def lane_slot_cap(caps: Mapping[str, Any] | None, measured: bool) -> int | None:
@@ -779,6 +784,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         if not isinstance(settings, dict):
             fail(key, "must be an object")
         item = settings.get("max_active_attempts")
+        if provider == "agy" and item not in (None, 1):
+            fail(f"{key}.max_active_attempts", "agy supports one active attempt")
         if item is not None and (type(item) is not int or item < 1):
             fail(f"{key}.max_active_attempts", "must be a positive integer, or null for no cap")
 

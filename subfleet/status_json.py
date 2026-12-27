@@ -470,7 +470,7 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
     at = instant(now or snapshot.get("now"))
     model_names = snapshot.get("model_names") or {}
     expiry_status = snapshot.get("credit_expiry_status") or {}
-    codex, claude = [], []
+    codex, claude, agy = [], [], []
     for lane in snapshot.get("lanes", ()):
         if lane.get("superseded_by"):
             continue
@@ -509,6 +509,8 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
                           "account_key": lane.get("account_key", lane["lane_id"]),
                           "app_shadowed": bool(lane.get("app_shadowed", False)),
                           "reset_credits_remaining": credit_count})
+        elif lane["provider"] == "agy":
+            agy.append({**common, "windows": windows})
         elif lane["provider"] == "claude":
             probe: dict[str, Any] = {"status": verdict}
             live: dict[str, Any] = {"source": verdict, "stale": False}
@@ -536,6 +538,7 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
                                        for count in credit_counts) else None)
     return {"generated_at": timestamp(at), "offline": bool(snapshot.get("offline", False)),
             "jobs": _jobs(snapshot), "conversations": _conversations(snapshot), "alerts": _alerts(snapshot),
+            **({"agy": {"lanes": agy}} if agy else {}),
             "codex": {"homes": codex, "fleet": {"total_homes": len(codex), "dispatchable_now": len(available),
                        "best_home": available[0]["home"] if available else None,
                        "earliest_reset": min(reset_times, key=instant, default=None), "reset_credits_remaining": credits,

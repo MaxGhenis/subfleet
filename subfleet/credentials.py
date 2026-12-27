@@ -654,6 +654,8 @@ def keychain_command(reference: str, security_bin: str = "security", *,
 
 def resolve_credential(credential: Credential, *, runner=None) -> dict[str, str]:
     """C-10.5: credential values appear only in the returned child environment."""
+    if credential.provider == "agy" and credential.kind == "home" and credential.ref == "agy-native-login":
+        return {}
     if credential.kind == "home" and credential.provider in ("codex", "claude"):
         key = "CODEX_HOME" if credential.provider == "codex" else "CLAUDE_CONFIG_DIR"
         return {key: str(Path(credential.ref).expanduser().resolve())}

@@ -22,6 +22,8 @@ from .status_json import CREDENTIAL_VERDICTS, dispatchable, display_lane, instan
 
 def _login(lane: Mapping[str, Any]) -> str:
     reference = shlex.quote(str(lane.get("credential_ref") or _home(lane)))
+    if lane["provider"] == "agy":
+        return "agy login; subfleet lanes enroll agy"
     if lane["provider"] == "codex":
         return f"CODEX_HOME={shlex.quote(_home(lane))} codex login; subfleet lanes enroll {reference}"
     return f"claude setup-token; subfleet lanes enroll {reference}"
@@ -54,7 +56,7 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
                         else "free-plan" if verdict == "free-plan" else "revoked")
                 key = f"codex-{kind}:{home}"
             else:
-                key = f"claude-lane-auth:{email}"
+                key = f"{provider}-lane-auth:{email}"
             add(key, "critical" if verdict in {"auth-dead", "auth-revoked", "revoked"} else "warn",
                 f"{provider} credentials: {home} is {verdict}",
                 f"{home} ({email}): {verdict}. Run: {_login(lane)}", home=home)
@@ -94,11 +96,11 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
                 f"Account {account} is bound to: {', '.join(homes)}. Rebind the later home to a distinct account. "
                 f"Run: {_login(members[-1])}", home=homes[-1], homes=homes)
 
-    for provider in ("codex", "claude"):
+    for provider in ("codex", "claude", "agy"):
         members = [lane for lane in lanes if lane["provider"] == provider]
         available = [lane for lane in members if dispatchable(lane)]
         if members and not available:
-            key = "codex-fleet-empty" if provider == "codex" else "claude-lanes-empty"
+            key = "codex-fleet-empty" if provider == "codex" else f"{provider}-lanes-empty"
             causes = fleet_causes(members)
             # D-STATUS-SRC1: a fleet the operators hold is their own act.
             held_only = len(causes["held"]) == len(members)

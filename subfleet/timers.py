@@ -647,7 +647,7 @@ class Timers:
             self.active_holders.discard(holder)
 
     def _turn(self, lane, purpose, holder, timeout):
-        if not self.turn:
+        if lane.provider == 'agy' or not self.turn:
             return Outcome(OutcomeClass.UNKNOWN, 'guardian turn unavailable')
         return self.turn(lane, purpose, holder, cancel=self.cancel, deadline=time.monotonic() + timeout)
 
@@ -684,6 +684,8 @@ class Timers:
         return values[0]
 
     def _probe_lane(self, lane):
+        if lane.provider not in ('codex', 'claude', 'agy'):
+            raise ValueError("unknown usage provider")
         if self.cancel.is_set() or lane.lane_id in self._io_busy:
             return None
         previous = self.metadata.get(lane.lane_id, {})
@@ -710,7 +712,10 @@ class Timers:
             return None
         quarantined = False
         try:
-            if lane.provider == 'codex':
+            if lane.provider == 'agy':
+                adapter = self.adapter_factory('agy')
+                probe = self._read_probe(adapter, lane, resolve_credential(lane.credential))
+            elif lane.provider == 'codex':
                 adapter = self.adapter_factory('codex')
                 if hasattr(adapter, 'timeout'):
                     adapter.timeout = min(15, self.policy.get('caps', {}).get('probe_timeout_s', 60))
@@ -914,6 +919,12 @@ class Timers:
         status = probe.get('status', 'unknown')
         outcome = probe.get('outcome')
         readings = tuple(Reading(**r) if isinstance(r, dict) else r for r in probe.get('readings', ()))
+        if lane.provider == 'agy':
+            probe = {k: probe[k] for k in ('status', 'limit_reached', 'readings') if k in probe}
+            numeric = [r for r in readings if r.label == ReadingLabel.PROVIDER and r.utilization is not None]
+            if numeric and status in ('limited', 'ok'):
+                probe['limit_reached'] = any(r.utilization >= 1 for r in numeric)
+                status = probe['status'] = 'limited' if probe['limit_reached'] else 'ok'
         meta = {k: v for k, v in probe.items() if k not in ('readings', 'outcome', 'account_key', 'detail')}
         actual_account = probe.get('account_key')
         if actual_account and actual_account != lane.account_key:
@@ -949,9 +960,11 @@ class Timers:
             if status != 'identity-mismatch' and outcome and outcome.closure and not override:
                 self.store.add_closure(outcome.closure)
             if status != 'identity-mismatch' and (probe.get('limit_reached') is True or status == 'limited') and not override:
-                reset = max((r.resets_at for r in readings if r.resets_at), default=None)
+                limiting = readings if lane.provider != 'agy' else [r for r in numeric if r.utilization == 1]
+                reset = max((r.resets_at for r in limiting if r.resets_at), default=None)
                 self.store.add_closure(Closure(lane.lane_id, 'account', reset or iso(self.now() + timedelta(hours=1)),
-                    ClosureReason.PROVIDER_LIMIT, ClockSource.REPORTED if reset else ClockSource.GUESSED, 'wham'))
+                    ClosureReason.PROVIDER_LIMIT, ClockSource.REPORTED if reset else ClockSource.GUESSED,
+                    'agy-usage' if lane.provider == 'agy' else 'wham'))
             elif status == 'ok' and probe.get('limit_reached') is False and releases:
                 # Release only after real server evidence of a reset, not absence of numbers.
                 if any(r.label == ReadingLabel.PROVIDER and r.utilization is not None and r.utilization < 1 for r in readings):

@@ -1605,7 +1605,9 @@ class Daemon:
             raise protocol.ProtocolError("lanes enroll: name a credential (a home directory or a "
                                          "claude-quota-<email> keychain item)", Exit.INVALID_INPUT, reason="enroll-name")
         path = Path(text).expanduser()
-        if path.is_dir():
+        if text == "agy":
+            credential = Credential("agy", "agy-native-login", "home")
+        elif path.is_dir():
             path = path.resolve()
             provider = "codex" if (path / "auth.json").is_file() else "claude"
             credential = Credential(provider, str(path), "home")
@@ -1662,7 +1664,14 @@ class Daemon:
                             adapter._runner, lambda argv, **kwargs: self._enrollment_turn(
                                 existing['lane_id'], enrollment_holder, argv, **kwargs))
                 info = adapter.enroll(credential)
+                if credential.provider == "agy":
+                    if "@" in info.account_key:
+                        raise AdapterError(refusals.HANDLER_MESSAGES["agy-login"][0], reason="agy-login")
+                    info = dataclasses.replace(info, label=None, identity=None, home=None)
             except AdapterError as exc:
+                if credential.provider == "agy" and exc.reason != "adapter-missing":
+                    raise protocol.ProtocolError("Could not verify the native agy login.", Exit.REFUSED,
+                                                 "run agy login", reason="agy-login") from None
                 raise protocol.ProtocolError(str(exc), exc.code, exc.fix,
                                              reason=exc.reason, details=exc.details) from None
             if existing and existing.get('identity') and (
@@ -1671,8 +1680,9 @@ class Daemon:
             if existing and info.account_key != existing['account_key']:
                 raise protocol.ProtocolError('re-enrollment found a different account; use a separate credential reference', Exit.REFUSED, reason="reenroll-account")
             lane_id = self._next_lane_id(credential.provider)
+            home = str(path) if credential.kind == "home" and credential.provider != "agy" else None
             lane = Lane(lane_id, credential.provider, info.account_key, credential,
-                        info.home or (str(path) if credential.kind == "home" else None), owner, False, True,
+                        info.home or home, owner, False, True,
                         info.identity, info.label)
             with self.store.transaction("lane.enrolled", lane_id=lane_id, data={
                     "account_key": info.account_key, "kind": credential.kind, "owner": owner.value,
@@ -3568,7 +3578,22 @@ class Daemon:
         """
         return [{**row, **self.timers.metadata.get(row["lane_id"], {})} for row in self.store.lane_rows()]
 
+    def _check_agy_pin(self, args: protocol.SubmitArgs, *, network: bool = False) -> None:
+        if args.pinned_provider != "agy" and not str(args.pinned_lane or "").startswith("agy-"):
+            if not args.pinned_model:
+                return
+            try:
+                model = resolve_model(self.policy, args.pinned_model, note=False)
+            except PolicyError:
+                return  # The ordinary pin check supplies the unknown-model error.
+            if self.policy["models"][model]["provider"] != "agy":
+                return
+        job = {**vars(args), "network": network}
+        if not scheduler.agy_allowed(self.policy, job):
+            raise AdapterError(refusals.HANDLER_MESSAGES["agy-read-only"][0], reason="agy-read-only")
+
     def submit(self, args: protocol.SubmitArgs, *, turn: dict | None = None) -> dict:
+        self._check_agy_pin(args)
         # Called on a filesystem worker, never on the socket reader pool.
         # `turn` is the dispatcher's own block (C-26.1); nothing else passes it.
         if (args.kind == "turn") != (turn is not None):
@@ -3949,6 +3974,11 @@ class Daemon:
                     task_model = chain[0] if chain else None
                 else:
                     task_model = next(iter(fresh_models(self.policy, lane.provider)), None)
+                if task_model is None and not lane and not model and args.task == "review" and not args.caller_family:
+                    raise AdapterError("No eligible review model is configured.", reason="no-review-model")
+                if (lane and lane.provider == "agy") or (model and self.policy["models"][model]["provider"] == "agy"):
+                    if not scheduler.agy_allowed(self.policy, vars(args)):
+                        raise AdapterError(refusals.HANDLER_MESSAGES["agy-read-only"][0], reason="agy-read-only")
                 if mcp_servers:
                     self._refuse_mcp(mcp_servers, sandbox, task_model, lane, turn)
                 # C-6.23: a review whose policy names no other-family reviewer
@@ -4919,7 +4949,8 @@ class Daemon:
         """Every provider launch's environment: no other vendor's credential (D-ENV3)."""
         return self._provider_environment.assemble(
             launch.env_add,
-            (*launch.env_remove, "CODEX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"),
+            (*launch.env_remove, "CODEX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+             "GOOGLE_API_KEY", "GEMINI_API_KEY", "ANTIGRAVITY_API_KEY"),
             provider=lane.provider)
 
     @staticmethod
@@ -5058,7 +5089,13 @@ class Daemon:
                     or "turn" in args):
                 raise AdapterError("conversation turns are created by the daemon, not submitted", code=7,
                                    fix="send a message with message.submit", reason="turn-submit")
-            return self.submit(protocol.coerce_args(protocol.SubmitArgs, args))
+            submission = protocol.coerce_args(protocol.SubmitArgs, args)
+            if args.get("network"):
+                self._check_agy_pin(submission, network=True)
+                # SubmitArgs has no network field. Keep the restriction across
+                # retries and roster changes in the job's durable exclusions.
+                submission.exclusions = [*submission.exclusions, "provider:agy"]
+            return self.submit(submission)
         if op == "list":
             a = protocol.coerce_args(protocol.ListArgs, args)
             sql, params = ("SELECT jobs.*, CASE WHEN task='review' THEN "
@@ -7190,6 +7227,8 @@ class Daemon:
                        "AND a.seq=(SELECT MAX(seq) FROM attempts WHERE job_id=jobs.job_id)))", (now, now))
 
     def _timer_turn(self, lane: Lane, purpose: str, holder: str, *, cancel, deadline) -> Outcome:
+        if lane.provider not in ("claude", "codex"):
+            return Outcome(OutcomeClass.UNKNOWN, "provider does not support timer turns")
         if cancel.is_set() or time.monotonic() >= deadline:
             return Outcome(OutcomeClass.UNKNOWN, "timer cancelled", evidence={"timed_out": True})
         token = holder.rsplit(":", 1)[-1]
@@ -8359,6 +8398,8 @@ class Daemon:
         self._publish("probe-prompt", prompt, b"Reply with exactly OK. Do not use tools.\n")
         spec = self._spec(job, kind="probe", workdir=str(directory), prompt_path=str(prompt),
                           sandbox=Sandbox.READ_ONLY, full_access=False, out_path=None, mcp_servers=(), mcp_config=None)
+        if lane.provider == "agy":
+            spec = dataclasses.replace(spec, network=False)
         launch = adapter.build_launch(spec, holder, directory, lane, credential_env,
                                       model["id"], model.get("effort"), prompt,
                                       self._guard_override(adapter, lane, str(directory),
@@ -11888,6 +11929,8 @@ class Daemon:
                 return
             credential_env = {**credential_env, "TMPDIR": tmpdir}
             spec = self._spec(job, workdir=self._launch_dir(job, lane.provider), prompt_path=str(prompt_path))
+            if lane.provider == "agy":
+                spec = dataclasses.replace(spec, network=False)
             from .review_publish import publish_hook, publishing_denied
             guard_override = None if spec.isolated_review or job["kind"] == "turn" else self._guard_override(
                 adapter, lane, spec.workdir, self._guard_recorder(lane, spec.workdir, adir), self.root,

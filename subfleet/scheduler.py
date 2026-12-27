@@ -634,6 +634,25 @@ def _job_sandbox(policy: Mapping[str, Any], job: Mapping[str, Any]) -> str:
                            isolated=bool(job.get("isolated_review")), gate=job.get("kind") == "gate-review")
 
 
+def agy_allowed(policy: Mapping[str, Any], job: Mapping[str, Any]) -> bool:
+    """The native login supports fresh, read-only dispatches only."""
+    exclusions = job.get("exclusions") or ()
+    if isinstance(exclusions, str):
+        exclusions = json.loads(exclusions)
+    return ("provider:agy" not in exclusions and job.get("kind", "dispatch") == "dispatch"
+            and job.get("task") not in ("review", "gate")
+            and _job_sandbox(policy, job) == "read-only"
+            and not any(job.get(key) for key in ("in_place", "network", "full_access", "isolated_review",
+                                                 "round_lease", "review_subject", "push_branch"))
+            and not job_needs_shell(policy, job) and not job_mcp_servers(job))
+
+
+def eligible_models(policy: Mapping[str, Any], chain: list[str], job: Mapping[str, Any]) -> list[str]:
+    if any(policy["models"][name]["provider"] == "agy" for name in chain) and not agy_allowed(policy, job):
+        return [name for name in chain if policy["models"][name]["provider"] != "agy"]
+    return chain
+
+
 def demand_models(policy: Mapping[str, Any], job: Any) -> frozenset[str] | None:
     """The models a job could run on, exactly as `evaluate` builds its chain (C-11.2).
 
@@ -647,6 +666,8 @@ def demand_models(policy: Mapping[str, Any], job: Any) -> frozenset[str] | None:
     try:
         if job.get("pinned_model"):
             name = resolve_model(policy, job["pinned_model"], note=False)
+            if not eligible_models(policy, [name], job):
+                return frozenset()
             required = required_review_family(job)
             return (frozenset() if required and policy["models"][name]["provider"] != required
                     else frozenset({name}))
@@ -654,7 +675,7 @@ def demand_models(policy: Mapping[str, Any], job: Any) -> frozenset[str] | None:
         if task in policy["chains"]:
             tiers = policy["tiers"]
             default = "standard" if "standard" in tiers else tiers[0]
-            chain = _task_chain(policy, job, tiers.index(job.get("tier") or default))
+            chain = eligible_models(policy, _task_chain(policy, job, tiers.index(job.get("tier") or default)), job)
             if job.get("pinned_lane"):
                 chain = mcp_chain(policy, chain, job)[:1]
             if job_needs_shell(policy, job):
@@ -964,8 +985,10 @@ def prepare(policy: Mapping[str, Any], view: Mapping[str, Any], job: Any) -> dic
                               f"lane {pin!r} has provider {selected['provider']!r} with no models in policy")
         chain = [model_name]
     elif not chain:
-        available = fresh_models(policy)
+        # A generic fallback never opts a job into the native login.
+        available = [name for name in fresh_models(policy) if policy["models"][name]["provider"] != "agy"]
         chain = (mcp_chain(policy, available, job) or available)[:1]
+    chain = eligible_models(policy, chain, job)
     if pin:
         chain = chain[:1]
         if selected and chain and policy["models"][chain[0]]["provider"] != selected["provider"]:
@@ -1169,6 +1192,8 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
     identity = lane["lane_id"]
     reasons = []
     sandbox = _job_sandbox(policy, job)
+    if model["provider"] == "agy" and not agy_allowed(policy, job):
+        reasons.append("agy accepts only fresh read-only dispatches")
     if job_needs_shell(policy, job) and not launch_has_shell(model["provider"], sandbox):
         reasons.append(f"needs a shell: {short} runs {sandbox} jobs without one")
     lane_readings = [row for row in readings if row["scope"] in ("account", model["id"])]

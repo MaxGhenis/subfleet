@@ -4572,7 +4572,7 @@ def build_parser() -> argparse.ArgumentParser:
     l_probe.add_argument("lane", nargs="?")
     _add_json(l_probe, nested=True)
     l_enroll = lanes_sub.add_parser("enroll")
-    l_enroll.add_argument("credential")
+    l_enroll.add_argument("credential", help="home directory, Claude keychain item or agy for native login")
     _add_json(l_enroll, nested=True)
     l_hold = lanes_sub.add_parser("hold")
     l_hold.add_argument("lane")

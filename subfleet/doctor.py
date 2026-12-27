@@ -825,14 +825,15 @@ def _with_fix(row: dict[str, Any]) -> dict[str, Any]:
 
 def checks(root: Path, *, live: bool = False,
            settings: Path | None = None) -> list[dict[str, Any]]:
+    providers = ("claude", "codex", "agy") if shutil.which("agy") else ("claude", "codex")
     rows = [
         check_compat_table(),
         check_hook_entries(settings),
         check_never_rules(settings),
         check_symlink(),
         check_pythonpath(),
-        *(check_path_shadows(binary) for binary in ("subfleet", "claude", "codex")),
-        *(check_provider(binary, root=root) for binary in ("claude", "codex")),
+        *(check_path_shadows(binary) for binary in ("subfleet", *providers)),
+        *(check_provider(binary, root=root) for binary in providers),
         check_toolchain("uv"),
         check_guard_preflight(root),
         check_state_root(root),

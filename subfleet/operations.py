@@ -53,8 +53,10 @@ def brief(view: dict) -> str:
     lines = ['## AI capacity', '', f"Snapshot: {view.get('now', 'cached store')}" +
              ('; daemon offline, current availability unverified.' if view.get('offline') else '.')]
     readings = view.get('readings', ())
-    for provider in ('codex', 'claude'):
+    for provider in ('codex', 'claude', 'agy'):
         lanes = [row for row in view.get('lanes', ()) if row['provider'] == provider]
+        if provider == 'agy' and not lanes:
+            continue
         count = sum(bool(row.get('dispatchable')) for row in lanes)
         availability = 'availability unverified' if view.get('offline') else f'{count}/{len(lanes)} lanes dispatchable'
         lines.append(f'- {provider}: {availability}.')

@@ -15,7 +15,7 @@ from typing import Any
 
 # --- Identifiers (C-1) -------------------------------------------------------
 
-PROVIDERS = ("codex", "claude")
+PROVIDERS = ("codex", "claude", "agy")
 JOB_ID_SLUG_MAX = 40
 REQUEST_ID_MAX = 128
 HEADLESS_MARKER = "<!-- subfleet:headless -->"  # C-6.7
@@ -176,6 +176,8 @@ class Capability(str, enum.Enum):
 
 def launch_capability(provider: str, sandbox: str | Sandbox) -> Capability:
     """C-12.3–4: writes include temporary files; commands alone cannot run pytest."""
+    if provider == "agy":
+        return Capability.NONE
     if sandbox == Sandbox.WORKSPACE_WRITE:
         return Capability.WRITABLE
     return Capability.COMMANDS if provider == "codex" else Capability.NONE

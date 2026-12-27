@@ -1,0 +1,115 @@
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from subfleet import store
+
+
+@pytest.fixture
+def old(tmp_path):
+    path = tmp_path / "state.sqlite3"
+    schema = Path(store.__file__).with_name("store_schema.sql").read_text()
+    with sqlite3.connect(path) as db:
+        db.executescript(schema.replace("'claude','agy'", "'claude'"))
+        db.executescript("""
+            INSERT INTO schema_version VALUES(15,'now');
+            INSERT INTO lanes(rowid,lane_id,provider,account_key,credential_ref,credential_kind,created_at,updated_at)
+            VALUES(9,'claude-1','claude','fixture','fake','home','now','now');
+            INSERT INTO readings(lane_id,scope,window,label,source,observed_at)
+            VALUES('claude-1','account','five_hour','unknown','fixture','now');
+            INSERT INTO closures(lane_id,scope,until_at,reason,clock_source,created_at)
+            VALUES('claude-1','account','later','cooldown','guessed','now');
+            INSERT INTO jobs(job_id,request_id,payload_digest,kind,state,workdir,prompt_path,sandbox,created_at)
+            VALUES('job','request','digest','dispatch','queued','work','prompt','read-only','now');
+            INSERT INTO attempts(attempt_id,job_id,seq,lane_id,model_requested,state,reserved_at)
+            VALUES('a','job',1,'claude-1','opus','succeeded','now');
+        """)
+    db.close()
+    return path
+
+
+def rows(path):
+    with sqlite3.connect(path) as db:
+        return [db.execute(f"SELECT rowid,* FROM {name}").fetchall()
+                for name in ("lanes", "readings", "closures", "jobs", "attempts")]
+
+
+def test_once(old, monkeypatch):
+    before = rows(old)
+    with store.Store(old) as migrated, store.Store(old.parent / "fresh") as fresh:
+        assert migrated.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert migrated.conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 16
+        sql = "SELECT name,sql FROM sqlite_master WHERE tbl_name='lanes' ORDER BY name"
+        assert migrated.query(sql) == fresh.query(sql)
+    assert not (old.parent / "fresh.before-v16").exists()
+    backup = old.with_name(old.name + ".before-v16")
+    assert rows(old) == rows(backup) == before
+    with sqlite3.connect(backup) as db:
+        assert db.execute("SELECT MAX(version) FROM schema_version").fetchone() == (15,)
+    monkeypatch.setattr(store, "_rebuild_lanes", lambda db: pytest.fail("repeated rebuild"))
+    for _ in range(2):
+        with store.Store(old):
+            pass
+
+
+def test_preserve_custom_objects(old):
+    with sqlite3.connect(old) as db:
+        db.executescript("""
+            CREATE INDEX custom ON lanes(plan);
+            CREATE TRIGGER keep AFTER INSERT ON lanes BEGIN SELECT 1; END;
+        """)
+    with store.Store(old) as migrated:
+        assert len(migrated.query("SELECT sql FROM sqlite_master WHERE name IN ('custom','keep')")) == 2
+
+
+@pytest.mark.parametrize("fault", ["orphan", "crash", "space", "existing"])
+def test_rollback(old, monkeypatch, fault):
+    backup = old.with_name(old.name + ".before-v16")
+    if fault == "orphan":
+        with sqlite3.connect(old) as db:
+            db.execute("UPDATE readings SET lane_id='missing'")
+    elif fault == "crash":
+        def crash(db):
+            db.execute("DROP TABLE lanes")
+            raise RuntimeError("crash")
+        monkeypatch.setattr(store, "_rebuild_lanes", crash)
+    elif fault == "space":
+        monkeypatch.setattr(store.sys, "platform", "linux")
+        monkeypatch.setattr(store.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+    else:
+        with backup.open("xb") as f:
+            f.write(b"invalid")
+    before = rows(old)
+    with pytest.raises(RuntimeError, match="Foreign key|crash|5 GB|pre-v16"):
+        store.Store(old)
+    assert rows(old) == before
+    with sqlite3.connect(old) as db:
+        assert db.execute("SELECT MAX(version) FROM schema_version").fetchone() == (15,)
+    if fault == "existing":
+        assert backup.read_bytes() == b"invalid"
+
+
+def test_writer_excluded_until_rebuild(old, monkeypatch):
+    rebuild = store._rebuild_lanes
+    def guarded(db):
+        assert old.with_name(old.name + ".before-v16").exists()
+        assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+        with sqlite3.connect(old, timeout=0) as other, pytest.raises(sqlite3.OperationalError, match="locked"):
+            other.execute("BEGIN IMMEDIATE")
+        rebuild(db)
+    monkeypatch.setattr(store, "_rebuild_lanes", guarded)
+    with store.Store(old) as upgraded:
+        upgraded.conn.execute("UPDATE lanes SET provider='agy'")
+        with pytest.raises(sqlite3.IntegrityError):
+            upgraded.conn.execute("UPDATE lanes SET provider='other'")
+
+
+def test_wrong_counts(old):
+    backup = old.with_name(old.name + ".before-v16")
+    with sqlite3.connect(old) as source, sqlite3.connect(backup) as copy:
+        source.backup(copy)
+        copy.execute("DELETE FROM jobs")
+    with pytest.raises(store.SchemaVersionError, match="count"):
+        store.Store(old)

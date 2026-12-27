@@ -93,6 +93,10 @@ def full_access_policy_fix(details: dict) -> str:
 
 
 HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
+    "no-review-model": ("No eligible review model is configured.", "configure a Codex or Claude reviewer"),
+    "agy-login": ("Could not verify the native agy login.", "run agy login"),
+    "agy-read-only": ("agy accepts only fresh read-only dispatches without shell, network, MCP or review.",
+                      "choose a different provider for this job"),
     # Jobs, requests and lists.
     "unknown-job": ("unknown job {job_id}", None),
     "different-payload": ("request id already used with a different payload by job {job_id}", None),
@@ -545,7 +549,7 @@ _SHAPES = {
     "pin": re.compile(r"(?s).{0,200}\Z"),
     "review_subject": re.compile(r"[^\x00-\x1f\x7f]{1,2000}\Z"),
     "job_id": re.compile(r"[0-9]{8}-[0-9]{6}-[a-z0-9-]{1," + str(JOB_ID_SLUG_MAX) + r"}\Z"),
-    "lane_id": re.compile(r"(?:codex|claude)-[1-9][0-9]{0,8}\Z"),
+    "lane_id": re.compile(r"(?:codex|claude|agy)-[1-9][0-9]{0,8}\Z"),
     # A policy task name; the policy file is the operator's, the value still has a shape.
     "task": re.compile(r"[a-z][a-z0-9-]{0,39}\Z"),
     "model": re.compile(r"[a-z][a-z0-9._-]{0,79}\Z"),
@@ -576,7 +580,7 @@ def _choices() -> dict[str, tuple[str, ...]]:
         "variable": MANAGED_ENV,
         "layer": CODEX_LAYERS,
         "branch": ("main", "master"),
-        "provider": ("claude", "codex"),
+        "provider": ("claude", "codex", "agy"),
         "sandbox": tuple(sandbox.value for sandbox in Sandbox),
         "session_verb": ("resume", "revive"),
         "guard_kind": tuple(GUARD_REPAIRS),
