@@ -3765,7 +3765,7 @@ class Daemon:
                 if agy_pin:
                     from .adapters.agy import _copy
                     self._adapter("agy")
-                    preview = attempt_dir(self.root, ids.job_id("x" * ids.JOB_ID_SLUG_MAX), 1) / "reading-00000000"
+                    preview = attempt_dir(self.root.resolve(), ids.job_id("x" * ids.JOB_ID_SLUG_MAX), 1) / "reading-00000000"
                     _copy(Path(args.workdir).expanduser().absolute(), preview, prompt, validate_only=True)
                 try:
                     out = None

@@ -83,6 +83,12 @@ def _salt(home):
     if os.path.lexists(path):
         with open_stream(path) as f:
             info = os.fstat(f.fileno())
+            if info.st_nlink == 2:
+                for other in folder.iterdir():
+                    if re.fullmatch(r"tmp[a-z0-9_]{8}", other.name) and os.path.samestat(other.lstat(), info):
+                        other.unlink(missing_ok=True)
+                        break
+                info = os.fstat(f.fileno())
             salt = f.read(33)
             if info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600 or len(salt) != 32:
                 raise AdapterError("The file with agy's secret mark isn't valid.", reason="agy-salt-file",
@@ -95,8 +101,8 @@ def _error_text(value):
     pending = [value]
     while pending:
         item = pending.pop()
-        if isinstance(item, str):
-            yield item
+        if isinstance(item, (str, int, float)):
+            yield str(item)
         elif isinstance(item, dict):
             pending.extend(item.values())
         elif isinstance(item, list):
@@ -404,6 +410,16 @@ class AgyAdapter(Adapter):
         verdict = agy_stream.judge(stream, gate, folder, files, notes["model"], rc)
         for reason in verdict["reasons"]:
             reasons.append(_safe_reason(reason))
+        if not reasons:
+            verdict["answer"] = verdict["answer"].encode()
+        return reasons, verdict["answer"], verdict.get("memory_shortened", 0)
+
+    def _notices(self, attempt_dir, launch):
+        try:
+            with open_stream(stream_path(attempt_dir, launch)) as f:
+                stream = f.read().decode("utf-8", errors="replace")
+        except OSError:
+            return False, set()
         answered, errors = False, set()
         # Notices survive damaged records. Only judge() can validate the answer.
         for line in stream.split("\n"):
@@ -422,27 +438,27 @@ class AgyAdapter(Adapter):
                         info = body.get("tool_info")
                         if isinstance(info, dict):
                             errors.update(_error_text(info.get("error")))
-        if not reasons:
-            verdict["answer"] = verdict["answer"].encode()
-        return reasons, verdict["answer"], answered, errors, verdict.get("memory_shortened", 0)
+        return answered, errors
 
     def classify(self, attempt_dir, launch, exit_info):
         if exit_info.spawn_error:
             return Outcome(OutcomeClass.UNKNOWN, "agy could not start", {"model_answered": False})
+        answered, errors = self._notices(attempt_dir, launch)
         try:
-            reasons, answer, answered, errors, shortened = self._inspect(attempt_dir, launch, exit_info.rc)
+            reasons, answer, shortened = self._inspect(attempt_dir, launch, exit_info.rc)
         except (OSError, ValueError, ArithmeticError, RecursionError, agy_stream.Unclear):
             shortened = 0
-            reasons, answered, errors = ["unverifiable reading job"], False, set()
+            reasons = ["unverifiable reading job"]
         evidence = {"model_answered": answered}
         if shortened:
             evidence["memory_shortened"] = shortened
         proven = not reasons and exit_info.rc == 0 and exit_info.signal is None
         stderr = self.read_text(Path(launch.stderr_path)).strip()
         errors.update(stderr.split("\n"))
-        diagnostic = "\n".join(line for error in errors for line in error.split("\n")
-                               if "SUBFLEET-GATE:" not in line and "that headless mode cannot prompt for" not in line
-                               and not re.search(r"\bupdates?\b", line, re.I))
+        diagnostic = "\n".join(
+            re.sub(r"\bdisabled\b", "", line, flags=re.I) if re.search(r"\bupdates?\b", line, re.I) else line
+            for error in errors for line in error.replace("_", " ").split("\n")
+            if "SUBFLEET-GATE:" not in line and "that headless mode cannot prompt for" not in line)
         if re.search(r"suspen|(?:\b(?:account|access|user)\b.*\bdisabled\b|\bdisabled\b.*\b(?:account|access|user)\b)"
                      r"|restrict|violat|terms of service|unusual|abus|forbidden|permission denied|(?<!\d)403(?!\d)",
                      diagnostic, re.I):
@@ -472,7 +488,7 @@ class AgyAdapter(Adapter):
         if outcome.cls != OutcomeClass.OK:
             return None
         try:
-            reasons, answer, _, _, _ = self._inspect(attempt_dir, launch, 0)
+            reasons, answer, _ = self._inspect(attempt_dir, launch, 0)
             if not reasons and hashlib.sha256(answer).hexdigest() == outcome.evidence.get("answer_sha256"):
                 return answer
         except (OSError, ValueError, ArithmeticError, RecursionError, agy_stream.Unclear):

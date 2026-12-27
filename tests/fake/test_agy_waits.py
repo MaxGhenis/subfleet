@@ -155,3 +155,35 @@ def test_stale_unknown_cannot_delay_new_account(native):
     timers._persist(lane, dict(status="unknown", reason="agy-signed-out"))
     assert not timers._usage_wait(lane)
     assert timers.metadata["agy-1"]["verdict"] == "ok"
+
+
+def test_resolved_preview(native, monkeypatch):
+    from subfleet.adapters import agy
+    service, harness = native
+    alias = harness.root.parent / "alias"
+    alias.symlink_to(service.root)
+    monkeypatch.setattr(service, "root", alias)
+    original = agy._copy
+
+    def preview(source, folder, *args, **kwargs):
+        assert folder == folder.resolve()
+        return original(source, folder, *args, **kwargs)
+
+    monkeypatch.setattr(agy, "_copy", preview)
+    submit(native)
+
+
+def test_no_warning_when_unavailable(native):
+    from subfleet.alerts import evaluate_conditions
+    snapshot = native[0].timers.snapshot()
+    lane = next(row for row in snapshot["lanes"] if row["provider"] == "agy")
+    lane["agy_unknown_since"] = "2001-01-01T00:00:00Z"
+
+    def warned():
+        return any(row["key"].startswith("agy-usage:") for row in evaluate_conditions(snapshot))
+
+    assert warned()
+    lane["enabled"] = False
+    assert not warned()
+    lane.update(enabled=True, closures=[dict(reason="operator-hold", until_at="2099-01-01T00:00:00Z")])
+    assert not warned()

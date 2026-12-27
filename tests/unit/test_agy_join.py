@@ -118,7 +118,7 @@ def test_a_slow_usage_reading(monkeypatch, provider, answers):
             timers.Timers._read_probe(reader, adapter, lane, {})
 
 
-@pytest.mark.parametrize("message", ["request 81403 finished", "14290", "disabled", "auto-update disabled by environment", "update failed 403"])
+@pytest.mark.parametrize("message", ["request 81403 finished", "14290", "disabled", "auto-update disabled by environment"])
 def test_noise(case, message):
     adapter, _, build, attempt, *_ = case
     launch = build()
@@ -238,3 +238,22 @@ def test_gate_unicode_and_line_count(case):
     path = Path(launch.notes["gate"])
     path.write_text(path.read_text().replace("inside the folder", "inside\u2028the folder"))
     assert adapter.classify(attempt, launch, EXIT).cls == OutcomeClass.OK
+
+
+@pytest.mark.parametrize("error,notice", [(403, "hold"), (429, "quota"), ("PERMISSION_DENIED", "hold"),
+    ("RESOURCE_EXHAUSTED", "quota"), ("update: suspended account", "hold"), ("update failed 403", "hold")])
+@pytest.mark.parametrize("breakage", ["encoding", "gate", "file"])
+def test_damaged_notice(case, error, notice, breakage):
+    adapter, _, build, attempt, *_ = case
+    launch = build()
+    replay(launch)
+    path = Path(launch.stdout_path)
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    events[-1]["result"]["error"] = {"code": error}
+    path.write_bytes("\n".join(map(json.dumps, events)).encode() + (b"\n\xff" if breakage == "encoding" else b""))
+    if breakage == "file":
+        (Path(launch.cwd) / "inside.txt").unlink()
+    if breakage == "gate":
+        Path(launch.notes["gate"]).write_text("{")
+    outcome = adapter.classify(attempt, launch, EXIT)
+    assert outcome.cls == OutcomeClass.UNKNOWN and outcome.evidence["agy_notice"] == notice

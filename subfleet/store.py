@@ -499,14 +499,17 @@ def _before_v16(path: Path, db: sqlite3.Connection, version: int) -> None:
     staging = path.with_name(backup.name + "-staging")
     candidate = staging / backup.name
 
+    parts = (candidate, Path(str(candidate) + "-wal"), Path(str(candidate) + "-shm"))
+
     def discard_stage():
         if not os.path.lexists(staging):
             return
         if (staging.is_symlink() or not staging.is_dir()
-                or any(item != candidate or item.is_symlink() or not item.is_file()
+                or any(item not in parts or item.is_symlink() or not item.is_file()
                        or item.stat().st_nlink != 1 for item in staging.iterdir())):
             raise SchemaVersionError(f"Unexpected contents in {staging}. Check it before retrying.")
-        candidate.unlink(missing_ok=True)
+        for part in parts:
+            part.unlink(missing_ok=True)
         staging.rmdir()
 
     discard_stage()

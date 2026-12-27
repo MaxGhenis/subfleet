@@ -96,3 +96,12 @@ def test_salt_race(tmp_path, monkeypatch):
 
     monkeypatch.setattr(agy.os, "link", race)
     assert agy._salt(tmp_path) == winner
+
+
+def test_salt_after_link(tmp_path):
+    from subfleet.adapters.agy import _salt
+    value = _salt(tmp_path)
+    path = tmp_path / ".subfleet-agy/salt"
+    leftover = path.with_name("tmpabc_1234")
+    leftover.hardlink_to(path)
+    assert _salt(tmp_path) == value and not leftover.exists()

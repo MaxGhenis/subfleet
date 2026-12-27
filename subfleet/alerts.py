@@ -47,7 +47,7 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
              if lane.get("owner", "v2") == "v2" and not lane.get("superseded_by")]
     for lane in lanes:
         provider, home, verdict = lane["provider"], _home(lane), lane_verdict(lane)
-        if provider == "agy" and lane.get("agy_unknown_since"):
+        if provider == "agy" and lane.get("enabled", True) and not lane.get("closures") and lane.get("agy_unknown_since"):
             if at - instant(lane["agy_unknown_since"]) > timedelta(minutes=10):
                 add(f"agy-usage:{home}", "warn", "Antigravity usage unavailable",
                     f"{home} has no usable reading for over ten minutes ({verdict}). Check agy login and settings.",

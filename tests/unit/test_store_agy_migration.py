@@ -254,3 +254,12 @@ def test_double_check(old):
     with pytest.raises(store.SchemaVersionError, match="provider"):
         store.Store(old)
     assert not old.with_name(old.name + ".before-v16").exists()
+
+
+def test_interrupted_upgrade_files(old):
+    stage = old.with_name(old.name + ".before-v16-staging")
+    stage.mkdir()
+    for suffix in ("", "-wal", "-shm"):
+        (stage / (old.name + ".before-v16" + suffix)).touch()
+    with store.Store(old):
+        assert not stage.exists()
