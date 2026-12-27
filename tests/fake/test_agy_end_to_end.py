@@ -250,3 +250,50 @@ def test_usage_is_read_again_only_when_stale(native, monkeypatch):
     service.timers.wait_agy()
     service._admit()
     assert len(attempts(service, second)) == 1 and len(seen) == 1
+
+
+@pytest.mark.parametrize("scenario", ["ok", "deny-action", "kill-test"])
+def test_private_log(native, scenario):
+    service, harness = native
+    key = submit(native, scenario)
+    if scenario == "kill-test":
+        service._admit()
+        attempt, = attempts(service, key)
+        Daemon._launch(service, attempt)
+        assert service._children[attempt["attempt_id"]].wait(timeout=10) == -9
+    else:
+        assert complete(native, key)[0] == ("succeeded" if scenario == "ok" else "failed")
+    needle = b"example" + bytes([64]) + b"invalid.test"
+    assert not [p.name for p in harness.root.rglob("*") if p.is_file() and needle in p.read_bytes()]
+
+
+@pytest.mark.parametrize("reason", ["agy-signed-out", "agy-slow", "agy-version", "agy-command"])
+def test_unready(native, monkeypatch, reason):
+    from datetime import timedelta
+    from subfleet.status_json import build_status
+
+    service, _ = native
+    lane = service.store.get_lane("agy-1")
+    timers = service.timers
+    now = timers.now()
+    monkeypatch.setattr(timers, "now", lambda: now)
+
+    def fail(*args):
+        raise AdapterError("private", reason=reason)
+
+    monkeypatch.setattr(AgyAdapter, "_account", fail)
+    probe = service._adapter("agy").probe_status(lane, {})
+    timers._persist(lane, probe)
+    row, = build_status(timers.snapshot())["agy"]["lanes"]
+    assert row["verdict"] == reason and not row["dispatchable"]
+
+    def warnings():
+        return [item for item in alerts.evaluate_conditions(timers.snapshot(), now=now)
+                if item["key"].startswith("agy-usage:")]
+
+    now += timedelta(seconds=600)
+    assert not warnings()
+    timers._persist(lane, probe)
+    now += timedelta(seconds=1)
+    assert reason in warnings()[0]["body"]
+    assert "private" not in repr(warnings())

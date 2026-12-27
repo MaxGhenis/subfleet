@@ -227,7 +227,7 @@ def test_launch_and_answer(case):
                            "Your only tool is read_file: run no command and list no folder.",
                            "--agent", "subfleet-reader", "--model", MODEL, "--mode", "accept-edits", "--sandbox", "--output-format",
                            "stream-json", "--settings", json.dumps(settings), "--log-file",
-                           str(attempt / "agy.log"), "--print-timeout", "1800s", "--no-server")
+                           "/dev/null", "--print-timeout", "1800s", "--no-server")
     hooks = json.loads((folder / ".agents/hooks.json").read_text())
     command = shlex.join(["/usr/bin/python3", "-I", str(Path(agy_gate.__file__).resolve()),
                           str(folder), launch.notes["gate"]])

@@ -30,7 +30,6 @@ import queue
 import re
 import shutil
 import sqlite3
-import tempfile
 import sys
 from contextlib import closing
 import threading
@@ -497,6 +496,20 @@ def _before_v16(path: Path, db: sqlite3.Connection, version: int) -> None:
                     or counts(db) != counts(copy)):
                 raise SchemaVersionError("The pre-v16 copy failed its version or lane and job count check.")
 
+    staging = path.with_name(backup.name + "-staging")
+    candidate = staging / backup.name
+
+    def discard_stage():
+        if not os.path.lexists(staging):
+            return
+        if (staging.is_symlink() or not staging.is_dir()
+                or any(item != candidate or item.is_symlink() or not item.is_file()
+                       or item.stat().st_nlink != 1 for item in staging.iterdir())):
+            raise SchemaVersionError(f"Unexpected contents in {staging}. Check it before retrying.")
+        candidate.unlink(missing_ok=True)
+        staging.rmdir()
+
+    discard_stage()
     if os.path.lexists(backup):
         try:
             verify(backup)
@@ -506,8 +519,8 @@ def _before_v16(path: Path, db: sqlite3.Connection, version: int) -> None:
                 "Move it aside manually before retrying.") from exc
         return
     try:
-        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
-            candidate = Path(staging) / backup.name
+        staging.mkdir(mode=0o700)
+        try:
             _copy_store(path, candidate)
             if version < 15:
                 with Store(candidate, _target=15):
@@ -516,16 +529,29 @@ def _before_v16(path: Path, db: sqlite3.Connection, version: int) -> None:
             if os.path.lexists(backup):
                 raise SchemaVersionError(f"A pre-v16 copy appeared at {backup}. Check it before retrying.")
             candidate.rename(backup)
+        finally:
+            discard_stage()
     except (OSError, sqlite3.Error) as exc:
         raise SchemaVersionError(f"Could not create or verify the pre-v16 database copy at {backup}: {exc}") from exc
 
 
-def _rebuild_lanes(db: sqlite3.Connection) -> None:
+def _lanes_ddl(db: sqlite3.Connection) -> str | None:
     row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='lanes'").fetchone()
     if not row:
         return  # The schema script supplies tables absent from early stores.
-    ddl = re.sub(r"provider\s+IN\s*\(\s*'codex'\s*,\s*'claude'\s*\)",
-                 "provider IN ('codex','claude','agy')", row[0], flags=re.I)
+    # Older additive migration slots may already carry the current CHECK.
+    ddl, matches = re.subn(r"\bCHECK\s*\(\s*provider\s+IN\s*\(\s*'codex'\s*,\s*'claude'"
+                           r"(?:\s*,\s*'agy')?\s*\)\s*\)",
+                           "CHECK (provider IN ('codex','claude','agy'))", row[0], flags=re.I)
+    if matches != 1:
+        raise SchemaVersionError("Expected exactly one lanes provider CHECK before v16.")
+    return ddl
+
+
+def _rebuild_lanes(db: sqlite3.Connection) -> None:
+    ddl = _lanes_ddl(db)
+    if not ddl:
+        return
     objects = db.execute("SELECT sql FROM sqlite_master WHERE tbl_name='lanes' "
                          "AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY rowid").fetchall()
     # Preserve rowid gaps (enrolment uses rowid to break ties), column order
@@ -637,6 +663,7 @@ class Store:
                     current = self.connection.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
                     if current != version or (wal.exists() and wal.stat().st_size):
                         raise SchemaVersionError("Database changed before the pre-v16 copy. Retry the upgrade.")
+                    _lanes_ddl(self.connection)
                     _before_v16(self.path, self.connection, version)
                 migrated_from = None
                 if version:

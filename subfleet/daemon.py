@@ -3380,6 +3380,8 @@ class Daemon:
         try:
             # Enrollment and finalization both supply measured windows.
             if decision.chosen_lane and decision.chosen_lane.startswith("agy-"):
+                if self.timers.metadata.get(decision.chosen_lane, {}).get("agy_unknown_since"):
+                    return True
                 ttl = self.policy["caps"]["reading_ttl_s"]
                 now = datetime.now(timezone.utc)
                 fresh = {row["window"] for row in self.store.list_readings(decision.chosen_lane)

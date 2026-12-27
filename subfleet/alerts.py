@@ -47,6 +47,11 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
              if lane.get("owner", "v2") == "v2" and not lane.get("superseded_by")]
     for lane in lanes:
         provider, home, verdict = lane["provider"], _home(lane), lane_verdict(lane)
+        if provider == "agy" and lane.get("agy_unknown_since"):
+            if at - instant(lane["agy_unknown_since"]) > timedelta(minutes=10):
+                add(f"agy-usage:{home}", "warn", "Antigravity usage unavailable",
+                    f"{home} has no usable reading for over ten minutes ({verdict}). Check agy login and settings.",
+                    home=home)
         email = lane.get("email") or str(lane.get("account_key", home)).removeprefix(f"{provider}:")
         if lane.get("enabled", True) or lane.get("duplicate_of") or lane.get("identity_status") == "non-canonical":
             groups[(provider, str(lane.get("account_key", lane["lane_id"])))].append(lane)
@@ -103,6 +108,9 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
         members = [lane for lane in lanes if lane["provider"] == provider]
         available = [lane for lane in members if dispatchable(lane)]
         if members and not available:
+            if provider == "agy" and all(lane.get("agy_unknown_since") and not lane.get("closures")
+                                         for lane in members):
+                continue  # The per-lane warning has a ten-minute grace period.
             key = "codex-fleet-empty" if provider == "codex" else f"{provider}-lanes-empty"
             causes = fleet_causes(members)
             # D-STATUS-SRC1: a fleet the operators hold is their own act.

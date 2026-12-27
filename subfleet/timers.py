@@ -715,6 +715,8 @@ class Timers:
             lane = self.store.get_lane(lane.lane_id)
             try:
                 probe = self._read_probe(self.adapter_factory('agy'), lane, {})
+            except TimeoutError:
+                probe = {'status': 'unknown', 'readings': (), 'reason': 'agy-slow'}
             except Exception:
                 probe = {'status': 'unknown', 'readings': ()}
             if not self.cancel.is_set():
@@ -963,6 +965,7 @@ class Timers:
         outcome = probe.get('outcome')
         readings = tuple(Reading(**r) if isinstance(r, dict) else r for r in probe.get('readings', ()))
         if lane.provider == 'agy':
+            reason = probe.get('reason')
             if status not in ('ok', 'limited'):
                 data = {'next_read_at': (self.now() + timedelta(seconds=60)).isoformat(),
                         'status': status}
@@ -994,6 +997,11 @@ class Timers:
         meta['probe_status'] = status
         meta['verdict'] = {'ok': 'ok', 'auth-dead': 'auth-dead', 'revoked': 'auth-revoked',
                            'expired-token': 'auth-suspect'}.get(status, status)
+        if lane.provider == 'agy' and status == 'unknown':
+            safe = ('agy-signed-out', 'agy-slow', 'agy-version', 'agy-command', 'agy-settings',
+                    'agy-accounts', 'agy-hooks', 'agy-salt', 'agy-salt-file')
+            meta['verdict'] = reason if reason in safe else 'agy-usage'
+            meta['agy_unknown_since'] = previous.get('agy_unknown_since') or self.now().isoformat()
         if status != 'identity-mismatch' and releases:
             self.actions.settle_by_usage(lane.lane_id, probe, now=self.now())
         with self.store.transaction('timer.probe', lane_id=lane.lane_id) as tx:
@@ -1127,6 +1135,8 @@ class Timers:
                 pins = self.policy.get('providers', {}).get('agy', {})
                 if not all(pins.get(k) for k in ('binary', 'version', 'sha256')):
                     row.update(dispatchable=False, verdict='agy-settings')
+                elif row.get('agy_unknown_since'):
+                    row['dispatchable'] = False
                 elif any(r['utilization'] > .97 for r in measured):
                     row.update(dispatchable=False, verdict='limited')
         return view

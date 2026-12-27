@@ -71,9 +71,16 @@ def _salt(home):
         raise AdapterError("The folder for agy's secret mark must be private.", reason="agy-salt",
                                fix="check .subfleet-agy in Subfleet's state folder")
     path = folder / "salt"
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
+    if not os.path.lexists(path):
+        with tempfile.NamedTemporaryFile(dir=folder) as temp:
+            temp.write(secrets.token_bytes(32))
+            temp.flush()
+            os.fsync(temp.fileno())
+            try:
+                os.link(temp.name, path)
+            except FileExistsError:
+                pass  # Another reader published its complete mark first.
+    if os.path.lexists(path):
         with open_stream(path) as f:
             info = os.fstat(f.fileno())
             salt = f.read(33)
@@ -81,10 +88,7 @@ def _salt(home):
                 raise AdapterError("The file with agy's secret mark isn't valid.", reason="agy-salt-file",
                                fix="check .subfleet-agy/salt in Subfleet's state folder")
             return salt
-    with os.fdopen(fd, "wb") as f:
-        salt = secrets.token_bytes(32)
-        f.write(salt)
-        return salt
+    raise AdapterError("Missing agy secret mark", reason="agy-salt-file")
 
 
 def _error_text(value):
@@ -263,6 +267,8 @@ class AgyAdapter(Adapter):
         try:
             return self.run([str(self.binary), *args], env=env, timeout=remaining,
                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            raise AdapterError("agy timed out", reason="agy-slow") from None
         except (OSError, subprocess.SubprocessError, UnicodeError):
             raise AdapterError("agy command unavailable", reason="agy-command") from None
 
@@ -295,17 +301,23 @@ class AgyAdapter(Adapter):
 
     def _probe(self, lane_id, deadline, key=None):
         now = self.now().isoformat()
+        reason = "agy-usage"
         try:
             key = key or self._account(deadline)
             result = self._command(Path.home(), deadline, "usage", "--json")
             if result.returncode:
                 raise ValueError
             readings, full = _usage(result.stdout, lane_id, now)
-        except (AdapterError, OSError, ValueError, TypeError, KeyError, AttributeError,
+        except AdapterError as exc:
+            reason, readings = exc.reason, ()
+        except OSError:
+            reason, readings = "agy-command", ()
+        except (ValueError, TypeError, KeyError, AttributeError,
                 ArithmeticError, RecursionError, agy_stream.Unclear):
             readings = ()
         if not readings:
-            return dict(account_key=key, status="unknown", readings=(), checked_at=now, limit_reached=None)
+            return dict(account_key=key, status="unknown", readings=(), checked_at=now,
+                        reason=reason, limit_reached=None)
         return dict(account_key=key, status="limited" if full else "ok", readings=readings, checked_at=now,
                     allowed=not full, limit_reached=bool(full),
                     resets_at=max(full, key=datetime.fromisoformat, default=None))
@@ -348,7 +360,7 @@ class AgyAdapter(Adapter):
                 "Your only tool is read_file: run no command and list no folder.",
                 "--agent", "subfleet-reader", "--model", model_id, "--mode", "accept-edits", "--sandbox",
                 "--output-format", "stream-json", "--settings", json.dumps(settings),
-                "--log-file", str(attempt_dir / "agy.log"), "--print-timeout",
+                "--log-file", "/dev/null", "--print-timeout",
                 f"{job.max_wall_s}s", "--no-server")
         notes = dict(model=model_id, hashes=hashes, settings=before, gate=str(gate), hooks=hooks)
         return Launch(argv, env, tuple(sorted((os.environ.keys() | credential_env.keys()) - env.keys())),

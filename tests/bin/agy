@@ -18,6 +18,11 @@ else:
     assert args[0] == "-p"
     folder = Path.cwd()
     brief = (folder / "BRIEF.md").read_text()
+    Path(args[args.index("--log-file") + 1]).write_text("example" + chr(64) + "invalid.test")
+    if "kill-test" in brief:
+        import os
+        import signal
+        os.kill(os.getpid(), signal.SIGKILL)
     assert str(folder / "inside.txt") in brief
     assert "inheritMcp: false" in (folder / ".agents/agents/subfleet-reader.md").read_text()
     assert not json.loads(args[args.index("--settings") + 1])["useG1Credits"]

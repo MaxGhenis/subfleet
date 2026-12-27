@@ -163,3 +163,31 @@ def test_custom_reference(old):
         """)
     with pytest.raises(store.SchemaVersionError, match="Foreign key"):
         store.Store(old)
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_interrupted_copy(old, extra):
+    stage = old.with_name(old.name + ".before-v16-staging")
+    stage.mkdir()
+    candidate = stage / (old.name + ".before-v16")
+    candidate.write_bytes(b"unfinished")
+    if extra:
+        (stage / "other").touch()
+        with pytest.raises(store.SchemaVersionError, match=stage.name):
+            store.Store(old)
+        assert candidate.read_bytes() == b"unfinished"
+    else:
+        with store.Store(old):
+            assert not stage.exists()
+
+
+def test_alternate_check(old):
+    with sqlite3.connect(old) as db:
+        db.execute("PRAGMA writable_schema=ON")
+        db.execute("""UPDATE sqlite_master SET sql=replace(sql, "'codex','claude'", "'claude','codex'")
+                      WHERE name='lanes'""")
+    with pytest.raises(store.SchemaVersionError, match="provider"):
+        store.Store(old)
+    assert not old.with_name(old.name + ".before-v16").exists()
+    with sqlite3.connect(old) as db:
+        assert db.execute("SELECT MAX(version) FROM schema_version").fetchone() == (15,)

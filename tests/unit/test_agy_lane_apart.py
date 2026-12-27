@@ -17,3 +17,15 @@ def test_explicit_only(tmp_path, entry):
     path.write_text(json.dumps(data))
     with pytest.raises(policy.PolicyError, match="agy.*explicit"):
         policy.load_policy(path)
+
+
+def test_salt_interrupted(tmp_path, monkeypatch):
+    from subfleet.adapters import agy
+
+    def fail(size):
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(agy.secrets, "token_bytes", fail)
+    with pytest.raises(OSError):
+        agy._salt(tmp_path)
+    assert not (tmp_path / ".subfleet-agy/salt").exists()
