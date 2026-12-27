@@ -159,3 +159,44 @@ def test_early(native, bad):
     with pytest.raises(AdapterError):
         service.dispatch("submit", args)
     assert not service.store.list_jobs()
+
+
+def test_unknown_waits(native):
+    service, _ = native
+    (Path.home() / "usage.json").write_text("{}")
+    key = submit(native)
+    service._admit()
+    assert not attempts(service, key)
+    assert service.store.get_job(key)["state"] == "waiting"
+
+
+def test_missing_pins_status(native):
+    service, _ = native
+    del service.policy["providers"]["agy"]
+    lane, = [row for row in service.timers.snapshot()["lanes"] if row["provider"] == "agy"]
+    assert not lane["dispatchable"] and lane["verdict"] == "agy-settings"
+
+
+def test_two_slots(native):
+    service, _ = native
+    service.policy["providers"]["agy"]["max_active_attempts"] = 2
+    keys = [submit(native) for _ in range(3)]
+    service._admit()
+    assert [row["job_id"] for row in attempts(service)] == keys[:2]
+
+
+def test_hold_survives_switch(native):
+    from subfleet.contracts import Closure, ClosureReason, ClockSource
+    service, _ = native
+    lane = service.store.get_lane("agy-1")
+    for reason in (ClosureReason.OPERATOR_HOLD, ClosureReason.PROVIDER_LIMIT):
+        service.store.add_closure(Closure("agy-1", "account", "2098-01-01T00:00:00Z",
+                                          reason, ClockSource.REPORTED, "fixture"))
+    (Path.home() / "switch").touch()
+    service._execute_probe({}, lane, {}, "unused")
+    active, = service.store.list_closures("agy-1", active_at=utcnow())
+    assert active["reason"] == "operator-hold"
+    changed = service.store.one("SELECT * FROM events WHERE kind='agy.account-changed'")
+    assert json.loads(changed["data_json"]) == {"old": lane.account_key,
+                                               "new": service.store.get_lane("agy-1").account_key}
+    assert len(service.store.query("SELECT * FROM readings WHERE lane_id='agy-1'")) == 2

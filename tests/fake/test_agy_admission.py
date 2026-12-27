@@ -21,6 +21,10 @@ def enrolled(state_daemon, monkeypatch):
             reading = Reading("pending", "account", "five_hour", .1, None, ReadingLabel.PROVIDER, "probe", utcnow())
             return LaneInfo("agy:fixture", None, None, (reading,))
 
+        def probe_status(self, lane, env):
+            return {"status": "ok", "readings": (Reading(lane.lane_id, "account", "five_hour", .1,
+                                                         None, ReadingLabel.PROVIDER, "probe", utcnow()),)}
+
     monkeypatch.setattr(service, "_adapter", lambda provider: Native())
     lane = service._enroll_lane(protocol.LanesArgs(action="enroll", credential="agy"))["enrolled"]
     assert lane["lane_id"] == "agy-1" and lane["home"] is None

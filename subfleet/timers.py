@@ -704,6 +704,8 @@ class Timers:
             return None
         holder = self._claim(lane, 'probe')
         if holder is BUSY:
+            if lane.provider == 'agy':
+                return None  # Finalization refreshes the login after the answer is judged.
             # C-18.3: both providers have usage sensors that spend no turn. Read
             # beside the attempts, without holding a lease or healing a token.
             # Defer all busy reads until the idle homes have healed, published
@@ -983,7 +985,9 @@ class Timers:
                 # Release only after real server evidence of a reset, not absence of numbers.
                 if any(r.label == ReadingLabel.PROVIDER and r.utilization is not None and r.utilization < 1 for r in readings):
                     with self.store.transaction('closure.reset') as tx:
-                        tx.execute("UPDATE closures SET released_at=? WHERE lane_id=? AND scope='account' AND reason='provider-limit' AND released_at IS NULL", (at, lane.lane_id))
+                        tx.execute("UPDATE closures SET released_at=? WHERE lane_id=? AND scope='account' "
+                                   "AND reason='provider-limit' AND released_at IS NULL "
+                                   "AND (source_event IS NOT 'agy-notice' OR until_at<=?)", (at, lane.lane_id, at))
             self.store.add_event('timer.verdict', lane_id=lane.lane_id, data=meta)
         self._set_verdict(lane.lane_id, meta)
 
@@ -1074,6 +1078,12 @@ class Timers:
                                        row['lane_id'] not in view.get('unavailable_lanes', {}) and
                                        (slot_cap is None or row['in_flight'] < slot_cap) and
                                        not full)
+            if row['provider'] == 'agy':
+                pins = self.policy.get('providers', {}).get('agy', {})
+                if not all(pins.get(k) for k in ('binary', 'version', 'sha256')):
+                    row.update(dispatchable=False, verdict='agy-settings')
+                elif any(r['utilization'] > .97 for r in measured):
+                    row.update(dispatchable=False, verdict='limited')
         return view
 
     def probe_cycle(self):

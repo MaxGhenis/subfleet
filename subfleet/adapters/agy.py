@@ -204,7 +204,7 @@ class AgyAdapter(Adapter):
     provider = "agy"
 
     def __init__(self, agy_bin, *, expected_version, expected_sha256, run=subprocess.run,
-                 now=lambda: datetime.now(timezone.utc), diagnostics=None, state_dir=None):
+                 now=lambda: datetime.now(timezone.utc), diagnostics=None, state_dir):
         self.binary = Path(agy_bin).absolute()
         self.state_dir = state_dir
         self.version = expected_version
@@ -381,7 +381,8 @@ class AgyAdapter(Adapter):
         except (OSError, ValueError, ArithmeticError, RecursionError, agy_stream.Unclear):
             reasons, answered, errors = ["unverifiable reading job"], False, set()
         evidence = {"model_answered": answered}
-        errors.update(self.read_text(Path(launch.stderr_path)).splitlines())
+        stderr = self.read_text(Path(launch.stderr_path)).strip()
+        errors.update(stderr.splitlines())
         diagnostic = "\n".join(line for error in errors for line in error.splitlines()
                                if "SUBFLEET-GATE:" not in line and "nobody could be asked" not in line.lower())
         if re.search(r"suspen|disabled|restrict|violat|terms of service|unusual|abus|forbidden|permission denied|403",
@@ -392,7 +393,6 @@ class AgyAdapter(Adapter):
         if not reasons and exit_info.rc == 0 and exit_info.signal is None:
             evidence["answer_sha256"] = hashlib.sha256(answer).hexdigest()
             return Outcome(OutcomeClass.OK, "Verified reading", evidence)
-        stderr = self.read_text(Path(launch.stderr_path)).strip()
         if stderr:
             errors.add(stderr)
         errors.discard("")

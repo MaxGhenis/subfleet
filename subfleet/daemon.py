@@ -1721,6 +1721,12 @@ class Daemon:
                 self.store.put_lane(lane, plan=info.plan, identity_status=info.identity_status)
                 for reading in info.readings:
                     self.store.add_reading(dataclasses.replace(reading, lane_id=lane_id, attempt_id=None))
+                if lane.provider == "agy":
+                    resets = [r.resets_at for r in info.readings if r.utilization is not None
+                              and r.utilization > .97 and r.resets_at]
+                    if resets:
+                        self.store.add_closure(Closure(lane_id, "account", max(resets, key=datetime.fromisoformat),
+                                                       ClosureReason.PROVIDER_LIMIT, ClockSource.REPORTED, "agy-usage"))
                 # Re-authentication clears only the authentication latch. A new
                 # binding to the same account cannot erase a hold or limit.
                 for old in bindings:
@@ -3371,6 +3377,9 @@ class Daemon:
         `auth-dead` is the lane's (it disables the lane, C-23.44) and its answer proves
         the lane. Then a second `auth-dead` on a proven lane points at the job."""
         try:
+            # A native login can change between jobs, even with fresh stored readings.
+            if decision.chosen_lane and decision.chosen_lane.startswith("agy-"):
+                return True
             if scheduler.probe_required(decision, job):
                 return True
         except ROUTE_ERRORS as exc:
@@ -8801,7 +8810,9 @@ class Daemon:
                         raise _ProbeLaneBusy
                     if self.stopping.is_set():
                         return None, desktop
-                    if not self.store.acquire_lease(f"lane:{decision.chosen_lane}:slot:0", holder):
+                    # A usage read spends no model slot and can run alongside another job.
+                    slot = "usage" if lane.provider == "agy" else "slot:0"
+                    if not self.store.acquire_lease(f"lane:{decision.chosen_lane}:{slot}", holder):
                         raise _ProbeLaneBusy
                     # C-6.10, C-11.4: the probe's clocks start at its reservation, not
                     # before the wait for the store's writer lock (review of #153, P2-4:
@@ -14068,7 +14079,8 @@ class Daemon:
                 self.timers._persist(lane, probe)
                 if notice == "quota" and probe.get("account_key") in (None, lane.account_key):
                     reset = probe.get("resets_at") or min(
-                        (r.resets_at for r in probe["readings"] if r.resets_at), default=None)
+                        (r.resets_at for r in probe["readings"] if r.resets_at and r.resets_at > utcnow()),
+                        key=datetime.fromisoformat, default=None)
                     outcome = dataclasses.replace(outcome, closure=Closure(
                         lane.lane_id, "account", reset or after(3600), ClosureReason.PROVIDER_LIMIT,
                         ClockSource.REPORTED if reset else ClockSource.GUESSED, "agy-notice"))
