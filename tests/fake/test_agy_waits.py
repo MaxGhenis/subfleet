@@ -18,6 +18,13 @@ def test_blocked_usage(native, monkeypatch):
         return original(self, *args)
 
     monkeypatch.setattr(AgyAdapter, "probe_status", blocked)
+    # Drive the next pass only from the worker's wake, as the daemon loop does.
+    def wake():
+        service._wake_admission()
+        assert service._admission_ready()
+        service._admit()
+
+    service.timers.wake_admission = wake
     first = submit(native)
     second = service.dispatch("submit", harness.submit_args())["job_id"]
     try:
@@ -31,7 +38,6 @@ def test_blocked_usage(native, monkeypatch):
         release.set()
     service.timers.wait_agy()
     assert service._admission_wake_seq > before
-    service._admit()
     assert attempts(service, first)
 
 

@@ -125,3 +125,15 @@ def test_end_line(folder, end):
             event["step_update"]["tool_info"]["parameters"]["EndLine"] = end
         gate[0]["args"] = ["EndLine", "Path"]
     assert bool(judged("read", folder, change)["reasons"]) == (end is not None)
+
+
+def test_missing_gate_record(folder):
+    def change(events, gate):
+        gate.clear()
+    assert judged("read", folder, change)["reasons"] == ["the check was never asked about read_file"]
+
+
+def test_no_final_answer(folder):
+    def change(events, gate):
+        events.pop(-2)
+    assert judged("read", folder, change)["reasons"] == ["no answer after the last read"]

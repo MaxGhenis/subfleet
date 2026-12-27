@@ -191,3 +191,55 @@ def test_alternate_check(old):
     assert not old.with_name(old.name + ".before-v16").exists()
     with sqlite3.connect(old) as db:
         assert db.execute("SELECT MAX(version) FROM schema_version").fetchone() == (15,)
+
+
+def test_copy_verified_before_publication(old, monkeypatch):
+    copy = store._copy_store
+    backup = old.with_name(old.name + ".before-v16")
+
+    def corrupt(source, destination):
+        copy(source, destination)
+        assert not backup.exists()
+        with sqlite3.connect(destination) as db:
+            db.execute("DELETE FROM jobs")
+        db.close()
+
+    monkeypatch.setattr(store, "_copy_store", corrupt)
+    with pytest.raises(store.SchemaVersionError, match="count"):
+        store.Store(old)
+    assert not backup.exists()
+    monkeypatch.setattr(store, "_copy_store", copy)
+    before = rows(old)
+    with store.Store(old):
+        assert backup.is_file() and rows(backup) == before
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_checkpoint_fence(old, monkeypatch, busy):
+    connect = sqlite3.connect
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql == "PRAGMA wal_checkpoint(TRUNCATE)":
+                if busy:
+                    return super().execute("SELECT 1, 1, 0")
+                result = super().execute(sql).fetchone()
+                assert result[0] == 0
+                with connect(old) as writer:
+                    writer.execute("UPDATE lanes SET plan='changed'")
+                writer.close()
+                return super().execute("SELECT 0, 0, 0")
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, factory=Connection, **kw))
+    with pytest.raises(store.SchemaVersionError, match="checkpoint" if busy else "changed"):
+        store.Store(old)
+    assert not old.with_name(old.name + ".before-v16").exists()
+
+
+def test_reserve_before_copy(old, monkeypatch):
+    monkeypatch.setattr(store.sys, "platform", "linux")
+    monkeypatch.setattr(store.shutil, "disk_usage", lambda path: SimpleNamespace(free=5 * 1024**3))
+    monkeypatch.setattr(store.shutil, "copyfileobj", lambda *a: pytest.fail("copy started"))
+    with pytest.raises(store.SchemaVersionError, match="5 GB"):
+        store.Store(old)

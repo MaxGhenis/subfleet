@@ -162,3 +162,69 @@ def test_answer_notes(case, marker):
         assert "shortened" in outcome.detail
     else:
         assert adapter.deliverable(attempt, launch, outcome) == ("before" + marker + "after").encode()
+
+
+def test_permissions_and_brief(case):
+    import os
+    import stat
+
+    _, _, build, *_ = case
+    old = os.umask(0)
+    try:
+        folder = Path(build().cwd)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    agent = (folder / agy.AGENT).read_text().split("\n")
+    assert "mainAgent: true" in agent
+    assert "subagent: false" in agent
+    assert "One read gives at most 45,000 bytes and 800 lines, and then the program stops without a word." in (
+        folder / "BRIEF.md").read_text()
+
+
+def test_size_limits(case):
+    _, _, build, _, source, *_ = case
+    block = (b"x" * 39999 + b"\n") * 50
+    (source / "one").write_bytes(block)
+    (source / "two").write_bytes(block)
+    with pytest.raises(agy.AdapterError, match="4 MB"):
+        build()
+
+
+def test_one_line_brief(case):
+    _, _, _, attempt, source, *_ = case
+    with pytest.raises(agy.AdapterError, match="brief"):
+        agy._copy(source, attempt, ("é" * 22500).encode(), validate_only=True)
+
+
+def test_shared_deadline(case, monkeypatch):
+    adapter, lane, *_ = case
+    seen = []
+    original = adapter._command
+
+    def command(home, deadline, *args):
+        seen.append(deadline)
+        return original(home, deadline, *args)
+
+    monkeypatch.setattr(adapter, "_command", command)
+    adapter.enroll(lane.credential)
+    assert len(seen) == 2 and seen[0] == seen[1]
+    seen.clear()
+    assert adapter.probe_status(lane, {})["status"] == "ok"
+    assert len(seen) == 2 and seen[0] == seen[1]
+
+
+def test_gate_diagnostics(case):
+    import subprocess
+    import sys
+
+    adapter, _, build, attempt, *_ = case
+    launch = build()
+    replay(launch)
+    result = subprocess.run([sys.executable, "-I", agy.agy_gate.__file__, launch.cwd, str(attempt / "gate")],
+                            input="{}", text=True, capture_output=True, check=True)
+    reason = json.loads(result.stdout)["reason"]
+    assert reason.startswith("SUBFLEET-GATE:")
+    for line in (reason, "a permission that headless mode cannot prompt for"):
+        Path(launch.stderr_path).write_text(line + " permission denied\n429")
+        assert adapter.classify(attempt, launch, EXIT).evidence["agy_notice"] == "quota"

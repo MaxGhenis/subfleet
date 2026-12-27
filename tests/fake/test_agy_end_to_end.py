@@ -297,3 +297,102 @@ def test_unready(native, monkeypatch, reason):
     now += timedelta(seconds=1)
     assert reason in warnings()[0]["body"]
     assert "private" not in repr(warnings())
+
+
+@pytest.mark.parametrize("other", [False, True])
+def test_home_after_restart(native, other):
+    service, harness = native
+    if other:
+        with service.store.transaction("test.home") as tx:
+            tx.execute("UPDATE lanes SET home=? WHERE lane_id='agy-1'", (str(harness.workdir),))
+    key = submit(native)
+    service._admit()
+    attempt, = attempts(service, key)
+    Daemon._launch(service, attempt)
+    assert service._children[attempt["attempt_id"]].wait(timeout=10) == 0
+    assert service._saved_launch(attempt).env_add["HOME"] == str(Path.home())
+    service._launches.clear()
+    assert service._saved_launch(attempt).env_add["HOME"] == str(Path.home())
+
+
+def test_unknown_switch_and_stale_writer(native):
+    from subfleet.contracts import Closure, ClosureReason, ClockSource
+    service, _ = native
+    lane = service.store.get_lane("agy-1")
+    service.store.add_closure(Closure("agy-1", "account", "2098-01-01T00:00:00Z",
+                                      ClosureReason.PROVIDER_LIMIT, ClockSource.REPORTED, "agy-notice"))
+    service.timers._persist(lane, dict(account_key="new", status="unknown"))
+    assert not service.store.list_closures("agy-1", active_at=utcnow())
+    service.timers._persist(lane, dict(account_key="stale", status="limited", limit_reached=True))
+    assert service.store.get_lane("agy-1").account_key == "new"
+    assert not service.store.list_closures("agy-1", active_at=utcnow())
+
+
+def test_new_account_escapes_notice(native):
+    service, _ = native
+    assert complete(native, submit(native, "quota-test switch-during"))[0] == "succeeded"
+    assert not service.store.list_closures("agy-1", active_at=utcnow())
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_notice_time(native, monkeypatch, reported):
+    from datetime import datetime
+    service, _ = native
+    reset = "2097-02-01T12:34:56Z" if reported else None
+    monkeypatch.setattr(AgyAdapter, "probe_status", lambda *a: dict(
+        status="unknown", readings=(), resets_at=reset))
+    before = datetime.fromisoformat(utcnow()).timestamp()
+    assert complete(native, submit(native, "quota-test"))[0] == "succeeded"
+    closure, = service.store.list_closures("agy-1", active_at=utcnow())
+    if reported:
+        assert closure["until_at"] == reset and closure["clock_source"] == "reported"
+    else:
+        until = datetime.fromisoformat(closure["until_at"]).timestamp()
+        assert before + 3600 <= until <= datetime.fromisoformat(utcnow()).timestamp() + 3600
+        assert closure["clock_source"] == "guessed"
+
+
+def test_usage_is_no_turn(native, monkeypatch):
+    service, harness = native
+    key = submit(native)
+    lane = service.store.get_lane("agy-1")
+    outcome = service._execute_probe({}, lane, {}, "unused")
+    monkeypatch.setattr(service, "_record_answer", lambda *a: pytest.fail("usage counted as answer"))
+    service._finish_probe(dict(job_id=key, lane_id="agy-1", model_id="neon",
+                               holder="unused", directory=str(harness.root / "unused-probe")), outcome)
+    assert not service.store.one("SELECT 1 FROM readings WHERE lane_id='agy-1' AND window='admission'")
+
+
+def test_timer_skips_busy(native, monkeypatch):
+    service, _ = native
+    key = submit(native)
+    service._admit()
+    assert attempts(service, key)
+    seen = []
+    monkeypatch.setattr(AgyAdapter, "probe_status", lambda *a: seen.append(1) or {"status": "unknown"})
+    service.timers.probe_cycle()
+    service.timers.wait_agy()
+    assert not seen
+
+
+def test_stop_during_read(native, monkeypatch):
+    import threading
+    import time
+
+    service, _ = native
+    entered, release = threading.Event(), threading.Event()
+
+    def hang(*args):
+        entered.set()
+        release.wait(5)
+        return {"status": "unknown"}
+
+    monkeypatch.setattr(AgyAdapter, "probe_status", hang)
+    service.timers.request_agy(service.store.get_lane("agy-1"))
+    try:
+        assert entered.wait(2)
+        started = time.monotonic()
+        service.timers.stop()
+        assert time.monotonic() - started < 1
+    finally:
+        release.set()
