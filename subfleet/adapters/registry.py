@@ -6,6 +6,7 @@ import importlib
 import threading
 from collections.abc import Callable
 
+from ..contracts import PROVIDERS
 from .base import Adapter, AdapterError
 
 _factories: dict[str, Callable[[], Adapter]] = {}
@@ -26,9 +27,15 @@ def get_adapter(provider: str) -> Adapter:
         factory = _factories.get(provider)
     if factory is not None:
         return factory()
-    if provider not in ("codex", "claude"):
+    if provider not in PROVIDERS:
         raise AdapterError(f"unknown provider {provider!r}", code=2, reason="unknown-provider")
-    module = importlib.import_module(f"subfleet.adapters.{provider}")
+    try:
+        module = importlib.import_module(f"subfleet.adapters.{provider}")
+    except ModuleNotFoundError as exc:
+        if exc.name != f"subfleet.adapters.{provider}":
+            raise
+        raise AdapterError(f"{provider} adapter is not installed", code=1, reason="adapter-missing",
+                           details={"provider": provider}) from None
     factory = getattr(module, f"{provider.title()}Adapter", None)
     if factory is None:
         factory = getattr(module, "get_adapter", None)

@@ -116,7 +116,8 @@ LAUNCH_NAMES = frozenset({
 # `OPENAI_API_KEY` and `CODEX_API_KEY` OpenAI's. Homes (`CLAUDE_CONFIG_DIR`,
 # `CODEX_HOME`) carry no credential word; a test session's children inherit
 # them by design (D-ST1).
-VENDOR_WORDS = {"codex": ("OPENAI", "CODEX"), "claude": ("ANTHROPIC", "CLAUDE")}
+VENDOR_WORDS = {"codex": ("OPENAI", "CODEX"), "claude": ("ANTHROPIC", "CLAUDE"),
+                "agy": ("GOOGLE", "GEMINI", "ANTIGRAVITY")}
 # D-ENV3: Codex's shell snapshot (a stable feature, on by default in codex-cli
 # 0.159.0) runs the person's ~/.zshrc and replays everything it exports before
 # each command, after this module's selection and Codex's own
@@ -182,7 +183,7 @@ def foreign_credentials(provider: str | None, names: Iterable[str],
     kept = frozenset(additions) if provider is None else frozenset()
     return tuple(name for name in names
                  if (vendors := credential_vendors(name))
-                 and (vendors - {provider} if provider is not None else name not in kept))
+                 and ("agy" in vendors or (vendors - {provider} if provider is not None else name not in kept)))
 
 
 def session_name(name: str) -> bool:
