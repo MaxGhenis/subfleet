@@ -111,5 +111,33 @@ def test_wrong_counts(old):
     with sqlite3.connect(old) as source, sqlite3.connect(backup) as copy:
         source.backup(copy)
         copy.execute("DELETE FROM jobs")
-    with pytest.raises(store.SchemaVersionError, match="count"):
+    with pytest.raises(store.SchemaVersionError, match="count") as error:
         store.Store(old)
+    assert str(backup) in str(error.value) and "earlier try" in str(error.value)
+    assert "Move it aside" in str(error.value)
+    assert not rows(backup)[3]
+
+
+def test_partial_copy(old, monkeypatch):
+    def interrupted(source, destination):
+        destination.write_bytes(b"partial")
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(store, "_copy_store", interrupted)
+    with pytest.raises(store.SchemaVersionError, match="interrupted"):
+        store.Store(old)
+    assert not list(old.parent.glob("*.before-v16*"))
+
+
+def test_only_lane_children(old):
+    with sqlite3.connect(old) as db:
+        db.executescript("""
+            CREATE TABLE unrelated(id REFERENCES jobs(job_id));
+            INSERT INTO unrelated VALUES ('missing');
+            CREATE TABLE custom_child(id REFERENCES lanes(lane_id));
+        """)
+        db.execute("PRAGMA journal_mode=WAL")
+    db.close()
+    with store.Store(old):
+        pass
+    assert not list(old.parent.glob("*.before-v16-*"))

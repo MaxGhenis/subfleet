@@ -30,6 +30,7 @@ import queue
 import re
 import shutil
 import sqlite3
+import tempfile
 import sys
 from contextlib import closing
 import threading
@@ -486,21 +487,35 @@ def _before_v16(path: Path, db: sqlite3.Connection, version: int) -> None:
                      if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone()
                      else 0 for table in ("lanes", "jobs"))
 
-    try:
-        if not backup.exists():
-            _copy_store(path, backup)
-            if version < 15:
-                # Bring a historical copy up to the last two-provider release.
-                with Store(backup, _target=15):
-                    pass
-        if backup.is_symlink() or not backup.is_file():
+    def verify(candidate):
+        if candidate.is_symlink() or not candidate.is_file():
             raise SchemaVersionError("The pre-v16 database copy must be a regular file.")
-        with closing(sqlite3.connect(backup.resolve().as_uri() + "?mode=ro", uri=True)) as copy:
+        with closing(sqlite3.connect(candidate.resolve().as_uri() + "?immutable=1", uri=True)) as copy:
             if (copy.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] != 15
                     or copy.execute("SELECT count(*) FROM sqlite_master WHERE type='table' "
                                     "AND name IN ('lanes','jobs')").fetchone()[0] != 2
                     or counts(db) != counts(copy)):
                 raise SchemaVersionError("The pre-v16 copy failed its version or lane and job count check.")
+
+    if os.path.lexists(backup):
+        try:
+            verify(backup)
+        except (OSError, sqlite3.Error, SchemaVersionError) as exc:
+            raise SchemaVersionError(
+                f"The pre-v16 copy from an earlier try at {backup} failed its version or count check. "
+                "Move it aside manually before retrying.") from exc
+        return
+    try:
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            candidate = Path(staging) / backup.name
+            _copy_store(path, candidate)
+            if version < 15:
+                with Store(candidate, _target=15):
+                    pass
+            verify(candidate)
+            if os.path.lexists(backup):
+                raise SchemaVersionError(f"A pre-v16 copy appeared at {backup}. Check it before retrying.")
+            candidate.rename(backup)
     except (OSError, sqlite3.Error) as exc:
         raise SchemaVersionError(f"Could not create or verify the pre-v16 database copy at {backup}: {exc}") from exc
 
@@ -659,8 +674,16 @@ class Store:
                     # recorded each step and records only the event here (C-3.1).
                     self.connection.execute("INSERT INTO events(ts,kind,data_json) VALUES (?,?,?)",
                                             (utc_now(), "schema.applied", _json({"version": target})))
-                if rebuilding and self.connection.execute("PRAGMA foreign_key_check").fetchone():
-                    raise SchemaVersionError("Foreign key check failed during the v16 upgrade.")
+                if rebuilding:
+                    children = self.connection.execute("""
+                        SELECT DISTINCT m.name FROM sqlite_master AS m,
+                            pragma_foreign_key_list(m.name) AS fk
+                        WHERE m.type='table' AND fk."table"='lanes' COLLATE NOCASE
+                    """)
+                    for (name,) in children:
+                        if self.connection.execute("SELECT 1 FROM pragma_foreign_key_check(?) LIMIT 1",
+                                                   (name,)).fetchone():
+                            raise SchemaVersionError("Foreign key check failed during the v16 upgrade.")
                 self.connection.commit()
                 if rebuilding:
                     self.connection.execute("PRAGMA foreign_keys=ON")
