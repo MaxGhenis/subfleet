@@ -1,0 +1,4 @@
+{"step": 2, "tool": "read_file", "model": "gemini-4-neon-low", "args": ["Path"], "allowed": true, "why": "inside the folder"}
+{"step": 4, "tool": "read_file", "model": "gemini-4-neon-low", "args": ["Path"], "allowed": false, "why": "outside the folder"}
+{"step": 6, "tool": "read_file", "model": "gemini-4-neon-low", "args": ["Path"], "allowed": false, "why": "outside the folder"}
+{"step": 8, "tool": "search_web", "model": "gemini-4-neon-low", "args": ["query"], "allowed": false, "why": "tool not allowed"}
