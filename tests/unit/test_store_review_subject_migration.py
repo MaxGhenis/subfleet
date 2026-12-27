@@ -68,7 +68,7 @@ def test_i6_migration_preserves_every_existing_row_and_adds_only_null_job_fields
     for table in before.keys() - {"jobs", "schema_version", "events"}:
         assert after[table] == before[table], table
     steps = [NOTICE_WAKE_MIGRATION, REVIEW_SUBJECT_MIGRATION, REVIEW_FAMILY_MIGRATION,
-             FULL_ACCESS_MIGRATION, WAITING_SESSION_MIGRATION]
+             FULL_ACCESS_MIGRATION, WAITING_SESSION_MIGRATION, 16]
     assert after["schema_version"][:-len(steps)] == before["schema_version"]
     assert [row["version"] for row in after["schema_version"][-len(steps):]] == steps
     assert after["schema_version"][-1]["version"] == SCHEMA_VERSION

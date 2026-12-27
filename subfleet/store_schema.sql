@@ -1,4 +1,4 @@
--- subfleet v2 store schema, version 15 (waiting session, C-6.28).
+-- subfleet v2 store schema, version 16 (Antigravity lanes).
 -- See docs/acceptance-contract.md section 3.
 -- Applied by subfleet/store.py with journal_mode=WAL, synchronous=FULL, foreign_keys=ON.
 -- Version 2 (C-3.1, additive and numbered) adds identity, label, and
@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
 -- C-10.1
 CREATE TABLE IF NOT EXISTS lanes (
   lane_id TEXT PRIMARY KEY,
-  provider TEXT NOT NULL CHECK (provider IN ('codex','claude')),
+  provider TEXT NOT NULL CHECK (provider IN ('codex','claude','agy')),
   account_key TEXT NOT NULL,
   credential_ref TEXT NOT NULL,
   credential_kind TEXT NOT NULL CHECK (credential_kind IN ('keychain-token','home','env')),

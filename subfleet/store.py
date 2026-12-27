@@ -27,7 +27,11 @@ import hashlib
 import json
 import os
 import queue
+import re
+import shutil
 import sqlite3
+import sys
+from contextlib import closing
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -50,7 +54,8 @@ REVIEW_FAMILY_MIGRATION = 13
 # C-12.12, D-FULL-ACCESS1: after #330 took slot 13 (merged first).
 FULL_ACCESS_MIGRATION = 14
 WAITING_SESSION_MIGRATION = 15
-SCHEMA_VERSION = WAITING_SESSION_MIGRATION
+AGY_MIGRATION = 16
+SCHEMA_VERSION = AGY_MIGRATION
 #: C-15.9: `wake_reason` of a notice already unread when the store migrated.
 NOTICE_WAKE_PREDATES = "before-migration"
 #: C-12.4: jobs whose attempts in the last 24 h had no shell or no writes. A
@@ -186,6 +191,7 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     FULL_ACCESS_MIGRATION: (
         "ALTER TABLE jobs ADD COLUMN full_access INTEGER NOT NULL DEFAULT 0 CHECK (full_access IN (0,1))",
     ),
+    AGY_MIGRATION: (),  # Table rebuild in _migrate.
     WAITING_SESSION_MIGRATION: (
         "ALTER TABLE jobs ADD COLUMN waiting_session TEXT",
     ),
@@ -454,9 +460,75 @@ class SnapshotWriteError(RuntimeError):
     anything is written."""
 
 
+def _copy_store(source: Path, destination: Path) -> None:
+    if sys.platform == "darwin":
+        import ctypes
+
+        if ctypes.CDLL(None).clonefile(os.fsencode(source), os.fsencode(destination), 0) == 0:
+            return
+    reserve = 5 * 1024**3
+    if shutil.disk_usage(source.parent).free < source.stat().st_size + reserve:
+        raise SchemaVersionError("The pre-v16 database copy would leave less than 5 GB free.")
+    with source.open("rb") as src, destination.open("xb") as dst:
+        os.fchmod(dst.fileno(), 0o600)
+        shutil.copyfileobj(src, dst, 1024 * 1024)
+        dst.flush()
+        os.fsync(dst.fileno())
+    if shutil.disk_usage(source.parent).free < reserve:
+        raise SchemaVersionError("The pre-v16 database copy left less than 5 GB free.")
+
+
+def _before_v16(path: Path, db: sqlite3.Connection, version: int) -> None:
+    backup = path.with_name(path.name + ".before-v16")
+
+    def counts(conn):
+        return tuple(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                     if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone()
+                     else 0 for table in ("lanes", "jobs"))
+
+    try:
+        if not backup.exists():
+            _copy_store(path, backup)
+            if version < 15:
+                # Bring a historical copy up to the last two-provider release.
+                with Store(backup, _target=15):
+                    pass
+        if backup.is_symlink() or not backup.is_file():
+            raise SchemaVersionError("The pre-v16 database copy must be a regular file.")
+        with closing(sqlite3.connect(backup.resolve().as_uri() + "?mode=ro", uri=True)) as copy:
+            if (copy.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] != 15
+                    or copy.execute("SELECT count(*) FROM sqlite_master WHERE type='table' "
+                                    "AND name IN ('lanes','jobs')").fetchone()[0] != 2
+                    or counts(db) != counts(copy)):
+                raise SchemaVersionError("The pre-v16 copy failed its version or lane and job count check.")
+    except (OSError, sqlite3.Error) as exc:
+        raise SchemaVersionError(f"Could not create or verify the pre-v16 database copy at {backup}: {exc}") from exc
+
+
+def _rebuild_lanes(db: sqlite3.Connection) -> None:
+    row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='lanes'").fetchone()
+    if not row:
+        return  # The schema script supplies tables absent from early stores.
+    ddl = re.sub(r"provider\s+IN\s*\(\s*'codex'\s*,\s*'claude'\s*\)",
+                 "provider IN ('codex','claude','agy')", row[0], flags=re.I)
+    objects = db.execute("SELECT sql FROM sqlite_master WHERE tbl_name='lanes' "
+                         "AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY rowid").fetchall()
+    # Preserve rowid gaps (enrolment uses rowid to break ties), column order
+    # and original CREATE text. No rename can retarget foreign keys or views.
+    db.execute("CREATE TEMP TABLE saved_lanes AS SELECT rowid AS saved_id, * FROM lanes")
+    db.execute("DROP TABLE lanes")
+    db.execute(ddl)
+    columns = ",".join('"' + col[1].replace('"', '""') + '"' for col in db.execute("PRAGMA table_info(lanes)"))
+    db.execute(f"INSERT INTO lanes(rowid,{columns}) SELECT * FROM saved_lanes")
+    db.execute("DROP TABLE temp.saved_lanes")
+    for statement, in objects:
+        db.execute(statement)
+
+
 class Store:
     def __init__(self, path: str | Path, read_only: bool = False, *, readonly: bool | None = None,
-                 readers: int = 0, read_wait_s: float = READ_WAIT_S, initialize: bool = True):
+                 readers: int = 0, read_wait_s: float = READ_WAIT_S, initialize: bool = True,
+                 _target: int | None = None):
         """Open a store, optionally without applying any schema DDL.
 
         `initialize=False` requires an existing, current-version database. It
@@ -537,11 +609,23 @@ class Store:
                 # describes the newest version, and its indexes cannot be created
                 # over an older table until that table has caught up (C-3.1).
                 schema = Path(__file__).with_name("store_schema.sql").read_text()
+                target = SCHEMA_VERSION if _target is None else _target
+                rebuilding = bool(version and version < AGY_MIGRATION <= target)
+                if rebuilding:
+                    self.connection.execute("PRAGMA foreign_keys=OFF")
+                    if self.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                        raise SchemaVersionError("Cannot checkpoint the database for the pre-v16 copy.")
                 self.connection.execute("BEGIN IMMEDIATE")
+                if rebuilding:
+                    # A writer may have committed between checkpoint and BEGIN.
+                    wal = self.path.with_name(self.path.name + "-wal")
+                    if wal.exists() and wal.stat().st_size:
+                        raise SchemaVersionError("Database changed before the pre-v16 copy. Retry the upgrade.")
+                    _before_v16(self.path, self.connection, version)
                 migrated_from = None
                 if version:
-                    self._migrate(version)
-                    if version < SCHEMA_VERSION:
+                    self._migrate(version, target)
+                    if version < target:
                         migrated_from = version
                 # executescript commits any open transaction before it starts.
                 # Execute complete statements ourselves so the migration DDL,
@@ -563,7 +647,7 @@ class Store:
                 if migrated_from is not None:
                     # Versions are written only after every schema statement
                     # succeeds, still inside the same SQLite transaction.
-                    for step in range(migrated_from + 1, SCHEMA_VERSION + 1):
+                    for step in range(migrated_from + 1, target + 1):
                         self.connection.execute("INSERT INTO schema_version VALUES (?,?)", (step, utc_now()))
                         self.connection.execute("INSERT INTO events(ts,kind,data_json) VALUES (?,?,?)",
                                                 (utc_now(), "schema.migrated", _json({"version": step})))
@@ -573,14 +657,20 @@ class Store:
                     # A fresh store records its version once; a migrated store already
                     # recorded each step and records only the event here (C-3.1).
                     self.connection.execute("INSERT INTO events(ts,kind,data_json) VALUES (?,?,?)",
-                                            (utc_now(), "schema.applied", _json({"version": SCHEMA_VERSION})))
+                                            (utc_now(), "schema.applied", _json({"version": target})))
+                if rebuilding and self.connection.execute("PRAGMA foreign_key_check").fetchone():
+                    raise SchemaVersionError("Foreign key check failed during the v16 upgrade.")
                 self.connection.commit()
+                if rebuilding:
+                    self.connection.execute("PRAGMA foreign_keys=ON")
                 os.chmod(self.path, 0o600)
             # The offline pass changes this only while the daemon is stopped.
             # Cache it once: NONE stores issue no maintenance SQL at all.
             self.incremental_auto_vacuum = (not self.read_only and
                                            self.connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2)
         except BaseException:
+            self.connection.rollback()
+            self.connection.execute("PRAGMA foreign_keys=ON")
             self.connection.close()
             raise
         self._columns = {
@@ -588,7 +678,7 @@ class Store:
             for row in self.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
 
-    def _migrate(self, version: int) -> None:
+    def _migrate(self, version: int, target: int) -> None:
         """C-3.1: reconcile additive columns, including shared migration slots.
 
         Runs inside the caller's open transaction, so a database is either fully
@@ -600,7 +690,9 @@ class Store:
         # columns. Old #330 could also record 12 before failing its schema.
         # Recheck slots 11 onward by presence even when the version already
         # says 12 or 13 (D-SCHEMA-SLOTS1).
-        for step in range(min(version + 1, NOTICE_WAKE_MIGRATION), SCHEMA_VERSION + 1):
+        for step in range(min(version + 1, NOTICE_WAKE_MIGRATION), target + 1):
+            if step > version and step == AGY_MIGRATION:
+                _rebuild_lanes(self.connection)
             added = set()
             for statement in MIGRATIONS.get(step, ()):
                 if statement.startswith("ALTER TABLE "):

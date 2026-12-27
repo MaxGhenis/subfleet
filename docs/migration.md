@@ -1,5 +1,17 @@
 # Migration and cutover
 
+## Schema 16
+
+The first upgrade saves a checked version 15 database next to the store as
+`state.sqlite3.before-v16`. Keep it. Older releases refuse version 16.
+On macOS the upgrade tries a file clone first. A full copy needs room for
+the database plus 5 GiB. An existing copy is checked and never overwritten.
+
+To go back, stop all writers and set aside the version 16 database together
+with its WAL and shared memory files. Restore a copy of the saved database
+under the original name before starting the older release. Changes made
+after the upgrade will be absent.
+
 Plan B rev 4 "Migration and cutover" as amended by plan amendment 8 (ownership per account as well as per capability) and 12 (store upgrade path). This document is the import manifest and the transfer procedure for milestone 4. Every v1 store found on 2026-09-05 is classified; nothing is imported by guesswork.
 
 The historical shadow-week procedure below was superseded for this installation
