@@ -75,6 +75,9 @@ def evaluate_conditions(snapshot: Mapping[str, Any], *, now: str | datetime | No
                         f"{home} has provider-observed unused weekly capacity that resets at {reset_at}. "
                         "Queue Codex work before that reset; inspect with subfleet status.", home=home, daily=True)
         for closure in lane.get("closures", ()):
+            if provider == "agy" and closure.get("source_event") == "operator: Google account restriction":
+                add(f"agy-restriction:{home}", "critical", "Google account restriction",
+                    f"Check the Google notice before releasing {home}.", home=home)
             # D-STATUS-SRC1: an operator hold is the operator's own act, and
             # `status` shows it; a dead credential has its alert above. Only a
             # limit is called limited.

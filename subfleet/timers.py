@@ -51,6 +51,8 @@ class Timers:
         from .alerts import Alerts
         self.store, self.root, self.policy = store, Path(root), policy
         self.turn, self.adapter_factory = turn, adapter_factory
+        if adapter_factory is get_adapter:
+            self.adapter_factory = lambda name: get_adapter(name, policy=self.policy, state_dir=self.root)
         # D-ENV1: the names this kit's own launches withhold. The daemon supplies
         # its own (`Daemon._withheld_references`), which add the hooks of the
         # lanes.json rows startup ignored (review r1 of #248, P3-1); without it,
@@ -920,14 +922,14 @@ class Timers:
         outcome = probe.get('outcome')
         readings = tuple(Reading(**r) if isinstance(r, dict) else r for r in probe.get('readings', ()))
         if lane.provider == 'agy':
-            probe = {k: probe[k] for k in ('status', 'limit_reached', 'readings') if k in probe}
+            probe = {k: probe[k] for k in ('status', 'limit_reached', 'readings', 'account_key') if k in probe}
             numeric = [r for r in readings if r.label == ReadingLabel.PROVIDER and r.utilization is not None]
             if numeric and status in ('limited', 'ok'):
-                probe['limit_reached'] = any(r.utilization >= 1 for r in numeric)
+                probe['limit_reached'] = any(r.utilization > .97 for r in numeric)
                 status = probe['status'] = 'limited' if probe['limit_reached'] else 'ok'
         meta = {k: v for k, v in probe.items() if k not in ('readings', 'outcome', 'account_key', 'detail')}
         actual_account = probe.get('account_key')
-        if actual_account and actual_account != lane.account_key:
+        if lane.provider != 'agy' and actual_account and actual_account != lane.account_key:
             readings = ()
             meta['identity_status'] = 'mismatch'
             meta['observed_account_key'] = actual_account
@@ -948,7 +950,19 @@ class Timers:
                            'expired-token': 'auth-suspect'}.get(status, status)
         if status != 'identity-mismatch' and releases:
             self.actions.settle_by_usage(lane.lane_id, probe, now=self.now())
-        with self.store.transaction('timer.probe', lane_id=lane.lane_id):
+        with self.store.transaction('timer.probe', lane_id=lane.lane_id) as tx:
+            if lane.provider == 'agy' and actual_account:
+                current = self.store.get_lane(lane.lane_id)
+                if current.account_key != lane.account_key:
+                    return
+                if actual_account != current.account_key:
+                    tx.execute("UPDATE lanes SET account_key=?,updated_at=? WHERE lane_id=?",
+                               (actual_account, at, lane.lane_id))
+                    tx.execute("DELETE FROM readings WHERE lane_id=?", (lane.lane_id,))
+                    tx.execute("UPDATE closures SET released_at=? WHERE lane_id=? "
+                               "AND reason='provider-limit' AND released_at IS NULL", (at, lane.lane_id))
+                    self.store.add_event('agy.account-changed', lane_id=lane.lane_id,
+                                         data={'old': current.account_key, 'new': actual_account})
             if status in ('auth-dead', 'identity-mismatch'):
                 self.store.update_lane(lane.lane_id, enabled=0)
             for reading in readings:
@@ -960,7 +974,7 @@ class Timers:
             if status != 'identity-mismatch' and outcome and outcome.closure and not override:
                 self.store.add_closure(outcome.closure)
             if status != 'identity-mismatch' and (probe.get('limit_reached') is True or status == 'limited') and not override:
-                limiting = readings if lane.provider != 'agy' else [r for r in numeric if r.utilization == 1]
+                limiting = readings if lane.provider != 'agy' else [r for r in numeric if r.utilization > .97]
                 reset = max((r.resets_at for r in limiting if r.resets_at), default=None)
                 self.store.add_closure(Closure(lane.lane_id, 'account', reset or iso(self.now() + timedelta(hours=1)),
                     ClosureReason.PROVIDER_LIMIT, ClockSource.REPORTED if reset else ClockSource.GUESSED,

@@ -1053,6 +1053,22 @@ def _released_on_failure(init: Callable[..., None]) -> Callable[..., None]:
     return wrapper
 
 
+def _check_agy_pin(policy, args: protocol.SubmitArgs, *, network: bool = False) -> bool:
+    if args.pinned_provider != "agy" and not str(args.pinned_lane or "").startswith("agy-"):
+        if not args.pinned_model:
+            return False
+        try:
+            model = resolve_model(policy, args.pinned_model, note=False)
+        except PolicyError:
+            return False  # The ordinary pin check supplies the unknown-model error.
+        if policy["models"][model]["provider"] != "agy":
+            return False
+    job = {**vars(args), "network": network}
+    if not scheduler.agy_allowed(policy, job):
+        raise AdapterError(refusals.HANDLER_MESSAGES["agy-read-only"][0], reason="agy-read-only")
+    return True
+
+
 class Daemon:
     # Optional hooks also exist on test cores assembled without __init__.
     crash_hook: Callable[[str, str, str | None], None] | None = None
@@ -1669,7 +1685,7 @@ class Daemon:
                         raise AdapterError(refusals.HANDLER_MESSAGES["agy-login"][0], reason="agy-login")
                     info = dataclasses.replace(info, label=None, identity=None, home=None)
             except AdapterError as exc:
-                if credential.provider == "agy" and exc.reason != "adapter-missing":
+                if credential.provider == "agy" and exc.reason not in ("adapter-missing", "agy-settings"):
                     raise protocol.ProtocolError("Could not verify the native agy login.", Exit.REFUSED,
                                                  "run agy login", reason="agy-login") from None
                 raise protocol.ProtocolError(str(exc), exc.code, exc.fix,
@@ -3578,22 +3594,8 @@ class Daemon:
         """
         return [{**row, **self.timers.metadata.get(row["lane_id"], {})} for row in self.store.lane_rows()]
 
-    def _check_agy_pin(self, args: protocol.SubmitArgs, *, network: bool = False) -> None:
-        if args.pinned_provider != "agy" and not str(args.pinned_lane or "").startswith("agy-"):
-            if not args.pinned_model:
-                return
-            try:
-                model = resolve_model(self.policy, args.pinned_model, note=False)
-            except PolicyError:
-                return  # The ordinary pin check supplies the unknown-model error.
-            if self.policy["models"][model]["provider"] != "agy":
-                return
-        job = {**vars(args), "network": network}
-        if not scheduler.agy_allowed(self.policy, job):
-            raise AdapterError(refusals.HANDLER_MESSAGES["agy-read-only"][0], reason="agy-read-only")
-
     def submit(self, args: protocol.SubmitArgs, *, turn: dict | None = None) -> dict:
-        self._check_agy_pin(args)
+        agy_pin = (args.pinned_provider or args.pinned_lane or args.pinned_model) and _check_agy_pin(self.policy, args)
         # Called on a filesystem worker, never on the socket reader pool.
         # `turn` is the dispatcher's own block (C-26.1); nothing else passes it.
         if (args.kind == "turn") != (turn is not None):
@@ -3744,6 +3746,11 @@ class Daemon:
                 # Only a regular file, never waiting in open(): a FIFO (or a device, which
                 # never ends) named here held this submit, `_submit_lock` and every submit after.
                 prompt = read_regular(Path(args.prompt_path).expanduser())
+                if agy_pin:
+                    from .adapters.agy import _copy
+                    self._adapter("agy")
+                    preview = attempt_dir(self.root, "0" * 32, 1) / "reading-00000000"
+                    _copy(Path(args.workdir).expanduser().absolute(), preview, prompt, validate_only=True)
                 try:
                     out = None
                     if args.out_path:
@@ -4914,7 +4921,8 @@ class Daemon:
             raise AdapterError("API-key home refused", fix="log this lane into a subscription account", reason="api-key-home")
 
     def _adapter(self, provider: str):
-        adapter = get_adapter(provider)
+        adapter = (get_adapter(provider, policy=self.policy, state_dir=self.root)
+                   if provider == "agy" else get_adapter(provider))
         environment = getattr(self, "_provider_environment", None)
         if environment is not None:
             adapter.provider_environment = environment
@@ -5091,7 +5099,7 @@ class Daemon:
                                    fix="send a message with message.submit", reason="turn-submit")
             submission = protocol.coerce_args(protocol.SubmitArgs, args)
             if args.get("network"):
-                self._check_agy_pin(submission, network=True)
+                _check_agy_pin(self.policy, submission, network=True)
                 # SubmitArgs has no network field. Keep the restriction across
                 # retries and roster changes in the job's durable exclusions.
                 submission.exclusions = [*submission.exclusions, "provider:agy"]
@@ -8386,6 +8394,11 @@ class Daemon:
         This is the process seam for tests. A normal return guarantees containment
         unless the durable probe record is quarantined; no secret enters a receipt.
         """
+        if lane.provider == "agy":
+            probe = self._adapter("agy").probe_status(lane, {})
+            self.timers._persist(lane, probe)
+            cls = {"ok": OutcomeClass.OK, "limited": OutcomeClass.LIMITED}.get(probe["status"], OutcomeClass.UNKNOWN)
+            return Outcome(cls, "agy usage", evidence={"usage_only": True})
         record = self._probe_record(holder)
         directory = Path(record["directory"])
         if not self._reusable_tmpdir(record.get("tmpdir")):
@@ -8398,8 +8411,6 @@ class Daemon:
         self._publish("probe-prompt", prompt, b"Reply with exactly OK. Do not use tools.\n")
         spec = self._spec(job, kind="probe", workdir=str(directory), prompt_path=str(prompt),
                           sandbox=Sandbox.READ_ONLY, full_access=False, out_path=None, mcp_servers=(), mcp_config=None)
-        if lane.provider == "agy":
-            spec = dataclasses.replace(spec, network=False)
         launch = adapter.build_launch(spec, holder, directory, lane, credential_env,
                                       model["id"], model.get("effort"), prompt,
                                       self._guard_override(adapter, lane, str(directory),
@@ -8471,7 +8482,7 @@ class Daemon:
             # C-11.4: on every way a probe completes, not only the one that
             # classified its receipt: recovery, an adapter that raised.
             outcome = dataclasses.replace(outcome, evidence={**outcome.evidence, "stopped": record["stopped"]})
-        if outcome.cls == OutcomeClass.LIMITED and outcome.closure is None:
+        if outcome.cls == OutcomeClass.LIMITED and outcome.closure is None and not outcome.evidence.get("usage_only"):
             outcome = dataclasses.replace(outcome, closure=Closure(
                 record["lane_id"], record["model_id"], after(3600), ClosureReason.PROVIDER_LIMIT,
                 ClockSource.GUESSED, None))
@@ -8502,7 +8513,7 @@ class Daemon:
                 self.store.add_reading(dataclasses.replace(reading, attempt_id=None))
             if outcome.closure:
                 self.store.add_closure(outcome.closure)
-            if outcome.cls == OutcomeClass.OK and self._identity_binds(outcome):
+            if outcome.cls == OutcomeClass.OK and not outcome.evidence.get("usage_only") and self._identity_binds(outcome):
                 # C-9.1, C-10.6: "this model was admitted on this lane" is a claim
                 # about the lane, and it is only true if the credential is its own.
                 self.store.add_reading(Reading(record["lane_id"], record["model_id"], "admission", None, None,
@@ -8514,7 +8525,7 @@ class Daemon:
                        (utcnow(), record["job_id"]))
         self._cleanup_probe_tmpdir(record)
         shutil.rmtree(record["directory"], ignore_errors=True)
-        if outcome.cls == OutcomeClass.OK:
+        if outcome.cls == OutcomeClass.OK and not outcome.evidence.get("usage_only"):
             self._record_answer(record["lane_id"], "probe")        # C-6.14: C-11.4's probe is a model turn
 
     def _recover_probes(self) -> None:
@@ -13609,6 +13620,8 @@ class Daemon:
             env.update(resolve_credential(lane.credential))
         except (AdapterError, OSError, subprocess.SubprocessError) as exc:
             self.log.debug("credential unavailable for %s: %s", lane_id, type(exc).__name__)
+        if lane.provider == "agy":
+            env["HOME"] = str(Path.home())
         return self._provider_environment.additions(lane.provider, env)
 
     def _saved_launch(self, a: dict) -> Launch:
@@ -14043,6 +14056,22 @@ class Daemon:
             outcome = self._restore_outcome(result["outcome"])
             attest_status = Attestation(result["attestation"]["status"]).value
             served_model = result["attestation"]["served_model"]
+
+        if lane.provider == "agy":
+            notice = outcome.evidence.get("agy_notice")
+            if notice == "hold":
+                outcome = dataclasses.replace(outcome, closure=Closure(
+                    lane.lane_id, "account", "9999-12-30T00:00:00Z", ClosureReason.OPERATOR_HOLD,
+                    ClockSource.REPORTED, hold_source("Google account restriction")))
+            else:
+                probe = adapter.probe_status(lane, {})
+                self.timers._persist(lane, probe)
+                if notice == "quota" and probe.get("account_key") in (None, lane.account_key):
+                    reset = probe.get("resets_at") or min(
+                        (r.resets_at for r in probe["readings"] if r.resets_at), default=None)
+                    outcome = dataclasses.replace(outcome, closure=Closure(
+                        lane.lane_id, "account", reset or after(3600), ClosureReason.PROVIDER_LIMIT,
+                        ClockSource.REPORTED if reset else ClockSource.GUESSED, "agy-notice"))
 
         def artifact(path: Path, role: str) -> dict | None:
             try:

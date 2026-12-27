@@ -21,7 +21,7 @@ def register(provider: str, factory: Callable[[], Adapter]) -> None:
         _factories[provider] = factory
 
 
-def get_adapter(provider: str) -> Adapter:
+def get_adapter(provider: str, *, policy=None, state_dir=None) -> Adapter:
     """C-12.1: construct the requested adapter only when it is needed."""
     with _lock:
         factory = _factories.get(provider)
@@ -42,4 +42,11 @@ def get_adapter(provider: str) -> Adapter:
     if factory is None:
         raise AdapterError(f"{provider} adapter has no constructor", code=1, reason="adapter-missing",
                            details={"provider": provider})
+    if provider == "agy":
+        pins = (policy or {}).get("providers", {}).get("agy", {})
+        if not all(pins.get(k) for k in ("binary", "version", "sha256")) or state_dir is None:
+            raise AdapterError("Set providers.agy.binary, providers.agy.version and providers.agy.sha256.",
+                               reason="agy-settings")
+        return factory(pins["binary"], expected_version=pins["version"],
+                       expected_sha256=pins["sha256"].lower(), state_dir=state_dir)
     return factory()

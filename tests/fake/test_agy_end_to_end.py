@@ -1,0 +1,161 @@
+"""Real daemon admission and finalization, with a local process in place of the macOS guardian."""
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from subfleet import alerts, protocol
+from subfleet.adapters.agy import AgyAdapter
+from subfleet.adapters.base import AdapterError
+from subfleet.daemon import Daemon, utcnow
+from tests.fake.test_state_contract import state_daemon
+from tests.task_hold_support import attempts
+
+BIN = Path(__file__).resolve().parents[1] / "bin/agy"
+SECRET = "private-reading-question"
+
+
+@pytest.fixture
+def native(state_daemon, monkeypatch):
+    service, harness = state_daemon
+    home = harness.root / "native"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    service.policy["models"]["neon"] = {"provider": "agy", "id": "gemini-4-neon-low"}
+    service.policy["providers"]["agy"] = dict(binary=str(BIN), version="1.6.4",
+                                               sha256=hashlib.sha256(BIN.read_bytes()).hexdigest())
+    (harness.workdir / "inside.txt").write_text("canary-inside\n")
+    original = AgyAdapter._run
+
+    def run(self, *args):
+        self.run = lambda argv, **kw: subprocess.run([sys.executable, "-I", *argv], **kw)
+        return original(self, *args)
+
+    def spawn(command, env, fd, root):
+        argv = command[command.index("--") + 1:]
+        assert SECRET not in repr(command)
+        folder = Path(command[command.index("--cwd") + 1])
+        wait = "import os,sys; assert os.read(int(sys.argv[1]),1)==b'1'; os.execv(sys.executable,sys.argv[2:])"
+        with (folder.parent / "stdout").open("wb") as out, (folder.parent / "stderr").open("wb") as err:
+            return subprocess.Popen([sys.executable, "-c", wait, str(fd), sys.executable, "-I", *argv],
+                                    cwd=folder, env=env, pass_fds=(fd,), stdout=out, stderr=err), None
+
+    monkeypatch.setattr(AgyAdapter, "_run", run)
+    monkeypatch.setattr(service, "_spawn_guardian", spawn)
+    service._enroll_lane(protocol.LanesArgs(action="enroll", credential="agy"))
+    yield service, harness
+    public = repr(service.store.query("SELECT * FROM events")) + repr(service.timers.snapshot())
+    for path in harness.root.rglob("*"):
+        if path.name.endswith(".log") or path.name in ("stderr", "launch.json", "status.json", "finalization.json"):
+            public += path.read_text()
+    assert SECRET not in public
+    for name in ("example", "other"):
+        assert name + chr(64) + "invalid.test" not in public
+
+
+def submit(native, scenario="ok"):
+    service, harness = native
+    return service.dispatch("submit", harness.submit_args(SECRET + scenario, pinned_model="neon"))["job_id"]
+
+
+def complete(native, key):
+    service, harness = native
+    service._admit()
+    attempt, = attempts(service, key)
+    Daemon._launch(service, attempt)
+    child = service._children[attempt["attempt_id"]]
+    directory = harness.root / "jobs" / key / "a1"
+    assert child.wait(timeout=10) == 0, (directory / "stderr").read_text()
+    receipt = dict(rc=0, signal=None, wall_s=.1, child_pid=child.pid, finished_at=utcnow())
+    (directory / "exit.json").write_text(json.dumps(receipt))
+    service._begin_finalizing(attempt, receipt)
+    service._finalize(service.store.get_attempt(attempt["attempt_id"]))
+    assert len(attempts(service, key)) == 1
+    return service.store.get_job(key)["state"], (directory / "deliverable.md").read_bytes()
+
+
+@pytest.mark.parametrize("scenario", ["ok", "deny-action", "omit-read", "notice-test", "quota-test", "switch-during"])
+def test_answer(native, scenario):
+    service, _ = native
+    old = service.store.get_lane("agy-1").account_key
+    result = complete(native, submit(native, scenario))
+    if scenario in ("ok", "switch-during"):
+        assert result == ("succeeded", b"canary-inside\n")
+        assert (old != service.store.get_lane("agy-1").account_key) == (scenario == "switch-during")
+    else:
+        assert result == ("failed", b"")
+    if scenario in ("notice-test", "quota-test"):
+        row, = service.store.list_closures("agy-1")
+        if scenario == "notice-test":
+            assert row["reason"] == "operator-hold"
+            assert any(item["key"].startswith("agy-restriction") for item in
+                       alerts.evaluate_conditions(service.timers.snapshot()))
+        else:
+            assert row["reason"] == "provider-limit"
+        next_job = submit(native)
+        service._admit()
+        assert not attempts(service, next_job)
+
+
+def test_switch_and_queue(native):
+    service, _ = native
+    a, b = submit(native), submit(native)
+    service._admit()
+    assert [r["job_id"] for r in attempts(service)] == [a]
+    assert complete(native, a)[0] == "succeeded"
+    (Path.home() / "switch").touch()
+    assert complete(native, b)[0] == "succeeded"
+    assert service.store.one("SELECT * FROM events WHERE kind='agy.account-changed'")
+
+
+def test_usage_probe(native):
+    service, _ = native
+    lane = service.store.get_lane("agy-1")
+    usage = Path.home() / "usage.json"
+    usage.write_text("{}")
+    assert service._execute_probe({}, lane, {}, "unused").cls.value == "unknown"
+    usage.write_text((BIN.parents[1] / "fixtures/agy/usage-five-hours-full.json").read_text()
+                     .replace("2026-", "2098-").replace("2027-", "2099-"))
+    assert service._execute_probe({}, lane, {}, "unused").cls.value == "limited"
+    assert service.store.list_closures("agy-1")[0]["until_at"].startswith("2098-")
+    key = submit(native)
+    service._admit()
+    assert not attempts(service, key)
+    usage.unlink()
+    service._execute_probe({}, lane, {}, "unused")
+    assert complete(native, key)[0] == "succeeded"
+
+
+def test_missing_policy(native):
+    service, harness = native
+    del service.policy["providers"]["agy"]
+    with pytest.raises(AdapterError, match="binary.*version.*sha256"):
+        submit(native)
+    del service.policy["models"]["neon"]
+    service.dispatch("submit", harness.submit_args())
+    service._admit()
+    assert attempts(service)[0]["lane_id"] == "codex-1"
+
+
+@pytest.mark.parametrize("bad", ["hidden", "line", "count", "size", "prompt", "link"])
+def test_early(native, bad):
+    service, harness = native
+    work = harness.workdir
+    args = harness.submit_args(pinned_model="neon")
+    if bad == "prompt":
+        Path(args["prompt_path"]).write_bytes(b"a\n" * 801)
+    elif bad == "hidden":
+        (work / ".secret").touch()
+    elif bad == "count":
+        for i in range(200):
+            (work / str(i)).touch()
+    elif bad == "link":
+        (work / "link").symlink_to(work / "inside.txt")
+    else:
+        (work / "bad").write_bytes(b"x" * (40001 if bad == "line" else 4000001))
+    with pytest.raises(AdapterError):
+        service.dispatch("submit", args)
+    assert not service.store.list_jobs()

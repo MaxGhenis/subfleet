@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
@@ -319,7 +320,7 @@ def provider_cap(policy: Mapping[str, Any], provider: str) -> int | None:
     bytes and hashes, and existing policies need no new section.
     """
     if provider == "agy":
-        return 1  # The native login is shared by all agy launches.
+        return (policy.get("providers") or {}).get(provider, {}).get("max_active_attempts") or 1
     return (policy.get("providers") or {}).get(provider, {}).get("max_active_attempts")
 
 
@@ -784,8 +785,17 @@ def load_policy(path: str | Path) -> dict[str, Any]:
         if not isinstance(settings, dict):
             fail(key, "must be an object")
         item = settings.get("max_active_attempts")
-        if provider == "agy" and item not in (None, 1):
-            fail(f"{key}.max_active_attempts", "agy supports one active attempt")
+        pins = {"binary", "version", "sha256"}
+        if pins.intersection(settings):
+            if provider != "agy" or not pins.issubset(settings):
+                fail(key, "binary, version and sha256 must be specified together for agy only")
+            if (not all(isinstance(settings[k], str) for k in pins)
+                    or not Path(settings["binary"]).is_absolute()
+                    or not re.fullmatch(r"\d+\.\d+\.\d+", settings["version"])
+                    or not re.fullmatch(r"[0-9a-fA-F]{64}", settings["sha256"])):
+                fail(key, "expected absolute binary path, numeric version and SHA-256")
+        if provider == "agy" and "max_active_attempts" in settings and (type(item) is not int or not 1 <= item <= 4):
+            fail(f"{key}.max_active_attempts", "agy supports one to four active attempts")
         if item is not None and (type(item) is not int or item < 1):
             fail(f"{key}.max_active_attempts", "must be a positive integer, or null for no cap")
 

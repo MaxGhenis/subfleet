@@ -12,7 +12,8 @@ from tests.task_hold_support import attempts, finish
 def enrolled(state_daemon, monkeypatch):
     service, harness = state_daemon
     service.policy["models"]["neon"] = {"provider": "agy", "id": "gemini-4-neon-high"}
-    service.policy["providers"]["agy"] = {"max_active_attempts": 1}
+    service.policy["providers"]["agy"] = {"binary": "/agy", "version": "1.6.4", "sha256": "0" * 64}
+    (harness.workdir / "inside.txt").write_text("read me")
 
     class Native:
         def enroll(self, credential):

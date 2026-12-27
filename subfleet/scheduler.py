@@ -1192,6 +1192,8 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
     identity = lane["lane_id"]
     reasons = []
     sandbox = _job_sandbox(policy, job)
+    if model["provider"] == "agy" and not policy.get("providers", {}).get("agy", {}).get("binary"):
+        reasons.append("Set providers.agy.binary, providers.agy.version and providers.agy.sha256.")
     if model["provider"] == "agy" and not agy_allowed(policy, job):
         reasons.append("agy accepts only fresh read-only dispatches")
     if job_needs_shell(policy, job) and not launch_has_shell(model["provider"], sandbox):
@@ -1199,6 +1201,8 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
     lane_readings = [row for row in readings if row["scope"] in ("account", model["id"])]
     measured_readings = [row for row in lane_readings
                          if fresh_provider(row, now=now, reading_ttl_s=caps["reading_ttl_s"])]
+    if model["provider"] == "agy" and any(row["utilization"] > .97 for row in measured_readings):
+        reasons.append("agy subscription below three percent")
     headroom = min((1 - row["utilization"] for row in measured_readings), default=None)
     admission = admission_settings(policy)
     ranking = ranking_usage(lane_readings, now=now, reading_ttl_s=caps["reading_ttl_s"], admission=admission)

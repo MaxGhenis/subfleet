@@ -94,6 +94,7 @@ def full_access_policy_fix(details: dict) -> str:
 
 HANDLER_MESSAGES: dict[str, tuple[str, str | None]] = {
     "no-review-model": ("No eligible review model is configured.", "configure a Codex or Claude reviewer"),
+    "agy-settings": ("Set providers.agy.binary, providers.agy.version and providers.agy.sha256.", None),
     "agy-login": ("Could not verify the native agy login.", "run agy login"),
     "agy-read-only": ("agy accepts only fresh read-only dispatches without shell, network, MCP or review.",
                       "choose a different provider for this job"),
