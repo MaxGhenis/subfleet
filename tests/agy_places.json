@@ -1,0 +1,163 @@
+[
+  {
+    "file": "subfleet/daemon.py",
+    "function": "_check_agy_pin",
+    "what": "Validate explicit native pins before submission.",
+    "why": "Other providers return before agy restrictions apply.",
+    "sha256": "4f5f0a66bf908bc10172a050031c7300b8a0acf80ff73f97ed4bf250bd74ad79"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "__init__",
+    "what": "Construct a dormant reader.",
+    "why": "No thread or adapter starts here.",
+    "sha256": "550998145b1cf1e6028c93287caf3040aa5e5e2281259fcd3accd55ff737a542"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "_enroll_lane_locked",
+    "what": "Serialize native enrollment, redact identity and store limits.",
+    "why": "The existing home and keychain paths still enroll directly.",
+    "sha256": "ae2f3f8867e5e978261eb292ef3c05a8365a937b8e27745572557fc99d1a201b"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "submit",
+    "what": "Validate reading material and request missing usage.",
+    "why": "Only native pins copy or request usage. A valid ordinary review chain has a model.",
+    "sha256": "fcbbc55aaa0f5c0b3a1c99f9d3c487a61507193ff864b0ea782b6e5160db70cc"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "_adapter",
+    "what": "Supply agy binary pins and state directory.",
+    "why": "Ordinary factories get the same provider argument.",
+    "sha256": "f6229a067d43bf4cec4e807605d2f74b9e614dd653197980c187b1a0b6d8f3b7"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "_launch_environment",
+    "what": "Withhold Google key names from every launch.",
+    "why": "Intentional environment restriction for both existing providers.",
+    "sha256": "a7e6c759e4b55bf9c4343fc3ebdd97e378e673d86134d571af454d6f7fd7638d"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "dispatch",
+    "what": "Remember network exclusions when agy models exist.",
+    "why": "The exclusion names only agy and leaves ordinary candidates eligible.",
+    "sha256": "424450313273d519935d2b4b7007f0ab52cf40043e17cf874310c26f73d14b3e"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "_recover_then_start_timers",
+    "what": "Start the reader for a configured native lane.",
+    "why": "It has no shared worker or lease.",
+    "sha256": "02fc9cab55638332659afde75911e667cc9a7cc94a762436af0c9508e30b02f9"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "_timer_turn",
+    "what": "Reject unsupported timer turns.",
+    "why": "Both original providers pass the guard.",
+    "sha256": "0c08af8876aaea39b8e7b3bf0f9eb7376a887dc0e24ea78a216828c2fd62cb8d"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "_launch_attempt",
+    "what": "Check the native launch and its closure before opening the gate.",
+    "why": "Only agy can set the closed flag or retry a changed fingerprint.",
+    "sha256": "ebc9777ff04a562f86b90d2bae7ac70bfcf32dbd9e94d508fd1f2532236e2ae7"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "_unlaunched",
+    "what": "Return a closed lane reservation uncharged.",
+    "why": "Existing callers leave lane_closed false.",
+    "sha256": "c7e607b355c1019560935ae8a7a265fe9be399180aed64585d4c216d0411763f"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "_relaunch_env",
+    "what": "Recover HOME for the native login.",
+    "why": "Only the native lane replaces HOME.",
+    "sha256": "071a3eeb740215f6f87a673cb0101e478b763fd07b0d0bd000999e27af45f0fb"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "_finalize",
+    "what": "Verify native evidence, persist a notice and request usage.",
+    "why": "The original adapter selection remains for both other providers.",
+    "sha256": "86d594205d376a64f704058764131148a48324a223a8b4d2543fa034ad63cfbb"
+  },
+  {
+    "file": "subfleet/daemon.py",
+    "function": "close",
+    "what": "Cancel and join the reader.",
+    "why": "No child or thread exists without enrollment or configured lanes.",
+    "sha256": "5ce91d203e52af6130d22f6b82db4285f63be3b4ab4959579788e59d358ebd57"
+  },
+  {
+    "file": "subfleet/timers.py",
+    "function": "_probe_lane",
+    "what": "Reject unsupported usage providers.",
+    "why": "Codex and Claude pass unchanged.",
+    "sha256": "826eb492de5411bb741d3386d3a8f6fc7f1fe9a8cf8f912566a1bcf0ee2ecec1"
+  },
+  {
+    "file": "subfleet/timers.py",
+    "function": "enrich_view",
+    "what": "Show native usage waits and the single slot.",
+    "why": "Only agy rows are updated.",
+    "sha256": "062f967aca5b30e9879a4932c8baf14d290d7d17d1822583e5aa702b17023c29"
+  },
+  {
+    "file": "subfleet/timers.py",
+    "function": "probe_cycle",
+    "what": "Exclude native lanes.",
+    "why": "The original two providers keep their order and executor.",
+    "sha256": "8bcfba8ffaf88be98ca6e7c9651301dea384bce8a1273c7da1a30101d8469933"
+  },
+  {
+    "file": "subfleet/scheduler.py",
+    "function": "agy_allowed",
+    "what": "Restrict native work to fresh read-only jobs.",
+    "why": "This predicate applies only to native models.",
+    "sha256": "22306faaf8b72deb5a11d8d350b237c330eba60024079c3a1ab50eb0c0347e51"
+  },
+  {
+    "file": "subfleet/scheduler.py",
+    "function": "eligible_models",
+    "what": "Filter ineligible native models.",
+    "why": "All other entries keep their original order.",
+    "sha256": "5d943e02b203fa164a8328dbfaf916992ab01fce4cf5bd8b629400d8ba371fe1"
+  },
+  {
+    "file": "subfleet/scheduler.py",
+    "function": "demand_models",
+    "what": "Match native eligibility for demand.",
+    "why": "Only agy names can be removed.",
+    "sha256": "f3497ff0bac7c8b181cf729571c40bce9c8c7acec23d46b2215fcf704f26b280"
+  },
+  {
+    "file": "subfleet/scheduler.py",
+    "function": "prepare",
+    "what": "Exclude agy from generic fallback and enforce eligibility.",
+    "why": "Other candidates keep their order.",
+    "sha256": "049b7b3ca4ddb0e8574a8b2c1181c57718ded0930f23ca8a9307d2cc42e6972e"
+  },
+  {
+    "file": "subfleet/scheduler.py",
+    "function": "judge_lane",
+    "what": "Require settings, both windows and one free slot.",
+    "why": "Native guards leave ordinary caps and evidence intact.",
+    "sha256": "269366134edcfdb4dab47d430d063d4a93ce98b0a3849e555b026aafff0c8bf5"
+  },
+  {
+    "file": "subfleet/scheduler.py",
+    "function": "probe_required",
+    "what": "Exclude native lanes from admission turns.",
+    "why": "Ordinary lane IDs never begin with agy-.",
+    "sha256": "cf0e4e60c53f447a669b3bc9b05933d89168f230d989285fc4bf525aa2861be1"
+  }
+]
