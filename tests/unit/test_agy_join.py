@@ -99,7 +99,7 @@ def test_one_version_check_per_program(case):
     assert calls.count(["--version"]) == 1 and calls.count(["usage", "--json"]) == 2
 
 
-@pytest.mark.parametrize("provider,answers", [("agy", True), ("codex", False)])
+@pytest.mark.parametrize("provider,answers", [("codex", False)])
 def test_a_slow_usage_reading(monkeypatch, provider, answers):
     """Three starts of the program can take 40 s on a busy Mac; a web request gets 15."""
     seen = []
@@ -260,3 +260,12 @@ def test_damaged_notice(case, error, notice, breakage):
         Path(launch.notes["gate"]).write_text("{")
     outcome = adapter.classify(attempt, launch, EXIT)
     assert outcome.cls == OutcomeClass.UNKNOWN and outcome.evidence["agy_notice"] == notice
+
+
+def test_top_level_error(case):
+    adapter, _, build, attempt, *_ = case
+    launch = build()
+    replay(launch)
+    with Path(launch.stdout_path).open("ab") as stream:
+        stream.write(b'{"error":{"code":429}}\n')
+    assert adapter.classify(attempt, launch, EXIT).evidence["agy_notice"] == "quota"

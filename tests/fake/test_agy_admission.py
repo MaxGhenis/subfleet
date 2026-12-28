@@ -90,6 +90,7 @@ def test_native_pin_is_refused_before_other_validation(enrolled, changes):
 
 def test_enrollment_discards_display_fields(state_daemon, monkeypatch):
     service, harness = state_daemon
+    service.policy["agy"] = dict(binary="/agy", version="1.6.4", sha256="0" * 64)
     class Native:
         def enroll(self, credential):
             return LaneInfo("agy:fixture", None, "private", (), identity="private", label="private")

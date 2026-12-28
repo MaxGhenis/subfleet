@@ -52,8 +52,8 @@ def test_version_only(tmp_path, monkeypatch):
         calls.append(argv)
         return 0, "1.6.4"
     monkeypatch.setattr(doctor, "_run", version)
-    assert "1.6.4" in str(doctor.check_provider("agy", root=tmp_path))
-    assert calls == [[str(tmp_path / "agy"), "--version"]]
+    assert "reader" in str(doctor.check_provider("agy", root=tmp_path))
+    assert not calls
 
 
 def test_doctor_discovers_installed_binary(tmp_path, monkeypatch):
@@ -61,7 +61,7 @@ def test_doctor_discovers_installed_binary(tmp_path, monkeypatch):
     monkeypatch.setattr(doctor.shutil, "which", lambda name: str(tmp_path / name) if name == "agy" else None)
     monkeypatch.setattr(doctor, "_run_full", lambda *a, **kw: (0, "1.6.4"))
     checks = {item["check"] for item in doctor.checks(tmp_path)}
-    assert {"PATH shadows for agy", "agy --version"} <= checks
+    assert "agy --version" not in checks
 
 
 def test_brief_and_login():

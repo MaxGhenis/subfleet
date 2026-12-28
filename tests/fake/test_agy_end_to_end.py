@@ -31,11 +31,8 @@ def native(state_daemon, monkeypatch):
     service.policy["agy"] = dict(binary=str(BIN), version="1.6.4",
                                                sha256=hashlib.sha256(BIN.read_bytes()).hexdigest())
     (harness.workdir / "inside.txt").write_text("canary-inside\n")
-    original = AgyAdapter._run
-
-    def run(self, *args):
-        self.run = lambda argv, **kw: subprocess.run([sys.executable, "-I", *argv], **kw)
-        return original(self, *args)
+    original = service.agy.run
+    monkeypatch.setattr(service.agy, "run", lambda argv, **kw: original([sys.executable, "-I", *argv], **kw))
 
     def spawn(command, env, fd, root):
         argv = command[command.index("--") + 1:]
@@ -46,7 +43,6 @@ def native(state_daemon, monkeypatch):
             return subprocess.Popen([sys.executable, "-c", wait, str(fd), sys.executable, "-I", *argv],
                                     cwd=folder, env=env, pass_fds=(fd,), stdout=out, stderr=err), None
 
-    monkeypatch.setattr(AgyAdapter, "_run", run)
     monkeypatch.setattr(service, "_spawn_guardian", spawn)
     service._enroll_lane(protocol.LanesArgs(action="enroll", credential="agy"))
     yield service, harness
@@ -76,6 +72,7 @@ def complete(native, key):
     (directory / "exit.json").write_text(json.dumps(receipt))
     service._begin_finalizing(attempt, receipt)
     service._finalize(service.store.get_attempt(attempt["attempt_id"]))
+    service.agy.pending.result(timeout=5)
     assert len(attempts(service, key)) == 1
     return service.store.get_job(key)["state"], (directory / "deliverable.md").read_bytes()
 
@@ -119,24 +116,26 @@ def test_usage_probe(native):
     lane = service.store.get_lane("agy-1")
     usage = Path.home() / "usage.json"
     usage.write_text("{}")
-    assert service._execute_probe({}, lane, {}, "unused").cls.value == "unknown"
+    assert service.agy.request().result(5) == "unknown"
+    service.agy.retry = None  # advance past the unknown backoff
     usage.write_text((BIN.parents[1] / "fixtures/agy/usage-five-hours-full.json").read_text()
                      .replace("2026-", "2098-").replace("2027-", "2099-"))
-    assert service._execute_probe({}, lane, {}, "unused").cls.value == "limited"
+    assert service.agy.request().result(5) == "limited"
     assert service.store.list_closures("agy-1")[0]["until_at"].startswith("2098-")
     key = submit(native)
     service._admit()
     assert not attempts(service, key)
     usage.write_text(USAGE)
-    service._execute_probe({}, lane, {}, "unused")
+    service.agy.request().result(5)
     assert complete(native, key)[0] == "succeeded"
 
 
 def test_missing_policy(native):
     service, harness = native
     del service.policy["agy"]
-    with pytest.raises(AdapterError, match="binary.*version.*sha256"):
-        submit(native)
+    key = submit(native)
+    service._admit()
+    assert service.store.get_job(key)["state"] == "waiting"
     del service.policy["models"]["neon"]
     service.dispatch("submit", harness.submit_args())
     service._admit()
@@ -170,7 +169,7 @@ def test_unknown_waits(native):
     (Path.home() / "usage.json").write_text("{}")
     key = submit(native)
     service._admit()
-    service.timers.wait_agy()
+    service.agy.pending.result(5)
     assert not attempts(service, key)
     assert service.store.get_job(key)["state"] == "waiting"
 
@@ -197,7 +196,7 @@ def test_hold_survives_switch(native):
         service.store.add_closure(Closure("agy-1", "account", "2098-01-01T00:00:00Z",
                                           reason, ClockSource.REPORTED, "fixture"))
     (Path.home() / "switch").touch()
-    service._execute_probe({}, lane, {}, "unused")
+    service.agy.request().result(5)
     active, = service.store.list_closures("agy-1", active_at=utcnow())
     assert active["reason"] == "operator-hold"
     changed = service.store.one("SELECT * FROM events WHERE kind='agy.account-changed'")
@@ -210,7 +209,7 @@ def test_notice_stays_until_reset(native):
     service, _ = native
     assert complete(native, submit(native, "quota-test"))[0] == "succeeded"
     lane = service.store.get_lane("agy-1")
-    service._execute_probe({}, lane, {}, "unused")
+    service.agy.request().result(5)
     assert service.store.list_closures("agy-1", active_at=utcnow())
 
 
@@ -222,7 +221,7 @@ def test_new_account_limit_before_launch(native):
     age_readings(service)
     key = submit(native)
     service._admit()
-    service.timers.wait_agy()
+    service.agy.pending.result(5)
     assert not attempts(service, key)
     assert service.store.list_closures("agy-1", active_at=utcnow())[0]["until_at"].startswith("2098-")
 
@@ -245,7 +244,7 @@ def test_usage_is_read_again_only_when_stale(native, monkeypatch):
     age_readings(service)
     second = submit(native)
     service._admit()
-    service.timers.wait_agy()
+    service.agy.pending.result(5)
     service._admit()
     assert len(attempts(service, second)) == 1 and len(seen) == 1
 
@@ -281,7 +280,7 @@ def test_unready(native, monkeypatch, reason):
 
     monkeypatch.setattr(AgyAdapter, "_account", fail)
     probe = service._adapter("agy").probe_status(lane, {})
-    timers._persist(lane, probe)
+    service.agy.persist(lane, probe)
     row, = build_status(timers.snapshot())["agy"]["lanes"]
     assert row["verdict"] == reason and not row["dispatchable"]
 
@@ -291,7 +290,7 @@ def test_unready(native, monkeypatch, reason):
 
     now += timedelta(seconds=600)
     assert not warnings()
-    timers._persist(lane, probe)
+    service.agy.persist(lane, probe)
     now += timedelta(seconds=1)
     assert reason in warnings()[0]["body"]
     assert "private" not in repr(warnings())
@@ -319,9 +318,9 @@ def test_unknown_switch_and_stale_writer(native):
     lane = service.store.get_lane("agy-1")
     service.store.add_closure(Closure("agy-1", "account", "2098-01-01T00:00:00Z",
                                       ClosureReason.PROVIDER_LIMIT, ClockSource.REPORTED, "agy-notice"))
-    service.timers._persist(lane, dict(account_key="new", status="unknown"))
+    service.agy.persist(lane, dict(account_key="new", status="unknown"))
     assert not service.store.list_closures("agy-1", active_at=utcnow())
-    service.timers._persist(lane, dict(account_key="stale", status="limited", limit_reached=True))
+    service.agy.persist(lane, dict(account_key="stale", status="limited", limit_reached=True))
     assert service.store.get_lane("agy-1").account_key == "new"
     assert not service.store.list_closures("agy-1", active_at=utcnow())
 
@@ -339,6 +338,8 @@ def test_notice_time(native, monkeypatch, reported):
     reset = "2097-02-01T12:34:56Z" if reported else None
     monkeypatch.setattr(AgyAdapter, "probe_status", lambda *a: dict(
         status="unknown", readings=(), resets_at=reset))
+    with service.store.transaction("test.reset") as tx:
+        tx.execute("UPDATE readings SET resets_at=? WHERE lane_id='agy-1'", (reset,))
     before = datetime.fromisoformat(utcnow()).timestamp()
     assert complete(native, submit(native, "quota-test"))[0] == "succeeded"
     closure, = service.store.list_closures("agy-1", active_at=utcnow())
@@ -354,10 +355,8 @@ def test_usage_is_no_turn(native, monkeypatch):
     service, harness = native
     key = submit(native)
     lane = service.store.get_lane("agy-1")
-    outcome = service._execute_probe({}, lane, {}, "unused")
     monkeypatch.setattr(service, "_record_answer", lambda *a: pytest.fail("usage counted as answer"))
-    service._finish_probe(dict(job_id=key, lane_id="agy-1", model_id="neon",
-                               holder="unused", directory=str(harness.root / "unused-probe")), outcome)
+    assert service.agy.request().result(5) == "ok"
     assert not service.store.one("SELECT 1 FROM readings WHERE lane_id='agy-1' AND window='admission'")
 
 
@@ -369,7 +368,7 @@ def test_timer_skips_busy(native, monkeypatch):
     seen = []
     monkeypatch.setattr(AgyAdapter, "probe_status", lambda *a: seen.append(1) or {"status": "unknown"})
     service.timers.probe_cycle()
-    service.timers.wait_agy()
+    service.agy.request().result(5)
     assert not seen
 
 
@@ -386,11 +385,11 @@ def test_stop_during_read(native, monkeypatch):
         return {"status": "unknown"}
 
     monkeypatch.setattr(AgyAdapter, "probe_status", hang)
-    service.timers.request_agy(service.store.get_lane("agy-1"))
+    service.agy.request()
     try:
         assert entered.wait(2)
         started = time.monotonic()
-        service.timers.stop()
+        service.agy.close()
         assert time.monotonic() - started < 1
     finally:
         release.set()

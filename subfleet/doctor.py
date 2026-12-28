@@ -402,6 +402,8 @@ def check_continuation_models(root: Path) -> dict[str, Any]:
 
 
 def check_provider(binary: str, *, root: Path | None = None) -> dict[str, Any]:
+    if binary == "agy":
+        return row("agy version", UNKNOWN, "The agy reader checks the pinned version.", "check agy status")
     found = shutil.which(binary)
     if found is None:
         return row(f"{binary} --version", FAIL, f"{binary} is not on PATH",
@@ -825,7 +827,7 @@ def _with_fix(row: dict[str, Any]) -> dict[str, Any]:
 
 def checks(root: Path, *, live: bool = False,
            settings: Path | None = None) -> list[dict[str, Any]]:
-    providers = ("claude", "codex", "agy") if shutil.which("agy") else ("claude", "codex")
+    providers = ("claude", "codex")
     rows = [
         check_compat_table(),
         check_hook_entries(settings),

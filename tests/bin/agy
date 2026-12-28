@@ -12,6 +12,12 @@ if args == ["--version"]:
 elif args == ["login", "--status"]:
     print(("other" if (home / "switch").exists() else "example") + chr(64) + "invalid.test")
 elif args == ["usage", "--json"]:
+    if (home / "hang").exists():
+        import time
+        import os
+        (home / "pid").write_text(str(os.getpid()))
+        while (home / "hang").exists():
+            time.sleep(.01)
     usage = home / "usage.json"
     print((usage if usage.exists() else fixtures / "usage.json").read_text())
 else:

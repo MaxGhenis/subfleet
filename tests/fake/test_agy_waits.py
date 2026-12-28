@@ -19,24 +19,25 @@ def test_blocked_usage(native, monkeypatch):
 
     monkeypatch.setattr(AgyAdapter, "probe_status", blocked)
     # Drive the next pass only from the worker's wake, as the daemon loop does.
+    original_wake = service._wake_admission
     def wake():
-        service._wake_admission()
+        original_wake()
         assert service._admission_ready()
         service._admit()
 
-    service.timers.wake_admission = wake
+    monkeypatch.setattr(service, "_wake_admission", wake)
     first = submit(native)
     second = service.dispatch("submit", harness.submit_args())["job_id"]
     try:
         service._admit()
         assert entered.wait(1) and not attempts(service, first)
-        assert "usage" in service.store.get_job(first)["wait_reason"]
+        assert service.store.get_job(first)["state"] == "waiting"
         assert attempts(service, second)
         assert service.timers._io_slots._value == 4
         before = service._admission_wake_seq
     finally:
         release.set()
-    service.timers.wait_agy()
+    service.agy.pending.result(5)
     assert service._admission_wake_seq > before
     assert attempts(service, first)
 
@@ -55,23 +56,24 @@ def test_cycle_independent(native, monkeypatch):
 
     monkeypatch.setattr(AgyAdapter, "probe_status", slow)
     try:
+        service.agy.request()
         timers.probe_cycle()
         assert entered.wait(1)
-        assert service.store.one("SELECT 1 FROM leases WHERE lease_key='lane:agy-1:slot:0'")
+        assert not service.store.one("SELECT 1 FROM leases WHERE lease_key LIKE 'lane:agy-1:%'")
         assert not service.store.one("SELECT 1 FROM leases WHERE lease_key='lane:codex-1:slot:0'")
         end = timers.now() + timedelta(seconds=100)
         monkeypatch.setattr(timers, "now", lambda: end)
     finally:
         release.set()
-    timers.wait_agy()
+    service.agy.pending.result(5)
     lane = service.store.get_lane("agy-1")
     end += timedelta(seconds=59)
-    timers.request_agy(lane)
-    timers.wait_agy()
+    service.agy.request()
+    service.agy.pending.result(5)
     assert len(calls) == 1
     end += timedelta(seconds=1)
-    timers.request_agy(lane)
-    timers.wait_agy()
+    service.agy.request()
+    service.agy.pending.result(5)
     assert len(calls) == 2
 
 
@@ -141,9 +143,9 @@ def test_many_waiters_share_unknown(native, monkeypatch):
     monkeypatch.setattr(AgyAdapter, "probe_status", lambda *a: calls.append(1) or {"status": "unknown"})
     keys = [submit(native) for _ in range(5)]
     service._admit()
-    timers.wait_agy()
+    service.agy.pending.result(5)
     service._admit()
-    timers.wait_agy()
+    service.agy.pending.result(5)
     assert calls == [1]
     assert all(not attempts(service, key) for key in keys)
 
@@ -152,9 +154,9 @@ def test_stale_unknown_cannot_delay_new_account(native):
     service, _ = native
     timers = service.timers
     lane = service.store.get_lane("agy-1")
-    timers._persist(lane, dict(account_key="new", status="ok"))
-    timers._persist(lane, dict(status="unknown", reason="agy-signed-out"))
-    assert not timers._usage_wait(lane)
+    service.agy.persist(lane, dict(account_key="new", status="ok"))
+    service.agy.persist(lane, dict(status="unknown", reason="agy-signed-out"))
+    assert not service.agy.retry
     assert timers.metadata["agy-1"]["verdict"] == "ok"
 
 

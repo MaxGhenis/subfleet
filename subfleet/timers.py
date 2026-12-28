@@ -51,8 +51,6 @@ class Timers:
         from .alerts import Alerts
         self.store, self.root, self.policy = store, Path(root), policy
         self.turn, self.adapter_factory = turn, adapter_factory
-        if adapter_factory is get_adapter:
-            self.adapter_factory = lambda name: get_adapter(name, policy=self.policy, state_dir=self.root)
         # D-ENV1: the names this kit's own launches withhold. The daemon supplies
         # its own (`Daemon._withheld_references`), which add the hooks of the
         # lanes.json rows startup ignored (review r1 of #248, P3-1); without it,
@@ -92,9 +90,6 @@ class Timers:
         self._running = set()
         self.active_holders = set()
         self._probe_holders = {}
-        self._agy = ThreadPoolExecutor(max_workers=4, thread_name_prefix='subfleet-agy')
-        self._agy_reads = {}
-        self.wake_admission = None
         self._due = {}
         self._io_busy = set()
         self._io_slots = threading.BoundedSemaphore(4)
@@ -556,7 +551,6 @@ class Timers:
         with self._lock:
             self.cancel.set()
         self._cycles.shutdown(wait=True, cancel_futures=True)
-        self._agy.shutdown(wait=True, cancel_futures=True)
         self._lanes.shutdown(wait=True, cancel_futures=True)
         self._mirror.shutdown(wait=True, cancel_futures=True)
         self._cards.shutdown(wait=True, cancel_futures=True)
@@ -653,7 +647,7 @@ class Timers:
             self.active_holders.discard(holder)
 
     def _turn(self, lane, purpose, holder, timeout):
-        if lane.provider == 'agy' or not self.turn:
+        if not self.turn:
             return Outcome(OutcomeClass.UNKNOWN, 'guardian turn unavailable')
         return self.turn(lane, purpose, holder, cancel=self.cancel, deadline=time.monotonic() + timeout)
 
@@ -662,7 +656,7 @@ class Timers:
         # too: four outstanding reads maximum, one per home, no late DB writes.
         key = lane.lane_id
         with self._lock:
-            if key in self._io_busy or (lane.provider != 'agy' and not self._io_slots.acquire(blocking=False)):
+            if key in self._io_busy or not self._io_slots.acquire(blocking=False):
                 raise TimeoutError("probe reader still occupied")
             self._io_busy.add(key)
         done, values = threading.Event(), []
@@ -678,53 +672,16 @@ class Timers:
             finally:
                 with self._lock:
                     self._io_busy.discard(key)
-                if lane.provider != 'agy':
-                    self._io_slots.release()
+                self._io_slots.release()
                 done.set()
         threading.Thread(target=self._run_worker, args=(read,), daemon=True, name='subfleet-usage-read').start()
-        # agy's usage comes from a program that starts anew for each question, not from one web request.
-        deadline = time.monotonic() + min(65 if lane.provider == 'agy' else 15,
-                                          self.policy.get('caps', {}).get('probe_timeout_s', 60))
+        deadline = time.monotonic() + min(15, self.policy.get('caps', {}).get('probe_timeout_s', 60))
         while not done.wait(.02):
             if self.cancel.is_set() or time.monotonic() >= deadline:
                 raise TimeoutError("usage deadline")
         if isinstance(values[0], BaseException):
             raise values[0]
         return values[0]
-
-    def request_agy(self, lane):
-        with self._lock:
-            prior = self._agy_reads.get(lane.lane_id)
-            if self.cancel.is_set() or (prior and not prior.done()) or self._usage_wait(lane):
-                return
-            self._agy_reads[lane.lane_id] = self._agy.submit(self._run_worker, self._read_agy, lane)
-
-    def wait_agy(self):
-        with self._lock:
-            pending = list(self._agy_reads.values())
-        for future in pending:
-            future.result(timeout=5)
-
-    def _read_agy(self, lane):
-        if self.cancel.is_set() or lane.lane_id in self._io_busy:
-            return
-        holder = self._reserve(lane, 'probe')
-        if not holder:
-            return
-        try:
-            lane = self.store.get_lane(lane.lane_id)
-            try:
-                probe = self._read_probe(self.adapter_factory('agy'), lane, {})
-            except TimeoutError:
-                probe = {'status': 'unknown', 'readings': (), 'reason': 'agy-slow'}
-            except Exception:
-                probe = {'status': 'unknown', 'readings': ()}
-            if not self.cancel.is_set():
-                self._persist(lane, probe)
-        finally:
-            self._release(holder)
-        if self.wake_admission and not self.cancel.is_set():
-            self.wake_admission()
 
     def _probe_lane(self, lane):
         if lane.provider not in ('codex', 'claude'):
@@ -959,16 +916,9 @@ class Timers:
         status = probe.get('status', 'unknown')
         outcome = probe.get('outcome')
         readings = tuple(Reading(**r) if isinstance(r, dict) else r for r in probe.get('readings', ()))
-        if lane.provider == 'agy':
-            reason = probe.get('reason')
-            probe = {k: probe[k] for k in ('status', 'limit_reached', 'readings', 'account_key') if k in probe}
-            numeric = [r for r in readings if r.label == ReadingLabel.PROVIDER and r.utilization is not None]
-            if numeric and status in ('limited', 'ok'):
-                probe['limit_reached'] = any(r.utilization > .97 for r in numeric)
-                status = probe['status'] = 'limited' if probe['limit_reached'] else 'ok'
         meta = {k: v for k, v in probe.items() if k not in ('readings', 'outcome', 'account_key', 'detail')}
         actual_account = probe.get('account_key')
-        if lane.provider != 'agy' and actual_account and actual_account != lane.account_key:
+        if actual_account and actual_account != lane.account_key:
             readings = ()
             meta['identity_status'] = 'mismatch'
             meta['observed_account_key'] = actual_account
@@ -987,32 +937,9 @@ class Timers:
         meta['probe_status'] = status
         meta['verdict'] = {'ok': 'ok', 'auth-dead': 'auth-dead', 'revoked': 'auth-revoked',
                            'expired-token': 'auth-suspect'}.get(status, status)
-        if lane.provider == 'agy' and status == 'unknown':
-            safe = ('agy-signed-out', 'agy-slow', 'agy-version', 'agy-command', 'agy-settings',
-                    'agy-accounts', 'agy-hooks', 'agy-salt', 'agy-salt-file')
-            meta['verdict'] = reason if reason in safe else 'agy-usage'
-            meta['agy_unknown_since'] = previous.get('agy_unknown_since') or self.now().isoformat()
-        if lane.provider != 'agy' and status != 'identity-mismatch' and releases:
+        if status != 'identity-mismatch' and releases:
             self.actions.settle_by_usage(lane.lane_id, probe, now=self.now())
-        with self.store.transaction('timer.probe', lane_id=lane.lane_id) as tx:
-            if lane.provider == 'agy':
-                current = self.store.get_lane(lane.lane_id)
-                if current.account_key != lane.account_key:
-                    return
-                if status not in ('ok', 'limited'):
-                    data = {'next_read_at': (self.now() + timedelta(seconds=60)).isoformat(),
-                            'status': status}
-                    self.store.add_event('timer.usage-backoff', lane_id=lane.lane_id, data=data)
-                    self._usage_backoff[lane.lane_id] = data
-                if actual_account and actual_account != current.account_key:
-                    with self.store.transaction('agy.account-changed', lane_id=lane.lane_id,
-                                                data={'old': current.account_key, 'new': actual_account}):
-                        tx.execute("UPDATE lanes SET account_key=?,updated_at=? WHERE lane_id=?",
-                                   (actual_account, at, lane.lane_id))
-                    tx.execute("DELETE FROM readings WHERE lane_id=?", (lane.lane_id,))
-                    tx.execute("UPDATE closures SET released_at=? WHERE lane_id=? "
-                               "AND reason='provider-limit' AND released_at IS NULL", (at, lane.lane_id))
-
+        with self.store.transaction('timer.probe', lane_id=lane.lane_id):
             if status in ('auth-dead', 'identity-mismatch'):
                 self.store.update_lane(lane.lane_id, enabled=0)
             for reading in readings:
@@ -1024,18 +951,14 @@ class Timers:
             if status != 'identity-mismatch' and outcome and outcome.closure and not override:
                 self.store.add_closure(outcome.closure)
             if status != 'identity-mismatch' and (probe.get('limit_reached') is True or status == 'limited') and not override:
-                limiting = readings if lane.provider != 'agy' else [r for r in numeric if r.utilization > .97]
-                reset = max((r.resets_at for r in limiting if r.resets_at), default=None)
+                reset = max((r.resets_at for r in readings if r.resets_at), default=None)
                 self.store.add_closure(Closure(lane.lane_id, 'account', reset or iso(self.now() + timedelta(hours=1)),
-                    ClosureReason.PROVIDER_LIMIT, ClockSource.REPORTED if reset else ClockSource.GUESSED,
-                    'agy-usage' if lane.provider == 'agy' else 'wham'))
+                    ClosureReason.PROVIDER_LIMIT, ClockSource.REPORTED if reset else ClockSource.GUESSED, 'wham'))
             elif status == 'ok' and probe.get('limit_reached') is False and releases:
                 # Release only after real server evidence of a reset, not absence of numbers.
                 if any(r.label == ReadingLabel.PROVIDER and r.utilization is not None and r.utilization < 1 for r in readings):
                     with self.store.transaction('closure.reset') as tx:
-                        tx.execute("UPDATE closures SET released_at=? WHERE lane_id=? AND scope='account' "
-                                   "AND reason='provider-limit' AND released_at IS NULL "
-                                   "AND (source_event IS NOT 'agy-notice' OR until_at<=?)", (at, lane.lane_id, at))
+                        tx.execute("UPDATE closures SET released_at=? WHERE lane_id=? AND scope='account' AND reason='provider-limit' AND released_at IS NULL", (at, lane.lane_id))
             self.store.add_event('timer.verdict', lane_id=lane.lane_id, data=meta)
         self._set_verdict(lane.lane_id, meta)
 
@@ -1121,19 +1044,18 @@ class Timers:
             # C-6.4: no count caps unless the policy sets them; C-10.3: the desktop
             # login's lane is dispatchable while Claude Code is not using it.
             slot_cap = lane_slot_cap(caps, bool(measured) and not override)
-            row['dispatchable'] = bool(headroom_ok and row['enabled'] and row['owner'] == 'v2' and not capacity.desktop_excluded(row) and
+            row['dispatchable'] = bool((headroom_ok or row['provider'] == 'agy') and row['enabled'] and row['owner'] == 'v2' and not capacity.desktop_excluded(row) and
                                        not row['closures'] and row.get('revoked_epoch') is None and row.get('probe_status') not in ('auth-dead', 'revoked', 'expired-token', 'no-auth') and
                                        row['lane_id'] not in view.get('unavailable_lanes', {}) and
                                        (slot_cap is None or row['in_flight'] < slot_cap) and
                                        not full)
-            if row['provider'] == 'agy':
-                pins = self.policy.get('agy', {})
-                if not all(pins.get(k) for k in ('binary', 'version', 'sha256')):
-                    row.update(dispatchable=False, verdict='agy-settings')
-                elif row.get('agy_unknown_since'):
-                    row['dispatchable'] = False
-                elif any(r['utilization'] > .97 for r in measured):
-                    row.update(dispatchable=False, verdict='limited')
+            if row["provider"] == "agy":
+                from .agy_reader import waiting
+                reason = waiting(row, row["readings"], self.now())
+                if not self.policy.get("agy"):
+                    row["verdict"], reason = "agy-settings", "agy settings missing"
+                if reason or row["in_flight"]:
+                    row.update(dispatchable=False, wait_reason=reason or "agy job in progress")
         return view
 
     def probe_cycle(self):
@@ -1153,13 +1075,8 @@ class Timers:
             self.cancel.wait(wait)
         if self.cancel.is_set():
             return
-        futures = []
-        for lane in self.store.list_lanes():
-            if lane.enabled and lane.owner == 'v2':
-                if lane.provider == 'agy':
-                    self.request_agy(lane)
-                else:
-                    futures.append(self._lanes.submit(self._run_worker, self._probe_lane, lane))
+        futures = [self._lanes.submit(self._run_worker, self._probe_lane, lane) for lane in self.store.list_lanes()
+                   if lane.enabled and lane.owner == 'v2' and lane.provider != 'agy']
         # Every holder this cycle took is released, whatever raised: one lane's
         # failure must not leave another lane's `slot:0` held until a restart
         # (review of PR #72). All homes heal before any cycle reading or verdict

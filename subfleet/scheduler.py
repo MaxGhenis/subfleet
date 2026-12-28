@@ -1192,8 +1192,12 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
     identity = lane["lane_id"]
     reasons = []
     sandbox = _job_sandbox(policy, job)
-    if model["provider"] == "agy" and not policy.get("agy", {}).get("binary"):
-        reasons.append("Set agy.binary, agy.version and agy.sha256.")
+    if model["provider"] == "agy":
+        from .agy_reader import waiting
+        if not all(policy.get("agy", {}).get(k) for k in ("binary", "version", "sha256")):
+            reasons.append("agy settings missing")
+        elif reason := waiting(lane, readings, now):
+            reasons.append(reason)
     if model["provider"] == "agy" and not agy_allowed(policy, job):
         reasons.append("agy accepts only fresh read-only dispatches")
     if job_needs_shell(policy, job) and not launch_has_shell(model["provider"], sandbox):
@@ -1201,8 +1205,8 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
     lane_readings = [row for row in readings if row["scope"] in ("account", model["id"])]
     measured_readings = [row for row in lane_readings
                          if fresh_provider(row, now=now, reading_ttl_s=caps["reading_ttl_s"])]
-    if model["provider"] == "agy" and any(row["utilization"] > .97 for row in measured_readings):
-        reasons.append("agy subscription below three percent")
+    if model["provider"] == "agy":
+        measured_readings = [r for r in lane_readings if fresh_provider(r, now=now, reading_ttl_s=900)]
     headroom = min((1 - row["utilization"] for row in measured_readings), default=None)
     admission = admission_settings(policy)
     ranking = ranking_usage(lane_readings, now=now, reading_ttl_s=caps["reading_ttl_s"], admission=admission)
@@ -1256,7 +1260,7 @@ def judge_lane(setup: Mapping[str, Any], short: str, lane: Mapping[str, Any],
         detail["slot_block"] = unavailable[identity]
     if capacity_blocks(setup, short) or (slot_cap is not None and in_flight >= slot_cap) or detail.get("slot_block"):
         reasons.append("no-slot")
-    if any(row["utilization"] >= 1 - setup["floor"] for row in measured_readings):
+    if model["provider"] != "agy" and any(row["utilization"] >= 1 - setup["floor"] for row in measured_readings):
         reasons.append("below-floor")
     # C-11.7: a model that is not reserved may only spend a lane's slack above
     # what the reserved model could still use of the shared weekly window.
@@ -1727,7 +1731,7 @@ def probe_required(decision: Decision, job: Any) -> bool:
     """
     job = _row(job)
     authorization_reason = _unmeasured_reserve_reason(job)
-    if not decision.chosen_lane:
+    if not decision.chosen_lane or decision.chosen_lane.startswith("agy-"):
         return False
     if authorization_reason:
         evaluation = next((row for row in decision.evaluations

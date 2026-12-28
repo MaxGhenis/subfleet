@@ -510,7 +510,7 @@ def build_status(snapshot: Mapping[str, Any], *, now: str | datetime | None = No
                           "app_shadowed": bool(lane.get("app_shadowed", False)),
                           "reset_credits_remaining": credit_count})
         elif lane["provider"] == "agy":
-            agy.append({**common, "windows": windows})
+            agy.append({**common, "windows": windows, "wait_reason": lane.get("wait_reason")})
         elif lane["provider"] == "claude":
             probe: dict[str, Any] = {"status": verdict}
             live: dict[str, Any] = {"source": verdict, "stale": False}

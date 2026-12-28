@@ -404,6 +404,8 @@ def status(view: Mapping[str, Any]) -> str:
             (f"credential-refused={lane.get('credential_ref')}",
              lane.get("credential_kind") == "env" and refused_reference(lane.get("credential_ref"))),
         ) if enabled]
+        if lane["provider"] == "agy" and lane.get("wait_reason"):
+            flags.append(lane["wait_reason"])
         if lane.get("probe_state"):
             flags.append(f"probe={_label(lane['probe_state'])}")
         weekly = [row["resets_at"] for row in lane["readings"]

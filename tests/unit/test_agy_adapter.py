@@ -66,6 +66,7 @@ def case(tmp_path, monkeypatch):
                          now=lambda: NOW, run=run, diagnostics=DIAGNOSTICS)
 
     def launch(model=MODEL, effort=None, guard=None, **changes):
+        agy._verified.add((adapter.sha256, adapter.version))
         return adapter.build_launch(replace(job, **changes), "a", attempt, lane, {"TOKEN": "no"},
                                     model, effort, prompt, guard)
 
@@ -121,7 +122,7 @@ def test_pins(case):
     adapter, lane, launch, _, _, calls, _ = case
     adapter.version = "1.6.5"
     with pytest.raises(AdapterError, match="1.6.5.*1.6.4"):
-        launch()
+        adapter.enroll(lane.credential)
     adapter.sha256 = "0" * 64
     with pytest.raises(AdapterError, match="SHA-256"):
         adapter.enroll(lane.credential)
@@ -217,7 +218,7 @@ def test_ranges_and_private_attempts(case):
 def test_launch_and_answer(case):
     adapter, lane, build, attempt, _, calls, env = case
     launch = build()
-    assert calls == [["--version"]]
+    assert not calls
     assert launch.env_add == env and {"LEAK", "TOKEN"} <= set(launch.env_remove)
     folder = Path(launch.cwd)
     settings = {"useG1Credits": False, "allowNonWorkspaceAccess": False, "permissions": {

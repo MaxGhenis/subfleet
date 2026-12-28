@@ -1,5 +1,12 @@
 # Migration and cutover
 
+## Antigravity policy
+
+Move `providers.agy` to the top level as `agy`. Keep only `binary` (an absolute
+path), `version` and `sha256`. Remove `max_active_attempts` for Antigravity.
+Its native login has one slot. The daemon checks the pinned file and version
+when it reads usage. A changed binary leaves jobs waiting for verification.
+
 ## Schema 16
 
 The first upgrade saves a checked version 15 database next to the store as
@@ -8,9 +15,10 @@ On macOS the upgrade tries a file clone first. A full copy needs room for
 the database plus 5 GiB. An existing copy is checked and never overwritten.
 
 An interrupted copy can leave `state.sqlite3.before-v16-staging` beside the
-store. The next upgrade removes just the unfinished regular copy and its
-staging folder. Unexpected contents stop the upgrade and the error names
-the folder to inspect. The upgrade also checks that the lanes table has
+store. The next upgrade removes the unfinished regular copy, its SQLite
+side files with suffixes `-wal` and `-shm`, and the empty staging folder.
+Unexpected contents stop the upgrade and the error names the folder to
+inspect. The upgrade also checks that the lanes table has
 exactly one recognized provider constraint before publishing the copy.
 
 To go back, stop all writers and set aside the version 16 database together

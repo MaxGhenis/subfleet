@@ -1374,7 +1374,8 @@ class Daemon:
         self.timers = Timers(self.store, self.root, self.policy, turn=self._timer_turn, adapter_factory=self._adapter,
                              deliver=self._timer_notice, demand=self._reset_demand,
                              references=self._withheld_references)
-        self.timers.wake_admission = self._wake_admission
+        from .agy_reader import Reader
+        self.agy = Reader(self)
         # C-23.16 (f): the policy is read once, here; say what it means for resets.
         resets = self.timers.actions.describe()
         self.log.info("reset credits: automatic redemption %s; no-reset marker %s",
@@ -1680,11 +1681,13 @@ class Daemon:
                         adapter._runner = enrollment_runner(
                             adapter._runner, lambda argv, **kwargs: self._enrollment_turn(
                                 existing['lane_id'], enrollment_holder, argv, **kwargs))
-                info = adapter.enroll(credential)
                 if credential.provider == "agy":
+                    info = self.agy.request((adapter, credential)).result(timeout=65)
                     if "@" in info.account_key:
                         raise AdapterError(refusals.HANDLER_MESSAGES["agy-login"][0], reason="agy-login")
                     info = dataclasses.replace(info, label=None, identity=None, home=None)
+                else:
+                    info = adapter.enroll(credential)
             except AdapterError as exc:
                 if credential.provider == "agy" and exc.reason not in ("adapter-missing", "agy-settings"):
                     raise protocol.ProtocolError("Could not verify the native agy login.", Exit.REFUSED,
@@ -3378,15 +3381,6 @@ class Daemon:
         `auth-dead` is the lane's (it disables the lane, C-23.44) and its answer proves
         the lane. Then a second `auth-dead` on a proven lane points at the job."""
         try:
-            # Enrollment and finalization both supply measured windows.
-            if decision.chosen_lane and decision.chosen_lane.startswith("agy-"):
-                if self.timers.metadata.get(decision.chosen_lane, {}).get("agy_unknown_since"):
-                    return True
-                ttl = self.policy["caps"]["reading_ttl_s"]
-                now = datetime.now(timezone.utc)
-                fresh = {row["window"] for row in self.store.list_readings(decision.chosen_lane)
-                         if capacity.fresh_provider(row, now=now, reading_ttl_s=ttl)}
-                return not {"five_hour", "seven_day"} <= fresh
             if scheduler.probe_required(decision, job):
                 return True
         except ROUTE_ERRORS as exc:
@@ -3764,9 +3758,9 @@ class Daemon:
                 prompt = read_regular(Path(args.prompt_path).expanduser())
                 if agy_pin:
                     from .adapters.agy import _copy
-                    self._adapter("agy")
                     preview = attempt_dir(self.root.resolve(), ids.job_id("x" * ids.JOB_ID_SLUG_MAX), 1) / "reading-00000000"
                     _copy(Path(args.workdir).expanduser().absolute(), preview, prompt, validate_only=True)
+                    self.agy.refresh_if_stale()
                 try:
                     out = None
                     if args.out_path:
@@ -5114,7 +5108,7 @@ class Daemon:
                 raise AdapterError("conversation turns are created by the daemon, not submitted", code=7,
                                    fix="send a message with message.submit", reason="turn-submit")
             submission = protocol.coerce_args(protocol.SubmitArgs, args)
-            if args.get("network"):
+            if args.get("network") and any(m["provider"] == "agy" for m in self.policy["models"].values()):
                 _check_agy_pin(self.policy, submission, network=True)
                 # SubmitArgs has no network field. Keep the restriction across
                 # retries and roster changes in the job's durable exclusions.
@@ -7179,6 +7173,7 @@ class Daemon:
         self._canonicalize_pins()
         self._recover_capacity_waits()
         self.timers.start()
+        self.agy.start()
         self._recovery_complete.set()
         # C-12.10: the startup sweep runs once the daemon is serving, on its own
         # worker, never in the constructor or ahead of admission.
@@ -8410,11 +8405,6 @@ class Daemon:
         This is the process seam for tests. A normal return guarantees containment
         unless the durable probe record is quarantined; no secret enters a receipt.
         """
-        if lane.provider == "agy":
-            probe = self._adapter("agy").probe_status(lane, {})
-            self.timers._persist(lane, probe)
-            cls = {"ok": OutcomeClass.OK, "limited": OutcomeClass.LIMITED}.get(probe["status"], OutcomeClass.UNKNOWN)
-            return Outcome(cls, "agy usage", evidence={"usage_only": True})
         record = self._probe_record(holder)
         directory = Path(record["directory"])
         if not self._reusable_tmpdir(record.get("tmpdir")):
@@ -8498,7 +8488,7 @@ class Daemon:
             # C-11.4: on every way a probe completes, not only the one that
             # classified its receipt: recovery, an adapter that raised.
             outcome = dataclasses.replace(outcome, evidence={**outcome.evidence, "stopped": record["stopped"]})
-        if outcome.cls == OutcomeClass.LIMITED and outcome.closure is None and not outcome.evidence.get("usage_only"):
+        if outcome.cls == OutcomeClass.LIMITED and outcome.closure is None:
             outcome = dataclasses.replace(outcome, closure=Closure(
                 record["lane_id"], record["model_id"], after(3600), ClosureReason.PROVIDER_LIMIT,
                 ClockSource.GUESSED, None))
@@ -8529,7 +8519,7 @@ class Daemon:
                 self.store.add_reading(dataclasses.replace(reading, attempt_id=None))
             if outcome.closure:
                 self.store.add_closure(outcome.closure)
-            if outcome.cls == OutcomeClass.OK and not outcome.evidence.get("usage_only") and self._identity_binds(outcome):
+            if outcome.cls == OutcomeClass.OK and self._identity_binds(outcome):
                 # C-9.1, C-10.6: "this model was admitted on this lane" is a claim
                 # about the lane, and it is only true if the credential is its own.
                 self.store.add_reading(Reading(record["lane_id"], record["model_id"], "admission", None, None,
@@ -8541,7 +8531,7 @@ class Daemon:
                        (utcnow(), record["job_id"]))
         self._cleanup_probe_tmpdir(record)
         shutil.rmtree(record["directory"], ignore_errors=True)
-        if outcome.cls == OutcomeClass.OK and not outcome.evidence.get("usage_only"):
+        if outcome.cls == OutcomeClass.OK:
             self._record_answer(record["lane_id"], "probe")        # C-6.14: C-11.4's probe is a model turn
 
     def _recover_probes(self) -> None:
@@ -8727,17 +8717,7 @@ class Daemon:
             decision, basis, ahead = self._probe_choice(job, decision_job, exclusions, desktop, decision, basis,
                                                         frozenset(busy))
             pair = (decision.chosen_lane, decision.chosen_model)
-            needs_probe = self._needs_probe(decision, job)
-            if needs_probe and pair[0] and pair[0].startswith("agy-"):
-                with self.store.transaction("job.agy-usage", job_id=job["job_id"]) as tx:
-                    if self._task_held_at_write(tx, current, None) is not None:
-                        return None, desktop
-                    tx.execute("UPDATE jobs SET state='waiting',wait_reason='agy-usage',next_check_at=NULL "
-                               "WHERE job_id=? AND state IN ('queued','waiting') AND cancel_requested_at IS NULL",
-                               (job["job_id"],))
-                self.timers.request_agy(self.store.get_lane(pair[0]))
-                return None, desktop
-            if not needs_probe or pair in approved:
+            if not self._needs_probe(decision, job) or pair in approved:
                 # C-6.3: this evaluation is the one the reservation checks and
                 # reserves on; the job is not evaluated a second time before it.
                 self._early_routes[job["job_id"]] = (decision, basis)
@@ -8827,9 +8807,7 @@ class Daemon:
                         raise _ProbeLaneBusy
                     if self.stopping.is_set():
                         return None, desktop
-                    # A usage read spends no model slot and can run alongside another job.
-                    slot = "usage" if lane.provider == "agy" else "slot:0"
-                    if not self.store.acquire_lease(f"lane:{decision.chosen_lane}:{slot}", holder):
+                    if not self.store.acquire_lease(f"lane:{decision.chosen_lane}:slot:0", holder):
                         raise _ProbeLaneBusy
                     # C-6.10, C-11.4: the probe's clocks start at its reservation, not
                     # before the wait for the store's writer lock (review of #153, P2-4:
@@ -10310,9 +10288,6 @@ class Daemon:
             self._route_deferrals.pop(job["job_id"], None)
             if approved is None:
                 current = self._job(job["job_id"])
-                if current["wait_reason"] == "agy-usage":
-                    holds[job["job_id"]] = {"reason": "agy-usage"}
-                    continue
                 if current["state"] in TERMINAL or current["cancel_requested_at"]:
                     continue
                 if current["wait_reason"] in ("approval", "uncertain"):
@@ -11929,6 +11904,9 @@ class Daemon:
         adir = attempt_dir(self.root, a["job_id"], a["seq"])
         adir.mkdir(mode=0o700, exist_ok=True)
         lane = self.store.get_lane(a["lane_id"])
+        if lane.provider == "agy" and not self.policy.get("agy"):
+            self._unlaunched(a, "reserved-no-launch", lane_closed=True)
+            return
         adapter = self._adapter(lane.provider)
         evidence = json.loads(a["evidence_json"] or "{}")
         if job["kind"] != "turn" and evidence.get("run_folder"):
@@ -12016,6 +11994,12 @@ class Daemon:
                 launch = adapter.build_launch(spec, a["attempt_id"], adir, lane, credential_env,
                                               model["id"], model.get("effort"), prompt_path, guard_override)
         except AdapterError as exc:
+            if lane.provider == "agy" and exc.reason in ("agy-version", "agy-settings"):
+                with self.store.transaction("agy.changed", lane_id=lane.lane_id):
+                    self.agy.invalidate(lane.lane_id, exc.reason)
+                self._unlaunched(a, "reserved-no-launch", lane_closed=True)
+                self.agy.request()
+                return
             self._launch_failure(a, self._refused_job(a["job_id"], exc), rc=exc.code)
             return
         except SalvageError as exc:
@@ -14108,23 +14092,18 @@ class Daemon:
 
         if lane.provider == "agy":
             notice = outcome.evidence.get("agy_notice")
-            try:
-                probe = self._adapter("agy").probe_status(lane, {})
-            except AdapterError:
-                probe = {"status": "unknown", "readings": (), "reason": "agy-settings"}
-            self.timers._persist(lane, probe)
             if notice == "hold":
                 outcome = dataclasses.replace(outcome, closure=Closure(
                     lane.lane_id, "account", "9999-12-30T00:00:00Z", ClosureReason.OPERATOR_HOLD,
                     ClockSource.REPORTED, hold_source("Google account restriction")))
             elif notice == "quota":
-                if probe.get("account_key") in (None, lane.account_key):
-                    reset = probe.get("resets_at") or min(
-                        (r.resets_at for r in probe["readings"] if r.resets_at and r.resets_at > utcnow()),
-                        key=datetime.fromisoformat, default=None)
-                    outcome = dataclasses.replace(outcome, closure=Closure(
-                        lane.lane_id, "account", reset or after(3600), ClosureReason.PROVIDER_LIMIT,
-                        ClockSource.REPORTED if reset else ClockSource.GUESSED, "agy-notice"))
+                current = capacity.latest_readings(self.store.list_readings(lane.lane_id), now=utcnow())
+                reset = min((r["resets_at"] for r in current
+                             if r["resets_at"] and datetime.fromisoformat(r["resets_at"]) > datetime.now(timezone.utc)),
+                            key=datetime.fromisoformat, default=None)
+                outcome = dataclasses.replace(outcome, closure=Closure(
+                    lane.lane_id, "account", reset or after(3600), ClosureReason.PROVIDER_LIMIT,
+                    ClockSource.REPORTED if reset else ClockSource.GUESSED, "agy-notice"))
 
         def artifact(path: Path, role: str) -> dict | None:
             try:
@@ -14351,6 +14330,8 @@ class Daemon:
             if outcome.cls == OutcomeClass.AUTH_DEAD and not again:
                 self.store.update_lane(a["lane_id"], enabled=0)
                 self.timers.record_auth_dead(a["lane_id"])
+            if lane.provider == "agy":
+                self.agy.invalidate(lane.lane_id)
             self._record_identity(a["lane_id"], outcome)   # C-10.6
             for reading in outcome.readings:
                 self.store.add_reading(reading)
@@ -14400,6 +14381,8 @@ class Daemon:
                     summary += self._earlier_attempt(tx, job, before=a["seq"])
                 self._notice(tx, job, summary)
         self.__dict__.get('_last_observed_alive_write', {}).pop(a['attempt_id'], None)
+        if lane.provider == "agy":
+            self.agy.request()
         self._cleanup_attempt_tmpdir(a, census)
         if stream_failure:
             self.log.warning("attempt %s stream capture failed (%s): %s", a["attempt_id"],
@@ -15201,6 +15184,7 @@ class Daemon:
         self.lock_watch.begin_stop()
         self.stopping.set()
         self.timers.cancel.set()
+        self.agy.close()
         self._notify()
         # C-15.5: every waiter wakes now, sees the daemon stopping and answers
         # `{"timeout": true}` while its connection is still open; the answers get

@@ -306,7 +306,7 @@ class AgyAdapter(Adapter):
         return hmac.digest(_salt(self.state_dir), addresses[0].lower().encode(), "sha256").hex()
 
     def _probe(self, lane_id, deadline, key=None):
-        now = self.now().isoformat()
+        now = self.now().isoformat(timespec="seconds")
         reason = "agy-usage"
         try:
             key = key or self._account(deadline)
@@ -354,7 +354,13 @@ class AgyAdapter(Adapter):
             gate = folder.parent / (folder.name + ".gate.jsonl")
             hashes = _copy(Path(job.workdir), folder, prompt_path.read_bytes())
             hooks = _hooks(folder, gate)
-            self._check(env, time.monotonic() + READING_S)
+            try:
+                digest = _fingerprint(self.binary)
+                verified = digest == self.sha256 and (digest, self.version) in _verified
+            except OSError:
+                verified = False
+            if not verified:
+                raise AdapterError("agy needs verification", reason="agy-version")
             if _settings(env["HOME"]) != before:
                 raise AdapterError("agy settings changed during preparation", reason="agy-changed")
         except OSError:
@@ -431,6 +437,7 @@ class AgyAdapter(Adapter):
                 continue
             answered |= self.model_answered(event)
             if isinstance(event, dict):
+                errors.update(_error_text(event.get("error")))
                 for key in ("result", "step_update"):
                     body = event.get(key)
                     if isinstance(body, dict):

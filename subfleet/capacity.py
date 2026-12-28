@@ -242,7 +242,8 @@ def latest_readings(readings: Iterable[Any], *, now: str | datetime,
         if key not in latest or order > latest[key][0]:
             age = (instant - observed).total_seconds()
             reading["age_s"] = age
-            if reading.get("label") == "provider" and age > reading_ttl_s:
+            expired = age >= 900 if reading["lane_id"].startswith("agy-") else age > reading_ttl_s
+            if reading.get("label") == "provider" and expired:
                 reading["label"] = "stale-provider"
             latest[key] = (order, reading)
     return [latest[key][1] for key in sorted(latest)]
@@ -332,7 +333,8 @@ def lane_horizons(view: Mapping[str, Any], *, reading_ttl_s: int = READING_TTL_S
     for item in view.get("readings", ()):
         row = _row(item)
         observed = _time(row["observed_at"])
-        note(row["lane_id"], fresh_until([row], now=instant, reading_ttl_s=reading_ttl_s))
+        ttl = 900 if row["lane_id"].startswith("agy-") else reading_ttl_s
+        note(row["lane_id"], fresh_until([row], now=instant, reading_ttl_s=ttl))
         if probe_now is not None:
             # Any future observation can hide its window's previous reading.
             note(row["lane_id"], observed if observed > probe_now else
