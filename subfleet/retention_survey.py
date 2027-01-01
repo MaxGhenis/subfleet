@@ -155,12 +155,14 @@ def survey(root: Path, *, sizes: bool = True, holders: bool = True, sample_throu
                               "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                               "budgets": {k: {"max_jobs": v[0], "max_bytes": v[1]} for k, v in budgets.items()},
                               "notice_keep_days": budget["notice_keep_days"],
+                              "job_keep_hours": budget["job_keep_hours"],
                               "notes": ["the conversation service's in-memory pins are not visible offline; "
                                         "turn jobs it needs would also be kept"]}
     store = Store(root / "state.sqlite3", read_only=True)
     try:
         jobs = list(reversed(store.list_jobs()))
         reasons = ret._pin_reasons(store, set(), None, pins=None, turn_keep_s=turn_keep_s,
+                                   job_keep_s=float(budget["job_keep_hours"]) * 3600,
                                    notice_keep_s=notice_keep_s, hosted=ret.nested_hosts(jobs, root), root=root)
         journals = rarch.journals(root)
         live_trees = [job.get("worktree") for job in jobs] + [
@@ -639,6 +641,7 @@ def sample(root: Path, n: int = 20, *, hash_budget: int = 512 << 20,
         # An unread notice keeps its job as the pass reads it (C-8.4); 0 here
         # would keep every such job for ever, the rule before D-NOTICE-KEEP1.
         reasons = ret._pin_reasons(store, set(), None, pins=None, turn_keep_s=0,
+                                   job_keep_s=float(budget["job_keep_hours"]) * 3600,
                                    notice_keep_s=float(budget["notice_keep_days"]) * 86400,
                                    hosted=ret.nested_hosts(jobs, root), root=root)
         salvage: dict[str, dict[str, str]] = defaultdict(dict)

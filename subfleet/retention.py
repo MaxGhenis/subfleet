@@ -2,7 +2,8 @@
 
 Detached jobs and conversation turn jobs are pruned against separate budgets
 (C-8.4, C-26.12): each pool retires its own oldest unpinned jobs until its own
-count and byte limits hold. A turn job is also kept for `turn_keep_days` after
+count and byte limits hold. Detached jobs without a recorded worktree stay for
+`job_keep_hours` after finishing. A turn job is also kept for `turn_keep_days` after
 it ends, and while the conversation service still needs it (its message is not
 terminal, its conversation is blocked, or a live runner reads its attempt):
 the service answers that through `pins`, which is asked again inside each
@@ -61,6 +62,7 @@ from .contracts import (
 )
 from . import dependencies, folders, procs, refusals
 from .attempt_tmp import cleared_tmpdirs, job_tmpdirs, probe_tmpdir_rows
+from .policy import RETENTION_DEFAULTS
 from .retention_holders import ScanFailed, lsof_holders, reader_name
 from .store import Store
 
@@ -225,6 +227,7 @@ _PIN_QUERIES = (
 
 def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | None, *,
                  pins: Callable[[], Iterable[str]] | None = None, turn_keep_s: float = 0,
+                 job_keep_s: float = 0,
                  notice_keep_s: float = 0, only: str | None = None, hosted: dict[str, set[str]] | None = None,
                  root: Path | None = None, legacy: dict[str, list[str]] | None = None,
                  now: datetime | None = None) -> dict[str, str]:
@@ -235,8 +238,9 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
     tree allocated before its row recorded it counts for `worktree-in-use` like
     a recorded one.
 
-    The clock is read once (`now`, UTC; default: the time of the call): a turn
-    job ended less than `turn_keep_s` before it is kept (C-26.12), and an unread
+    The clock is read once (`now`, UTC; default: the time of the call). Detached
+    jobs without a recorded worktree stay for `job_keep_s` after they end.
+    Turns have their own `turn_keep_s` window (C-26.12). An unread
     notice addressed to a session keeps its job until `notice_keep_s` after it
     was written, compared as times, not strings (`retention_notices.fresh`;
     `notice_keep_s` 0: for ever, the rule before D-NOTICE-KEEP1).
@@ -260,6 +264,8 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
             add(job_id, "conversation")
     now = datetime.now(UTC) if now is None else now
     kept_since = (now - timedelta(seconds=turn_keep_s)).isoformat(timespec="milliseconds")
+    job_cutoff = rnotices.cutoff(now, job_keep_s)
+    job_since = job_cutoff.isoformat(timespec="milliseconds") if job_cutoff else None
     notices_from = rnotices.cutoff(now, notice_keep_s)
     where, params = (" WHERE job_id=?", (only,)) if only else ("", ())
     jobs = store.query(f"SELECT job_id,kind,state,finished_at,worktree,sandbox,in_place FROM jobs{where}", params)
@@ -268,8 +274,12 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
             add(row["job_id"], "active")
         elif row["kind"] == "gate-review":
             add(row["job_id"], "gate-review")
-        elif row["kind"] == "turn" and turn_keep_s > 0 and not _ended_before(row["finished_at"], kept_since):
-            add(row["job_id"], "turn-keep-days")   # C-26.12: kept for days after it ends
+        elif row["kind"] == "turn":
+            if turn_keep_s > 0 and not _ended_before(row["finished_at"], kept_since):
+                add(row["job_id"], "turn-keep-days")
+        elif row["worktree"] is None and job_keep_s > 0:
+            if job_since is None or not _ended_before(row["finished_at"], job_since):
+                add(row["job_id"], "job-keep-hours")
     # C-12.10: a held TMPDIR keeps the census authority its cleanup needs. Also
     # runs in archive transactions, so it reads durable receipts, never the
     # filesystem: one released (`removed_at`, absent included) or whose census
@@ -380,10 +390,10 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
 
 def _pins(store: Store, explicit: set[str], landed_salvage: set[int], *,
           pins: Callable[[], Iterable[str]] | None = None, turn_keep_s: float = 0,
-          notice_keep_s: float = 0) -> set[str]:
+          job_keep_s: float = 0, notice_keep_s: float = 0) -> set[str]:
     """The pinned job ids (the set form of `_pin_reasons`, for callers of the old API)."""
     return set(_pin_reasons(store, explicit, landed_salvage, pins=pins, turn_keep_s=turn_keep_s,
-                            notice_keep_s=notice_keep_s))
+                            job_keep_s=job_keep_s, notice_keep_s=notice_keep_s))
 
 
 # --- state kept across passes ---------------------------------------------------
@@ -452,6 +462,7 @@ def maintenance(store: Store, state_root: str | Path, *, max_jobs: int = RETENTI
                 max_bytes: int = RETENTION_MAX_BYTES, turn_max_jobs: int = TURN_RETENTION_MAX_JOBS,
                 turn_max_bytes: int = TURN_RETENTION_MAX_BYTES,
                 turn_keep_s: float = TURN_RETENTION_KEEP_DAYS * 86400,
+                job_keep_s: float = RETENTION_DEFAULTS["job_keep_hours"] * 3600,
                 notice_keep_s: float = NOTICE_RETENTION_KEEP_DAYS * 86400,
                 pins: Callable[[], Iterable[str]] | None = None, referenced_job_ids: Iterable[str] = (),
                 salvage_referenced_elsewhere: Callable[[dict[str, Any]], bool] | None = None,
@@ -487,7 +498,7 @@ def maintenance(store: Store, state_root: str | Path, *, max_jobs: int = RETENTI
     """
     budgets = {"detached": (max_jobs, max_bytes), "turn": (turn_max_jobs, turn_max_bytes)}
     if any(limit < 0 for pair in budgets.values() for limit in pair) or turn_keep_s < 0 \
-            or not notice_keep_s >= 0:
+            or not job_keep_s >= 0 or not notice_keep_s >= 0:
         raise ValueError("retention limits must be nonnegative")
     state = state if state is not None else RetentionState()
     clock = clock or time.monotonic
@@ -503,7 +514,7 @@ def maintenance(store: Store, state_root: str | Path, *, max_jobs: int = RETENTI
         return {**progress, "protected": sorted(job["job_id"] for job in jobs), "jobs_after": len(jobs),
                 "interrupted": str(exc), "more": True}
     run = _Pass(store, Path(state_root).resolve(), budgets=budgets, turn_keep_s=turn_keep_s,
-                notice_keep_s=notice_keep_s, pins=pins,
+                job_keep_s=job_keep_s, notice_keep_s=notice_keep_s, pins=pins,
                 explicit=set(referenced_job_ids), salvage_referenced_elsewhere=salvage_referenced_elsewhere,
                 cancel=cancel, deadline=deadline, state=state, holders=holders or lsof_holders, clock=clock,
                 batch=batch, slice_s=slice_s, measure_s=measure_s, progress=progress,
@@ -523,12 +534,13 @@ class _Pass:
     def __init__(self, store, root, *, budgets, turn_keep_s, pins, explicit, salvage_referenced_elsewhere,
                  cancel, deadline, state, holders, clock, batch, slice_s, measure_s, progress,
                  remote_less_history_bytes=RETENTION_REMOTE_LESS_HISTORY_BYTES, log=LOG, stamp=None,
-                 notice_keep_s=0):
+                 job_keep_s=0, notice_keep_s=0):
         self.store = store
         self.log = log
         self.root = root
         self.budgets = budgets
         self.turn_keep_s = turn_keep_s
+        self.job_keep_s = job_keep_s
         self.notice_keep_s = notice_keep_s
         self.pins = pins
         self.explicit = explicit
@@ -578,11 +590,13 @@ class _Pass:
     def _reasons(self, only: str | None = None) -> dict[str, str]:
         vouched = self._vouched()
         reasons = _pin_reasons(self.store, self.explicit, None, pins=self.pins, turn_keep_s=self.turn_keep_s,
+                               job_keep_s=self.job_keep_s,
                                notice_keep_s=self.notice_keep_s, only=only, hosted=self.hosted, root=self.root,
                                legacy=self.legacy)
         if vouched:
             # The caller vouches for these salvage artifacts; recompute those jobs.
             strict = _pin_reasons(self.store, self.explicit, vouched | self._owned_salvage(), pins=self.pins,
+                                  job_keep_s=self.job_keep_s,
                                   turn_keep_s=self.turn_keep_s, notice_keep_s=self.notice_keep_s, only=only,
                                   hosted=self.hosted, root=self.root, legacy=self.legacy)
             reasons = {k: v for k, v in reasons.items() if k in strict}
@@ -595,6 +609,7 @@ class _Pass:
 
     def _pinned_at_commit(self, job_id: str, landed: set[int]) -> str | None:
         reasons = _pin_reasons(self.store, self.explicit, landed | self._vouched(), pins=self.pins,
+                               job_keep_s=self.job_keep_s,
                                turn_keep_s=self.turn_keep_s, notice_keep_s=self.notice_keep_s, only=job_id,
                                hosted=self.hosted, root=self.root, legacy=self.legacy)
         return reasons.get(job_id)
@@ -977,6 +992,7 @@ class _Pass:
         with self.store.transaction("retention.selected", job_id=job_id) as conn:
             self.ctx.check()
             reason = _pin_reasons(self.store, self.explicit, None, pins=self.pins, turn_keep_s=self.turn_keep_s,
+                                  job_keep_s=self.job_keep_s,
                                   notice_keep_s=self.notice_keep_s, only=job_id, hosted=self.hosted, root=self.root,
                                   legacy=self.legacy).get(job_id)
             # A turn may register after selection. Read its rows, on the tree

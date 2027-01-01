@@ -487,6 +487,7 @@ RETENTION_DEFAULTS: dict[str, float] = {
     "bytes": RETENTION_MAX_BYTES,
     "turn_jobs": TURN_RETENTION_MAX_JOBS,
     "turn_bytes": TURN_RETENTION_MAX_BYTES,
+    "job_keep_hours": 24,
     "turn_keep_days": TURN_RETENTION_KEEP_DAYS,
     "notice_keep_days": NOTICE_RETENTION_KEEP_DAYS,
     "remote_less_history_bytes": RETENTION_REMOTE_LESS_HISTORY_BYTES,
@@ -1113,7 +1114,8 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     for section, defaults, may_be_zero, whole in (
             ("conversations", CONVERSATION_DEFAULTS, {"compact_after_s", "catalog_interval_s"},
              {"compact_per_tick", *TURN_CAPS}),
-            ("retention", RETENTION_DEFAULTS, {"turn_keep_days", "notice_keep_days", "remote_less_history_bytes"},
+            ("retention", RETENTION_DEFAULTS,
+             {"job_keep_hours", "turn_keep_days", "notice_keep_days", "remote_less_history_bytes"},
              {"jobs", "bytes", "turn_jobs", "turn_bytes", "remote_less_history_bytes"})):
         supplied = value.get(section, {})
         if not isinstance(supplied, dict):

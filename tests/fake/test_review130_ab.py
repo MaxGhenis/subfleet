@@ -138,7 +138,7 @@ def _old_jobs(service, names):
         (service.root / 'jobs' / name / 'stdout').write_bytes(b'x' * 10)
         with service.store.transaction('fixture.age') as conn:
             conn.execute('UPDATE jobs SET created_at=? WHERE job_id=?', (f'2026-01-01T00:00:{index:02d}Z', name))
-    service.policy = {**service.policy, 'retention': {**service.policy['retention'], 'jobs': 0}}
+    service.policy = {**service.policy, 'retention': {**service.policy['retention'], 'jobs': 0, 'job_keep_hours': 0}}
 
 
 def _real_pass(monkeypatch, clock, holders):

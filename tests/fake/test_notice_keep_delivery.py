@@ -35,7 +35,7 @@ def age_notice(daemon, notice_id: int, days: float) -> None:
 
 
 def retire(daemon, keep_days: float = 7) -> dict:
-    return retention.maintenance(daemon.store, daemon.root, max_jobs=0, max_bytes=0,
+    return retention.maintenance(daemon.store, daemon.root, max_jobs=0, max_bytes=0, job_keep_s=0,
                                  notice_keep_s=keep_days * DAY, holders=lambda watches, **_: {})
 
 

@@ -689,7 +689,11 @@ or merge evidence names it; the conversation service names it (asked again
 inside the commit transaction); a job not yet ended needs a place in its
 allocated tree (`worktree-in-use`, the tree recorded in `jobs.worktree` or,
 while that is NULL, the `worktrees/<job id>` admission allocated, revision 5),
-or an export to a path there is pending (below); a turn job within `turn_keep_days`; an
+or an export to a path there is pending (below); a finished detached job with
+`jobs.worktree` NULL within `retention.job_keep_hours` of `finished_at`
+(`job-keep-hours`, default 24 hours, even after its notice is read, with a
+missing or unreadable end time kept until known and 0 disabling this pin);
+a turn job within `turn_keep_days`; an
 explicit reference; another job's worktree is registered in a repository
 inside its tree and that job still has rows (`nested-host: <those jobs>`: which job each
 owned worktree's gitfile names is read once per pass, and a job whose tree is

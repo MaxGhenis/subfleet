@@ -51,7 +51,7 @@ def test_hourly_retention_pins_required_evidence(retained, pin):
     if pin == "gate-evidence":
         store.add_action(action_id="gate", kind="merge", op_key="head:pr", subject="repository",
                          request_json=json.dumps({"rounds": [{"attempt_id": "protected/a1"}]}))
-    result = retention.maintenance(store, root, max_jobs=0, max_bytes=0)
+    result = retention.maintenance(store, root, max_jobs=0, max_bytes=0, job_keep_s=0)
     assert result["pruned"] == ["prunable"]
     assert result["protected"] == ["protected"]
     assert result["bytes_after"] == 10
@@ -75,7 +75,7 @@ def test_an_entry_deletion_cannot_remove_is_set_aside_not_left_half_deleted(reta
         return original(name, *args, **kwargs)
 
     monkeypatch.setattr(rfs.os, "unlink", refuse_stderr)
-    first = retention.maintenance(store, root, max_jobs=0, max_bytes=0)
+    first = retention.maintenance(store, root, max_jobs=0, max_bytes=0, job_keep_s=0)
     assert first["pruned"] == ["old"]
     assert first["bytes_before"] == 50 and first["bytes_after"] == 0
     assert store.get_job("old") is None
@@ -96,7 +96,7 @@ def test_directory_symlink_counts_link_without_external_contents(retained):
     link = directory / "external-link"
     link.symlink_to(external, target_is_directory=True)
     expected_bytes = 10 + link.lstat().st_size
-    result = retention.maintenance(store, root, max_bytes=10)
+    result = retention.maintenance(store, root, max_bytes=10, job_keep_s=0)
     assert result["bytes_before"] == expected_bytes
     assert result["bytes_after"] == 0
     assert result["pruned"] == ["old"]
@@ -182,12 +182,12 @@ def test_cancel_mid_archive_keeps_rows_and_the_next_pass_finishes(retained, monk
         return method
 
     monkeypatch.setattr(rfs, "clone_or_copy", clone_then_cancel)
-    first = retention.maintenance(store, root, max_jobs=0, cancel=cancel)
+    first = retention.maintenance(store, root, max_jobs=0, cancel=cancel, job_keep_s=0)
     assert first["interrupted"] == "cancelled"
     assert first["pruned"] == []
     assert store.get_job("a") is not None and store.get_job("b") is not None
     monkeypatch.setattr(rfs, "clone_or_copy", original)
-    resumed = retention.maintenance(store, root, max_jobs=0)
+    resumed = retention.maintenance(store, root, max_jobs=0, job_keep_s=0)
     assert sorted(resumed["pruned"]) == ["a", "b"]
     assert resumed["bytes_after"] == 0
     assert not (root / "jobs" / "a").exists() and not (root / "retention" / "a").exists()
@@ -221,11 +221,11 @@ def test_a_deadline_after_the_first_prune_reports_that_prune(retained, monkeypat
     monkeypatch.setattr(store, "transaction", transaction)
     monkeypatch.setattr(retention, "time", Clock())
     single, state = getattr(retention.maintenance, "real", retention.maintenance), retention.RetentionState()
-    first = single(store, root, max_jobs=0, deadline=real_time.monotonic() + 600, batch=1, state=state)
+    first = single(store, root, max_jobs=0, deadline=real_time.monotonic() + 600, batch=1, state=state, job_keep_s=0)
     assert first["pruned"] == [] and first["awaiting_check2"] == ["a"] and first["progressed"] is True
     assert "interrupted" not in first and later.exists()
     state.listing_started -= retention.LISTING_FLOOR_S          # the next pass starts after the listing floor
-    result = single(store, root, max_jobs=0, deadline=real_time.monotonic() + 600, batch=1, state=state)
+    result = single(store, root, max_jobs=0, deadline=real_time.monotonic() + 600, batch=1, state=state, job_keep_s=0)
     assert result["interrupted"] == "deadline"
     assert result["pruned"] == ["a"]
     assert result["progressed"] is True
@@ -246,11 +246,11 @@ def test_an_interrupted_sizing_pass_retains_advancement_and_resumes_at_the_next_
         return found
     monkeypatch.setattr(retention, '_size', size)
     first = retention.maintenance(store, root, state=state, clock=lambda: now[0], deadline=1001,
-                                  max_jobs=3, max_bytes=15)
+                                  max_jobs=3, max_bytes=15, job_keep_s=0)
     assert first['interrupted'] == 'deadline' and first['progressed'] is True
     assert first['pruned'] == [] and measured == ['a'] and set(state.sizes) == {'a'}
     second = retention.maintenance(store, root, state=state, clock=lambda: now[0], deadline=1100,
-                                   max_jobs=3, max_bytes=15)
+                                   max_jobs=3, max_bytes=15, job_keep_s=0)
     assert measured == ['a', 'b']
     assert second['pruned'] and second['progressed'] is True
 
@@ -282,9 +282,9 @@ def test_a_journal_less_leftover_lease_takes_priority_over_older_jobs(retained, 
     # One listing a pass (D-HOLDERS-LSOF1): the first pass archives the leftover,
     # the second gives it check 2 and commits it (and starts the next batch).
     single, state = getattr(retention.maintenance, 'real', retention.maintenance), retention.RetentionState()
-    assert single(store, root, max_jobs=0, batch=1, state=state)['awaiting_check2'] == ['leftover']
+    assert single(store, root, max_jobs=0, batch=1, state=state, job_keep_s=0)['awaiting_check2'] == ['leftover']
     state.listing_started -= retention.LISTING_FLOOR_S          # the next pass starts after the listing floor
-    result = single(store, root, max_jobs=0, batch=1, state=state)
+    result = single(store, root, max_jobs=0, batch=1, state=state, job_keep_s=0)
     assert result['pruned'] == ['leftover']
     assert store.get_job('a') and store.get_job('b')
     assert rarch.check_archive(root, 'leftover')['ok']
@@ -302,12 +302,12 @@ def test_orphan_priority_survives_an_interrupted_pass(retained, monkeypatch):
         return original(run, *args, **kwargs)
     with monkeypatch.context() as patch:
         patch.setattr(retention._Pass, '_reasons', reasons)
-        result = retention.maintenance(store, root, state=state, max_jobs=0, cancel=cancel)
+        result = retention.maintenance(store, root, state=state, max_jobs=0, cancel=cancel, job_keep_s=0)
     assert result['interrupted'] == 'cancelled' and 'z' in state.leftovers
     single = getattr(retention.maintenance, 'real', retention.maintenance)
-    assert single(store, root, state=state, max_jobs=0, batch=1)['awaiting_check2'] == ['z']
+    assert single(store, root, state=state, max_jobs=0, batch=1, job_keep_s=0)['awaiting_check2'] == ['z']
     state.listing_started -= retention.LISTING_FLOOR_S          # the next pass starts after the listing floor
-    result = single(store, root, state=state, max_jobs=0, batch=1)
+    result = single(store, root, state=state, max_jobs=0, batch=1, job_keep_s=0)
     assert result['pruned'] == ['z']
 
 
@@ -334,20 +334,20 @@ def test_partial_verified_deletion_advances_until_only_a_blocked_remnant_is_left
     monkeypatch.setattr(rfs.Reclaim, '_one', one)
     monkeypatch.setattr(rfs.Reclaim, '_conflict_dir', no_conflicts)
     monkeypatch.setattr(rarch.Retirement, 'publish', publish_after_failure)
-    first = retention.maintenance(store, root, max_jobs=0)
+    first = retention.maintenance(store, root, max_jobs=0, job_keep_s=0)
     assert first['pruned'] == ['a'] and first['more'] is True
     assert first['in_flight'] == ['a']
-    second = retention.maintenance(store, root, max_jobs=0)
+    second = retention.maintenance(store, root, max_jobs=0, job_keep_s=0)
     assert second['pruned'] == [] and second['progressed'] is True and second['more'] is True
     assert rarch.check_archive(root, 'a')['ok']
     blocked.difference_update({'stdout', 'b'})
-    third = retention.maintenance(store, root, max_jobs=0)
+    third = retention.maintenance(store, root, max_jobs=0, job_keep_s=0)
     assert third['pruned'] == [] and third['progressed'] is True and third['more'] is True
     assert not (root / 'retention/a/job/stdout').exists()
     assert not (root / 'retention/a/job/b').exists()
-    fourth = retention.maintenance(store, root, max_jobs=0)
+    fourth = retention.maintenance(store, root, max_jobs=0, job_keep_s=0)
     assert fourth['pruned'] == [] and fourth['progressed'] is False and fourth['more'] is True
     blocked.clear()
-    fifth = retention.maintenance(store, root, max_jobs=0)
+    fifth = retention.maintenance(store, root, max_jobs=0, job_keep_s=0)
     assert fifth['reclaimed'] == ['a'] and fifth['more'] is False
     assert rarch.check_archive(root, 'a')['ok']

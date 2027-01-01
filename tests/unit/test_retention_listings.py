@@ -67,7 +67,7 @@ def run(w: ListingWorld, log: logging.Logger, **kwargs):
     if "clock" not in kwargs:
         w.clock.advance(retention.LISTING_FLOOR_S)
         kwargs["clock"] = w.clock
-    return retention.maintenance(w.store, w.root, log=log, **kwargs)
+    return retention.maintenance(w.store, w.root, log=log, job_keep_s=0, **kwargs)
 
 
 def test_every_listing_writes_one_line_and_the_result_counts_them(world, caplog):

@@ -628,7 +628,7 @@ def test_batch_bounds_a_pass_and_takes_the_oldest_first(world):
     def one_pass():
         state.listing_started -= retention.LISTING_FLOOR_S      # the next pass starts after the listing floor
         return single(w.store, w.root, max_jobs=0, max_bytes=0, holders=lambda watches, **_: {}, batch=2,
-                      state=state)
+                      state=state, job_keep_s=0)
     first = one_pass()
     assert first["pruned"] == [] and first["awaiting_check2"] == ["j0", "j1"] and first["more"] is True
     second = one_pass()
@@ -645,7 +645,7 @@ def test_a_pool_over_its_count_is_pruned_without_sizing_everything(world, monkey
     sized = []
     original = retention._size
     monkeypatch.setattr(retention, "_size", lambda path, **kw: sized.append(path) or original(path, **kw))
-    result = run(w, max_jobs=1, max_bytes=10**12, deadline=__import__("time").monotonic() + 60)
+    result = run(w, max_jobs=1, max_bytes=10**12, job_keep_s=0, deadline=__import__("time").monotonic() + 60)
     assert result["pruned"] == ["k0", "k1", "k2"]
     assert sized == []
 
@@ -1453,7 +1453,7 @@ def test_job_without_worktree_is_archived_with_its_rows(world):
     w = world
     w.job("ro", worktree=False, files={"stdout": b"deliverable", "a1/last.md": b"answer"})
     w.attempt("ro")
-    assert run(w)["pruned"] == ["ro"]
+    assert run(w, job_keep_s=0)["pruned"] == ["ro"]
     rows = json.loads((w.root / "archive" / "ro" / "rows.json").read_text())["rows"]
     assert rows["jobs"][0]["job_id"] == "ro" and rows["attempts"][0]["attempt_id"] == "ro/a1"
     rarch.restore(w.root, "ro")
@@ -1709,7 +1709,7 @@ def test_a_row_that_changes_before_the_commit_is_in_rows_json(world, monkeypatch
         return rows
 
     monkeypatch.setattr(rarch, "job_rows", rows_then_change)
-    assert run(w)["pruned"] == ["job-rows"]
+    assert run(w, job_keep_s=0)["pruned"] == ["job-rows"]
     saved = json.loads((w.root / "archive" / "job-rows" / "rows.json").read_text())["rows"]
     assert [n["text"] for n in saved["notices"]] == ["late notice"]
 

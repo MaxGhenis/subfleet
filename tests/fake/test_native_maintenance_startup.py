@@ -359,7 +359,7 @@ def test_the_real_pass_waits_for_a_listing_budget_after_slow_selection(state_dae
     monkeypatch.setattr(retention, "time", clock)
     monkeypatch.setattr(retention._Pass, "_reasons",
                         lambda *a, **k: (clock.jumped.set(), real_reasons(*a, **k))[1])
-    _budget(service, jobs=0)
+    _budget(service, jobs=0, job_keep_hours=0)
     service._last_maintenance = 0
     service._retention()
     assert not service._retention_due()
@@ -378,7 +378,7 @@ def test_the_real_pass_that_runs_out_of_time_after_a_prune_is_retried(state_daem
     service, _ = state_daemon
     _old_jobs(service, "old-a", "old-b")
     _deadline_after_first_prune(service, monkeypatch)
-    _budget(service, jobs=0)
+    _budget(service, jobs=0, job_keep_hours=0)
     service._last_maintenance = 0
     service._retention()
     assert not service._retention_due()

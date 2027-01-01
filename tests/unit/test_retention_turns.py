@@ -131,3 +131,72 @@ def test_a_notice_with_no_session_never_pins(retained, session):
     result = retention.maintenance(store, root, max_jobs=0, max_bytes=0)
     assert result["pruned"] == ["orphan-notice"]
     assert "read-by-session" in result["protected"]
+
+
+def test_job_keep_hours_boundaries_and_exclusions(retained):
+    store, root = retained
+    now = datetime(2027, 1, 2, tzinfo=UTC)
+    cutoff = now - timedelta(hours=2)
+    recent = (cutoff + timedelta(seconds=1)).isoformat()
+    job(store, root, "inside", created=stamp(1), finished=recent)
+    job(store, root, "outside", created=stamp(2), finished=(cutoff - timedelta(seconds=1)).isoformat())
+    job(store, root, "missing", created=stamp(3), finished=None)
+    job(store, root, "broken", created=stamp(4), finished="unknown")
+    job(store, root, "tree", created=stamp(5), finished=recent)
+    store.update_job("tree", worktree=str(root / "worktrees" / "tree"))
+    job(store, root, "turn", kind="turn", created=stamp(6), finished=recent)
+    job(store, root, "gate", kind="gate-review", created=stamp(7), finished=recent)
+    reasons = retention._pin_reasons(store, set(), None, now=now, job_keep_s=7200, turn_keep_s=86400)
+    assert reasons == {"inside": "job-keep-hours", "missing": "job-keep-hours", "broken": "job-keep-hours",
+                       "turn": "turn-keep-days", "gate": "gate-review"}
+    assert retention._pin_reasons(store, set(), None, now=now, job_keep_s=0) == {"gate": "gate-review"}
+    assert retention._pin_reasons(store, set(), None, now=now, job_keep_s=7200).get("turn") is None
+    assert "missing" in retention._pins(store, set(), set(), job_keep_s=7200)
+    assert "outside" in retention._pins(store, set(), set(), job_keep_s=10**15)
+
+
+def test_job_keep_hours_after_reading_notice(retained, monkeypatch, capsys):
+    from subfleet import cli, retention_survey
+    from subfleet.offline import Offline
+
+    store, root = retained
+    now = datetime.now(UTC)
+    job(store, root, "recent", created=stamp(1), finished=(now - timedelta(hours=1)).isoformat())
+    notice = store.add_notice("recent", "done", "owner")
+    assert store.acknowledge_notices("owner", [notice]) == 1
+    assert retention.maintenance(store, root, max_jobs=0)["pruned"] == []
+    report = retention_survey.survey(root, sizes=False, holders=False, sample_throughput=False,
+                                     budgets={"detached": (0, 0), "turn": (0, 0)})
+    assert report["kept"]["jobs_by_reason"] == {"job-keep-hours": 1}
+    monkeypatch.setattr(cli, "_offline", lambda args: Offline(root))
+
+    def offline(args):
+        raise cli.DaemonUnavailable("offline")
+
+    monkeypatch.setattr(cli, "_client", offline)
+    assert cli.main(["runs", "--json"]) == 0
+    assert "recent" in capsys.readouterr().out
+    store.update_job("recent", finished_at=(now - timedelta(hours=24, seconds=1)).isoformat())
+    assert retention.maintenance(store, root, max_jobs=0)["pruned"] == ["recent"]
+    assert cli.main(["runs", "--json"]) == 0
+    assert "recent" not in capsys.readouterr().out
+
+
+def test_job_keep_hours_rechecked_inside_archive(retained, monkeypatch):
+    store, root = retained
+    job(store, root, "changed", created=stamp(1), finished=datetime.now(UTC).isoformat())
+    original = retention._Pass._pinned_at_commit
+    checked = []
+
+    def changed_limit(run, job_id, landed):
+        assert store.connection.in_transaction
+        run.job_keep_s = 3600
+        reason = original(run, job_id, landed)
+        checked.append(reason)
+        return reason
+
+    monkeypatch.setattr(retention._Pass, "_pinned_at_commit", changed_limit)
+    result = retention.maintenance(store, root, max_jobs=0, job_keep_s=0)
+    assert checked == ["job-keep-hours"]
+    assert result["pruned"] == []
+    assert store.get_job("changed") is not None

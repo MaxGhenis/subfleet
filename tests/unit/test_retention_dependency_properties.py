@@ -115,7 +115,7 @@ def fresh():
 
 
 def retire(store, root, evidence):
-    return retention.maintenance(store, root, max_jobs=0, max_bytes=0, turn_keep_s=0,
+    return retention.maintenance(store, root, max_jobs=0, max_bytes=0, turn_keep_s=0, job_keep_s=0,
                                  referenced_job_ids=evidence, holders=lambda *a, **k: {}, batch=100)
 
 

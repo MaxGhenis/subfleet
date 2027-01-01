@@ -903,3 +903,15 @@ def test_d_sh1_default_reviews_write_only_in_job_worktrees_and_shell_is_opt_in()
     policy = load_policy(DEFAULT_POLICY_PATH)
     assert policy['permissions']['review'] == 'worktree-write'
     assert policy.get('requires', {}) == {}
+
+
+def test_job_keep_hours_policy(tmp_path, policy_data):
+    policy_data["retention"] = {"turn_keep_days": 1}
+    assert load_policy(write_policy(tmp_path, policy_data))["retention"]["job_keep_hours"] == 24
+    for value in (0, 1.5):
+        policy_data["retention"]["job_keep_hours"] = value
+        assert load_policy(write_policy(tmp_path, policy_data))["retention"]["job_keep_hours"] == value
+    for value in (-1, True, "24", None, float("inf")):
+        policy_data["retention"]["job_keep_hours"] = value
+        with pytest.raises(PolicyError, match="retention.job_keep_hours"):
+            load_policy(write_policy(tmp_path, policy_data))
