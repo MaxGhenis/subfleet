@@ -1347,13 +1347,28 @@ class Store:
         newest reading of every key is always among them, so
         `latest_readings` gives the same answer over these as over all.
         """
+        # Seek past each key's history in readings_latest. The timestamp
+        # lookup stops at its first canonical entry; the join keeps all ties.
+        # Unary + removes the CTE columns' affinity so SQLite seeks on all
+        # three columns. A tuple > seek still visits all equal rows. Under
+        # BINARY ordering the first text after a window is that text plus NUL.
+        # The partial index needs a literal.
         return self.query(
-            "WITH top AS (SELECT lane_id,scope,window,max(observed_at) AS at FROM readings "
-            "WHERE observed_at GLOB ? GROUP BY lane_id,scope,window) "
-            "SELECT r.* FROM readings r JOIN top ON r.lane_id=top.lane_id AND r.scope=top.scope "
-            "AND r.window=top.window AND r.observed_at=top.at "
-            "UNION ALL SELECT * FROM readings WHERE NOT observed_at GLOB ? "
-            "ORDER BY observed_at DESC,reading_id DESC", (self.CANONICAL_TS, self.CANONICAL_TS))
+            "WITH RECURSIVE keys(lane_id,scope,window) AS ("
+            "SELECT * FROM (SELECT lane_id,scope,window FROM readings ORDER BY lane_id,scope,window LIMIT 1) "
+            "UNION ALL "
+            "SELECT r.lane_id,r.scope,r.window FROM keys k CROSS JOIN readings r "
+            "WHERE r.reading_id=(SELECT reading_id FROM readings "
+            "WHERE (lane_id,scope,window)>=(+k.lane_id,+k.scope,CASE typeof(k.window) "
+            "WHEN 'blob' THEN CAST(k.window||x'00' AS BLOB) ELSE k.window||char(0) END) "
+            "ORDER BY lane_id,scope,window LIMIT 1)) "
+            "SELECT r.* FROM keys k CROSS JOIN readings r "
+            "WHERE r.lane_id=k.lane_id AND r.scope=k.scope AND r.window=k.window "
+            "AND r.observed_at=(SELECT observed_at FROM readings "
+            "WHERE lane_id=k.lane_id AND scope=k.scope AND window=k.window "
+            "AND observed_at GLOB ? ORDER BY observed_at DESC LIMIT 1) "
+            f"UNION ALL SELECT * FROM readings WHERE NOT observed_at GLOB '{self.CANONICAL_TS}' "
+            "ORDER BY observed_at DESC,reading_id DESC", (self.CANONICAL_TS,))
 
     def list_readings(self, lane_id: str | None = None) -> list[Row]:
         return self.query("SELECT * FROM readings" + (" WHERE lane_id=?" if lane_id else "") + " ORDER BY observed_at DESC,reading_id DESC", (lane_id,) if lane_id else ())
