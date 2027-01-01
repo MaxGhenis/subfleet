@@ -138,6 +138,9 @@ def fleet_factory(state_daemon, tmp_path, monkeypatch):  # noqa: F811
             return result
 
         service._workspace = cut
+        if synthetic:
+            # A closure race leaves a plain directory for the next admission pass.
+            service._snapshot = lambda path, head: (None, [])
         service._launch = lambda *args: pytest.fail("a state scenario never launches a process")
         return service, harness, cuts
 
@@ -742,9 +745,20 @@ def test_i1_generated_lane_changes_bound_cuts_by_reservations_and_the_labelled_r
 
         # Submission above deliberately uses real Git. These looks' synthetic
         # placements require none, so this also checks I4 on every waiter.
+        snapshots = []
+        snapshot = service._snapshot
+
+        def record_snapshot(path, head):
+            snapshots.append(Path(path).name)
+            return snapshot(path, head)
+
         with monkeypatch.context() as guard:
+            guard.setattr(service, "_snapshot", record_snapshot)
             guard.setattr(subprocess, "run", no_git)
             service._admit()
+        # Only reservations reusing an earlier cut need a separate snapshot.
+        placed = service.store.query("SELECT job_id FROM attempts WHERE state='reserved'")
+        assert sorted(snapshots) == sorted(row["job_id"] for row in placed if row["job_id"] not in cuts[before_cuts:])
         reserved = len(service.store.list_attempts()) - before_reserved
         lane_closed_between_evaluation_and_reservation = len(labelled) - before_races
         assert lane_closed_between_evaluation_and_reservation <= 1
