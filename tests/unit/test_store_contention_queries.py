@@ -493,3 +493,96 @@ def test_the_session_events_read_their_unparsed_rows_by_index(tmp_path):
             assert "USING INDEX events_not_json" in plan, plan
     finally:
         daemon.close()
+
+
+def test_latest_candidates_match_grouped_query_without_scanning_history(store, monkeypatch):
+    reference = (
+        "WITH top AS (SELECT lane_id,scope,window,max(observed_at) AS at FROM readings "
+        "WHERE observed_at GLOB ? GROUP BY lane_id,scope,window) "
+        "SELECT r.* FROM readings r JOIN top ON r.lane_id=top.lane_id AND r.scope=top.scope "
+        "AND r.window=top.window AND r.observed_at=top.at "
+        "UNION ALL SELECT * FROM readings WHERE NOT observed_at GLOB ? "
+        "ORDER BY observed_at DESC,reading_id DESC")
+    rng = random.Random(3917)
+    newest = "2026-09-25T12:00:00Z"
+    tied = ("codex-1", "account", "5h", newest)
+    mixed = [tied, tied, (*tied[:3], "2026-09-25T11:59:59Z"),
+             (*tied[:3], "2026-09-25T12:00:00.1Z"),
+             ("codex-2", "account", "5h", "2026-09-25T14:00:00+02:00")]
+    cases = [[], [tied], mixed]
+    for _ in range(400):
+        cases.append([(f"codex-{rng.randrange(1, 4)}", rng.choice(("account", "model:astra")),
+                       rng.choice(("5h", "7d", "seven_day")), timestamp(rng))
+                      for _ in range(rng.randrange(80))])
+    for i, rows in enumerate(cases):
+        with store.transaction("test.readings") as tx:
+            tx.execute("DELETE FROM readings")
+            tx.executemany("INSERT INTO readings(lane_id,scope,window,observed_at,label,source) "
+                           "VALUES (?,?,?,?,'provider','test')", rows)
+        expected = store.query(reference, (Store.CANONICAL_TS, Store.CANONICAL_TS))
+        assert store.latest_reading_candidates() == expected, i
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "query", lambda sql, params=(): (sql, params))
+        sql, params = store.latest_reading_candidates()
+    plan = [row["detail"] for row in store.query("EXPLAIN QUERY PLAN " + sql, params)]
+    # The seed reads just the first index entry. Only the partial index may
+    # be scanned beyond it, and the recursive step must seek to the next key.
+    scans = [step for step in plan if step.startswith(("SCAN readings ", "SCAN r ")) or
+             step in ("SCAN readings", "SCAN r")]
+    assert sum("readings_latest" in step for step in scans) <= 1, plan
+    assert all("readings_noncanonical" in step or "readings_latest" in step for step in scans), plan
+    assert any("SEARCH" in step and "readings_latest" in step and ">" in step for step in plan), plan
+    assert any("readings_noncanonical" in step for step in plan), plan
+
+
+def test_latest_candidates_literal_matches_partial_index(store, monkeypatch):
+    index = store.one("SELECT sql FROM sqlite_master WHERE name='readings_noncanonical'")
+    predicate = f"NOT observed_at GLOB '{Store.CANONICAL_TS}'"
+    monkeypatch.setattr(store, "query", lambda sql, params=(): sql)
+    assert predicate in store.latest_reading_candidates()
+    assert predicate in index["sql"]
+
+
+def test_latest_candidates_index_added_once_on_reopen(tmp_path):
+    path = tmp_path / "state.sqlite3"
+    with Store(path) as store:
+        # Reproduce the previous schema, identical except for this index.
+        store.connection.execute("DROP INDEX IF EXISTS readings_noncanonical")
+        versions = store.query("SELECT * FROM schema_version")
+        before = store.one("PRAGMA schema_version")
+    with Store(path) as store:
+        assert store.one("SELECT 1 FROM sqlite_master WHERE name='readings_noncanonical'")
+        assert store.query("SELECT * FROM schema_version") == versions
+        after = store.one("PRAGMA schema_version")
+        assert after != before
+    with Store(path) as store:
+        assert store.one("PRAGMA schema_version") == after
+        assert store.query("SELECT * FROM schema_version") == versions
+
+
+def test_latest_candidates_seek_the_entire_key(store, monkeypatch):
+    # A seek on lane_id alone walks the lane's history for each scope/window.
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "query", lambda sql, params=(): (sql, params))
+        sql, params = store.latest_reading_candidates()
+    plan = [row["detail"] for row in store.query("EXPLAIN QUERY PLAN " + sql, params)]
+    assert any("readings_latest" in step and "(lane_id,scope,window)>" in step for step in plan), plan
+
+
+def test_latest_candidates_skip_duplicate_keys(store, monkeypatch):
+    windows = ["", "5h", "5h\0", "5h-long", "7d", b"7d"]
+    with store.transaction("test.readings") as tx:
+        tx.executemany("INSERT INTO readings(lane_id,scope,window,observed_at,label,source) "
+                       "VALUES ('codex-1','account',?,?,'provider','test')",
+                       [(window, stamp) for window in windows
+                        for stamp in ["2026-09-25T12:00:00Z"] + ["2026-09-24T12:00:00Z"] * 1000])
+    # A tuple search can look indexed in EXPLAIN yet step through every
+    # duplicate. Bound VM instructions on the same connection as the query.
+    monkeypatch.setattr(store, "query", lambda sql, params=(): store.connection.execute(sql, params).fetchall())
+    store.connection.set_progress_handler(lambda: 1, 5000)
+    try:
+        rows = store.latest_reading_candidates()
+    finally:
+        store.connection.set_progress_handler(None, 0)
+    assert [row["window"] for row in rows] == windows[::-1]

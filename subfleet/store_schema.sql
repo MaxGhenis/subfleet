@@ -53,6 +53,8 @@ CREATE INDEX IF NOT EXISTS readings_weekly_history ON readings(observed_at)
 -- Offset/fractional timestamps use parsed-time bounds in the fallback UNION.
 CREATE INDEX IF NOT EXISTS readings_weekly_history_parsed ON readings(julianday(observed_at))
   WHERE window='seven_day' AND label IN ('provider','stale-provider');
+CREATE INDEX IF NOT EXISTS readings_noncanonical ON readings(observed_at)
+  WHERE NOT observed_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z';
 
 -- C-9.6
 CREATE TABLE IF NOT EXISTS closures (
