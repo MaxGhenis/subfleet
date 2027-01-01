@@ -109,10 +109,10 @@ def test_c10_2_a_directory_without_a_login_and_a_duplicate_are_refused(core, tmp
 def test_c9_6_hold_records_an_operator_closure_and_release_lifts_it(core, tmp_path):
     daemon, root = core
     daemon.dispatch("lanes", {"action": "enroll", "credential": str(login_dir(tmp_path, "lane1@example.test"))})
-    held = daemon.dispatch("lanes", {"action": "hold", "lane_id": "claude-1", "until": "2027-01-01T00:00:00Z"})
+    held = daemon.dispatch("lanes", {"action": "hold", "lane_id": "claude-1", "until": "2099-01-01T00:00:00Z"})
     assert held["held"] == "claude-1"
     closures = daemon.store.query("SELECT * FROM closures WHERE lane_id='claude-1' AND released_at IS NULL")
-    assert len(closures) == 1 and closures[0]["reason"] == "operator-hold" and closures[0]["until_at"] == "2027-01-01T00:00:00Z"
+    assert len(closures) == 1 and closures[0]["reason"] == "operator-hold" and closures[0]["until_at"] == "2099-01-01T00:00:00Z"
     assert closures[0]["scope"] == "account" and closures[0]["clock_source"] == "reported"
     lane_view = next(l for l in held["lanes"] if l["lane_id"] == "claude-1")
     assert lane_view.get("closures") or any(c["lane_id"] == "claude-1" for c in held["closures"])
@@ -120,7 +120,7 @@ def test_c9_6_hold_records_an_operator_closure_and_release_lifts_it(core, tmp_pa
     assert released["released"] == "claude-1"
     assert not daemon.store.query("SELECT 1 FROM closures WHERE lane_id='claude-1' AND released_at IS NULL")
     with pytest.raises(protocol.ProtocolError):
-        daemon.dispatch("lanes", {"action": "hold", "lane_id": "claude-9", "until": "2027-01-01T00:00:00Z"})
+        daemon.dispatch("lanes", {"action": "hold", "lane_id": "claude-9", "until": "2099-01-01T00:00:00Z"})
     with pytest.raises(protocol.ProtocolError):
         daemon.dispatch("lanes", {"action": "hold", "lane_id": "claude-1", "until": "soon"})
 
