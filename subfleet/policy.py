@@ -762,6 +762,10 @@ def load_policy(path: str | Path) -> dict[str, Any]:
     caps = {**DEFAULT_CAPS, "reading_ttl_s": READING_TTL_S,
             "max_tokens_observed": None, **value["caps"]}
     for name, item in caps.items():
+        if name == "in_place_untracked_notice_gb":
+            if type(item) not in (int, float) or item < 0 or (isinstance(item, float) and not math.isfinite(item)):
+                fail(f"caps.{name}", "must be a non-negative finite number")
+            continue
         if item is None and (name == "max_tokens_observed" or name in COUNT_CAPS):
             continue            # C-6.4: null is no cap
         if not isinstance(item, int) or isinstance(item, bool) or item < 1:

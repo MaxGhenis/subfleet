@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -287,6 +288,37 @@ def git_tree(workdir: str | Path, commit: str, *, timeout_s: float | None = None
     """The tree of ``commit``, or None when the repository cannot name it."""
     return _git(workdir, "rev-parse", "--verify", f"{commit}^{{tree}}", optional=True,
                 timeout_s=timeout_s)
+
+
+def untracked_notice(workdir: str | Path, limit_bytes: float, *, timeout_s: float) -> str | None:
+    """Best effort, over the same whole checkout as add -A, using the caller's index."""
+    if not limit_bytes:
+        return None
+    try:
+        top = git_toplevel(workdir, timeout_s=timeout_s)
+        if not top:
+            return None
+        paths = _git_bytes(top, "ls-files", "--others", "--exclude-standard", "-z", timeout_s=timeout_s)
+        if not paths:
+            return None
+        total = 0
+        largest = []
+        for raw in paths.split(b"\0"):
+            if not raw or raw.endswith(b"/"):  # nested repository
+                continue
+            name = os.fsdecode(raw)
+            info = os.lstat(os.path.join(top, name))
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+                largest.append((info.st_size, name))
+                largest = sorted(largest, reverse=True)[:3]
+    except (OSError, subprocess.SubprocessError, SalvageError):
+        return None
+    if total <= limit_bytes:
+        return None
+    files = ", ".join(f"{name!r} ({size} bytes)" for size, name in largest)
+    return (f"In-place snapshot includes {total} bytes of untracked files. Largest: {files}. "
+            "Add an ignore rule or give the job its own folder.")
 
 
 def working_tree(workdir: str | Path, baseline_commit: str, *,

@@ -243,7 +243,7 @@ class Exit(enum.IntEnum):
 
 # --- Defaults (C-6.4, C-9, C-11.3, C-18.1) -----------------------------------
 
-DEFAULT_CAPS: dict[str, int | None] = {
+DEFAULT_CAPS: dict[str, int | float | None] = {
     "gate_max_rounds": 4,
     # C-6.4: every count cap is null by default, which is no cap: a job waits
     # only for a lane that can take it, and is refused only for what it is, never
@@ -262,6 +262,7 @@ DEFAULT_CAPS: dict[str, int | None] = {
     # `git worktree add`, and how many consecutive transient preparation
     # failures a job waits out before it fails.
     "workspace_git_timeout_s": 60,
+    "in_place_untracked_notice_gb": 1.0,  # advisory only; zero disables the scan
     "worktree_add_timeout_s": 180,
     "workspace_retry_max": 8,
     # C-6.5: live writable jobs one session may hold at once (null: no count;
