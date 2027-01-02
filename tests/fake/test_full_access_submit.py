@@ -53,6 +53,8 @@ def synthetic_repository(state_daemon, monkeypatch):
     monkeypatch.setattr(daemon, "_desktop_identity", lambda: module.capacity.desktop_identity(None))
     monkeypatch.setattr(daemon, "_scan_observers", lambda *_args: frozenset())
     monkeypatch.setattr(daemon, "_workspace", workspace)
+    monkeypatch.setattr(module, "untracked_notice", lambda path, limit, **kwargs: None)
+    monkeypatch.setattr(daemon, "_snapshot", lambda path, head: (None, []))
     monkeypatch.setattr(daemon, "_salvage", lambda *_args, **_opts: ([], None, {}))
     daemon.store.add_reading(Reading("codex-1", "account", "seven_day", .1,
                                     after(3600), ReadingLabel.PROVIDER, "fixture", utcnow()))

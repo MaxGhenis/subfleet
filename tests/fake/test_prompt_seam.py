@@ -29,6 +29,9 @@ def prepare(launch_state, monkeypatch, model, sandbox):
     monkeypatch.setattr(module, "git_head", lambda _, **__: head)
     monkeypatch.setattr(module, "git_toplevel", lambda _, **__: None)   # C-6.5: falls back to the workdir
     monkeypatch.setattr(daemon, "_workspace", lambda job: (str(harness.workdir), head, None, []))
+    # Both post-placement Git reads would otherwise reach the guardian recorder.
+    monkeypatch.setattr(module, "untracked_notice", lambda path, limit, **kwargs: None)
+    monkeypatch.setattr(daemon, "_snapshot", lambda path, head: (None, []))
     monkeypatch.setattr(daemon, "_guard_override", lambda *args, **kwargs: "hooks={}")
     return daemon, harness, calls, lane
 

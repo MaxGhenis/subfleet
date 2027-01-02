@@ -1184,3 +1184,111 @@ def test_c13_1_live_git_past_its_cap_is_tried_again_then_recorded(state_daemon, 
     daemon._finalize(attempt)
     assert json.loads((adir / "salvage.json").read_text())["error"] == "salvage failed: git add timed out after 1 s"
     assert daemon.store.get_job(job_id)["state"] == "succeeded" and lane_leases(daemon) == []
+
+
+def test_lane_snapshot_waits_for_placement(state_daemon, monkeypatch):
+    daemon, harness = state_daemon
+    root = repository(daemon, harness)
+    job = daemon.dispatch("submit", harness.submit_args(sandbox="workspace-write", in_place=True))["job_id"]
+    calls = []
+
+    def snapshot(*args, **kwargs):
+        calls.append(args)
+        return salvage_module.working_tree(*args, **kwargs)
+
+    monkeypatch.setattr(daemon_module, "working_tree", snapshot)
+    before = git(root, "count-objects", "-v")
+    with monkeypatch.context() as full:
+        full.setitem(daemon.policy["caps"], "max_active_attempts", 0)
+        for i in range(10):
+            (root / "new").write_text(str(i))
+            daemon.store.update_job(job, next_check_at=None)
+            daemon._admit()
+            assert daemon._job(job)["state"] == "waiting"
+    assert git(root, "count-objects", "-v") == before and not calls
+    daemon.store.update_job(job, next_check_at=None)
+    daemon._admit()
+    [attempt] = daemon.store.list_attempts(job)
+    assert len(calls) == 1 and git(root, "show", attempt["baseline_tree"] + ":new") == "9"
+
+
+def test_lane_snapshot_retry_protects_only_the_first_wait(state_daemon, monkeypatch):
+    daemon, harness = state_daemon
+    root, job = retried(daemon, harness, monkeypatch)
+    ref = f"refs/subfleet-salvage/{job}-a2-baseline"
+    with monkeypatch.context() as full:
+        full.setitem(daemon.policy["caps"], "max_active_attempts", 0)
+        daemon._admit()
+        assert git(root, "show", ref + ":new-by-a1.txt") == "a1 work"
+        before = git(root, "count-objects", "-v")
+        (root / "new-by-a1.txt").write_text("caller edit")
+        daemon.store.update_job(job, next_check_at=None)
+        daemon._admit()
+        assert git(root, "count-objects", "-v") == before
+    daemon.store.update_job(job, next_check_at=None)
+    daemon._admit()
+    _, attempt = daemon.store.list_attempts(job)
+    assert git(root, "show", attempt["baseline_tree"] + ":new-by-a1.txt") == "caller edit"
+    assert git(root, "show", ref + ":new-by-a1.txt") == "a1 work"
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_lane_snapshot_failure_after_route(state_daemon, monkeypatch, timeout):
+    daemon, harness = state_daemon
+    repository(daemon, harness)
+    job = daemon.dispatch("submit", harness.submit_args(sandbox="workspace-write", in_place=True))["job_id"]
+    prepare = daemon._prepare_route
+    order = []
+
+    def route(*args):
+        order.append("route")
+        return prepare(*args)
+
+    def fail(*args, **kwargs):
+        order.append("snapshot")
+        raise SalvageError("snapshot failed", timed_out=timeout)
+
+    monkeypatch.setattr(daemon, "_prepare_route", route)
+    monkeypatch.setattr(daemon_module, "working_tree", fail)
+    daemon._admit()
+    assert order == ["route", "snapshot"]
+    assert not daemon.store.list_attempts(job) and not daemon.store.list_leases()
+    assert daemon._job(job)["state"] == ("waiting" if timeout else "failed")
+
+
+@pytest.mark.parametrize("size,limit,error", [(49, 1e-7, False), (51, 1e-7, False),
+                                               (51, 0, False), (51, 1e-7, True)])
+def test_lane_snapshot_notice(state_daemon, monkeypatch, size, limit, error):
+    daemon, harness = state_daemon
+    root = repository(daemon, harness)
+    assert daemon.policy["caps"]["in_place_untracked_notice_gb"] == 1.0
+    monkeypatch.setitem(daemon.policy["caps"], "in_place_untracked_notice_gb", limit)
+    (root / ".git/info/exclude").write_text("ignored\n")
+    (root / "ignored").write_text("x" * 1000)
+    (root / "link").symlink_to("ignored")
+    files = {"two words": size, "line\nbreak": 30, "third": 19, "smallest": 1}
+    for name, length in files.items():
+        (root / name).write_text("x" * length)
+    job = daemon.dispatch("submit", harness.submit_args(sandbox="workspace-write", in_place=True))["job_id"]
+    original = salvage_module._git_bytes
+
+    def listing(workdir, *args, **kwargs):
+        if "--others" in args:
+            raise SalvageError("listing failed")
+        return original(workdir, *args, **kwargs)
+
+    if error:
+        monkeypatch.setattr(salvage_module, "_git_bytes", listing)
+    daemon._admit()
+    [attempt] = daemon.store.list_attempts(job)
+    assert daemon._job(job)["state"] == "running"
+    for name, length in files.items():
+        assert git(root, "show", attempt["baseline_tree"] + ":" + name) == "x" * length
+    assert git(root, "show", attempt["baseline_tree"] + ":link") == "ignored"
+    notices = [line for line in daemon._why_job(job)["queue"] if "untracked" in line]
+    if size == 51 and limit and not error:
+        [notice] = notices
+        assert all(word in notice for word in ("101 bytes", "two words", r"line\nbreak", "third", "ignore", "folder"))
+        assert "\n" not in notice and "smallest" not in notice
+    else:
+        assert not notices
