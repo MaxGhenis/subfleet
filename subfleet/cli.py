@@ -1032,7 +1032,7 @@ def _inline_prompt(text: str, verb: str) -> tuple[str | None, int | None]:
         message, reason = _stdin_message(wait_s=PROMPT_STDIN_WAIT_S, whole=True)
         if message is None:
             return None, fail(Exit.INVALID_INPUT, f"{verb}: cannot read the prompt: {reason}",
-                              "pass the prompt as a file with -p PROMPTFILE" if verb == "run" else None)
+                              "pass the prompt as a UTF-8 file with -p PROMPTFILE" if verb == "run" else None)
         text = message
     if not text.strip():
         return None, fail(Exit.INVALID_INPUT, f"{verb}: the prompt is empty",
@@ -1048,8 +1048,9 @@ def _prompt_path(args: argparse.Namespace, request_id: str,
         try:
             with open(path, "rb") as stream:
                 # A pipe's bytes are gone once read, so only a regular file is looked into.
-                blank = stat.S_ISREG(os.fstat(stream.fileno()).st_mode) and not any(
-                    line.strip() for line in stream)
+                blank = os.path.samefile(path, os.devnull) or (
+                    stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+                    and not any(line.decode("utf-8", "replace").strip() for line in stream))
         except OSError as exc:
             return None, fail(Exit.INVALID_INPUT, f"run: cannot read prompt file: {exc}")
         if blank:
@@ -2920,7 +2921,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         return fail(Exit.OPERATIONAL, "resume: source exclusions are malformed")
     request_id = args.request_id or str(uuid.uuid4())
     root = _root(args)
-    text, error = _inline_prompt(args.prompt or RESUME_PROMPT, "resume")
+    text, error = _inline_prompt(RESUME_PROMPT if args.prompt is None else args.prompt, "resume")
     if error is not None:
         return error
     try:
