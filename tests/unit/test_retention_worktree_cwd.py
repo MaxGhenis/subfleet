@@ -78,7 +78,7 @@ def test_d_kill3_retention_does_not_hold_an_in_place_workdir_for_cwd(owned, monk
     store.update_job("job", in_place=1, worktree=str(repository))
     with observer(repository) as child:
         monkeypatch.setattr(procs.kernel, "pids", lambda: frozenset({child.pid}))
-        result = retention.maintenance(store, root, max_jobs=0, holders=lambda *a, **k: {})
+        result = retention.maintenance(store, root, max_jobs=0, job_keep_s=0, holders=lambda *a, **k: {})
         assert result["pruned"] == ["job"]
         assert repository.exists() and child.poll() is None
 
