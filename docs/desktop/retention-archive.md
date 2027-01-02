@@ -689,8 +689,9 @@ or merge evidence names it; the conversation service names it (asked again
 inside the commit transaction); a job not yet ended needs a place in its
 allocated tree (`worktree-in-use`, the tree recorded in `jobs.worktree` or,
 while that is NULL, the `worktrees/<job id>` admission allocated, revision 5),
-or an export to a path there is pending (below); a finished detached job with
-`jobs.worktree` NULL within `retention.job_keep_hours` of `finished_at`
+or an export to a path there is pending (below); a finished detached job that
+ran in place (even when `jobs.worktree` records the owner's folder) or has
+`jobs.worktree` NULL, within `retention.job_keep_hours` of `finished_at`
 (`job-keep-hours`, default 24 hours, even after its notice is read, with a
 missing or unreadable end time kept until known and 0 disabling this pin);
 a turn job within `turn_keep_days`; an

@@ -200,3 +200,22 @@ def test_job_keep_hours_rechecked_inside_archive(retained, monkeypatch):
     assert checked == ["job-keep-hours"]
     assert result["pruned"] == []
     assert store.get_job("changed") is not None
+
+
+def test_job_keep_hours_at_cutoff_by_workspace(retained):
+    store, root = retained
+    now = datetime(2027, 1, 2, tzinfo=UTC)
+    cutoff = now - timedelta(hours=2)
+    for name, in_place, tree in [
+        ("writer", True, root),
+        ("reader", True, None),
+        ("detached-reader", False, None),
+        ("allocated", False, root / "worktrees" / "allocated"),
+    ]:
+        job(store, root, name, created=stamp(1), finished=cutoff.isoformat())
+        store.update_job(name, in_place=int(in_place), worktree=str(tree) if tree else None,
+                         sandbox="workspace-write" if tree else "read-only")
+    expected = dict.fromkeys(["writer", "reader", "detached-reader"], "job-keep-hours")
+    assert retention._pin_reasons(store, set(), None, now=now, job_keep_s=7200) == expected
+    later = now + timedelta(milliseconds=1)
+    assert retention._pin_reasons(store, set(), None, now=later, job_keep_s=7200) == {}

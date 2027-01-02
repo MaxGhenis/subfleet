@@ -95,7 +95,7 @@ def test_c13_4_retention_never_removes_in_place_workdir(owned, monkeypatch):
     store.update_job("job", in_place=1, worktree=str(repository))
     before = (repository / ".git" / "index").read_bytes()
     monkeypatch.setattr(rgit.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("in-place workdir must not be inspected"))
-    result = retention.maintenance(store, root, max_jobs=0)
+    result = retention.maintenance(store, root, max_jobs=0, job_keep_s=0)
     assert result["pruned"] == ["job"]
     assert (repository / "tracked").read_text() == "base" * 1024
     assert (repository / ".git" / "index").read_bytes() == before

@@ -2,7 +2,7 @@
 
 Detached jobs and conversation turn jobs are pruned against separate budgets
 (C-8.4, C-26.12): each pool retires its own oldest unpinned jobs until its own
-count and byte limits hold. Detached jobs without a recorded worktree stay for
+count and byte limits hold. In-place and read-only detached jobs stay for
 `job_keep_hours` after finishing. A turn job is also kept for `turn_keep_days` after
 it ends, and while the conversation service still needs it (its message is not
 terminal, its conversation is blocked, or a live runner reads its attempt):
@@ -239,7 +239,7 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
     a recorded one.
 
     The clock is read once (`now`, UTC; default: the time of the call). Detached
-    jobs without a recorded worktree stay for `job_keep_s` after they end.
+    jobs run in place or without a worktree stay for `job_keep_s` after they end.
     Turns have their own `turn_keep_s` window (C-26.12). An unread
     notice addressed to a session keeps its job until `notice_keep_s` after it
     was written, compared as times, not strings (`retention_notices.fresh`;
@@ -277,9 +277,6 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
         elif row["kind"] == "turn":
             if turn_keep_s > 0 and not _ended_before(row["finished_at"], kept_since):
                 add(row["job_id"], "turn-keep-days")
-        elif row["worktree"] is None and job_keep_s > 0:
-            if job_since is None or not _ended_before(row["finished_at"], job_since):
-                add(row["job_id"], "job-keep-hours")
     # C-12.10: a held TMPDIR keeps the census authority its cleanup needs. Also
     # runs in archive transactions, so it reads durable receipts, never the
     # filesystem: one released (`removed_at`, absent included) or whose census
@@ -385,6 +382,15 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
         for job_id in ids:
             if _contains(evidence, job_id):
                 add(job_id, "gate-evidence")
+    # Report this temporary hold only when nothing else keeps the job.
+    # Admission records the owner's folder as an in-place writer's worktree.
+    if job_keep_s > 0:
+        for row in jobs:
+            if row["job_id"] in reasons or row["kind"] in ("turn", "gate-review"):
+                continue
+            if (row["in_place"] or row["worktree"] is None) and (
+                    job_since is None or not _ended_before(row["finished_at"], job_since)):
+                add(row["job_id"], "job-keep-hours")
     return reasons
 
 
