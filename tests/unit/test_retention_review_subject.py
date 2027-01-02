@@ -22,7 +22,7 @@ FIELDS = ("caller_family", "review_subject", "review_round")
 
 
 def retire(world):
-    return retention.maintenance(world.store, world.root, max_jobs=0, max_bytes=0,
+    return retention.maintenance(world.store, world.root, max_jobs=0, max_bytes=0, job_keep_s=0,
                                  holders=lambda watches, **_: {})
 
 

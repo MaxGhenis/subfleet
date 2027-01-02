@@ -174,7 +174,7 @@ def test_retention_preserves_active_unread_quarantine_salvage_gate(tmp_path, mon
             assert not store.connection.in_transaction
             original(path)
         monkeypatch.setattr(retention.shutil, "rmtree", remove)
-        result = maintenance(store, tmp_path, max_jobs=0, max_bytes=0)
+        result = maintenance(store, tmp_path, max_jobs=0, max_bytes=0, job_keep_s=0)
         assert result["pruned"] == ["old"]
         assert set(result["protected"]) == {"notice", "quarantine", "salvage", "gate", "active"}
         assert store.get_job("old") is None
@@ -187,9 +187,9 @@ def test_retention_count_and_byte_caps_keep_newest(tmp_path):
     with Store(tmp_path / "state.sqlite3") as store:
         for identity in ["a", "b", "c"]:
             add_terminal(store, tmp_path, identity)
-        result = maintenance(store, tmp_path, max_jobs=2, max_bytes=100)
+        result = maintenance(store, tmp_path, max_jobs=2, max_bytes=100, job_keep_s=0)
         assert result["pruned"] == ["a"]
         assert result["bytes_after"] == 20
-        result = maintenance(store, tmp_path, max_jobs=2, max_bytes=10)
+        result = maintenance(store, tmp_path, max_jobs=2, max_bytes=10, job_keep_s=0)
         assert result["pruned"] == ["b"]
         assert [job["job_id"] for job in store.list_jobs()] == ["c"]

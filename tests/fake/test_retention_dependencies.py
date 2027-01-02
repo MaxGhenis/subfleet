@@ -490,3 +490,24 @@ def test_c6_11_why_names_the_place_a_job_needs_in_the_tree_being_retired(needs, 
     text = "\n".join(render.why_queue({"job_id": "j", "state": "waiting", "hold": hold}))
     assert (f"Held: retention is removing a finished job's worktree{' ' if said[0] != ',' else ''}{said} "
             "(/s/worktrees/j); it waits until retention lets go of it (C-8.4)") in text, text
+
+
+def test_job_keep_hours_for_admitted_in_place_writer(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    with fleet_daemon(tmp_path / "state") as (daemon, harness, _):
+        measured(daemon, harness)
+        job = submit(daemon, harness, workdir=str(harness.workdir), **SHAPES["in-place"])
+        daemon._admit()
+        assert _live(daemon, job), daemon._holds.get(job)
+        row = daemon.store.get_job(job)
+        assert row["in_place"] and row["worktree"] == row["workdir"]
+        _end(daemon, job)
+        now = datetime.now(UTC)
+        daemon.store.update_job(job, finished_at=(now - timedelta(hours=1)).isoformat())
+        kept = retention.maintenance(daemon.store, daemon.root, max_jobs=0, job_keep_s=7200)
+        assert kept["pruned"] == []
+        assert kept["pin_reasons"][job] == "job-keep-hours"
+        daemon.store.update_job(job, finished_at=(now - timedelta(hours=3)).isoformat())
+        assert retention.maintenance(daemon.store, daemon.root, max_jobs=0, job_keep_s=7200)["pruned"] == [job]
+        assert daemon.store.get_job(job) is None

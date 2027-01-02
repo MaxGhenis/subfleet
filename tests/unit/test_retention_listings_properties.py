@@ -239,7 +239,7 @@ def _run(base: Path, model: Model, plans: list[dict]) -> None:
             mark = len(model.events)
             cancel = threading.Event()
             try:
-                result = retention.maintenance(w.store, w.root, max_jobs=0, max_bytes=0, holders=reader,
+                result = retention.maintenance(w.store, w.root, max_jobs=0, max_bytes=0, holders=reader, job_keep_s=0,
                                                clock=clock, batch=plan["batch"], state=state, stamp=stamp,
                                                cancel=cancel)
             except Crash:

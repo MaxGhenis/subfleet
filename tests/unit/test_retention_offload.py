@@ -153,7 +153,7 @@ class Archives:
             first = [p for p in first if p.is_file()]
             if first:
                 os.link(first[0], w.root / "jobs" / job_id / "hardlink-copy")
-        result = retention.maintenance(w.store, w.root, max_jobs=0, max_bytes=0,
+        result = retention.maintenance(w.store, w.root, max_jobs=0, max_bytes=0, job_keep_s=0,
                                        holders=lambda watches, **_: {}, clock=Clock())
         assert result["pruned"] == [job_id], result
         archive = w.root / "archive" / job_id

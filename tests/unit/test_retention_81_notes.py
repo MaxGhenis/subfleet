@@ -46,6 +46,7 @@ def world(tmp_path, monkeypatch):
 
 
 def run(w: World, **kwargs):
+    kwargs.setdefault("job_keep_s", 0)
     kwargs.setdefault("max_jobs", 0)
     kwargs.setdefault("max_bytes", 0)
     kwargs.setdefault("holders", lambda watches, **_: {})
@@ -575,6 +576,7 @@ def test_a_tree_admission_allocated_for_a_job_it_never_recorded_retires_with_it(
     path = _allocated_but_unrecorded(w, "job-cut")
     (path / "touched.txt").write_text("a person looked in\n")
     before = snapshot(path)
+    (w.root / "policy.json").write_text('{"retention":{"job_keep_hours":0}}')
     report = survey(w.root, holders=False, sample_throughput=False, budgets={"detached": (0, 0), "turn": (0, 0)})
     assert report["worktree_dirs"]["orphans_never_touched"] == 0, report["worktree_dirs"]
     assert report["would_retire"] == {**report["would_retire"], "jobs": 1, "with_worktree": 1}
@@ -669,6 +671,7 @@ def test_a_gone_workdirs_job_finds_its_registration_through_the_repositories_ret
     w = world
     tree, lane, private = _lane_job(w, "job-lane")
     _another_job_from(w, "job-other", w.repo)
+    (w.root / "policy.json").write_text('{"retention":{"job_keep_hours":0}}')
     report = survey(w.root, holders=False, sample_throughput=False, budgets={"detached": (0, 0), "turn": (0, 0)})
     assert report["would_retire"]["jobs"] == 2, report["kept"]          # job-other is pinned only in the pass
     result = run(w, referenced_job_ids=["job-other"])
@@ -908,6 +911,7 @@ def test_a_registered_tree_moved_elsewhere_keeps_its_job(world, workdir_gone, re
         w.store.connection.execute("UPDATE jobs SET workdir=? WHERE job_id=?", (str(w.base / "gone-lane"), "job-moved"))
         _another_job_from(w, "job-other", w.repo)
     pins = ["job-other"] if workdir_gone else []
+    (w.root / "policy.json").write_text('{"retention":{"job_keep_hours":0}}')
     report = survey(w.root, holders=False, sample_throughput=False, budgets={"detached": (0, 0), "turn": (0, 0)})
     assert any(reason.startswith("tree away") for reason in report["kept"]["jobs_by_reason"]), report
     state, clock = retention.RetentionState(), Clock()

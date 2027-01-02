@@ -113,7 +113,7 @@ def test_reach_a_real_pass_reports_a_deadline_it_passes_mid_pass(retained, monke
     _aged(store, root, ["a", "b"])
     clock = _Clock()
     _overhead(monkeypatch, clock, 10 ** 6)
-    result = retention.maintenance(store, root, max_jobs=0, clock=clock, deadline=clock() + 180,
+    result = retention.maintenance(store, root, max_jobs=0, job_keep_s=0, clock=clock, deadline=clock() + 180,
                                    holders=_no_holders)
     assert result.get("interrupted") == "deadline", (result.get("interrupted"), result["pruned"], result["more"])
 
@@ -133,12 +133,12 @@ def test_f1_a_job_archived_before_the_deadline_commits_at_the_next_listing(retai
     _slow_archive(monkeypatch, clock, {"a": 60, "b": 190})
     single = getattr(retention.maintenance, "real", retention.maintenance)
     first = single(store, root, max_jobs=0, clock=clock, deadline=clock() + 180, holders=_no_holders,
-                   state=state)
+                   state=state, job_keep_s=0)
     states = {name: _state(root, name) for name in ("a", "b")}
     assert first["pruned"] == [] and first["awaiting_check2"] == ["a"], (first["pruned"], states)
     assert first["more"] and first["progressed"] and states == {"a": "archived", "b": "quarantined"}
     second = single(store, root, max_jobs=0, clock=clock, deadline=clock() + 180, holders=_no_holders,
-                    state=state)
+                    state=state, job_keep_s=0)
     assert "a" in second["pruned"], (second["pruned"], second.get("interrupted"))
 
 
@@ -152,7 +152,7 @@ def test_f1_passes_to_drain_a_backlog_whose_batches_outlast_the_deadline(retaine
     _slow_archive(monkeypatch, clock, dict.fromkeys(names, 70))
     rows = []
     for _ in range(12):
-        result = retention.maintenance(store, root, max_jobs=0, clock=clock, deadline=clock() + 180,
+        result = retention.maintenance(store, root, max_jobs=0, job_keep_s=0, clock=clock, deadline=clock() + 180,
                                        holders=_no_holders, state=state, batch=4)
         rows.append((len(result["pruned"]), result.get("interrupted"), bool(result["more"])))
         if not result["more"]:
@@ -177,7 +177,7 @@ def test_f1_a_parked_job_does_not_delay_verified_batch_commits(retained, monkeyp
     _slow_archive(monkeypatch, clock, {"big": 120})
     rows = []
     for _ in range(20):
-        result = retention.maintenance(store, root, max_jobs=0, clock=clock, deadline=clock() + 180,
+        result = retention.maintenance(store, root, max_jobs=0, job_keep_s=0, clock=clock, deadline=clock() + 180,
                                        holders=_no_holders, state=state, batch=4)
         rows.append((sorted(result["pruned"]), result.get("interrupted"), result["progressed"],
                      {n: _state(root, n) for n in ("big", "s1")}))
@@ -200,11 +200,11 @@ def test_f2_slow_pin_reads_still_start_a_job_but_leave_its_check_for_next_pass(r
     clock, state = _Clock(), retention.RetentionState()
     with monkeypatch.context() as patch:
         _overhead(patch, clock, overhead)
-        result = retention.maintenance(store, root, max_jobs=0, clock=clock, deadline=clock() + 180,
+        result = retention.maintenance(store, root, max_jobs=0, job_keep_s=0, clock=clock, deadline=clock() + 180,
                                        holders=_no_holders, state=state)
     assert result["progressed"] and result["interrupted"] == "deadline"
     assert result["listings"] == 0 and _state(root, "a") == "quarantined"
-    result = retention.maintenance(store, root, max_jobs=0, clock=clock, deadline=clock() + 180,
+    result = retention.maintenance(store, root, max_jobs=0, job_keep_s=0, clock=clock, deadline=clock() + 180,
                                    holders=_no_holders, state=state)
     assert sorted(result["pruned"]) == ["a", "b"]
 
@@ -217,7 +217,7 @@ def _archive_then_stop(store, root, monkeypatch, state=None):
     every pass that archives a job leaves it so: archived, waiting for the next
     pass's holder check 2."""
     single = getattr(retention.maintenance, "real", retention.maintenance)
-    result = single(store, root, max_jobs=0, holders=_no_holders, state=state)
+    result = single(store, root, max_jobs=0, holders=_no_holders, state=state, job_keep_s=0)
     assert result["awaiting_check2"] == ["a"] and result["pruned"] == []
     assert _state(root, "a") == "archived"
     return result
@@ -232,7 +232,7 @@ def test_s1_a_tree_changed_between_archive_and_a_later_commit_is_put_back_whole(
     quarantine = root / "retention/a/job"
     (quarantine / "notes").write_bytes(b"changed after the archive")
     (quarantine / "new").write_bytes(b"new bytes")
-    second = retention.maintenance(store, root, max_jobs=0, holders=_no_holders, state=state)
+    second = retention.maintenance(store, root, max_jobs=0, holders=_no_holders, state=state, job_keep_s=0)
     assert second["pruned"] == [] and "a" in second["deferred"], second["deferred"]
     assert store.get_job("a") is not None
     assert (root / "jobs/a/notes").read_bytes() == b"changed after the archive"
@@ -249,7 +249,7 @@ def test_s2_a_restart_between_archive_and_delete_commits_only_what_is_verified(r
     if change:
         (root / "retention/a/job/notes").write_bytes(b"changed while the daemon was down")
     # A new daemon: no RetentionState, only the journal.
-    second = retention.maintenance(store, root, max_jobs=0, holders=_no_holders,
+    second = retention.maintenance(store, root, max_jobs=0, holders=_no_holders, job_keep_s=0,
                                    state=retention.RetentionState())
     if change:
         assert second["pruned"] == [] and store.get_job("a") is not None
@@ -272,11 +272,11 @@ def test_s3_a_restart_between_commit_and_delete_sets_changed_bytes_aside(retaine
             raise OSError("the daemon stops right after the commit")
         return publish(retirement)
     monkeypatch.setattr(rarch.Retirement, "publish", publish_once)
-    first = retention.maintenance(store, root, max_jobs=0, holders=_no_holders)
+    first = retention.maintenance(store, root, max_jobs=0, holders=_no_holders, job_keep_s=0)
     assert first["pruned"] == ["a"] and _state(root, "a") == "committed" and store.get_job("a") is None
     (root / "retention/a/job/notes").write_bytes(b"written after the commit")
     (root / "retention/a/job/late").write_bytes(b"late file")
-    second = retention.maintenance(store, root, max_jobs=0, holders=_no_holders,
+    second = retention.maintenance(store, root, max_jobs=0, holders=_no_holders, job_keep_s=0,
                                    state=retention.RetentionState())
     assert second["reclaimed"] == ["a"], second
     assert _archived_bytes(root, "a") == {"job/stdout": b"x" * 10, "job/notes": b"original"}
@@ -298,7 +298,7 @@ def test_s4_leftover_priority_never_takes_a_job_someone_else_now_holds(retained,
         store.acquire_lease(*taken)
         return real_measure(run, *args, **kwargs)
     monkeypatch.setattr(retention._Pass, "_measure", measure)
-    result = retention.maintenance(store, root, max_jobs=0, batch=1, holders=_no_holders)
+    result = retention.maintenance(store, root, max_jobs=0, batch=1, holders=_no_holders, job_keep_s=0)
     assert "z" not in result["pruned"] and store.get_job("z") is not None
     assert (root / "jobs/z/stdout").read_bytes() == b"x" * 10
     holder = store.query("SELECT holder FROM leases WHERE lease_key=?", (taken[0],))
@@ -327,7 +327,7 @@ def test_gap4a_an_incomplete_cleanup_reports_more_work(retained, monkeypatch):
     finish leaves `more` False, so the daemon waits the hour."""
     store, root = retained
     _blocked_cleanup(store, root, monkeypatch, {"stdout", "b", "c"})
-    first = retention.maintenance(store, root, max_jobs=0, holders=_no_holders)
+    first = retention.maintenance(store, root, max_jobs=0, holders=_no_holders, job_keep_s=0)
     assert first["pruned"] == ["a"] and _state(root, "a") == "reclaiming"
     assert first["more"] is True
 
@@ -336,9 +336,9 @@ def test_gap4b_partial_verified_deletion_is_progress(retained, monkeypatch):
     store, root = retained
     blocked = {"stdout", "b", "c"}
     _blocked_cleanup(store, root, monkeypatch, blocked)
-    retention.maintenance(store, root, max_jobs=0, holders=_no_holders)
+    retention.maintenance(store, root, max_jobs=0, holders=_no_holders, job_keep_s=0)
     blocked.discard("b")
-    second = retention.maintenance(store, root, max_jobs=0, holders=_no_holders)
+    second = retention.maintenance(store, root, max_jobs=0, holders=_no_holders, job_keep_s=0)
     assert not (root / "retention/a/job/b").exists() and second["pruned"] == []
     assert second["progressed"] is True
 
@@ -357,7 +357,7 @@ def test_a_failed_holder_scan_reports_a_pass_wide_blocker(retained, monkeypatch,
             raise error("process listing unavailable")
         return {}
 
-    result = retention.maintenance(store, root, max_jobs=0, batch=2, holders=holders)
+    result = retention.maintenance(store, root, max_jobs=0, batch=2, holders=holders, job_keep_s=0)
     assert result["holder_scan_failed"] is True
     # A failure at check 1 leaves `c` waiting behind the full batch. One at
     # check 2 is the next pass's listing (D-HOLDERS-LSOF1), which also served

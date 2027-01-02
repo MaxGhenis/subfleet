@@ -5,6 +5,7 @@ retention has archived it and read the archive back; its registration goes with
 it, and nothing the job did is lost, clean or dirty, salvaged or not.
 """
 
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
@@ -95,7 +96,7 @@ def test_c13_4_retention_never_removes_in_place_workdir(owned, monkeypatch):
     store.update_job("job", in_place=1, worktree=str(repository))
     before = (repository / ".git" / "index").read_bytes()
     monkeypatch.setattr(rgit.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("in-place workdir must not be inspected"))
-    result = retention.maintenance(store, root, max_jobs=0)
+    result = retention.maintenance(store, root, max_jobs=0, job_keep_s=0)
     assert result["pruned"] == ["job"]
     assert (repository / "tracked").read_text() == "base" * 1024
     assert (repository / ".git" / "index").read_bytes() == before
@@ -273,3 +274,29 @@ def test_c8_4_i5_a_turn_row_on_a_longer_folder_name_protects_nothing_here(owned)
                                "20260929-120000-turn")
     assert folders.turn_holds(store.query, str(worktree.resolve())) == []
     assert retention.maintenance(store, root, max_jobs=0)["pruned"] == ["job"]
+
+
+@pytest.mark.parametrize("below", ["continuation", "reader", "reader of a continuation"])
+def test_job_keep_hours_never_extends_an_allocated_worktree(owned, below):
+    """A row that names a parent keeps it, so a job kept for its own sake below
+    one with an allocated worktree would keep that tree as well."""
+    store, root, repository, worktree = owned
+    ended = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+
+    def add(name, parent=None, tree=None):
+        store.add_job(job_id=name, request_id=name, payload_digest="digest", kind="dispatch", workdir=str(tree or repository),
+                      worktree=str(tree) if tree else None, in_place=int(tree is not None), prompt_path="/prompt",
+                      sandbox="workspace-write" if tree else "read-only", state="succeeded", finished_at=ended,
+                      parent_job_id=parent)
+        (root / "jobs" / name).mkdir()
+
+    store.update_job("job", finished_at=ended)
+    add("child", "job", worktree if below != "reader" else None)       # `resume` runs in place in the source's tree
+    if below == "reader of a continuation":
+        add("grandchild", "child")
+    add("owner", tree=repository)       # no tree to hold below an in-place writer: these stay
+    add("owner-reader", "owner")
+    for _ in range(3):
+        retention.maintenance(store, root, max_jobs=0, job_keep_s=7200)
+    assert {row["job_id"] for row in store.list_jobs()} == {"owner", "owner-reader"}
+    assert not worktree.exists() and repository.is_dir()

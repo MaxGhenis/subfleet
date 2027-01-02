@@ -26,7 +26,7 @@ pytestmark = pytest.mark.retention_catch_up
 
 
 def run(w):
-    return retention.maintenance(w.store, w.root, max_jobs=0, max_bytes=0,
+    return retention.maintenance(w.store, w.root, max_jobs=0, max_bytes=0, job_keep_s=0,
                                  holders=lambda watches, **_: {}, clock=Clock())
 
 
