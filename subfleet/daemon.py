@@ -581,6 +581,10 @@ class _WorkspaceNeeded(Exception):
     """C-6.20: placement passed; roll back before preparing a tree or snapshot off the lock."""
 
 
+class _FreshSnapshotFailed(Exception):
+    """The tree was cut. Its next look may defer just the snapshot."""
+
+
 class Unroutable(Exception):
     """C-6.12: evaluating this job's route raised `cause`; the pass settles the job and goes on."""
 
@@ -1185,9 +1189,6 @@ class Daemon:
         # replaced whole; the lock is held while `ps` runs.
         self._table: tuple[procs.ProcessTable | None, float] = (None, 0.0)
         self._table_lock = threading.Lock()
-        # C-6.8: job id -> consecutive transient workspace failures. In memory on
-        # purpose: a restart forgives the count, and the events keep the record.
-        self._workspace_deferrals: dict[str, int] = {}
         # F3: retain the group across admission passes until a verified empty census.
         # A restart loses this map; the marker is still checked (C-5.5).
         self._worktree_adds: dict[str, tuple[int, procs.ProcessIdentity | None]] = {}
@@ -1411,6 +1412,10 @@ class Daemon:
 
     def _reset_admission_state(self) -> None:
         """What admission remembers between passes; all of it in memory (C-6.10, C-6.11)."""
+        # C-6.8: consecutive failures per job and stage. A restart forgives
+        # both counts, and the events keep the record.
+        self._workspace_deferrals: dict[str, int] = {}
+        self._snapshot_deferrals: dict[str, int] = {}
         self._push_workspaces: dict[str, Future] = {}
         self._push_workspace_store_errors: dict[str, sqlite3.Error] = {}
         self._push_workspace_store_failures: dict[str, int] = {}
@@ -6143,6 +6148,7 @@ class Daemon:
         if exited is None:
             exited = self._wall_exited_descendants(job_id) if wall_family else set()
         changed = unrun = False
+        ended = []
         family_sql = ("WITH RECURSIVE family(job_id) AS (SELECT ? UNION ALL SELECT j.job_id "
                       "FROM jobs j JOIN family f ON j.parent_job_id=f.job_id WHERE j.independent=0) "
                       if family else "WITH family(job_id) AS (SELECT ?) ")
@@ -6217,10 +6223,16 @@ class Daemon:
                         earlier = self._earlier_attempt(inner, row)
                         summary = "cancelled while waiting to retry" + earlier if earlier else "cancelled before launch"
                         self._notice(inner, row, summary + retained + ("\n" + requester if requester else ""))
+                        ended.append(row["job_id"])
                         unrun = unrun or _unrun_scope(row)
                     elif requester and row["caller_session"]:
                         inner.execute("INSERT INTO service_notices(session_id,text,state,created_at) "
                                       "VALUES(?,?,'pending',?)", (row["caller_session"], f"{row['job_id']}: {requester}", now))
+        # Cancellation also runs without an admission loop. Only forget
+        # a waiting family's retries after its cancellation write succeeds.
+        for ended_id in ended:
+            getattr(self, "_workspace_deferrals", {}).pop(ended_id, None)
+            getattr(self, "_snapshot_deferrals", {}).pop(ended_id, None)
         if changed:
             self._notify()
         if unrun:
@@ -7560,7 +7572,12 @@ class Daemon:
         if head and job["sandbox"] == "workspace-write":
             if job.get("_defer_snapshot"):
                 return workdir, head, None, []
-            return workdir, head, *self._snapshot(workdir, head)
+            try:
+                return workdir, head, *self._snapshot(workdir, head)
+            except (OSError, subprocess.SubprocessError, SalvageError) as exc:
+                if job.get("_fresh_admission"):
+                    raise _FreshSnapshotFailed from exc
+                raise
         return workdir, head, git_tree(workdir, head, timeout_s=cap) if head else None, []
 
     def _snapshot(self, workdir: str, head: str) -> tuple[str, list[str]]:
@@ -10172,9 +10189,12 @@ class Daemon:
                 job_folders.extend(each for each in refreshed if each not in job_folders)
             if absent is None and run_absent is not None:
                 named, absent = run_folder, run_absent
-            if absent is None and not (deferred_workspace or deferred_snapshot):
+            # A full lane can postpone the snapshot for many good looks.
+            # Each clears the checks it ran, even if placement still waits.
+            if absent is None and not deferred_workspace:
                 self._workspace_deferrals.pop(job["job_id"], None)
-            if job["wait_reason"] == "workspace" and absent is None and not (deferred_workspace or deferred_snapshot):
+            if job["wait_reason"] == "workspace" and absent is None and not deferred_workspace and (
+                    not deferred_snapshot or job["job_id"] not in self._snapshot_deferrals):
                 # The workspace is ready; what the job waits for next is not it.
                 with self.store.transaction("job.workspace_ready", job_id=job["job_id"]) as tx:
                     tx.execute("UPDATE jobs SET state='queued',wait_reason=NULL,next_check_at=NULL "
@@ -10890,7 +10910,7 @@ class Daemon:
                         return
                     try:
                         if deferred_workspace:
-                            workspace, head, baseline, skipped = self._workspace(job)
+                            workspace, head, baseline, skipped = self._workspace({**job, "_fresh_admission": True})
                         else:
                             if job["in_place"]:
                                 caps = self.policy["caps"]
@@ -10905,8 +10925,12 @@ class Daemon:
                         self._fail_queued(job, self._refused_job(job["job_id"], exc), rc=exc.code)
                         status = "settled"
                         break
-                    except (OSError, subprocess.SubprocessError, SalvageError) as exc:
-                        if not self._workspace_failed(job, exc, holds):
+                    except (OSError, subprocess.SubprocessError, SalvageError, _FreshSnapshotFailed) as exc:
+                        if isinstance(exc, _FreshSnapshotFailed):
+                            self._workspace_deferrals.pop(job["job_id"], None)
+                            deferred_snapshot = True
+                            exc = exc.__cause__
+                        if not self._workspace_failed(job, exc, holds, snapshot=deferred_snapshot):
                             self._capacity_waits.pop(job["job_id"], None)
                             holds[job["job_id"]] = {"reason": "workspace", **self._hold_error(exc)}
                             keep_workspace_start(self._job(job["job_id"]))
@@ -10922,6 +10946,7 @@ class Daemon:
                     # lanes from the decision it is given.
                     decision = evaluated_decision
                     self._workspace_deferrals.pop(job["job_id"], None)
+                    self._snapshot_deferrals.pop(job["job_id"], None)
                     if job["wait_reason"] == "workspace":
                         with self.store.transaction("job.workspace_ready", job_id=job["job_id"]) as tx:
                             tx.execute("UPDATE jobs SET state='queued',wait_reason=NULL,next_check_at=NULL "
@@ -11006,6 +11031,8 @@ class Daemon:
                 self._ramp.reserve(aid, reserved_at)
             tally["placed"] += 1
             tally.setdefault("placed_jobs", []).append(job["job_id"])
+            # A checkout may have lost its HEAD since a snapshot timed out.
+            self._snapshot_deferrals.pop(job["job_id"], None)
             self._capacity_waits.pop(job["job_id"], None)
             # C-6.10: taken after this pass's snapshot. If the attempt ends before
             # the next one, that is a release the next pass must still see.
@@ -11770,7 +11797,8 @@ class Daemon:
         refusals.log_detail(self.log, job_id, exc, subject="job")
         return refusals.refusal_detail(exc)
 
-    def _workspace_failed(self, job: dict, exc: BaseException, holds: dict[str, dict] | None = None) -> bool:
+    def _workspace_failed(self, job: dict, exc: BaseException, holds: dict[str, dict] | None = None,
+                          *, snapshot: bool = False) -> bool:
         """C-6.8: a transient failure waits with backoff; anything else, or a
         transient one past `caps.workspace_retry_max`, fails with its cause.
 
@@ -11778,7 +11806,8 @@ class Daemon:
         reads the job's task hold first; a hold committed since the look began takes the
         job instead, and True says so (the deferral is not counted)."""
         transient, record = self._workspace_error(exc)
-        count = self._workspace_deferrals.get(job["job_id"], 0) + 1
+        deferrals = self._snapshot_deferrals if snapshot else self._workspace_deferrals
+        count = deferrals.get(job["job_id"], 0) + 1
         limit = self.policy["caps"]["workspace_retry_max"]
         detail = f"{record['error_type']}: {record['error']}"
         # What the record leaves out, for daemon.log only: the cause's class, as the
@@ -11791,15 +11820,18 @@ class Daemon:
             delay = min(WORKSPACE_RETRY_CEILING_S, WORKSPACE_RETRY_BASE_S * 2 ** (count - 1))
             next_check = after(delay)
             record.update(deferrals=count, retry_max=limit, next_check_at=next_check)
-            with self.store.transaction("job.workspace_deferred", job_id=job["job_id"], data=record) as tx:
-                taken = self._task_held_at_write(tx, job, holds)
-                if taken is None:
-                    tx.execute("UPDATE jobs SET state='waiting',wait_reason='workspace',next_check_at=? "
-                               "WHERE job_id=? AND state IN ('queued','waiting') AND cancel_requested_at IS NULL",
-                               (next_check, job["job_id"]))
-            if taken is not None:
-                return True
-            self._workspace_deferrals[job["job_id"]] = count
+            # Keep cancellation out until the committed wait is counted.
+            # Neither a lost race nor a failed commit spends a retry.
+            with self.store._lock:
+                with self.store.transaction("job.workspace_deferred", job_id=job["job_id"], data=record) as tx:
+                    if self._task_held_at_write(tx, job, holds) is not None:
+                        return True
+                    updated = tx.execute("UPDATE jobs SET state='waiting',wait_reason='workspace',next_check_at=? "
+                                         "WHERE job_id=? AND state IN ('queued','waiting') AND cancel_requested_at IS NULL",
+                                         (next_check, job["job_id"]))
+                    if not updated.rowcount:
+                        return True
+                deferrals[job["job_id"]] = count
             self.log.warning("job %s workspace preparation deferred %d/%d, next check in %d s: %s",
                              job["job_id"], count, limit, delay, words)
             self._notify()
@@ -11809,7 +11841,6 @@ class Daemon:
         tail = f" after {count - 1} retries" if transient else ""
         self._fail_queued(job, f"workspace preparation failed{tail}: {detail}",
                           kind="job.workspace_failed", data=record)
-        self._workspace_deferrals.pop(job["job_id"], None)
         return False
 
     def _folder_absent(self, job: dict, folder: str, missing: OSError, holds: dict) -> None:
@@ -11850,6 +11881,8 @@ class Daemon:
             earlier = self._earlier_attempt(tx, job)
             self._notice(tx, job, (f"{state} while preparing the retry: " if earlier else "") + detail + earlier
                          + retained)
+        self._workspace_deferrals.pop(job["job_id"], None)
+        self._snapshot_deferrals.pop(job["job_id"], None)
         self._notify()
         return True
 
