@@ -225,6 +225,22 @@ _PIN_QUERIES = (
 )
 
 
+def _under_own_tree(store: Store, parent: str | None) -> bool:
+    """Whether a job above this one has an allocated worktree. Rows that name a
+    parent keep it (`parent`), so keeping such a job for its own sake, a
+    continuation in that tree included, would keep the tree as well."""
+    seen: set[str] = set()
+    while parent and parent not in seen:
+        seen.add(parent)
+        rows = store.query("SELECT parent_job_id,worktree,in_place,sandbox FROM jobs WHERE job_id=?", (parent,))
+        if not rows:
+            return False
+        if rows[0]["worktree"] and not rows[0]["in_place"] and rows[0]["sandbox"] == "workspace-write":
+            return True
+        parent = rows[0]["parent_job_id"]
+    return False
+
+
 def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | None, *,
                  pins: Callable[[], Iterable[str]] | None = None, turn_keep_s: float = 0,
                  job_keep_s: float = 0,
@@ -268,7 +284,7 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
     job_since = job_cutoff.isoformat(timespec="milliseconds") if job_cutoff else None
     notices_from = rnotices.cutoff(now, notice_keep_s)
     where, params = (" WHERE job_id=?", (only,)) if only else ("", ())
-    jobs = store.query(f"SELECT job_id,kind,state,finished_at,worktree,sandbox,in_place FROM jobs{where}", params)
+    jobs = store.query(f"SELECT job_id,kind,state,finished_at,worktree,sandbox,in_place,parent_job_id FROM jobs{where}", params)
     for row in jobs:
         if row["state"] not in _TERMINAL:
             add(row["job_id"], "active")
@@ -389,7 +405,8 @@ def _pin_reasons(store: Store, explicit: set[str], landed_salvage: set[int] | No
             if row["job_id"] in reasons or row["kind"] in ("turn", "gate-review"):
                 continue
             if (row["in_place"] or row["worktree"] is None) and (
-                    job_since is None or not _ended_before(row["finished_at"], job_since)):
+                    job_since is None or not _ended_before(row["finished_at"], job_since)) \
+                    and not _under_own_tree(store, row["parent_job_id"]):
                 add(row["job_id"], "job-keep-hours")
     return reasons
 

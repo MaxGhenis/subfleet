@@ -693,7 +693,8 @@ or an export to a path there is pending (below); a finished detached job that
 ran in place (even when `jobs.worktree` records the owner's folder) or has
 `jobs.worktree` NULL, within `retention.job_keep_hours` of `finished_at`
 (`job-keep-hours`, default 6 hours, even after its notice is read, with a
-missing or unreadable end time kept until known and 0 disabling this pin);
+missing or unreadable end time kept until known and 0 disabling this pin; not
+a job below one with an allocated worktree, whose rows would keep that tree);
 a turn job within `turn_keep_days`; an
 explicit reference; another job's worktree is registered in a repository
 inside its tree and that job still has rows (`nested-host: <those jobs>`: which job each

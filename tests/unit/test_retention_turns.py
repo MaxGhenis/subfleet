@@ -219,3 +219,12 @@ def test_job_keep_hours_at_cutoff_by_workspace(retained):
     assert retention._pin_reasons(store, set(), None, now=now, job_keep_s=7200) == expected
     later = now + timedelta(milliseconds=1)
     assert retention._pin_reasons(store, set(), None, now=later, job_keep_s=7200) == {}
+
+
+def test_job_keep_hours_survives_a_parent_loop(retained):
+    store, root = retained
+    for name in ("a", "b"):
+        job(store, root, name, created=stamp(1))
+    store.update_job("a", parent_job_id="b")
+    store.update_job("b", parent_job_id="a")
+    assert not retention._under_own_tree(store, "a")
