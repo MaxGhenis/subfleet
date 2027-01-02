@@ -907,7 +907,7 @@ def test_d_sh1_default_reviews_write_only_in_job_worktrees_and_shell_is_opt_in()
 
 def test_job_keep_hours_policy(tmp_path, policy_data):
     policy_data["retention"] = {"turn_keep_days": 1}
-    assert load_policy(write_policy(tmp_path, policy_data))["retention"]["job_keep_hours"] == 24
+    assert load_policy(write_policy(tmp_path, policy_data))["retention"]["job_keep_hours"] == 6
     for value in (0, 1.5):
         policy_data["retention"]["job_keep_hours"] = value
         assert load_policy(write_policy(tmp_path, policy_data))["retention"]["job_keep_hours"] == value

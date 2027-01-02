@@ -487,7 +487,7 @@ RETENTION_DEFAULTS: dict[str, float] = {
     "bytes": RETENTION_MAX_BYTES,
     "turn_jobs": TURN_RETENTION_MAX_JOBS,
     "turn_bytes": TURN_RETENTION_MAX_BYTES,
-    "job_keep_hours": 24,
+    "job_keep_hours": 6,
     "turn_keep_days": TURN_RETENTION_KEEP_DAYS,
     "notice_keep_days": NOTICE_RETENTION_KEEP_DAYS,
     "remote_less_history_bytes": RETENTION_REMOTE_LESS_HISTORY_BYTES,
