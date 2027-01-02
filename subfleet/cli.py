@@ -114,6 +114,7 @@ DAEMON_STATUS_PING_TIMEOUT_S = 5.0
 # C-17.9: one total read budget, including a pipe's first byte and every
 # subsequent byte. The finite size bound also covers endless character devices.
 PING_STDIN_WAIT_S = 2.0
+PROMPT_STDIN_WAIT_S = 30.0      # a prompt asked for with `-` may come from a slow command
 PING_STDIN_WAIT_MAX_S = 86400.0
 PING_STDIN_WAIT_ENV = "SUBFLEET_PING_STDIN_WAIT_S"
 STDIN_MAX_BYTES = 8 * 1024 * 1024
@@ -1021,22 +1022,49 @@ def stage_prompt(text: str, request_id: str, root: Path) -> Path:
     return path
 
 
+def _inline_prompt(text: str, verb: str) -> tuple[str | None, int | None]:
+    """C-17.2: inline prompt text, where `-` stands for standard input.
+
+    Ten reviews once ran with a lone dash as their whole prompt, because `-`
+    was taken as the text and the file on stdin was never read.
+    """
+    if text == "-":
+        message, reason = _stdin_message(wait_s=PROMPT_STDIN_WAIT_S, whole=True)
+        if message is None:
+            return None, fail(Exit.INVALID_INPUT, f"{verb}: cannot read the prompt: {reason}",
+                              "pass the prompt as a UTF-8 file with -p PROMPTFILE" if verb == "run" else None)
+        text = message
+    if not text.strip():
+        return None, fail(Exit.INVALID_INPUT, f"{verb}: the prompt is empty",
+                          "pass the prompt as a file with -p PROMPTFILE" if verb == "run" else None)
+    return text, None
+
+
 def _prompt_path(args: argparse.Namespace, request_id: str,
                  root: Path) -> tuple[str | None, int | None]:
     """The prompt file to send, staging inline text when there is no `-p`."""
     if args.p:
         path = Path(args.p).expanduser()
         try:
-            with open(path, "rb"):
-                pass
+            with open(path, "rb") as stream:
+                # A pipe's bytes are gone once read, so only a regular file is looked into.
+                blank = os.path.samefile(path, os.devnull) or (
+                    stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+                    and not any(line.decode("utf-8", "replace").strip() for line in stream))
         except OSError as exc:
             return None, fail(Exit.INVALID_INPUT, f"run: cannot read prompt file: {exc}")
+        if blank:
+            return None, fail(Exit.INVALID_INPUT, f"run: the prompt file is empty: {path}",
+                              "pass a file that holds the prompt with -p PROMPTFILE")
         return str(path.resolve()), None
     if args.prompt is None:
         return None, fail(Exit.INVALID_INPUT,
                           "run: one of -p PROMPTFILE or PROMPT_TEXT is required")
+    text, error = _inline_prompt(args.prompt, "run")
+    if error is not None:
+        return None, error
     try:
-        return str(stage_prompt(args.prompt, request_id, root)), None
+        return str(stage_prompt(text, request_id, root)), None
     except OSError as exc:
         return None, fail(Exit.OPERATIONAL, f"run: cannot stage the prompt: {exc}")
 
@@ -1523,6 +1551,9 @@ def _batch_options(args: argparse.Namespace) -> tuple[str, list[dict[str, Any]]]
             raise BatchError(f"{where}: for_session must be a canonical Claude Code session UUID")
         if (entry.get("p") and entry.get("prompt")) or not (options.get("p") or options.get("prompt")):
             raise BatchError(f"{job} needs exactly one of prompt or prompt_text")
+        if not entry.get("p") and options.get("prompt") and options["prompt"].strip() in ("", "-"):
+            raise BatchError(f"{job}: prompt_text holds no prompt; stdin is not read for a batch, "
+                             "so name a file with prompt")
         if entry.get("prompt"):
             options["p"] = None
         elif entry.get("p"):
@@ -2890,8 +2921,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
         return fail(Exit.OPERATIONAL, "resume: source exclusions are malformed")
     request_id = args.request_id or str(uuid.uuid4())
     root = _root(args)
+    text, error = _inline_prompt(RESUME_PROMPT if args.prompt is None else args.prompt, "resume")
+    if error is not None:
+        return error
     try:
-        prompt_path = stage_prompt(args.prompt or RESUME_PROMPT, request_id, root)
+        prompt_path = stage_prompt(text, request_id, root)
     except OSError as exc:
         return fail(Exit.OPERATIONAL, f"resume: cannot stage the prompt: {exc}")
     submit = protocol.SubmitArgs(
@@ -3272,12 +3306,14 @@ def _ping_stdin_wait_s(env: dict[str, str] | None = None) -> float:
     return value
 
 
-def _stdin_bytes(stream: Any, wait_s: float) -> bytes | str:
+def _stdin_bytes(stream: Any, wait_s: float, *, whole: bool = False) -> bytes | str:
     """Read stdin through EOF or a pipe's deadline, never waiting for its writer.
 
     A total deadline also bounds continuous writers. Files are read directly;
     other accepted descriptors must be readable before each read. A readiness
-    error propagates instead of authorizing an unbounded fallback read.
+    error propagates instead of authorizing an unbounded fallback read. With
+    `whole`, a pipe that has not reached EOF by the deadline is an error too:
+    half a prompt must not pass for the prompt.
     """
     try:
         fd = stream.fileno()
@@ -3301,12 +3337,14 @@ def _stdin_bytes(stream: Any, wait_s: float) -> bytes | str:
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0 and chunks:
-            if pipe:
+            if pipe and not whole:
                 break
             raise ValueError(f"stdin did not reach EOF within {wait_s:g}s")
         if not regular and not select.select([fd], [], [], max(0.0, remaining))[0]:
-            if chunks:
+            if chunks and not whole:
                 break
+            if chunks:
+                raise ValueError(f"stdin did not reach EOF within {wait_s:g}s")
             raise TimeoutError(f"stdin is an open pipe or device with no data within {wait_s:g}s")
         chunk = os.read(fd, min(65536, STDIN_MAX_BYTES + 1 - size))
         if not chunk:
@@ -3319,12 +3357,13 @@ def _stdin_bytes(stream: Any, wait_s: float) -> bytes | str:
 
 
 def _stdin_message(stream: Any = None, wait_s: float | None = None, *,
-                   health_check: bool = False) -> tuple[str | None, str | None]:
+                   health_check: bool = False, whole: bool = False) -> tuple[str | None, str | None]:
     """C-17.9: a finite stdin message, or the reason it could not be read.
 
     Empty EOF remains an empty message: release's ping uses it as a health
     check. Ping also allows a missing stream or terminal as an empty health
     check; the isatty observation still goes through the same error handling.
+    `whole` is for a prompt: read to EOF and decoded strictly, or not at all.
     """
     stream = sys.stdin if stream is None else stream
     if stream is None:
@@ -3332,7 +3371,9 @@ def _stdin_message(stream: Any = None, wait_s: float | None = None, *,
     try:
         if stream.isatty():
             return ("", None) if health_check else (None, "stdin is a terminal")
-        data = _stdin_bytes(stream, _ping_stdin_wait_s() if wait_s is None else wait_s)
+        data = _stdin_bytes(stream, _ping_stdin_wait_s() if wait_s is None else wait_s, whole=whole)
+        if whole and isinstance(data, bytes):
+            return data.decode("utf-8"), None
     except (AttributeError, OSError, ValueError, OverflowError) as exc:
         return None, f"stdin could not be read: {exc}"
     return (data.decode("utf-8", "replace") if isinstance(data, bytes) else data), None
