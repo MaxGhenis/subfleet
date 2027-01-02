@@ -9,6 +9,7 @@ import json
 import io
 import os
 import socket
+import sys
 from types import SimpleNamespace
 import threading
 import time
@@ -1050,6 +1051,111 @@ def test_kill_reaches_the_kill_op_with_its_resolutions(daemon, capsys):
     assert server.args("kill")["force_release"] is True
     assert run_cli(["kill", JOB, "--wait"]) == 130
     capsys.readouterr()
+
+
+def _piped(monkeypatch, data, *, close=True):
+    """A real pipe as stdin; `close=False` keeps its writer open."""
+    read, write = os.pipe()
+    os.write(write, data)
+    if close:
+        os.close(write)
+    stream = os.fdopen(read, "r", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", stream)
+    return stream, write
+
+
+def test_run_dash_reads_the_whole_prompt_from_stdin(daemon, workdir, monkeypatch, capsys):
+    """C-17.2: `-` stands for stdin; the text never becomes a lone dash."""
+    server = daemon({"submit": submit_ok})
+    stream, _ = _piped(monkeypatch, "Review the diff.\n\nZweite Zeile: für später.\n".encode())
+    with stream:
+        assert run_cli(["run", "-m", "opus", "-d", "-C", str(workdir), "-"]) == 0
+    stored = Path(server.args("submit")["prompt_path"]).read_text(encoding="utf-8")
+    assert stored == "Review the diff.\n\nZweite Zeile: für später.\n"
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("data", [b"", b" \n\t\n"])
+def test_run_dash_with_nothing_on_stdin_is_refused(daemon, workdir, monkeypatch, capsys, data):
+    """C-17.2: an empty prompt is never submitted, and the refusal names -p."""
+    server = daemon({"submit": submit_ok})
+    stream, _ = _piped(monkeypatch, data)
+    with stream:
+        assert run_cli(["run", "-m", "opus", "-d", "-C", str(workdir), "-"]) == 2
+    assert "submit" not in server.ops()
+    error = capsys.readouterr().err
+    assert "the prompt is empty" in error and "-p PROMPTFILE" in error
+
+
+def test_run_dash_never_hangs_on_an_open_pipe(daemon, workdir, monkeypatch, capsys):
+    """C-17.2: a pipe that nobody closes ends in a refusal, not in half a prompt."""
+    server = daemon({"submit": submit_ok})
+    monkeypatch.setattr(cli, "PROMPT_STDIN_WAIT_S", 0.2)
+    stream, write = _piped(monkeypatch, b"only the first half", close=False)
+    try:
+        with stream:
+            assert run_cli(["run", "-m", "opus", "-d", "-C", str(workdir), "-"]) == 2
+    finally:
+        os.close(write)
+    assert "submit" not in server.ops()
+    error = capsys.readouterr().err
+    assert "cannot read the prompt" in error and "-p PROMPTFILE" in error
+
+
+def test_run_dash_refuses_bytes_that_are_not_utf8(daemon, workdir, monkeypatch, capsys):
+    """C-17.2: a prompt is never stored with replacement characters in it."""
+    server = daemon({"submit": submit_ok})
+    stream, _ = _piped(monkeypatch, b"caf\xe9 latin-1")
+    with stream:
+        assert run_cli(["run", "-m", "opus", "-d", "-C", str(workdir), "-"]) == 2
+    assert "submit" not in server.ops()
+    assert "cannot read the prompt" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", ["", "   "])
+def test_run_blank_prompt_text_is_refused(daemon, workdir, capsys, text):
+    """C-17.2: blank PROMPT_TEXT is no prompt."""
+    server = daemon({"submit": submit_ok})
+    assert run_cli(["run", "-m", "opus", "-d", "-C", str(workdir), text]) == 2
+    assert "submit" not in server.ops()
+    assert "the prompt is empty" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("data", [b"", b"\n \n"])
+def test_run_empty_prompt_file_is_refused(daemon, workdir, capsys, data):
+    """C-17.2: an empty PROMPTFILE is refused before anything is submitted."""
+    server = daemon({"submit": submit_ok})
+    prompt = workdir / "prompt.md"
+    prompt.write_bytes(data)
+    assert run_cli(["run", "-m", "opus", "-d", "-C", str(workdir), "-p", str(prompt)]) == 2
+    assert "submit" not in server.ops()
+    assert "the prompt file is empty" in capsys.readouterr().err
+
+
+def test_resume_dash_reads_stdin_and_a_bare_resume_keeps_its_default(daemon, root, monkeypatch, capsys):
+    """C-17.2: `resume JOB -` reads stdin; without text the standing prompt stays."""
+    server = daemon({"show": lambda request: {"job_id": JOB, "workdir": str(root), "sandbox": "workspace-write",
+                                              "lane_id": "codex-3", "out_path": str(root / "o.md")},
+                     "submit": submit_ok})
+    stream, _ = _piped(monkeypatch, b"finish the second half\n")
+    with stream:
+        assert run_cli(["resume-codex", JOB, "-"]) == 0
+    assert Path(server.args("submit")["prompt_path"]).read_text() == "finish the second half\n"
+    stream, _ = _piped(monkeypatch, b"")
+    with stream:
+        assert run_cli(["resume-codex", JOB]) == 0
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("text", ["-", " "])
+def test_batch_refuses_a_prompt_text_without_a_prompt(daemon, tmp_path, capsys, text):
+    """C-17.2, C-17.7: a batch never reads stdin, so `-` there is refused before any submission."""
+    server = daemon({"submit": submit_ok})
+    path = tmp_path / "jobs.toml"
+    path.write_text(f'[defaults]\nmodel="luna"\n[[jobs]]\nprompt_text="a real one"\n[[jobs]]\nprompt_text="{text}"\n')
+    assert run_cli(["run", "--batch", str(path)]) == 2
+    assert "submit" not in server.ops()
+    assert "jobs[2]: prompt_text holds no prompt" in capsys.readouterr().err
 
 
 def test_resume_submits_a_continuation_pinned_to_the_source_lane(daemon, root, capsys):
