@@ -1055,7 +1055,7 @@ def _prompt_path(args: argparse.Namespace, request_id: str,
             return None, fail(Exit.INVALID_INPUT, f"run: cannot read prompt file: {exc}")
         if blank:
             return None, fail(Exit.INVALID_INPUT, f"run: the prompt file is empty: {path}",
-                              "write the prompt into the file, then submit again")
+                              "pass a file that holds the prompt with -p PROMPTFILE")
         return str(path.resolve()), None
     if args.prompt is None:
         return None, fail(Exit.INVALID_INPUT,

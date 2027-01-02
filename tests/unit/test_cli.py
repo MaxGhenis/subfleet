@@ -1092,6 +1092,7 @@ def test_run_dash_never_hangs_on_an_open_pipe(daemon, workdir, monkeypatch, caps
     """C-17.2: a pipe that nobody closes ends in a refusal, not in half a prompt."""
     server = daemon({"submit": submit_ok})
     monkeypatch.setattr(cli, "PROMPT_STDIN_WAIT_S", 0.2)
+    monkeypatch.setattr(cli, "PING_STDIN_WAIT_S", 60.0)          # using ping's wait would show below
     stream, write = _piped(monkeypatch, data, close=False)
     began = time.monotonic()
     try:
@@ -1172,12 +1173,15 @@ def test_resume_with_an_explicitly_empty_prompt_is_refused(daemon, root, capsys)
 
 
 @pytest.mark.parametrize("text", ["-", " "])
-def test_batch_refuses_a_prompt_text_without_a_prompt(daemon, tmp_path, capsys, text):
+def test_batch_refuses_a_prompt_text_without_a_prompt(daemon, tmp_path, monkeypatch, capsys, text):
     """C-17.2, C-17.7: a batch never reads stdin, so `-` there is refused before any submission."""
     server = daemon({"submit": submit_ok})
     path = tmp_path / "jobs.toml"
     path.write_text(f'[defaults]\nmodel="luna"\n[[jobs]]\nprompt_text="a real one"\n[[jobs]]\nprompt_text="{text}"\n')
-    assert run_cli(["run", "--batch", str(path)]) == 2
+    stream, _ = _piped(monkeypatch, b"unused")
+    with stream:
+        assert run_cli(["run", "--batch", str(path)]) == 2
+        assert stream.read() == "unused"
     assert "submit" not in server.ops()
     assert "jobs[2]: prompt_text holds no prompt" in capsys.readouterr().err
 
